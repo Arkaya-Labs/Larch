@@ -231,8 +231,33 @@ if(LARCH_BUILD_TESTS)
   # LARCH_METAL_MOE_STAGED_ROWS, fast checks) is not row-invariant, so every verify run turns it off.
   set_tests_properties(verify PROPERTIES ENVIRONMENT LARCH_METAL_MOE_STAGED_ROWS=0 SKIP_RETURN_CODE 77)
   # planes_moe: experts on planes dtypes (LARCH_METAL_EXPERT_PLANES) against the GGUF rows, on a Metal GPU 0 with the
-  # planes passes (macOS 26.4, Apple GPU family 10); skips (77) elsewhere.
+  # planes passes (macOS 26.4, Apple GPU family 10); skips (77) elsewhere. By default its 600 rows of 8 slots (4,800
+  # routes) group in one call (LARCH_METAL_MOE_GROUP_PAIRS 8192) by Splash's route placement (_SCATTER 1).
   set_tests_properties(planes_moe PROPERTIES ENVIRONMENT LARCH_METAL_EXPERT_PLANES=1 SKIP_RETURN_CODE 77)
+  # and with the in-order scan (LARCH_METAL_MOE_GROUP_SCATTER=0), whose vv_pl_moe_group scans those routes in two
+  # blocks of 4096.
+  add_test(NAME planes_moe_group_scan COMMAND planes_moe)
+  set_tests_properties(planes_moe_group_scan PROPERTIES
+                       ENVIRONMENT "LARCH_METAL_EXPERT_PLANES=1;LARCH_METAL_MOE_GROUP_SCATTER=0" SKIP_RETURN_CODE 77)
+  # and with the earlier grouping (calls of at most 4096 routes, in-order scan): 4,800 routes in two calls.
+  add_test(NAME planes_moe_group_v1 COMMAND planes_moe)
+  set_tests_properties(planes_moe_group_v1 PROPERTIES ENVIRONMENT
+                       "LARCH_METAL_EXPERT_PLANES=1;LARCH_METAL_MOE_GROUP_PAIRS=4096;LARCH_METAL_MOE_GROUP_SCATTER=0"
+                       SKIP_RETURN_CODE 77)
+  # planes_dense: dense projections on planes dtypes (LARCH_METAL_DENSE_PLANES) against the CPU reference on the GGUF
+  # rows, on a Metal GPU 0 with the dense planes kernels (macOS 26.4, Apple GPU family 10); skips (77) elsewhere.
+  set_tests_properties(planes_dense PROPERTIES ENVIRONMENT LARCH_METAL_DENSE_PLANES=1 SKIP_RETURN_CODE 77)
+  # planes_dense again on the whole prefill tile's store specializations (LARCH_METAL_PF_EPILOGUE), with the tail
+  # store off so that the plain calls take vv_pl_pfwp_*.
+  add_test(NAME planes_dense_pf_ep COMMAND planes_dense)
+  set_tests_properties(planes_dense_pf_ep PROPERTIES
+                       ENVIRONMENT "LARCH_METAL_DENSE_PLANES=1;LARCH_METAL_PF_EPILOGUE=1;LARCH_METAL_PF_TAIL=0"
+                       SKIP_RETURN_CODE 77)
+  # planes_dense on the whole tile's tested store (LARCH_METAL_PF_TAIL=0, the A/B path) against the CPU; planes_dense
+  # itself runs the default tail store against the CPU and byte for byte against this one.
+  add_test(NAME planes_dense_pf_tail0 COMMAND planes_dense)
+  set_tests_properties(planes_dense_pf_tail0 PROPERTIES ENVIRONMENT "LARCH_METAL_DENSE_PLANES=1;LARCH_METAL_PF_TAIL=0"
+                       SKIP_RETURN_CODE 77)
   # wrap_host skips (77) without a CUDA GPU 0 that keeps page-locked host buffers.
   set_tests_properties(wrap_host PROPERTIES SKIP_RETURN_CODE 77)
   # quant.cu routes Q4_K, Q6_K and Q3_K mmvq (one row, routed rows) to half2 on sm_86/89 unless LARCH_DECODE_H2=0;

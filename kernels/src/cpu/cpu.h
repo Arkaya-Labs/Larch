@@ -209,12 +209,13 @@ attn_full_checked check_attn_full(const sizer&, const larch_tensor* q, const lar
 elementwise_checked check_gelu(const sizer&, const larch_tensor* x, const larch_tensor* out);
 // to_f16 (a = x f32, no b).
 elementwise_checked check_to_f16(const sizer&, const larch_tensor* x, const larch_tensor* out);
-// draft_conv; stage is 0 or 1.
+// draft_conv; stage is 0 or 1, block 0 (one block) or dividing the rows.
 struct draft_conv_checked {
   meta x, dyn, base, out;
 };
 draft_conv_checked check_draft_conv(const sizer&, const larch_tensor* x, const larch_tensor* dyn,
-                                    const larch_tensor* base, uint32_t stage, const larch_tensor* out);
+                                    const larch_tensor* base, uint32_t stage, uint32_t block,
+                                    const larch_tensor* out);
 // ggml_gelu's tanh form, 0.5 x (1 + tanh(GELU_K (x + GELU_A x^3))): ggml's SQRT_2_OVER_PI and
 // GELU_COEF_A, for the reference and the CUDA kernel alike.
 inline constexpr float GELU_K = 0.79788456080286535587989211986876f, GELU_A = 0.044715f;
@@ -346,6 +347,18 @@ struct gdn_tree_checked {
 };
 gdn_tree_checked check_gdn_tree(const sizer&, const gdn_checked& op, const larch_tensor* parents,
                                 const larch_tensor* keeps);
+// gdn_conv_tree_fold and gdn_tree_fold: their tree op's checks, then the pending rows: lens (i32 [seqs]) and rows
+// (i32 [n]), and the pending tensors of P rows each: x (conv: its inputs; gdn: the conv's outputs) and conv's out, or
+// gdn's alpha and beta, as the op's own tensors but for their rows.
+struct gdn_fold_checked {
+  meta lens, rows, x, out, alpha, beta;
+};
+gdn_fold_checked check_gdn_conv_fold(const sizer&, const gdn_checked& op, const larch_tensor* pending_x,
+                                     const larch_tensor* pending_lens, const larch_tensor* pending_rows,
+                                     const larch_tensor* pending_out);
+gdn_fold_checked check_gdn_fold(const sizer&, const gdn_checked& op, const larch_tensor* pending_qkv,
+                                const larch_tensor* pending_alpha, const larch_tensor* pending_beta,
+                                const larch_tensor* pending_lens, const larch_tensor* pending_rows);
 
 // The fused entries (fused.cpp): each runs its sequence's own checks, in sequence order, plus the ones
 // that tie the steps together. x is a residual stream updated in place.
@@ -355,6 +368,18 @@ struct fused_gate_up_checked {
 fused_gate_up_checked check_fused_moe_gate_up(const sizer&, const larch_tensor* gate_w, const larch_tensor* up_w,
                                               const larch_tensor* x, const larch_tensor* ids,
                                               const larch_tensor* out);
+// ABI 16's larch_fused_moe_gate_up_shared: the routed pass's checks, then the shared expert's gate and up (mmvq of x
+// into shared_act's shape).
+struct fused_gate_up_shared_checked {
+  fused_gate_up_checked routed;
+  matmul_checked shared_gate, shared_up;
+};
+fused_gate_up_shared_checked check_fused_moe_gate_up_shared(const sizer&, const larch_tensor* gate_w,
+                                                            const larch_tensor* up_w, const larch_tensor* x,
+                                                            const larch_tensor* ids, const larch_tensor* out,
+                                                            const larch_tensor* shared_gate_w,
+                                                            const larch_tensor* shared_up_w,
+                                                            const larch_tensor* shared_act);
 // shared.b_t is null without a shared expert; the down and shared steps are checked against x as their out.
 struct fused_down_checked {
   matmul_checked shared;
@@ -439,6 +464,9 @@ larch_status fused_gdn(larch_stream*, const larch_tensor*, const larch_tensor*, 
                         const larch_tensor*, const larch_tensor*, const larch_tensor*, const larch_tensor*);
 larch_status fused_moe_gate_up(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
                                 const larch_tensor*, const larch_tensor*);
+larch_status fused_moe_gate_up_shared(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
+                                       const larch_tensor*, const larch_tensor*, const larch_tensor*,
+                                       const larch_tensor*, const larch_tensor*);
 larch_status fused_moe_down(larch_stream*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
                              const larch_tensor*, const larch_tensor*, const larch_tensor*, const larch_tensor*,
                              const larch_tensor*);
@@ -451,6 +479,21 @@ elementwise_checked check_hc_mix(const sizer&, const larch_tensor* xn, const lar
                                  const larch_tensor* out);
 elementwise_checked check_hc_post(const sizer&, const larch_tensor* x, const larch_tensor* y,
                                   const larch_tensor* inject);
+// hc_post_norm: hc_post's checks for y, then for y2 (post2.b's buf null without it), then hc_norm's.
+struct hc_post_norm_checked {
+  elementwise_checked post, post2;
+  norm_checked norm;
+};
+hc_post_norm_checked check_hc_post_norm(const sizer&, const larch_tensor* x, const larch_tensor* y,
+                                        const larch_tensor* y2_or_null, const larch_tensor* inject,
+                                        const larch_tensor* w, const larch_tensor* out);
+// mmvq_silu: mmvq's checks without a bias, then out f16 and 0 < silu_cols <= its width.
+matmul_checked check_mmvq_silu(const sizer&, const larch_tensor* w, const larch_tensor* x, uint32_t silu_cols,
+                               const larch_tensor* out);
+larch_status hc_post_norm(larch_stream*, const larch_tensor* x, const larch_tensor* y, const larch_tensor* y2_or_null,
+                          const larch_tensor* inject, const larch_tensor* w, float eps, const larch_tensor* out);
+larch_status mmvq_silu(larch_stream*, const larch_tensor* w, const larch_tensor* x, uint32_t silu_cols,
+                       const larch_tensor* out);
 struct ple_gate_checked {
   meta x, key, value, wk, wq, wc, out;
 };

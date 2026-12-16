@@ -18,11 +18,11 @@ use rand_chacha::rand_core::{RngCore, SeedableRng};
 use crate::board::{Board, Proposal, path_tokens};
 use crate::grammar::Live;
 use crate::guess::{
-    Budget, Costs, Drafter, EXPLORE, Hits, PROBE_TOP, Row, chained, cut_tree, expected,
+    Budget, Costs, Drafter, Drafts, EXPLORE, Hits, PROBE_TOP, Row, chained, cut_tree, expected,
     tree_labels, tree_order,
 };
 use crate::lifecycle::Completion;
-use crate::prefix::PrefixCache;
+use crate::prefix::{Checkpoint, PrefixCache};
 use crate::suffix::SuffixDrafter;
 use crate::{Class, EngineEvent, MAX_GUESSES, Request, SampledToken, SamplingParams};
 use larch_model::odds::{Odds, RowOdds};
@@ -203,11 +203,13 @@ pub(crate) struct Seq {
     /// A parked sequence's recurrent state slot, holding the state after `tokens[..n_kv]`.
     pub(crate) state: Option<u32>,
     /// That state in host memory instead, once [`Scheduler::take_slot`] took its slot; empty
-    /// while the step that took it has yet to copy it ([`StepPlan::spills`]).
-    pub(crate) host: Option<Vec<u8>>,
+    /// while the step that took it has yet to copy it ([`StepPlan::spills`]). Shared: a turn that
+    /// resumes at its checkpoint holds the one the prefix cache may hold too, with no copy, and
+    /// the engine's LARCH_STATE_WARM=1 lends it to a thread a while ([`Scheduler::warm_states`]).
+    pub(crate) host: Option<Arc<Vec<u8>>>,
     /// That state on disk instead, once host memory had no room for it ([`Scheduler::spill_room`]);
     /// its next turn reads it back ([`Scheduler::unspill_state`]).
-    pub(crate) disk: Option<std::fs::File>,
+    pub(crate) disk: Option<StateFile>,
     /// Its last turn ended in tool calls ([`Scheduler::awaits_tools`]): it is back in seconds.
     awaits_tools: bool,
     /// Its KV moved out of the pool instead of going ([`Scheduler::spill_kv`]): `blocks` is
@@ -225,15 +227,144 @@ pub(crate) struct Seq {
 #[derive(Debug)]
 pub(crate) enum Held {
     Ram(Arc<Vec<u8>>),
-    Disk(std::fs::File),
+    Disk(StateFile),
 }
 
-/// A new unnamed file in `dir`, or in the temp folder when None ([`crate::EngineOptions::kv_spill_dir`]).
+/// A recurrent state in an unnamed file ([`to_file`]), written and read back on threads of its own
+/// ([`state_files_async`]), so a 64 MB state's write or read does not hold up the engine thread's
+/// step plan: the scheduler reads ahead the states of the requests that start soon
+/// ([`Scheduler::prefetch_states`]) and waits only for a read not yet done.
+#[derive(Debug)]
+pub(crate) enum StateFile {
+    /// Written.
+    Done(std::fs::File),
+    /// Being written, or read ahead: the file once written, with its bytes once read.
+    Busy(Job<(std::fs::File, Option<Vec<u8>>)>),
+    /// Being read ahead (after its write, where that was still going).
+    Reading(Job<(std::fs::File, Option<Vec<u8>>)>),
+    /// Its read ahead found no thread to run on; reading it back fails.
+    Lost,
+}
+
+impl StateFile {
+    /// `bytes` in a new unnamed file in `dir`: written on a thread of its own where
+    /// [`state_files_async`], else now (None where it cannot be written). A write that fails on
+    /// its thread fails the read back ([`Self::take`]), which drops the state, as a file that
+    /// cannot be read does. Dropped before its thread ends, the thread joins `orphans`.
+    fn write(dir: Option<&std::path::Path>, bytes: Vec<u8>, orphans: &Orphans) -> Option<Self> {
+        if !state_files_async() {
+            return to_file(dir, &bytes).map(Self::Done);
+        }
+        let dir = dir.map(std::path::Path::to_path_buf);
+        let len = bytes.len();
+        let job = std::thread::Builder::new()
+            .name("larch-state-write".into())
+            .spawn(move || {
+                use std::io::Write;
+                let mut file = unnamed_file(dir.as_deref())?;
+                file.write_all(&bytes)?;
+                Ok((file, None))
+            })
+            .ok()?;
+        Some(Self::Busy(Job::new(job, len, orphans)))
+    }
+
+    /// Reads the bytes back on a thread of its own, after the write where that is still going, for
+    /// [`Self::take`]. Unchanged once a read is under way, or where [`state_files_async`] is off.
+    /// Where no thread starts, the state is lost: its read back fails, as an unreadable file's.
+    /// Dropped before its thread ends, the thread joins `orphans`.
+    fn prefetch(self, orphans: &Orphans) -> Self {
+        if !state_files_async() || self.prefetched() {
+            return self;
+        }
+        let len = match &self {
+            Self::Done(file) => file.metadata().map_or(0, |m| m.len() as usize),
+            Self::Busy(job) | Self::Reading(job) => job.bytes,
+            Self::Lost => 0,
+        };
+        let read = move || {
+            let (mut file, bytes) = match self {
+                Self::Done(file) => (file, None),
+                Self::Busy(job) | Self::Reading(job) => job.join()?,
+                Self::Lost => return Err(std::io::Error::other("a state file was lost")),
+            };
+            let bytes = match bytes {
+                Some(b) => b,
+                None => from_file(&mut file)?,
+            };
+            Ok((file, Some(bytes)))
+        };
+        match std::thread::Builder::new()
+            .name("larch-state-read".into())
+            .spawn(read)
+        {
+            Ok(job) => Self::Reading(Job::new(job, len, orphans)),
+            Err(_) => Self::Lost,
+        }
+    }
+
+    /// Being written, or read ahead already: [`Self::take`] waits for no more than what is left.
+    /// A read ahead of a write still going ([`Self::prefetch`]) joins it.
+    fn prefetched(&self) -> bool {
+        matches!(self, Self::Reading(_) | Self::Lost)
+    }
+
+    /// The bytes written: the read ahead's, else read now.
+    fn take(self) -> std::io::Result<Vec<u8>> {
+        let (mut file, bytes) = match self {
+            Self::Done(file) => (file, None),
+            Self::Busy(job) | Self::Reading(job) => job.join()?,
+            Self::Lost => return Err(std::io::Error::other("a state file was lost")),
+        };
+        match bytes {
+            Some(bytes) => Ok(bytes),
+            None => from_file(&mut file),
+        }
+    }
+}
+
+/// LARCH_STATE_FILES_ASYNC=0: a parked state's or checkpoint's file is written and read back on the
+/// engine thread while it plans a step, as before. By default threads of their own write it and
+/// read it ahead ([`StateFile`]).
+fn state_files_async() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_STATE_FILES_ASYNC").map_or(true, |v| v != "0"))
+}
+
+/// LARCH_FILES_NO_CACHE=1 (macOS): the engine's own files ([`unnamed_file`]: parked states and
+/// KV out of host memory or the pool, checkpoint files, pin exports) skip the page cache
+/// ([`larch_sys::no_page_cache`]), as the SSD expert store's reads do. Cached, their pages compete
+/// with the parked states in host memory, which macOS compresses instead: at 16 conversations on
+/// the M5 (q36, 11 Dec, SE2 and DG1) a load of a parked state from host memory first waited
+/// 55.6 ms on page faults (p90 256 ms) for a 4.4 ms copy, with 2.9 to 3.9 million compressions a
+/// run. Reads of these files then always come from the SSD. On by default (LARCH_FILES_NO_CACHE=0
+/// keeps them cached): with LARCH_STATE_WARM it ran 158.77 tok/s against 153.77 (adjusted) at 16
+/// conversations on 8 seats, ahead in both halves (M5, q36, RW1, 11 Dec). Elsewhere it changes
+/// nothing.
+#[cfg(target_os = "macos")]
+fn files_no_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_FILES_NO_CACHE").map_or(true, |v| v != "0"))
+}
+
+/// A new unnamed file in `dir`, or in the temp folder when None ([`crate::EngineOptions::kv_spill_dir`]),
+/// outside the page cache with LARCH_FILES_NO_CACHE=1 on macOS (`files_no_cache`). A file the flag
+/// cannot be set on is used as it is.
 pub(crate) fn unnamed_file(dir: Option<&std::path::Path>) -> std::io::Result<std::fs::File> {
-    match dir {
+    let file = match dir {
         Some(dir) => tempfile::tempfile_in(dir),
         None => tempfile::tempfile(),
+    }?;
+    #[cfg(target_os = "macos")]
+    if files_no_cache()
+        && let Err(e) = larch_sys::no_page_cache(&file)
+    {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("larch: the engine's files go through the page cache ({e})");
+        }
     }
+    Ok(file)
 }
 
 /// `bytes` in a new unnamed file in `dir` ([`unnamed_file`]); None where it cannot be written.
@@ -244,10 +375,11 @@ fn to_file(dir: Option<&std::path::Path>, bytes: &[u8]) -> Option<std::fs::File>
     Some(file)
 }
 
-/// What [`to_file`] wrote.
+/// What [`to_file`] wrote, into a buffer of the file's length (not grown as it reads).
 fn from_file(file: &mut std::fs::File) -> std::io::Result<Vec<u8>> {
     use std::io::{Read, Seek};
-    let mut bytes = Vec::new();
+    let len = file.metadata().map_or(0, |m| m.len() as usize);
+    let mut bytes = Vec::with_capacity(len);
     file.rewind()?;
     file.read_to_end(&mut bytes)?;
     Ok(bytes)
@@ -258,8 +390,72 @@ fn from_file(file: &mut std::fs::File) -> std::io::Result<Vec<u8>> {
 /// until then).
 #[derive(Debug)]
 pub(crate) struct KvSpill {
+    /// This spill's own id ([`Scheduler::kv_out`]): its copy, file and write are this spill's
+    /// alone, whatever replaces its sequence before the engine copies it.
+    pub(crate) id: u64,
     pub(crate) blocks: usize,
     pub(crate) file: Option<std::fs::File>,
+    /// The thread still writing `file` ([`Scheduler::kv_spilled_writing`]): its load back waits
+    /// for it, and one that failed goes as an unreadable file does.
+    pub(crate) writing: Option<Writing>,
+}
+
+/// Threads with a file on disk whose owner went while they still ran (a parked sequence's KV
+/// spill, a parked state's or checkpoint's write or read ahead), each a check of whether it ended
+/// and its file's bytes: the thread's own handle keeps the file on disk until it ends, so
+/// [`Scheduler::disk_held`] counts them until then, and a released session's bytes are not given
+/// out twice.
+type Orphans = Arc<Mutex<Vec<(Box<dyn Fn() -> bool + Send>, usize)>>>;
+
+/// A thread holding a file of `bytes` bytes on disk; dropped before it ends (its owner went), it
+/// joins [`Scheduler::orphans`].
+pub(crate) struct Job<T: Send + 'static> {
+    handle: Option<std::thread::JoinHandle<std::io::Result<T>>>,
+    bytes: usize,
+    orphans: Orphans,
+}
+
+/// A thread writing a parked sequence's KV to its file ([`KvSpill::writing`]).
+pub(crate) type Writing = Job<()>;
+
+impl<T: Send + 'static> Job<T> {
+    fn new(
+        handle: std::thread::JoinHandle<std::io::Result<T>>,
+        bytes: usize,
+        orphans: &Orphans,
+    ) -> Self {
+        let orphans = orphans.clone();
+        Self {
+            handle: Some(handle),
+            bytes,
+            orphans,
+        }
+    }
+
+    /// Waits for the thread to end: its result, an error where it panicked.
+    fn join(mut self) -> std::io::Result<T> {
+        let job = self.handle.take().expect("a thread not yet joined");
+        job.join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("a file's thread panicked")))
+    }
+}
+
+impl<T: Send + 'static> std::fmt::Debug for Job<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Job")
+            .field("handle", &self.handle)
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: Send + 'static> Drop for Job<T> {
+    fn drop(&mut self) {
+        if let Some(job) = self.handle.take().filter(|j| !j.is_finished()) {
+            let mut orphans = self.orphans.lock().unwrap_or_else(|e| e.into_inner());
+            orphans.push((Box::new(move || job.is_finished()), self.bytes));
+        }
+    }
 }
 
 /// A spilled sequence's KV the engine loads back before the step ([`Scheduler::kv_in`]): `file`'s
@@ -272,6 +468,24 @@ pub(crate) struct KvLoad {
     pub(crate) total: usize,
     pub(crate) file: std::fs::File,
 }
+
+/// Pools' worth of block-table references parked sequences may hold between them
+/// ([`PARK_REFS_PER_BLOCK`]); `LARCH_PARK_UNIQUE=0` gives 1, the old bound, which counted a block
+/// shared by many parked sequences once for each and so spilled or dropped them while their
+/// physical KV fit (10 Dec 2026 audit; measuring only).
+// ponytail: drop the switch once the 8/16-conversation A/B settles it.
+fn park_refs_per_block() -> usize {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match *ON.get_or_init(|| std::env::var("LARCH_PARK_UNIQUE").map_or(true, |v| v != "0")) {
+        true => PARK_REFS_PER_BLOCK,
+        false => 1,
+    }
+}
+
+/// The parked block-table references allowed per pool block. A reference costs a block id and its
+/// 16 tokens of history on the host (68 bytes), so 8 per block of a 1,276-block pool is about
+/// 0.7 MB, while each pool block holds 320 KB of KV on q36.
+const PARK_REFS_PER_BLOCK: usize = 8;
 
 /// `LARCH_PREFIX_DIAGNOSTICS=1`: log each parked sequence that goes whole, each state spill the
 /// host budget weighs, and each request's span (`larch_request_span`).
@@ -332,7 +546,7 @@ pub(crate) struct PinnedChain {
     /// Its blocks in the old pool.
     pub(crate) blocks: Vec<u32>,
     /// The recurrent state after `tokens`, on a hybrid.
-    pub(crate) checkpoint: Option<Arc<Vec<u8>>>,
+    pub(crate) checkpoint: Option<Checkpoint>,
 }
 
 /// A session's turn record for S03 and S04: on its sequence, then in `Scheduler::gone` once the
@@ -423,6 +637,23 @@ fn guess_off() -> bool {
 /// (at most its room and tokens left, and what the drafters propose) whatever its hit rate and the
 /// measured costs, so a run at fixed chats fills one column of the step-cost table
 /// (`larch_verify_time` lines). Unset or 0: the costs pick.
+/// LARCH_STEP_ROWS_CAP=<n>: a step's decode and checked rows together stay within `n`. With
+/// the SSD expert store at its default share (205 of 256 slots a layer on m18), a step of up to
+/// 25 rows runs on the slots, and one more row sends every store layer through the temporary
+/// area with a wait for the device's routes (store.rs `store_fits`): an A/B switch for whether
+/// 25 rows beat the wider check. Unset: no cap.
+// ponytail: a switch until a Mac A/B at 4 and 8 chats says whether the store's limit should
+// price checks by default (memory review rank 5, 13 Dec).
+fn step_rows_cap() -> usize {
+    static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        std::env::var("LARCH_STEP_ROWS_CAP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(usize::MAX)
+    })
+}
+
 fn forced_guesses() -> usize {
     static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *K.get_or_init(|| {
@@ -433,13 +664,134 @@ fn forced_guesses() -> usize {
     })
 }
 
-/// LARCH_GUESS_POOL=1: a step plans every decode row's guesses as one pool ([`Scheduler::pool`]):
-/// which sequences draft at all, a draft model's passes priced with the rows they make possible,
-/// then the drafted guesses best chance first across sequences. Unset: each row's check is sized
-/// in seat order ([`Scheduler::guess`]), the draft's time inside the check steps' measured cost.
+/// LARCH_GUESS_DRAFT_ALWAYS=1 (measuring only): each decoding sequence that may guess drafts at
+/// least one guess a step, its backoff aside, and the guess pool's second buy, on the draft's own
+/// chances, sizes its check, none where they do not pay ([`Scheduler::pool`]). It asks whether the
+/// first buy, on a sequence's acceptance before any draft, leaves steps plain that the draft's
+/// chances would check: at 1 chat on m18 (24 GB M5, 13 Dec, PH2) 16% of decode steps ran plain
+/// with the MTP block and 34% with a drafter file, at about 28 ms for one token.
+// ponytail: a switch until a Mac A/B at 1 chat weighs it; LARCH_GUESS_POOL=0's checks keep their
+// own pick and only lose the backoff.
+fn draft_always() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_GUESS_DRAFT_ALWAYS").is_ok_and(|v| v == "1"))
+}
+
+/// One guess for each sequence `want` (the pool's first buy) left at none, in order, while the
+/// buy's `rows` and checking `seqs` hold one more ([`draft_always`]).
+fn at_least_one(want: &mut [usize], rows: usize, seqs: usize) {
+    let mut rows = rows.saturating_sub(want.iter().sum());
+    let mut seqs = seqs.saturating_sub(want.iter().filter(|&&k| k > 0).count());
+    for k in want.iter_mut().filter(|k| **k == 0) {
+        if rows == 0 || seqs == 0 {
+            break;
+        }
+        (*k, rows, seqs) = (1, rows - 1, seqs - 1);
+    }
+}
+
+/// LARCH_GUESS_TAPER=<n>: a check's most guesses falls from the load's (LARCH_DRAFTER_GUESSES)
+/// to `n` as more chats decode ([`taper`]). Unset or 0: every step keeps the load's. At 16
+/// conversations on the 24 GB M5 3 guesses beat 4 and 7 (SE2, GU1, 11 Dec) at 8 decoding chats,
+/// while at 1 chat the 7-guess load ran 8.5% faster than the 3-guess one (PERF, 11 Dec): a cap
+/// that follows the chats may keep both.
+// ponytail: off until a Mac A/B at 1, 4 and 16 chats.
+fn guess_taper() -> usize {
+    static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        std::env::var("LARCH_GUESS_TAPER")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// The chats decoding at which [`taper`] keeps the load's cap, and from which it gives `many`.
+const TAPER_FEW: usize = 2;
+const TAPER_MANY: usize = 6;
+
+/// The most guesses a check tries while `decoding` chats decode: `full` (the load's) at
+/// [`TAPER_FEW`] chats or fewer, `many` at [`TAPER_MANY`] or more, the straight line between them
+/// rounded to the nearest; `full` where `many` is 0 or not below it.
+pub(crate) fn taper(full: usize, many: usize, decoding: usize) -> usize {
+    if many == 0 || many >= full || decoding <= TAPER_FEW {
+        return full;
+    }
+    if decoding >= TAPER_MANY {
+        return many;
+    }
+    let (span, past) = (TAPER_MANY - TAPER_FEW, decoding - TAPER_FEW);
+    // full - (full - many) * past / span, rounded half up.
+    full - ((full - many) * past * 2 + span) / (span * 2)
+}
+
+/// LARCH_CUT_ROOM_PARKED=1 ([`Scheduler::cut_room`]): off by default until a Mac A/B at 16
+/// conversations shows it keeps every checkpoint (evaluated prompt tokens) and gains. Known: two
+/// turns starting side by side on 3 slots can lose one history-end snapshot
+/// (`a_cut_save_row_snapshot_takes_a_parked_slot`).
+fn cut_room_parked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_CUT_ROOM_PARKED").is_ok_and(|v| v == "1"))
+}
+
+/// LARCH_GUESS_WHILE_WAITING=1 ([`Scheduler::guess_while_waiting`]): a queued request whose start
+/// found no blocks keeps the running chats from checking again only once a request has left the
+/// running set or the queue ([`Scheduler::stalled_head`]). Without it, one that waits for blocks
+/// makes every step a plain decode step until it starts. At 16 conversations on 8 seats (24 GB M5,
+/// q8_0 KV, 11 Dec) 22,335 decode rows went unguessed for a prompt: 304 check steps against 7,385
+/// plain ones. On by default on a Mac ([`crate::MAC`]; LARCH_GUESS_WHILE_WAITING=0 turns it off):
+/// alone a wash at 6 seats (DM1), it is in every faster setting measured at 7 and 8 seats since.
+/// Elsewhere off until a run there measures it.
+fn guess_while_waiting() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_GUESS_WHILE_WAITING").map_or(crate::MAC, |v| v != "0"))
+}
+
+/// LARCH_GUESS_IN_PROMPT=1 ([`Scheduler::guess_in_prompt`]): while a prompt has rows to feed, the
+/// running chats still check their guesses, in the prompt's step ([`StepPlan::prompts`]), on a
+/// model that takes such steps ([`larch_model::Model::mixed_checks`]). Without it every step that
+/// feeds a prompt decodes its chats plainly: at 16 conversations (M5, q36, 11 Dec, DM1's best
+/// arm) 243 prompt steps of about 292 ms each checked no guess. On by default on a Mac
+/// ([`crate::MAC`]; LARCH_GUESS_IN_PROMPT=0 turns it off): at 16 conversations on 8 seats (24 GB
+/// M5, q36, 11 Dec) it ran 2.1% faster with 4 guesses a check (YR1) and 0.3% with 3 (FV1: 162.30
+/// tok/s against 161.87), and a mixed step moved a prompt's rows 0.68 to 1.22 times as far as a
+/// plain step shared with another prompt does (the model's `a_mixed_step_on_a_device` holds it to
+/// 1.5 times). Elsewhere off until a run there measures it.
+pub(crate) fn guess_in_prompt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARCH_GUESS_IN_PROMPT").map_or(crate::MAC, |v| v != "0"))
+}
+
+/// The state slots a hybrid load holds past its seats for cut saves' row snapshots: one with
+/// [`cut_room_parked`], else none. With a slot for each seat and every seat taken, a start takes
+/// the one parked state's slot that just freed and [`Scheduler::cut_room`] finds none left (16
+/// conversations on 4 seats, M5, 10 Dec: 3 row cuts tried in 129 turns, none ran). The load prices
+/// it beside the seats' state (`row_terms`, the ledger's `scratch_slots`) and never seats a chat in
+/// it (`Loaded::seat_slots`), so it costs the KV pool its bytes (64.4 MB on q36), or a seat where
+/// memory is short; a live grow (`Engine::grow_seats`) counts it as held.
+pub(crate) fn cut_scratch_slots() -> u32 {
+    u32::from(cut_room_parked())
+}
+
+/// Whether a model that can ([`larch_model::Model::row_snapshots`]) takes a turn's history-end
+/// snapshot inside its prompt's step ([`Scheduler::row_snapshots`]): on unless
+/// LARCH_SNAPSHOT_IN_STEP=0, which cuts the chunk at the history end as before. At 16
+/// conversations on the 24 GB M5 (S8, 10 Dec) 128 turns ran 257 prompt steps, the second of each
+/// only the generation prompt's few rows, a step in which no other chat guesses.
+pub(crate) fn snapshot_in_step() -> bool {
+    !std::env::var("LARCH_SNAPSHOT_IN_STEP").is_ok_and(|v| v == "0")
+}
+
+/// The guess pool, on by default on a Mac ([`crate::MAC`]; LARCH_GUESS_POOL=0 turns it off, =1 on
+/// elsewhere): a step plans every decode row's guesses as one pool ([`Scheduler::pool`]): which
+/// sequences draft at all, a draft model's passes priced with the rows they make possible, then the
+/// drafted guesses best chance first across sequences (Splash's VerifyBudget). Every multi-chat
+/// drafter measurement since 9 Dec ran with it (24 GB M5, q36, 4/8/16 chats). Off, each row's
+/// check is sized in seat order ([`Scheduler::guess`]), the draft's time inside the check steps'
+/// measured cost, and draft trees may run.
 pub(crate) fn guess_pool() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARCH_GUESS_POOL").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("LARCH_GUESS_POOL").map_or(crate::MAC, |v| v != "0"))
 }
 
 /// A decode row's check as [`Scheduler::pool`] planned it.
@@ -482,8 +834,8 @@ fn hybrid() -> usize {
     })
 }
 
-/// LARCH_DRAFT_CONF=0: a DFlash drafter's checks are sized by the sequence's acceptance alone, not
-/// by the draft's confidence in each guess.
+/// LARCH_DRAFT_CONF=0: a drafter's checks (a DFlash drafter's or the MTP block's) are sized by the
+/// sequence's acceptance alone, not by the draft's confidence in each guess.
 fn by_confidence() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("LARCH_DRAFT_CONF").is_ok_and(|v| v == "0"))
@@ -494,7 +846,7 @@ fn by_confidence() -> bool {
 /// target's picks follow. A sampled sequence then draws every token by keyed noise
 /// ([`crate::sample::keyed`]), so its picks are the same whatever was guessed. Not with the guess
 /// pool (LARCH_GUESS_POOL=1), whose drafts are chains. A hybrid model checks trees only where its
-/// checks fold, which on Metal also takes LARCH_CHECK_FOLD=1.
+/// checks fold (not under LARCH_CHECK_FOLD=0).
 // ponytail: opt-in until a Mac bench of tree against chain checks; then the default.
 fn tree_checks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -715,12 +1067,21 @@ pub(crate) struct Req {
 impl Req {
     /// Tokens from position `from` to its snapshot or its next checkpoint, which a chunk does not
     /// cross; all when none is ahead.
-    fn to_snapshot(&self, from: usize) -> usize {
+    /// Where `in_step` ([`Scheduler::row_snapshots`]), the history end, and a kept turn's own cut
+    /// save ([`Req::cut_save`]) where `cut_in_step` (a state slot is free to hold it), take a row
+    /// snapshot inside the chunk instead of ending it.
+    fn to_snapshot(&self, from: usize, in_step: bool, cut_in_step: bool) -> usize {
+        // A kept turn's own cut save is a row of the chunk too, where a slot is free for it.
+        let cut_by = if in_step && cut_in_step && self.parks_as() != 0 {
+            0
+        } else {
+            self.cut_by()
+        };
         to_stop(
             [
                 self.save_at,
-                self.cut_by(),
-                self.history_end,
+                cut_by,
+                if in_step { 0 } else { self.history_end },
                 next_mark(self.pin_mark, from),
             ],
             from,
@@ -763,10 +1124,11 @@ impl Req {
             && (self.images.iter()).all(|i| (i.at + i.rows) as usize <= self.seq.n_kv)
     }
 
-    /// Whether it may guess: it samples its own tokens (no grammar, scores, teacher forcing or
-    /// taps), more than one.
+    /// Whether it may guess: it samples its own tokens (no scores, teacher forcing or taps, and no
+    /// grammar but a triggered one, which guesses in its free text only: [`Scheduler::barred`]),
+    /// more than one.
     pub(crate) fn may_draft(&self) -> bool {
-        self.grammar.is_none()
+        self.grammar.as_ref().is_none_or(Live::triggered)
             && self.score_ids.is_empty()
             && self.forced.is_empty()
             && !self.observe
@@ -1037,12 +1399,22 @@ pub(crate) struct StepPlan {
     /// (from, to) state slots the engine copies before the step: rows that start at their
     /// snapshot, into the slot the sequence parks with.
     pub(crate) copies: Vec<(u32, u32)>,
+    /// (request, live state slot, row of its chunk, slot) row snapshots the model takes inside the
+    /// step ([`larch_model::Model::snapshot_row`]): a chunk that runs through its history end
+    /// leaves the state there in the slot the sequence parks with ([`Scheduler::row_snapshots`]).
+    pub(crate) row_snaps: Vec<(u64, u32, u32, u32)>,
+    /// (request, slot, tokens) of `row_snaps` that are a kept turn's own cut save
+    /// ([`Req::cut_save`]): after the step the slot's state goes to [`Scheduler::cut_saves`].
+    pub(crate) row_cuts: Vec<(u64, u32, usize)>,
     /// Guessed rows the step checks, beyond one row a checked sequence; prefill chunks get the
     /// rest of the token budget and the logits rows.
     pub(crate) guessed: usize,
+    /// With guesses ([`Self::guessed`]), the prompt chunks the step feeds after its checks, the last
+    /// entries of `prefill` ([`Scheduler::guess_in_prompt`]); 0 for any other step.
+    pub(crate) prompts: usize,
     /// (slot, checkpoint) the engine loads before the step, before the copies: rows that start
-    /// where a checkpoint holds their state.
-    pub(crate) loads: Vec<(u32, Arc<Vec<u8>>)>,
+    /// where a checkpoint holds their state, or a parked state in host memory.
+    pub(crate) loads: Vec<(u32, Checkpoint)>,
     /// (slot, session) whose state the engine copies to host memory before anything else in the
     /// step ([`Scheduler::spilled`]): a parked sequence's slot a start or a snapshot took.
     pub(crate) spills: Vec<(u32, u64)>,
@@ -1059,7 +1431,8 @@ pub(crate) struct StepPlan {
     probe: Option<u64>,
     /// Time the drafter took, which runs before the step and outside its GPU time.
     pub(crate) draft_ns: u64,
-    /// Sequences the load's draft model drafted for ([`Scheduler::propose`]).
+    /// The load's draft model's passes ([`Scheduler::propose`]): one for each sequence it drafted
+    /// for, or for a chained drafter one for each guess it was asked ([`Drafter::pass_per_guess`]).
     pub(crate) drafts: usize,
 }
 
@@ -1069,9 +1442,19 @@ impl StepPlan {
     pub(crate) fn counts(&self) -> (u32, u32, u32) {
         let (nd, np) = (self.decode.len() as u32, self.prefill.len() as u32);
         if self.guessed > 0 {
-            return (nd + np, 0, 0);
+            let fed = &self.prefill[self.prefill.len() - self.prompts..];
+            let tokens = fed.iter().map(|p| p.2 as u32).sum();
+            return (nd + np - fed.len() as u32, fed.len() as u32, tokens);
         }
         (nd, np, self.prefill.iter().map(|p| p.2 as u32).sum())
+    }
+
+    /// The step's check chunks: with guesses, `prefill` before its prompt chunks; else none.
+    pub(crate) fn checks(&self) -> &[(u64, usize, usize)] {
+        match self.guessed > 0 {
+            true => &self.prefill[..self.prefill.len() - self.prompts],
+            false => &[],
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -1082,10 +1465,26 @@ impl StepPlan {
         self.decode.contains(&id) || self.prefill.iter().any(|p| p.0 == id)
     }
 
-    /// Takes a row back out of the step; the budget it used stays spent.
-    fn unplan(&mut self, id: u64) {
+    /// Takes request `id`'s row back out of the step; the budget it used stays spent. A check
+    /// takes its `guesses` out of [`Self::guessed`], and a prompt chunk fed after the checks takes
+    /// its place out of [`Self::prompts`], so each row left keeps its kind: the engine's batch reads
+    /// the checks, then the last `prompts` entries of `prefill` as prompt chunks.
+    fn unplan(&mut self, id: u64, guesses: usize) {
         self.decode.retain(|&d| d != id);
-        self.prefill.retain(|p| p.0 != id);
+        if let Some(at) = self.prefill.iter().position(|p| p.0 == id) {
+            if guesses > 0 {
+                self.guessed = self.guessed.saturating_sub(guesses);
+                if self.guessed == 0 {
+                    // No check is left beside the prompt chunks: a plain prompt step.
+                    self.prompts = 0;
+                }
+            } else if at >= self.prefill.len() - self.prompts {
+                self.prompts -= 1;
+            }
+            self.prefill.remove(at);
+        }
+        self.row_snaps.retain(|r| r.0 != id);
+        self.row_cuts.retain(|r| r.0 != id);
     }
 }
 
@@ -1221,6 +1620,32 @@ pub(crate) struct Scheduler {
     /// (slot, request, tokens): states a [`Req::cut_save`] turn's step ended on at its own
     /// checkpoint, for the engine to copy to host memory ([`Self::keep_cut`]) before the next.
     pub(crate) cut_saves: Vec<(u32, u64, usize)>,
+    /// (request, session): the requests that ended and parked in the last [`Self::complete`], so
+    /// a cut save of theirs ([`Self::cut_saves`]) goes with the turn it parked ([`Self::keep_cut`]).
+    parked_now: Vec<(u64, u64)>,
+    /// State slots a step's row snapshots of cut saves held ([`StepPlan::row_cuts`]), free again
+    /// once [`Self::cut_saves`] are copied out ([`Self::release_scratch`]).
+    scratch_slots: Vec<u32>,
+    /// This plan's chunks that run through their turn's own cut save ([`Self::claim_cut`]): each
+    /// holds a state slot for its row snapshot ([`Self::snapshots`]), which later starts in the
+    /// plan leave it ([`Self::cut_room`]).
+    cut_claims: usize,
+    /// [`Self::cut_room`] counts parked states' slots and this plan's claims
+    /// (LARCH_CUT_ROOM_PARKED=1, [`cut_room_parked`]); else only free slots, as before.
+    pub(crate) cut_room_parked: bool,
+    /// [`Self::prompts`] leaves out a queued request whose start found no blocks until a request
+    /// leaves ([`Self::stalled_head`]) (LARCH_GUESS_WHILE_WAITING=1, [`guess_while_waiting`]);
+    /// else it counts every queued request on a free seat, as before.
+    pub(crate) guess_while_waiting: bool,
+    /// The running chats check beside a prompt's chunk ([`guess_in_prompt`] and a model that takes
+    /// such steps): the engine sets it before each schedule. Else a prompt keeps every step plain.
+    pub(crate) guess_in_prompt: bool,
+    /// The queued request whose start last found no blocks ([`Self::starts`]: its KV could not
+    /// come back into the pool, or its first chunk did not fit), and [`Self::left`] then.
+    start_stall: Option<(u64, u64)>,
+    /// Requests that left the running set or the queue (finished, parked, preempted, cancelled):
+    /// what frees the blocks a stalled start waits for.
+    left: u64,
     /// (new mark block, the mark block before it): the old checkpoint goes once the new one is
     /// saved, so a partial export never finds neither.
     pub(crate) retire: Vec<(u32, u32)>,
@@ -1278,9 +1703,18 @@ pub(crate) struct Scheduler {
     pub(crate) kv_spill_bytes: usize,
     /// Where they go ([`crate::EngineOptions::kv_spill_dir`]).
     pub(crate) kv_spill_dir: Option<std::path::PathBuf>,
-    /// (session, blocks) whose KV the engine copies out before anything else in the step, then
-    /// reports with [`Self::kv_spilled`]. The blocks are already free here.
+    /// Copies to disk still being written for sequences that went ([`Writing`]), which
+    /// [`Self::disk_held`] counts until their threads end.
+    orphans: Orphans,
+    /// Pools' worth of block-table references parked sequences may hold ([`park_refs_per_block`]).
+    pub(crate) park_refs: usize,
+    /// (spill, blocks) whose KV the engine copies out before anything else in the step, then
+    /// reports with [`Self::kv_spilled`]: the spill's id ([`KvSpill::id`]), not its session's, as a
+    /// later turn of the session may replace the sequence and spill again before the copy. The
+    /// blocks are already free here. The engine takes them with [`Self::take_kv_out`].
     pub(crate) kv_out: Vec<(u64, Vec<u32>)>,
+    /// The last [`KvSpill::id`] given out.
+    spills: u64,
     /// Spilled KV the engine loads back after [`Self::kv_out`]'s copies, before the step.
     pub(crate) kv_in: Vec<KvLoad>,
     /// The slots no running request holds.
@@ -1318,6 +1752,9 @@ pub(crate) struct Scheduler {
     pub(crate) tree_min: usize,
     /// The most guesses a sequence's check step tries; 0 turns guessing off.
     pub(crate) guess_max: usize,
+    /// The most guesses a check tries once [`TAPER_MANY`] chats decode ([`taper`]); 0 keeps
+    /// [`Self::guess_max`] at every count. LARCH_GUESS_TAPER initializes it.
+    pub(crate) guess_taper: usize,
     /// The most sequences a step checks (the load's guessing chats, [`crate::EngineOptions::guess_chats`]),
     /// however many decode: the rest decode a row each, and the measured cost sizes each check.
     pub(crate) guess_chats: usize,
@@ -1342,6 +1779,11 @@ pub(crate) struct Scheduler {
     pub(crate) costs: Costs,
     /// LARCH_GUESS_POOL=1 ([`guess_pool`]): each step's checks are planned as one pool.
     pub(crate) pool_guesses: bool,
+    /// The model snapshots a row inside a step ([`larch_model::Model::row_snapshots`]) and
+    /// LARCH_SNAPSHOT_IN_STEP is not 0 ([`snapshot_in_step`]): a turn's prompt runs through its
+    /// history end in one chunk, the state there taken by a row snapshot, rather than a chunk cut
+    /// there and a copy before the next step's generation-prompt rows. Set at load.
+    pub(crate) row_snapshots: bool,
     /// The checks [`Self::pool`] planned for this step's decode rows.
     pooled: HashMap<u64, Pooled>,
     /// Steps planned that could check, which set the exploring ones.
@@ -1352,6 +1794,9 @@ pub(crate) struct Scheduler {
     /// The most sequences one planned step checked.
     #[cfg(test)]
     pub(crate) most_checks: usize,
+    /// The planned steps that checked beside prompt chunks ([`StepPlan::prompts`]).
+    #[cfg(test)]
+    pub(crate) mixed_steps: usize,
     /// When the last step that ran a prompt chunk beside decode rows was planned, and the share
     /// of its time those rows then run alone.
     chunk_at: Option<(u64, f64)>,
@@ -1428,6 +1873,14 @@ impl Scheduler {
             prefix: PrefixCache::default(),
             saves: Vec::new(),
             cut_saves: Vec::new(),
+            parked_now: Vec::new(),
+            scratch_slots: Vec::new(),
+            cut_claims: 0,
+            cut_room_parked: cut_room_parked(),
+            guess_while_waiting: guess_while_waiting(),
+            guess_in_prompt: false,
+            start_stall: None,
+            left: 0,
             retire: Vec::new(),
             pin_mark: PIN_MARK,
             gave_way: Vec::new(),
@@ -1464,7 +1917,10 @@ impl Scheduler {
             kv_block_bytes: 0,
             kv_spill_bytes: 0,
             kv_spill_dir: None,
+            orphans: Orphans::default(),
+            park_refs: park_refs_per_block(),
             kv_out: Vec::new(),
+            spills: 0,
             kv_in: Vec::new(),
             free_slots: Vec::new(),
             drafter: Box::<SuffixDrafter>::default(),
@@ -1482,19 +1938,23 @@ impl Scheduler {
             #[cfg(test)]
             tree_min: 0,
             guess_max: 0,
+            guess_taper: guess_taper(),
             guess_chats: CHECK_ROWS,
             fast_checks: false,
             accept: Hits::default(),
             checkable: None,
             check_spares: None,
-            costs: Costs::default(),
+            costs: Costs::sloped(crate::guess::cost_slope()),
             pool_guesses: guess_pool(),
+            row_snapshots: false,
             pooled: HashMap::new(),
             may_check: 0,
             #[cfg(test)]
             shadow: HashMap::new(),
             #[cfg(test)]
             most_checks: 0,
+            #[cfg(test)]
+            mixed_steps: 0,
             version: 0,
             hold: false,
         }
@@ -1513,7 +1973,9 @@ impl Scheduler {
         self.state_slots = n;
         self.free_slots = (0..n).rev().collect();
         self.checkable = None;
-        self.costs = Costs::default();
+        // A load sets its slots after the scheduler is built: the measurements start over, the
+        // pricing it was built with (LARCH_COST_SLOPE) stays.
+        self.costs = Costs::sloped(self.costs.slope);
         self.accept = Hits::default();
     }
 
@@ -1588,7 +2050,7 @@ impl Scheduler {
         let ghost = |seq: &Seq| seq.blocks.iter().any(|&b| self.blocks.is_ghost(b));
         let holder = (self.reqs.values()).find(|r| ghost(&r.seq)).map(|r| r.id);
         if let Some(id) = holder {
-            plan.unplan(id);
+            self.unplan(plan, id);
             let lost = EngineError::Internal(crate::invalid::PAGE_FILE);
             self.finish(id, Err(lost), now);
         }
@@ -1784,7 +2246,7 @@ impl Scheduler {
         // nothing to carry.
         let sessions: Vec<u64> = (self.parked.iter())
             .filter(|(_, p)| p.namespace.1 == 0 && p.generation == self.generation)
-            .filter(|(_, p)| !p.host.as_ref().is_some_and(Vec::is_empty))
+            .filter(|(_, p)| !p.host.as_ref().is_some_and(|h| h.is_empty()))
             // KV out of the pool stays for reset_pool to drop: the carry copies blocks.
             .filter(|(_, p)| p.kv.is_none() && self.blocks.in_pool(&p.blocks) == p.blocks.len())
             .map(|(&session, _)| session)
@@ -1829,7 +2291,7 @@ impl Scheduler {
         &mut self,
         namespace: u64,
         tokens: &[u32],
-    ) -> (Vec<u32>, Option<Arc<Vec<u8>>>) {
+    ) -> (Vec<u32>, Option<Checkpoint>) {
         // Adapter version 0 only: router deltas, which make another version, are off; revisit when
         // a chat can run them beside a pinned document.
         let mut blocks = self.prefix.chain((namespace, 0), tokens);
@@ -1904,7 +2366,7 @@ impl Scheduler {
         namespace: u64,
         tokens: &[u32],
         mut blocks: Vec<u32>,
-        checkpoint: Option<Vec<u8>>,
+        checkpoint: Option<Checkpoint>,
     ) -> Vec<u32> {
         let n = blocks.len();
         let ns = (namespace, 0);
@@ -1918,7 +2380,7 @@ impl Scheduler {
         if let (Some(state), Some(&last)) = (checkpoint, blocks.last())
             && blocks.len() == n
         {
-            self.prefix.keep(last, state);
+            self.prefix.keep_checkpoint(last, state);
         }
         if self.state_slots > 0
             && !blocks
@@ -1940,7 +2402,7 @@ impl Scheduler {
         id: u64,
         namespace: u64,
         tokens: &[u32],
-        checkpoint: Option<Vec<u8>>,
+        checkpoint: Option<Checkpoint>,
     ) -> Vec<u32> {
         match self.alloc_pin(tokens.len() / BLOCK_TOKENS) {
             Some(blocks) => self.publish_pin(id, namespace, tokens, blocks, checkpoint),
@@ -2053,7 +2515,8 @@ impl Scheduler {
 
     /// Explicit startup retention budget, bounded physically and on the CPU.
     pub(crate) fn configure_prefix_cache(&mut self, capacity: usize) {
-        self.prefix.configure(&mut self.blocks, capacity);
+        self.prefix
+            .configure(&mut self.blocks, capacity, self.kv_spill_bytes);
     }
 
     pub(crate) fn invalidate_prefix_cache(&mut self) {
@@ -2191,6 +2654,24 @@ impl Scheduler {
             .sum()
     }
 
+    /// [`Self::demand_blocks`] with each reply whole: every running and waiting request's prompt
+    /// and its `max_tokens` of answer, the most of the pool the chats in flight can come to take
+    /// beside [`Self::parked_blocks`]. A waiting turn of a parked session takes that session's
+    /// blocks in the pool back when it starts (cut back to what its prompt repeats, the rest
+    /// freed), so it counts only the blocks past them: parked_blocks counts those once.
+    pub(crate) fn whole_demand_blocks(&self) -> usize {
+        let own = |r: &Req| match r.session {
+            0 => 0,
+            s => (self.parked.get(&s)).map_or(0, |p| self.blocks.in_pool(&p.blocks)),
+        };
+        let whole = |r: &Req| blocks_for(r.prompt_len.saturating_add(r.max_tokens as usize));
+        let running = self.running.iter().map(|id| whole(&self.reqs[id]));
+        let waiting = (self.waiting.iter())
+            .map(|id| &self.reqs[id])
+            .map(|r| whole(r).saturating_sub(own(r)));
+        running.chain(waiting).fold(0, usize::saturating_add)
+    }
+
     /// The foreground requests running or waiting: the chats a person waits on now, without
     /// background work (a title, a document's read).
     pub(crate) fn chats_in_flight(&self) -> usize {
@@ -2304,6 +2785,7 @@ impl Scheduler {
             .chain(preempted.map(|&id| (id, false)))
             .collect();
         self.running.clear();
+        self.start_stall = None;
         self.waiting.retain(|id| reqs[id].version.is_none());
         let mut out = Vec::with_capacity(ids.len());
         for (id, running) in ids {
@@ -2458,13 +2940,13 @@ impl Scheduler {
     /// sequence that [`StepPlan::spills`] listed.
     pub(crate) fn spilled(&mut self, session: u64, state: Option<Vec<u8>>) {
         // Only the copy the step planned: a park since then holds its own state.
-        let Some(p) =
-            (self.parked.get_mut(&session)).filter(|p| p.host.as_ref().is_some_and(Vec::is_empty))
+        let Some(p) = (self.parked.get_mut(&session))
+            .filter(|p| p.host.as_ref().is_some_and(|h| h.is_empty()))
         else {
             return;
         };
         match state {
-            Some(state) => p.host = Some(state),
+            Some(state) => p.host = Some(Arc::new(state)),
             None => {
                 let slot = self.drop_parked(session, &mut 0);
                 self.free_slots.extend(slot);
@@ -2528,7 +3010,14 @@ impl Scheduler {
         true
     }
 
-    /// Parked KV and states on disk now, in bytes, against [`Self::kv_spill_bytes`].
+    /// [`Self::kv_spill_bytes`] less the checkpoints' files' share of it
+    /// ([`crate::prefix::PrefixCache::disk_share`]): the most bytes of parked KV and states on disk,
+    /// so the files of both stay within the quota together.
+    pub(crate) fn disk_quota(&self) -> usize {
+        self.kv_spill_bytes.saturating_sub(self.prefix.disk_share())
+    }
+
+    /// Parked KV and states on disk now, in bytes, against [`Self::disk_quota`].
     fn disk_held(&self) -> usize {
         let cuts = (self.parked.values().map(|p| &p.cut))
             .chain(self.reqs.values().map(|r| &r.seq.cut))
@@ -2541,18 +3030,38 @@ impl Scheduler {
         (self.kv_spilled_blocks().saturating_add(loading))
             .saturating_mul(self.kv_block_bytes)
             .saturating_add(states.saturating_mul(self.state_size))
+            .saturating_add(self.orphan_bytes())
+    }
+
+    /// The bytes of copies to disk still being written for sequences that went
+    /// ([`Self::orphans`]); the ended ones are let go.
+    fn orphan_bytes(&self) -> usize {
+        let mut orphans = self.orphans.lock().unwrap_or_else(|e| e.into_inner());
+        orphans.retain(|(ended, _)| !ended());
+        orphans.iter().map(|o| o.1).sum()
     }
 
     /// Moves `session`'s parked state from host memory to a file, so host memory makes room
     /// without its history going: 64 MB at SSD speed against reading 20k tokens again. False,
     /// changing nothing, where [`Self::kv_spill_bytes`] has no room or the file cannot be written.
     fn state_to_disk(&mut self, session: u64) -> bool {
-        if self.disk_held().saturating_add(self.state_size) > self.kv_spill_bytes {
+        if self.disk_held().saturating_add(self.state_size) > self.disk_quota() {
             return false;
         }
         let p = self.parked.get_mut(&session).expect("parked");
-        let host = p.host.as_ref().expect("a state in host memory");
-        let Some(file) = to_file(self.kv_spill_dir.as_deref(), host) else {
+        let file = match state_files_async() {
+            true => StateFile::write(
+                self.kv_spill_dir.as_deref(),
+                Arc::unwrap_or_clone(p.host.take().expect("a state")),
+                &self.orphans,
+            ),
+            false => to_file(
+                self.kv_spill_dir.as_deref(),
+                p.host.as_ref().expect("a state"),
+            )
+            .map(StateFile::Done),
+        };
+        let Some(file) = file else {
             return false;
         };
         p.host = None;
@@ -2571,11 +3080,14 @@ impl Scheduler {
         let Some(p) = self.parked.get_mut(&session) else {
             return;
         };
-        let Some(mut file) = p.disk.take() else {
+        let Some(file) = p.disk.take() else {
             return;
         };
-        match from_file(&mut file) {
-            Ok(state) => p.host = Some(state),
+        if diagnostics() {
+            eprintln!("larch_state_disk,read,{session},{}", file.prefetched());
+        }
+        match file.take() {
+            Ok(state) => p.host = Some(Arc::new(state)),
             Err(_) => {
                 eprintln!(
                     "larch: a parked state could not be read back from disk; its history is read again"
@@ -2587,6 +3099,64 @@ impl Scheduler {
         if diagnostics() {
             eprintln!("larch_state_disk,in,{session}");
         }
+    }
+
+    /// Reads ahead, on threads of their own ([`StateFile::prefetch`]), the parked states on disk of
+    /// the first `n` waiting requests' sessions, and the checkpoint a request's prompt resumes at
+    /// ([`Self::resume_at_cut`]), so their starts wait for no file.
+    fn prefetch_states(&mut self, n: usize) {
+        if !state_files_async() {
+            return;
+        }
+        for id in self.waiting.iter().take(n) {
+            let r = &self.reqs[id];
+            let Some(p) = self.parked.get_mut(&r.session) else {
+                continue;
+            };
+            let lcp = (p.tokens.iter().zip(&r.seq.tokens))
+                .take_while(|(a, b)| a == b)
+                .count();
+            // A turn that resumes at its checkpoint reads that, not its parked end state.
+            let at_cut = lcp < p.n_kv && p.cut.is_some();
+            if !at_cut {
+                p.disk = p.disk.take().map(|f| f.prefetch(&self.orphans));
+            }
+            if at_cut && matches!(p.cut, Some((_, Held::Disk(_)))) {
+                let Some((at, Held::Disk(file))) = p.cut.take() else {
+                    unreachable!("matched above")
+                };
+                p.cut = Some((at, Held::Disk(file.prefetch(&self.orphans))));
+            }
+        }
+    }
+
+    /// The parked states in host memory that the first `n` waiting requests' starts load, shared
+    /// ([`Seq::host`], or the checkpoint a turn resumes at, [`Self::resume_at_cut`], as
+    /// [`Self::prefetch_states`] picks them), at most `most`: for a thread to read their pages
+    /// back in while they wait (the engine's LARCH_STATE_WARM=1).
+    pub(crate) fn warm_states(&self, n: usize, most: usize) -> Vec<Arc<Vec<u8>>> {
+        let mut states = Vec::new();
+        for id in self.waiting.iter().take(n) {
+            let Some(r) = self.reqs.get(id) else {
+                continue;
+            };
+            let Some(p) = self.parked.get(&r.session) else {
+                continue;
+            };
+            let lcp = (p.tokens.iter().zip(&r.seq.tokens))
+                .take_while(|(a, b)| a == b)
+                .count();
+            let state = match (lcp < p.n_kv, &p.cut) {
+                (true, Some((_, Held::Ram(cut)))) => Some(cut),
+                (true, _) => None,
+                (false, _) => p.host.as_ref().filter(|h| !h.is_empty()),
+            };
+            states.extend(state.cloned());
+            if states.len() >= most {
+                break;
+            }
+        }
+        states
     }
 
     /// Parked KV out of the pool now, in blocks.
@@ -2615,31 +3185,52 @@ impl Scheduler {
             // Loaded back this step: its blocks hold their KV only once the step's loads ran.
             || self.kv_in.iter().any(|l| l.session == session)
             || self.disk_held().saturating_add(n.saturating_mul(self.kv_block_bytes))
-                > self.kv_spill_bytes
+                > self.disk_quota()
         {
             return false;
         }
+        self.spills += 1;
+        let id = self.spills;
         let p = self.parked.get_mut(&session).expect("parked");
         let blocks = std::mem::take(&mut p.blocks);
         p.kv = Some(KvSpill {
+            id,
             blocks: n,
             file: None,
+            writing: None,
         });
         for &b in &blocks {
             self.blocks.release(b);
         }
-        self.kv_out.push((session, blocks));
+        self.kv_out.push((id, blocks));
         true
     }
 
-    /// The engine copied (`Some`) or could not copy (`None`) the KV of `session`'s parked
-    /// sequence that [`Self::kv_out`] listed; one it could not goes as a reclaim would take it.
-    pub(crate) fn kv_spilled(&mut self, session: u64, file: Option<std::fs::File>) {
-        let Some(p) = (self.parked.get_mut(&session))
-            .filter(|p| p.kv.as_ref().is_some_and(|k| k.file.is_none()))
-        else {
+    /// The session whose parked sequence still waits for spill `spill`'s copy: None once that
+    /// sequence went or was replaced (a later turn of the session parked over it).
+    pub(crate) fn spill_session(&self, spill: u64) -> Option<u64> {
+        (self.parked.iter())
+            .find(|(_, p)| (p.kv.as_ref()).is_some_and(|k| k.id == spill && k.file.is_none()))
+            .map(|(&session, _)| session)
+    }
+
+    /// [`Self::kv_out`]'s spills whose sequences still wait for their copies, for the engine to
+    /// copy; those whose sequences went or were replaced since are left out, so no copy of a
+    /// retired sequence's blocks is made, written or counted against the disk quota.
+    pub(crate) fn take_kv_out(&mut self) -> Vec<(u64, Vec<u32>)> {
+        let mut out = std::mem::take(&mut self.kv_out);
+        out.retain(|&(spill, _)| self.spill_session(spill).is_some());
+        out
+    }
+
+    /// The engine copied (`Some`) or could not copy (`None`) spill `spill`'s KV, which
+    /// [`Self::kv_out`] listed; one it could not goes as a reclaim would take it. Nothing changes
+    /// where that spill's sequence went or was replaced: the file goes with it.
+    pub(crate) fn kv_spilled(&mut self, spill: u64, file: Option<std::fs::File>) {
+        let Some(session) = self.spill_session(spill) else {
             return;
         };
+        let p = self.parked.get_mut(&session).expect("parked");
         match file {
             Some(file) => p.kv.as_mut().expect("spilled").file = Some(file),
             None => {
@@ -2680,9 +3271,9 @@ impl Scheduler {
         }
         let p = self.parked.get_mut(&session).expect("parked");
         let state = match p.cut.take().expect("cut").1 {
-            Held::Ram(state) => Arc::unwrap_or_clone(state),
-            Held::Disk(mut file) => match from_file(&mut file) {
-                Ok(state) => state,
+            Held::Ram(state) => state,
+            Held::Disk(file) => match file.take() {
+                Ok(state) => Arc::new(state),
                 // Its parked state at the end still stands; only this way back is lost.
                 Err(_) => {
                     eprintln!("larch: a checkpoint could not be read back from disk");
@@ -2709,15 +3300,31 @@ impl Scheduler {
     /// At 8 agents there, the spill budget alone (a quarter of the memory free at load) kept 63 of
     /// 82, and 15 of the 19 left out read their history again.
     pub(crate) fn keep_cut(&mut self, id: u64, n: usize, state: Vec<u8>) {
-        let Some(r) = self.reqs.get(&id) else {
+        // A request that ended in the step that took the save (its last prompt chunk sampled a
+        // stop, or the one token asked) parked its turn there: the cut goes with that turn. A
+        // copy queued a step before (LARCH_STATE_ASYNC_SAVE=1) finds its request gone, or
+        // holding no KV that far (a preempt): it goes.
+        let (session, in_park) = match self.reqs.get(&id) {
+            Some(r) => (r.session, false),
+            None => match self.parked_now.iter().find(|p| p.0 == id) {
+                Some(&(_, session)) if self.parked.contains_key(&session) => (session, true),
+                _ => return,
+            },
+        };
+        let seq = match in_park {
+            true => &self.parked[&session],
+            false => &self.reqs[&id].seq,
+        };
+        let Some(&block) = seq.blocks.get(n / BLOCK_TOKENS - 1) else {
             return;
         };
-        let block = r.seq.blocks[n / BLOCK_TOKENS - 1];
         let hosts: usize = (self.parked.values().filter_map(|p| p.host.as_ref()))
             .map(|h| h.len().max(self.state_size))
             .sum();
         // Every other cut held, parked or running; its own earlier one goes for this.
-        let others = (self.parked.values().map(|p| &p.cut))
+        let others = (self.parked.iter())
+            .filter(|&(&s, _)| !in_park || s != session)
+            .map(|(_, p)| &p.cut)
             .chain(
                 self.reqs
                     .values()
@@ -2736,19 +3343,51 @@ impl Scheduler {
             self.prefix.keep_shared(block, state.clone());
         }
         if diagnostics() {
-            eprintln!("larch_cut_kept,{},{n},{room}", r.session);
+            eprintln!("larch_cut_kept,{session},{n},{room}");
         }
         // Past host memory's room it goes to disk, within the KV's disk budget, rather than leave
         // the agent to read its history again.
         let held = match room {
             true => Some(Held::Ram(state)),
-            false if self.disk_held().saturating_add(state.len()) <= self.kv_spill_bytes => {
-                to_file(self.kv_spill_dir.as_deref(), &state).map(Held::Disk)
+            false if self.disk_held().saturating_add(state.len()) <= self.disk_quota() => {
+                let dir = self.kv_spill_dir.as_deref();
+                StateFile::write(dir, Arc::unwrap_or_clone(state), &self.orphans).map(Held::Disk)
             }
             false => None,
         };
         if let Some(held) = held {
-            self.reqs.get_mut(&id).expect("request").seq.cut = Some((n, held));
+            let seq = match in_park {
+                true => self.parked.get_mut(&session).expect("parked"),
+                false => &mut self.reqs.get_mut(&id).expect("request").seq,
+            };
+            seq.cut = Some((n, held));
+        }
+    }
+
+    /// [`Self::kv_spilled`] for a copy a thread of the engine's still writes into `file`
+    /// (`writing`): the load back joins it first ([`Self::unspill_kv`]).
+    pub(crate) fn kv_spilled_writing(
+        &mut self,
+        spill: u64,
+        file: std::fs::File,
+        writing: std::thread::JoinHandle<std::io::Result<()>>,
+    ) {
+        let session = self.spill_session(spill);
+        self.kv_spilled(spill, Some(file));
+        let ours = |s: &Self| {
+            (session.and_then(|session| s.parked.get(&session)))
+                .and_then(|p| p.kv.as_ref())
+                .filter(|k| k.id == spill)
+                .map(|k| k.blocks)
+        };
+        let bytes = ours(self).map_or(0, |b| b.saturating_mul(self.kv_block_bytes));
+        let writing = Writing::new(writing, bytes, &self.orphans);
+        // Where the sequence went (the copy failed it), the write it leaves is an orphan.
+        if ours(self).is_some()
+            && let Some(k) =
+                (session.and_then(|s| self.parked.get_mut(&s))).and_then(|p| p.kv.as_mut())
+        {
+            k.writing = Some(writing);
         }
     }
 
@@ -2767,14 +3406,25 @@ impl Scheduler {
         let Some(spill) = &p.kv else {
             return true;
         };
-        let Some(file) = &spill.file else {
+        if spill.file.is_none() {
             return false;
+        }
+        // A write still going on the engine's thread: the file is whole once it ends.
+        let written = match (self.parked.get_mut(&session))
+            .and_then(|p| p.kv.as_mut())
+            .and_then(|k| k.writing.take())
+        {
+            Some(job) => job.join(),
+            None => Ok(()),
         };
+        let p = &self.parked[&session];
+        let spill = p.kv.as_ref().expect("spilled");
+        let file = spill.file.as_ref().expect("copied out");
         // A file short of its blocks (truncated, unreadable) is not loaded back: the conversation
         // goes whole and its turn reads its history again, as a reclaim would leave it. The read
         // before the step then never meets a short file, which would fail every chat's step.
         let bytes = spill.blocks.saturating_mul(self.kv_block_bytes) as u64;
-        if file.metadata().map(|m| m.len()).ok() != Some(bytes) {
+        if written.is_err() || file.metadata().map(|m| m.len()).ok() != Some(bytes) {
             eprintln!(
                 "larch: a parked conversation's KV file is short or unreadable; its history is read again"
             );
@@ -2992,6 +3642,12 @@ impl Scheduler {
         true
     }
 
+    /// [`StepPlan::unplan`] of request `id`'s row with its guesses, read before a preemption or an
+    /// end resets them.
+    fn unplan(&self, plan: &mut StepPlan, id: u64) {
+        plan.unplan(id, self.reqs.get(&id).map_or(0, |r| r.guesses));
+    }
+
     /// The engine could not read back `load` ([`Self::unspill_kv`]), its blocks partly loaded: the
     /// turn running on them, as a prefill chunk or a one-token decode row, leaves `plan` and waits
     /// to read its history again; a parked sequence still holding them (the start waited) goes
@@ -3004,7 +3660,7 @@ impl Scheduler {
         let holder = (self.running.iter().copied()).find(|id| holds(&self.reqs[id].seq));
         if let Some(id) = holder {
             // A prefill chunk or a one-token remainder in the decode rows: either leaves the plan.
-            plan.unplan(id);
+            self.unplan(plan, id);
             self.preempt(id, plan, false);
             // Its usage credits what its next start reuses, not the restore it never had.
             let r = self.reqs.get_mut(&id).expect("request");
@@ -3013,6 +3669,27 @@ impl Scheduler {
         } else if self.parked.get(&session).is_some_and(holds) {
             let slot = self.drop_parked(session, &mut plan.n_reclaimed);
             self.free_slots.extend(slot);
+        }
+    }
+
+    /// The checkpoint `state` the plan loads into `slot` could not be read back from its file:
+    /// every entry drops it, and the request starting there leaves the plan to start again from
+    /// what the cache still holds (an earlier checkpoint, or its whole history), as a parked KV
+    /// load that failed does ([`Self::kv_load_failed`]).
+    pub(crate) fn checkpoint_load_failed(
+        &mut self,
+        slot: u32,
+        state: &Checkpoint,
+        plan: &mut StepPlan,
+    ) {
+        self.prefix.forget(state);
+        let starts = |r: &Req| r.state_slot == Some(slot);
+        if let Some(id) = (self.running.iter().copied()).find(|id| starts(&self.reqs[id])) {
+            self.unplan(plan, id);
+            self.preempt(id, plan, false);
+            let r = self.reqs.get_mut(&id).expect("request");
+            self.reused_prompt_tokens -= r.cached as u64;
+            (r.cached, r.recredit) = (0, true);
         }
     }
 
@@ -3037,6 +3714,7 @@ impl Scheduler {
         r.snapshot(self.arm, false);
         self.running.retain(|&x| x != id);
         self.waiting.push_front(id);
+        self.left += 1;
         self.tot.preemptions += 1;
         plan.n_preempted += 1;
     }
@@ -3065,7 +3743,7 @@ impl Scheduler {
             || self.parked.contains_key(&session)
             || self.released.contains(&session)
             || self.kv_block_bytes == 0
-            || self.disk_held().saturating_add(bytes) > self.kv_spill_bytes
+            || self.disk_held().saturating_add(bytes) > self.disk_quota()
         {
             return false;
         }
@@ -3121,6 +3799,7 @@ impl Scheduler {
     ) -> StepPlan {
         let mut plan = StepPlan::default();
         self.step_tile = false;
+        self.cut_claims = 0;
         self.settle_pages();
         let cancelled: Vec<u64> = self
             .reqs
@@ -3161,8 +3840,12 @@ impl Scheduler {
             }
             self.room(&mut plan, lim, 0);
             self.decode(&mut plan, d);
-            let chat = (plan.decode.iter()).any(|id| self.reqs[id].class == Class::Foreground);
-            if plan.decode.is_empty() {
+            // A chat that checks decodes too ([`Self::guess_in_prompt`]).
+            let decoding = plan.decode.iter().chain(plan.checks().iter().map(|p| &p.0));
+            let chat = decoding
+                .clone()
+                .any(|id| self.reqs[id].class == Class::Foreground);
+            if decoding.count() == 0 {
                 self.prefill(lim, &mut plan, now);
             } else if self.decode_share > 0.0 {
                 if now >= self.prefill_due {
@@ -3184,7 +3867,9 @@ impl Scheduler {
                 }
                 self.prefill(lim, &mut plan, now);
             }
-            if !plan.decode.is_empty() && !plan.prefill.is_empty() && plan.guessed == 0 {
+            let fed = plan.prefill.iter().filter(|p| self.reqs[&p.0].guesses == 0);
+            let fed = fed.count() > 0;
+            if (!plan.decode.is_empty() || plan.guessed > 0) && fed {
                 let paced = (plan.prefill.iter()).any(|p| self.reqs[&p.0].reads_pin);
                 let share = if self.decode_share > 0.0 {
                     self.decode_share
@@ -3198,6 +3883,7 @@ impl Scheduler {
                 }
             }
         }
+        self.order_checks(&mut plan);
         self.snapshots(&mut plan);
         // With pages on the SSD the pool holds a sequence's first and newest pages, and paging out
         // gives every other one: a prompt running alone that still finds no block for its next chunk
@@ -3226,8 +3912,18 @@ impl Scheduler {
     }
 
     /// Plans a copy of the state of each row that starts at its snapshot into a slot of its own,
-    /// which its sequence parks with; a row that finds no slot parks the state at its turn's end.
+    /// which its sequence parks with; with [`Self::row_snapshots`], a row snapshot of each chunk
+    /// that runs through it. A row that finds no slot parks the state at its turn's end.
     fn snapshots(&mut self, plan: &mut StepPlan) {
+        // With parked slots counted, the cut saves first: their slots were claimed at planning
+        // ([`Self::cut_room`]), and a missed one reads its whole history again.
+        if self.cut_room_parked {
+            self.row_cut_snaps(plan);
+            self.row_end_snaps(plan);
+        } else {
+            self.row_end_snaps(plan);
+            self.row_cut_snaps(plan);
+        }
         let starts = plan.decode.iter().map(|&id| (id, self.reqs[&id].seq.n_kv));
         let due: Vec<u64> = starts
             .chain(plan.prefill.iter().map(|&(id, start, _)| (id, start)))
@@ -3251,6 +3947,106 @@ impl Scheduler {
         }
     }
 
+    /// [`Self::snapshots`]' history-end row snapshots of the chunks that run through it.
+    fn row_end_snaps(&mut self, plan: &mut StepPlan) {
+        if self.row_snapshots {
+            let through: Vec<(u64, usize)> = (plan.prefill.iter())
+                .filter(|&&(id, start, len)| {
+                    let r = &self.reqs[&id];
+                    r.history_end > start && r.history_end <= start + len && r.snap.is_none()
+                })
+                .map(|&(id, start, _)| (id, start))
+                .collect();
+            for (id, start) in through {
+                let slot = self.take_slot(plan);
+                let r = self.reqs.get_mut(&id).expect("request");
+                match slot {
+                    Some(slot) => {
+                        r.snap = Some(slot);
+                        let live = r.state_slot.expect("a running sequence");
+                        let row = (r.history_end - start - 1) as u32;
+                        plan.row_snaps.push((id, live, row, slot));
+                    }
+                    None => r.history_end = 0,
+                }
+            }
+        }
+    }
+
+    /// [`Self::snapshots`]' row snapshots of the cut saves of the chunks that run through them.
+    fn row_cut_snaps(&mut self, plan: &mut StepPlan) {
+        if self.row_snapshots {
+            // A kept turn's own cut save inside the chunk (its chunk ran past it only where
+            // `cut_room` held a slot for it at planning): into a slot held for this step only, a
+            // free one, else a parked state's that moves out of its slot (never a dropped one).
+            // Without either (a later start took the slot) the checkpoint is missed and its next
+            // turn reads that history again.
+            let through: Vec<(u64, usize)> = (plan.prefill.iter())
+                .filter(|&&(id, start, len)| {
+                    let r = &self.reqs[&id];
+                    r.cut_save && r.save_by > start && r.save_by < start + len
+                })
+                .map(|&(id, start, _)| (id, start))
+                .collect();
+            for (id, start) in through {
+                let slot = match self.free_slots.pop() {
+                    Some(slot) => Some(slot),
+                    None => self.spill_parked_slot(plan),
+                };
+                let r = &self.reqs[&id];
+                if diagnostics() {
+                    eprintln!(
+                        "larch_cut_row,{},{},{}",
+                        r.session,
+                        r.save_by,
+                        slot.is_some()
+                    );
+                }
+                let Some(slot) = slot else { continue };
+                let live = r.state_slot.expect("a running sequence");
+                plan.row_snaps
+                    .push((id, live, (r.save_by - start - 1) as u32, slot));
+                plan.row_cuts.push((id, slot, r.save_by));
+                self.scratch_slots.push(slot);
+            }
+        }
+    }
+
+    /// Whether a chunk may run through its turn's own cut save as a row snapshot: a state slot is
+    /// free for it, or a parked state's that can move out of its slot ([`Self::spill_parked_slot`]),
+    /// beside `own` (its start's own slot) and the slots this plan's chunks already claimed; never
+    /// `session`'s own parked state. Without [`Self::cut_room_parked`], free slots only, as before
+    /// (one prompt step a turn then never engages where every slot is a running or parked
+    /// sequence's, as at 16 conversations on 4 seats).
+    fn cut_room(&self, own: usize, session: u64) -> bool {
+        if !self.cut_room_parked {
+            return self.free_slots.len() > own;
+        }
+        let parked = match self.state_size > 0 {
+            // Not the starting turn's own parked state, which its start takes over.
+            true => (self.parked.iter())
+                .filter(|&(&s, p)| p.state.is_some() && (s != session || session == 0))
+                .count(),
+            false => 0,
+        };
+        self.free_slots.len() + parked > own + self.cut_claims
+    }
+
+    /// Counts request `id`'s chunk from `start`, `len` tokens long, as a claim on a slot for its
+    /// row cut save where it runs through it ([`Self::cut_room`]).
+    /// The history end's row snapshot of a chunk that runs through it takes a slot too, so it
+    /// counts the same way: else a cut save counted on the one free slot and the history end's
+    /// snapshot, planned after it, found none.
+    fn claim_cut(&mut self, id: u64, start: usize, len: usize) {
+        let r = &self.reqs[&id];
+        if !self.row_snapshots || !self.cut_room_parked {
+            return;
+        }
+        let cut = r.cut_save && r.save_by > start && r.save_by < start + len;
+        let end = r.history_end > start && r.history_end <= start + len && r.snap.is_none();
+        self.cut_claims += usize::from(cut) + usize::from(end);
+    }
+
     /// A free state slot, else a parked sequence's, in eviction order ([`Self::next_evicted`]).
     /// With [`Self::state_size`] set and room under [`Self::spill_bytes`], its state moves to host memory
     /// before the step ([`StepPlan::spills`]) and its KV stays, so its next turn loads the state
@@ -3260,15 +4056,33 @@ impl Scheduler {
         if let Some(slot) = self.free_slots.pop() {
             return Some(slot);
         }
+        if let Some(slot) = self.spill_parked_slot(plan) {
+            return Some(slot);
+        }
+        let session = self.next_evicted(|p| p.state.is_some())?;
+        self.drop_parked(session, &mut plan.n_reclaimed)
+    }
+
+    /// A parked sequence's state slot, in eviction order, its state moved to host memory before
+    /// the step ([`StepPlan::spills`]) where [`Self::state_size`] is set and [`Self::spill_bytes`]
+    /// has room; None otherwise.
+    fn spill_parked_slot(&mut self, plan: &mut StepPlan) -> Option<u32> {
         let session = self.next_evicted(|p| p.state.is_some())?;
         if self.state_size > 0 && self.spill_room(&mut plan.n_reclaimed) {
             let p = self.parked.get_mut(&session).expect("parked");
             let slot = p.state.take().expect("a slot");
-            p.host = Some(Vec::new());
+            p.host = Some(Arc::new(Vec::new()));
             plan.spills.push((slot, session));
             return Some(slot);
         }
-        self.drop_parked(session, &mut plan.n_reclaimed)
+        None
+    }
+
+    /// Frees the slots this step's cut saves held ([`Self::scratch_slots`]), once the engine has
+    /// copied [`Self::cut_saves`] out.
+    pub(crate) fn release_scratch(&mut self) {
+        let held = std::mem::take(&mut self.scratch_slots);
+        self.free_slots.extend(held);
     }
 
     /// The slot of the newest running snapshot, for a start that finds every other slot a running
@@ -3422,7 +4236,7 @@ impl Scheduler {
                 // ponytail: a dropped chunk's row loses all its KV even where waiting a step would
                 // have left the block free; reserve for chunks as `start` does if a bench shows
                 // preemption churn under prefill_first.
-                plan.unplan(victim);
+                self.unplan(plan, victim);
                 self.preempt(victim, plan, true);
                 plan.preempted_for_blocks += 1;
                 if victim == id {
@@ -3437,14 +4251,16 @@ impl Scheduler {
 
     /// The guessed rows a step may check: none for a model that refused a check, while a
     /// teacher-forced run observes (its rows take the spare logits rows), or while a prompt has
-    /// rows to feed (`used` tokens planned, a chunk to continue, a request that could start): a
-    /// check step holds only decode rows and checks, which the model computes as decode rows
-    /// (`StepBatch::check`), so prompts never wait on guesses. Else the room left up to
-    /// [`Self::check_rows`] beside one row a decoding sequence, within the logits rows past one a
-    /// seat; [`Self::decode_rows`] checks at most [`Self::guess_chats`] sequences in it.
+    /// rows to feed (`used` tokens planned, a chunk to continue, a request that could start:
+    /// [`Self::prompts`]) unless [`Self::guess_in_prompt`]: a check step holds only decode rows and
+    /// checks, which the model computes as decode rows (`StepBatch::check`), so prompts never wait
+    /// on guesses. Else the room left up to [`Self::check_rows`] beside one row a decoding
+    /// sequence, within the logits rows past one a seat; [`Self::decode_rows`] checks at most
+    /// [`Self::guess_chats`] sequences in it. With [`Self::guess_in_prompt`] the prompt's chunks
+    /// follow the checks in the step ([`Self::prefill`] plans them in what the checks leave).
     fn guess_room(&self, lim: &Limits, used: usize, decoding: usize) -> usize {
         // A drafter reads its own pool through the block table, which holds no page on the SSD.
-        if self.prompts(lim, used)
+        if (!self.guess_in_prompt && self.prompts(lim, used))
             || self.guess_max == 0
             || self.pages_live()
             || self.checkable == Some(false)
@@ -3457,6 +4273,7 @@ impl Scheduler {
             .saturating_sub(decoding)
             .min(lim.logit_rows.saturating_sub(lim.max_batch_seqs))
             .min(lim.prefill_chunk_tokens.saturating_sub(used))
+            .min(step_rows_cap().saturating_sub(decoding))
     }
 
     /// The most rows a step of `decoding` decoding sequences reaches with their checks:
@@ -3470,14 +4287,29 @@ impl Scheduler {
     }
 
     /// A prompt keeps the step from checking: `used` prompt tokens planned, a request that could
-    /// start, or a chunk to continue.
+    /// start (with [`Self::guess_while_waiting`], not one whose start found no blocks while no
+    /// request has left since: [`Self::stalled_head`]), or a chunk to continue.
     fn prompts(&self, lim: &Limits, used: usize) -> bool {
         used > 0
-            || (!self.waiting.is_empty() && self.running.len() < lim.max_batch_seqs)
+            || (!self.waiting.is_empty()
+                && self.running.len() < lim.max_batch_seqs
+                && !self.stalled_head())
             || self.running.iter().any(|id| {
                 let r = &self.reqs[id];
                 r.seq.pending() > 1 || (r.seq.pending() == 1 && !r.activations.is_empty())
             })
+    }
+
+    /// With [`Self::guess_while_waiting`], whether the start [`Self::starts`] would try first is
+    /// the one that last found no blocks ([`Self::start_stall`]) and no request has left the
+    /// running set or the queue since ([`Self::left`]): its blocks come only from a sequence that
+    /// leaves, so until one does the running ones may check. A request that leaves (a turn's end
+    /// is the usual one) makes it try again, beside a plain decode step as before.
+    fn stalled_head(&self) -> bool {
+        self.guess_while_waiting
+            && self
+                .start_stall
+                .is_some_and(|(id, left)| left == self.left && self.waiting.contains(&id))
     }
 
     /// Sets the plan's [`Self::guess_room`] beside `used` prompt tokens, and what sizes its checks.
@@ -3708,12 +4540,15 @@ impl Scheduler {
     /// The most guesses decoding request `id` may check within `room`, or why it checks none:
     /// past `max_tokens` (a round emits one token more than it guesses), on a prompt's or a
     /// recomputed token (the counters and the prefix publish read a decode row), for a request
-    /// whose rows are its own (grammar, scores, teacher forcing), or while its hit rate keeps it
-    /// off (a step it sits out counts toward its backoff).
+    /// whose rows are its own (grammar, scores, teacher forcing) or whose triggered grammar picks
+    /// its next token (from the trigger to the pattern's end: the pattern's gathered logits are
+    /// one row's), or while its hit rate keeps it off (a step it sits out counts toward its
+    /// backoff).
     fn barred(&mut self, id: u64, room: usize, plan: &StepPlan) -> Result<usize, Unguessed> {
         let r = self.reqs.get_mut(&id).expect("request");
         let left = r.max_tokens.saturating_sub(r.generated + 1) as usize;
-        let max = self.guess_max.min(room).min(left);
+        let cap = taper(self.guess_max, self.guess_taper, plan.decoding);
+        let max = cap.min(room).min(left);
         if room == 0 {
             Err(match plan.guess_room {
                 0 => plan.unroomed,
@@ -3726,7 +4561,9 @@ impl Scheduler {
                 true => Unguessed::Grammar,
                 false => Unguessed::Own,
             })
-        } else if !r.hits.may_guess() && forced_guesses() == 0 {
+        } else if r.grammar.as_ref().is_some_and(Live::constrained) {
+            Err(Unguessed::Grammar)
+        } else if !r.hits.may_guess() && forced_guesses() == 0 && !draft_always() {
             Err(Unguessed::Backoff)
         } else {
             Ok(max)
@@ -3822,7 +4659,7 @@ impl Scheduler {
     }
 
     /// Drafts up to `want` guesses for decoding request `id` into [`Self::draft`] (a scoring
-    /// drafter `max`, with its confidences in [`Self::draft_conf`]) and returns how many lead it
+    /// drafter `max` unless chained, with its confidences in [`Self::draft_conf`]) and returns how many lead it
     /// as text. `d` proposes first, [`Self::drafter`] if it proposes none (DFlash proposes for
     /// every seated sequence, or fails the step). The plan counts the time, and a pass of `d`.
     fn propose(
@@ -3854,15 +4691,19 @@ impl Scheduler {
                     self.draft.clear();
                 }
             }
-            plan.drafts += usize::from(self.draft.is_empty());
-            // A scoring drafter is asked for all `max`: its confidences trim them after.
+            // A chained drafter runs a pass for each guess asked.
+            let passes = if d.pass_per_guess() { want } else { 1 };
+            plan.drafts += passes * usize::from(self.draft.is_empty());
+            // A scoring drafter is asked for all `max`, a chained one for `want` (its passes): its
+            // confidences trim them after.
+            let ask = if d.pass_per_guess() { want } else { max };
             let scored = self.draft.is_empty()
                 && by_confidence()
                 && d.propose_scored(
                     id,
                     ns,
                     &r.seq.tokens,
-                    max,
+                    ask,
                     &mut self.draft,
                     &mut self.draft_conf,
                 );
@@ -3882,14 +4723,17 @@ impl Scheduler {
 
     /// Appends the first `k` of [`Self::draft`] to decoding request `id`'s tokens as its check
     /// (none, for `why`, at 0), and returns k: 0 when the guesses' blocks would leave fewer free
-    /// blocks than the running sequences may need, as guessing never reclaims or preempts.
+    /// blocks than the running sequences may need and [`Self::room_for_guesses`] cannot make
+    /// that room. Guesses that fit the blocks the sequence holds need no room.
     fn take(&mut self, id: u64, k: usize, why: Unguessed, a: f64, plan: &mut StepPlan) -> usize {
-        let r = self.reqs.get_mut(&id).expect("request");
+        let r = &self.reqs[&id];
         let (mut k, mut why) = (k, why);
         let need = blocks_for(r.seq.n_kv + 1 + k).saturating_sub(r.seq.blocks.len());
-        if k > 0 && need + self.running.len() > self.blocks.free.len() {
+        let want = need + self.running.len();
+        if k > 0 && need > 0 && want > self.blocks.free.len() && !self.room_for_guesses(want) {
             (k, why) = (0, Unguessed::Blocks);
         }
+        let r = self.reqs.get_mut(&id).expect("request");
         self.tot.guess_k[k] += 1;
         if k == 0 {
             self.tot.unguessed[why as usize] += 1;
@@ -3922,6 +4766,51 @@ impl Scheduler {
             (None, false) => chained(&r.conf, r.hits.calibration(), k),
         } - 1.0;
         k
+    }
+
+    /// Frees blocks until `want` are free for a check's guesses, from what nobody running reads:
+    /// the prefix cache's idle entries first, then parked conversations' KV moved to disk
+    /// ([`Self::spill_kv`]), never a live row's, a pin's or a parked conversation dropped. False,
+    /// with whatever it freed kept free, when those cannot make the room.
+    ///
+    /// Decode rows and starts reclaim exactly what they need, so with more conversations than
+    /// seats the pool stays full of parked KV and the free list near empty: before this, a check
+    /// found no room on most steps (S8, 10 Dec 2026, q36, 16 conversations at 4 seats on the 24 GB
+    /// M5: 13,123 refused rows, 4,252 plain decode steps against 1,321 checks, 4,004 of them after
+    /// a draft pass whose guesses then went unchecked). Spilled KV loads back on its next turn,
+    /// as a start's reclaim leaves it.
+    ///
+    /// Conversations whose next turn waits go last, the turn furthest back in the queue first: in
+    /// a closed loop each conversation queues its next turn as its answer ends, so eviction order
+    /// alone ([`Self::next_evicted`]) moved to disk the KV of the turn that started next, which
+    /// then waited for the write and read the file back.
+    fn room_for_guesses(&mut self, want: usize) -> bool {
+        let excluded = HashSet::new();
+        // Each session's place in the queue, its first waiting turn's.
+        let mut queued: HashMap<u64, usize> = HashMap::new();
+        for (at, id) in self.waiting.iter().enumerate() {
+            let session = self.reqs[id].session;
+            if session != 0 {
+                queued.entry(session).or_insert(at);
+            }
+        }
+        while self.blocks.free.len() < want {
+            if self.prefix.evict(&mut self.blocks, &excluded) {
+                continue;
+            }
+            let next = (self.parked.iter())
+                .filter(|(_, p)| !p.blocks.is_empty())
+                .min_by_key(|&(&session, p)| {
+                    let waits = queued.get(&session).map(|&at| std::cmp::Reverse(at));
+                    (waits, p.awaits_tools, p.last_used, session)
+                })
+                .map(|(&session, _)| session);
+            match next {
+                Some(session) if self.spill_kv(session) => {}
+                _ => return false,
+            }
+        }
+        true
     }
 
     /// Plans the guesses of every decode row [`Self::decode_rows`] plans next, of `class` (None:
@@ -3972,8 +4861,13 @@ impl Scheduler {
             return;
         }
         // Before the drafts: the guesses each sequence asks for, none where it should not draft.
+        let drafts = match d.as_deref() {
+            None => Drafts::Spent,
+            Some(d) if d.pass_per_guess() => Drafts::Guess,
+            Some(_) => Drafts::Sequence,
+        };
         let forced = forced_guesses();
-        let want = if forced > 0 {
+        let mut want: Vec<usize> = if forced > 0 {
             let (mut rows, mut seqs) = (rows, seqs);
             (cands.iter())
                 .map(|&(_, max, _)| {
@@ -3992,11 +4886,7 @@ impl Scheduler {
                 });
                 guesses.extend(path);
             }
-            let budget = Budget {
-                rows,
-                seqs,
-                drafts: d.is_some(),
-            };
+            let budget = Budget { rows, seqs, drafts };
             let (n, g) = (plan.decoding, plan.guessed);
             (self.costs).buy(
                 n,
@@ -4008,6 +4898,9 @@ impl Scheduler {
                 plan.explore,
             )
         };
+        if forced == 0 && draft_always() {
+            at_least_one(&mut want, rows, seqs);
+        }
         // The probe, as in `guess`, where the pool left its sequence plain and room for it, and
         // a sure guesser's rows would pay, its draft included.
         let top = plan.decoding.next_power_of_two();
@@ -4028,7 +4921,7 @@ impl Scheduler {
                 let budget = Budget {
                     rows,
                     seqs: 1,
-                    drafts: d.is_some(),
+                    drafts,
                 };
                 let (g, gain) = (plan.guessed, plan.gain);
                 let k = (self.costs).buy(
@@ -4110,7 +5003,7 @@ impl Scheduler {
             let budget = Budget {
                 rows: rows - (guessed - plan.guessed),
                 seqs,
-                drafts: false,
+                drafts: Drafts::Spent,
             };
             let n = plan.decoding;
             let bought = (self.costs).buy(
@@ -4171,7 +5064,7 @@ impl Scheduler {
     /// Lets checks be draft trees where LARCH_DRAFT_TREE asks for them, the guess pool is off and
     /// the loaded model `takes` them. Sampled requests then draw by keyed noise.
     pub(crate) fn allow_trees(&mut self, takes: bool) {
-        self.trees = tree_checks() && !guess_pool() && takes;
+        self.trees = tree_checks() && !self.pool_guesses && takes;
     }
 
     /// A model refused request `id`'s check: it runs as the decode row it would have been, and the
@@ -4179,6 +5072,10 @@ impl Scheduler {
     pub(crate) fn uncheck(&mut self, plan: &mut StepPlan, id: u64) {
         let r = self.reqs.get_mut(&id).expect("request");
         plan.guessed -= r.guesses;
+        if plan.guessed == 0 {
+            // No check is left beside the prompt chunks: a plain prompt step.
+            plan.prompts = 0;
+        }
         r.hits.refused(r.guesses as u32, 0);
         r.unguess();
         for b in r.seq.blocks.drain(blocks_for(r.seq.n_kv + 1)..) {
@@ -4196,23 +5093,50 @@ impl Scheduler {
         self.checkable.get_or_insert(false);
     }
 
+    /// With guesses, puts the step's check chunks before its prompt chunks (prefill first plans the
+    /// prompts first), each group in its order, and counts the prompt chunks ([`StepPlan::prompts`]):
+    /// the model routes a check step's prompt chunks after its checks ([`Self::guess_in_prompt`]).
+    fn order_checks(&mut self, plan: &mut StepPlan) {
+        plan.prompts = 0;
+        if plan.guessed == 0 {
+            return;
+        }
+        plan.prefill.sort_by_key(|p| self.reqs[&p.0].guesses == 0);
+        plan.prompts = (plan.prefill.iter())
+            .filter(|p| self.reqs[&p.0].guesses == 0)
+            .count();
+        #[cfg(test)]
+        {
+            self.mixed_steps += usize::from(plan.prompts > 0);
+        }
+    }
+
     /// Continues chunked prompts, then starts waiting requests, oldest first, within the token budget.
     /// A chunk short of blocks waits, and nothing behind it jumps the queue; if nothing else would
     /// run, running sequences newer than it are preempted so the oldest prompt goes on. With a
     /// background request admitted, the foreground chunks and starts go first, then the background
     /// ones; a foreground start that waits holds back the background starts, not their chunks.
     fn prefill(&mut self, lim: &Limits, plan: &mut StepPlan, now: u64) {
-        // A check step feeds no prompt (see `guess_room`, which plans none while one waits).
-        if plan.guessed > 0 {
+        // A check step feeds no prompt (see `guess_room`, which plans none while one waits), unless
+        // [`Self::guess_in_prompt`]: its chunks then take what the checks leave of the budget.
+        if plan.guessed > 0 && !self.guess_in_prompt {
             return;
         }
+        // Checks beside the chunks ([`Self::guess_in_prompt`]) take their rows past one a chat from
+        // it, so the step's rows stay within what a step of plain decode rows and chunks reaches.
         let mut budget = lim.prefill_chunk_tokens;
         if lim.policy == Policy::Balanced {
-            budget = budget.saturating_sub(plan.decode.len());
+            let checked: usize = plan.checks().iter().map(|p| p.2).sum();
+            budget = budget.saturating_sub(plan.decode.len() + checked);
+        } else {
+            budget = budget.saturating_sub(plan.guessed);
         }
         // Every seat has at most one logits row unless observed; an observed chunk of `len` has up
-        // to `len`, so its extra rows come out of what `logit_rows` holds beyond one a seat.
-        let mut extra = lim.logit_rows.saturating_sub(lim.max_batch_seqs);
+        // to `len`, so its extra rows come out of what `logit_rows` holds beyond one a seat, as a
+        // check's guessed rows do.
+        let mut extra = lim
+            .logit_rows
+            .saturating_sub(lim.max_batch_seqs + plan.guessed);
         if self.background == 0 {
             if self.chunks(plan, None, (&mut budget, &mut extra)) {
                 self.starts(lim, plan, now, None, (&mut budget, &mut extra));
@@ -4273,7 +5197,7 @@ impl Scheduler {
                 } else {
                     usize::MAX
                 })
-                .min(self.reqs[&id].to_snapshot(n_kv));
+                .min(self.reqs[&id].to_snapshot(n_kv, self.row_snapshots, self.cut_room(0, 0)));
             // Another request shares (or is about to join) the step: it waits for one tile, not
             // an image. Zero: this one's image waits for the next step.
             let len = self.image_chunk(id, n_kv, len);
@@ -4300,6 +5224,7 @@ impl Scheduler {
                 return false;
             }
             plan.prefill.push((id, n_kv, len));
+            self.claim_cut(id, n_kv, len);
             self.planned_chunk(id, n_kv, len);
             *budget -= len;
             if observe {
@@ -4319,6 +5244,7 @@ impl Scheduler {
         class: Option<Class>,
         (budget, extra): (&mut usize, &mut usize),
     ) -> bool {
+        self.prefetch_states(lim.max_batch_seqs);
         while *budget > 0 && self.running.len() < lim.max_batch_seqs {
             let reqs = &self.reqs;
             let Some(at) = self.waiting.iter().position(|id| {
@@ -4332,14 +5258,17 @@ impl Scheduler {
             // A parked state this step copies to host memory loads on the next one.
             let session = self.reqs[&id].session;
             if (self.parked.get(&session))
-                .is_some_and(|p| p.host.as_ref().is_some_and(Vec::is_empty))
+                .is_some_and(|p| p.host.as_ref().is_some_and(|h| h.is_empty()))
             {
                 return false;
             }
             // KV and a state moved out of the pool come back first, so the start below reuses them.
-            self.unspill_state(id, &mut plan.n_reclaimed);
+            // A resume at its checkpoint drops the parked end state, so that state's file is not
+            // read first.
             self.resume_at_cut(id);
+            self.unspill_state(id, &mut plan.n_reclaimed);
             if !self.unspill_kv(id, &mut plan.n_reclaimed) {
+                self.start_stall = Some((id, self.left));
                 return false;
             }
             // An activations request waits for a tap seat, and nothing behind it jumps the queue.
@@ -4365,13 +5294,18 @@ impl Scheduler {
             let (start, len) = match self.start(id, most, lim, &mut plan.n_reclaimed) {
                 Ok(fit) => fit,
                 Err(denied) => {
+                    if denied == Denied::Kv {
+                        self.start_stall = Some((id, self.left));
+                    }
                     plan.denied.get_or_insert(denied);
                     return false;
                 }
             };
+            self.start_stall = None;
             if observe {
                 *extra -= len - 1;
             }
+            self.claim_cut(id, start, len);
             self.waiting.remove(at);
             self.running.push(id);
             if self.state_slots > 0 {
@@ -4385,7 +5319,7 @@ impl Scheduler {
                 let r = self.reqs.get_mut(&id).expect("request");
                 r.state_slot = Some(slot);
                 if let Some(state) = host {
-                    plan.loads.push((slot, Arc::new(state)));
+                    plan.loads.push((slot, Checkpoint::Ram(state)));
                 } else if held.is_none() && start > 0 {
                     // A start past 0 with no parked state starts at a checkpoint.
                     let block = r.seq.blocks[start / BLOCK_TOKENS - 1];
@@ -4635,7 +5569,16 @@ impl Scheduler {
             && by_end > reuse
             && self.free_slots.len() < 2 + pending;
         let save_by = if cut_save { by_end } else { save_by };
-        let cut_by = if r.parks_as() == 0 || cut_save {
+        // With row snapshots a cut save is a row of the chunk too ([`Self::snapshots`]).
+        // Only where a slot is free to hold it: else (one seat, every slot a session's) the chunk
+        // still ends there, so the checkpoint is never missed.
+        // Its start takes a free slot of its own unless it goes on in its parked state's.
+        let own = match parked {
+            Some(p) if !global && session_reuse > 0 && p.state.is_some() => 0,
+            _ => 1,
+        };
+        let row_cut = self.row_snapshots && self.cut_room(own, r.session);
+        let cut_by = if r.parks_as() == 0 || (cut_save && !row_cut) {
             save_by
         } else {
             0
@@ -4646,7 +5589,12 @@ impl Scheduler {
             [
                 save_at,
                 cut_by,
-                if cut_save { 0 } else { r.history_end },
+                // With row snapshots the history end is a row of the chunk, not its end.
+                if cut_save || self.row_snapshots {
+                    0
+                } else {
+                    r.history_end
+                },
                 next_mark(marks, reuse),
             ],
             reuse,
@@ -4814,6 +5762,11 @@ impl Scheduler {
         now: u64,
     ) {
         let sampled: Vec<_> = sampled.into_iter().collect();
+        self.parked_now.clear();
+        // Cut saves taken by a row snapshot, for the engine to copy out with the others.
+        for &(id, slot, n) in &plan.row_cuts {
+            self.cut_saves.push((slot, id, n));
+        }
         // The board's free labels: every host draft of the step, checked or not, by what the step
         // committed of its request.
         let ids = plan.decode.iter().chain(plan.prefill.iter().map(|p| &p.0));
@@ -5070,6 +6023,7 @@ impl Scheduler {
         }
         self.running.retain(|&x| x != id);
         self.waiting.retain(|&x| x != id);
+        self.left += 1;
         if end.is_err() || cancelled {
             self.prefix.cancel(id, &mut self.blocks);
         } else if (r.session == 0 || r.shares_prefix)
@@ -5107,13 +6061,17 @@ impl Scheduler {
             }
             if self.prefix.capacity() > 0 {
                 // Sharing removes the old implicit bound on parked CPU token histories. Bound
-                // their block-table references separately from unique physical KV occupancy:
-                // at most one pool's worth of references and therefore <= pool * 16 tokens.
+                // their block-table references separately from unique physical KV occupancy,
+                // which the pool itself bounds and demand reclaim manages: at most
+                // [`park_refs_per_block`] pools' worth of references (68 bytes of host metadata
+                // each), so a prefix shared by many parked conversations no longer spills or
+                // drops whole conversations while their physical KV fits.
                 let mut held: usize = (self.parked.values())
                     .map(|p| self.blocks.in_pool(&p.blocks))
                     .sum();
                 let mine = self.blocks.in_pool(&r.seq.blocks);
-                while held + mine > self.blocks.total() {
+                let limit = self.blocks.total().saturating_mul(self.park_refs);
+                while held + mine > limit {
                     let session = (self.next_evicted(|p| !p.blocks.is_empty()))
                         .expect("one sequence fits the pool");
                     // Its KV out of the pool holds no reference: kept, not dropped.
@@ -5137,6 +6095,10 @@ impl Scheduler {
                 }
             }
             self.parked.insert(r.session, std::mem::take(&mut r.seq));
+            // An earlier turn of the session parked in this step lost its sequence to this one:
+            // its cut, copied out after the step, must not land on this turn's history.
+            self.parked_now.retain(|p| p.1 != r.session);
+            self.parked_now.push((id, r.session));
         } else {
             free(&mut self.blocks, &mut r.seq);
             // A turn that never started took nothing over: its session's record stays as it was.
@@ -5212,6 +6174,7 @@ impl Scheduler {
         }
         self.running.clear();
         self.waiting.clear();
+        self.start_stall = None;
         let parked: HashSet<u32> = self.parked.values().filter_map(|p| p.state).collect();
         self.free_slots = (0..self.state_slots)
             .rev()
@@ -5233,6 +6196,21 @@ mod tests {
     use crate::Usage;
 
     const STOP: u32 = 7;
+
+    /// LARCH_GUESS_DRAFT_ALWAYS: each sequence the pool's first buy left plain asks one guess, in
+    /// order, while the buy's rows and checking sequences hold one more; one the buy sized keeps it.
+    #[test]
+    fn draft_always_asks_one_guess_within_the_budget() {
+        let mut want = [0, 3, 0, 0];
+        at_least_one(&mut want, 6, 3);
+        assert_eq!(want, [1, 3, 1, 0], "3 rows and 2 sequences left");
+        let mut want = [0, 0];
+        at_least_one(&mut want, 1, 4);
+        assert_eq!(want, [1, 0], "one row left");
+        let mut want = [2, 0];
+        at_least_one(&mut want, 2, 2);
+        assert_eq!(want, [2, 0], "no row left");
+    }
 
     impl Scheduler {
         /// Checks the 9.3 invariants: every block is owned once, and parked sequences are consistent.
@@ -5328,8 +6306,8 @@ mod tests {
                 (self.parked.values())
                     .map(|p| self.blocks.in_pool(&p.blocks))
                     .sum::<usize>()
-                    <= self.blocks.total(),
-                "parked host metadata must remain pool bounded"
+                    <= self.blocks.total() * self.park_refs,
+                "parked host metadata must remain bounded"
             );
             assert!(self.used_tokens() <= self.blocks.used() * BLOCK_TOKENS);
             let mut physical_tokens = vec![0usize; self.blocks.total()];
@@ -5374,8 +6352,10 @@ mod tests {
                 "a waiting request holds KV"
             );
             // Each running request holds a state slot of its own, and only while it runs; a slot is
-            // free, a running request's, its snapshot's or a parked sequence's, never two of them.
+            // free, a running request's, its snapshot's, a parked sequence's or a step's cut save's
+            // until the engine copies it out (`release_scratch`), never two of them.
             let mut slots: Vec<u32> = self.free_slots.clone();
+            slots.extend(&self.scratch_slots);
             for r in self.reqs.values() {
                 let running = self.running.contains(&r.id);
                 assert_eq!(r.state_slot.is_some(), running && self.state_slots > 0);
@@ -5515,6 +6495,56 @@ mod tests {
             kv_preempt_watermark: watermark,
             logit_rows: 64,
         }
+    }
+
+    /// The whole demand counts each request's prompt with its whole reply, running and waiting
+    /// alike, where the demand so far counts what each holds now; a reply of `u32::MAX` tokens
+    /// saturates instead of wrapping.
+    #[test]
+    fn whole_demand_counts_each_reply_to_max_tokens() {
+        let mut s = Scheduler::new(64);
+        let limits = lim(Policy::DecodeFirst, 1, 512, 0.95);
+        let (mut held, mut t) = (Vec::new(), 0);
+        // 40 prompt tokens with 24 to answer: 3 blocks now, 4 whole; one runs, one waits.
+        for id in [1, 2] {
+            let (r, rx, cancel) = req(id, (1..=40).collect(), 24, 0);
+            held.push((rx, cancel));
+            s.admit(r);
+        }
+        step(&mut s, &limits, &[90], &mut t);
+        assert_eq!((s.n_running(), s.n_waiting()), (1, 1));
+        assert_eq!((s.demand_blocks(), s.whole_demand_blocks()), (6, 8));
+        let (r, rx, cancel) = req(3, (1..=40).collect(), u32::MAX, 0);
+        held.push((rx, cancel));
+        s.admit(r);
+        assert!(
+            s.whole_demand_blocks() > 64,
+            "a reply without a bound never fits"
+        );
+    }
+
+    /// A waiting turn of a parked session counts only the blocks past the ones its session holds
+    /// in the pool, which the parked blocks already count: the chats in flight take the pool once.
+    #[test]
+    fn whole_demand_leaves_a_waiting_turn_its_parked_blocks() {
+        let mut s = Scheduler::new(64);
+        let limits = lim(Policy::DecodeFirst, 1, 512, 0.95);
+        let mut t = 0;
+        // Session 7's first turn parks 200 tokens and its answer's one: 13 blocks.
+        let (r, _rx7, _) = req(1, vec![5; 200], 1, 7);
+        s.admit(r);
+        run_all(&mut s, &limits, &[90], &mut t);
+        assert_eq!(s.parked_blocks(), 13);
+        // Another chat takes the one seat (40 + 24 tokens: 4 blocks whole); session 7's next turn
+        // (240 + 24: 17 blocks whole) waits, 13 of them its parked ones.
+        let (r, _rx2, _) = req(2, (1..=40).collect(), 24, 0);
+        s.admit(r);
+        step(&mut s, &limits, &[90], &mut t);
+        let (r, _rx3, _) = req(3, vec![5; 240], 24, 7);
+        s.admit(r);
+        assert_eq!((s.n_running(), s.n_waiting()), (1, 1));
+        assert_eq!(s.whole_demand_blocks(), 4 + (17 - 13));
+        assert_eq!(s.parked_blocks(), 13);
     }
 
     #[test]
@@ -5757,6 +6787,130 @@ mod tests {
         s.check();
     }
 
+    /// A kept turn whose cut save is a row of its last prompt chunk, and that ends at the first
+    /// token that chunk samples (a one-token reply, or a stop at once): the checkpoint, copied
+    /// out after the step that ended the turn, goes with the turn it parked, and the session's
+    /// next turn resumes there. Two state slots, one seat and another session's turn waiting:
+    /// the turn saves its own checkpoint, as a row of its chunk (LARCH_CUT_ROOM_PARKED=1 plans
+    /// the cut's slot before the history end's, which then finds none).
+    #[test]
+    fn a_turn_that_ends_in_its_last_prompt_step_keeps_its_cut() {
+        let limits = lim(Policy::DecodeFirst, 1, 512, 0.95);
+        let mut s = Scheduler::new(128);
+        s.set_state_slots(2);
+        s.configure_prefix_cache(24);
+        s.row_snapshots = true;
+        s.cut_room_parked = true;
+        let mut t = 0;
+        let history = |base: u32| -> Vec<u32> { (base..base + 40).collect() };
+        let turn = |session: u64, id, tail: &[u32], max_tokens| {
+            let (tx, rx) = channel();
+            let r = Request {
+                stop_tokens: vec![STOP],
+                session,
+                keep_kv: true,
+                history_end: 40,
+                ..Request::new(
+                    [&history(100 * session as u32)[..], tail].concat(),
+                    max_tokens,
+                )
+            };
+            (Req::new(id, r, tx, Arc::new(AtomicBool::new(false)), 1), rx)
+        };
+        let (a, _ra) = turn(1, 1, &[60; 3], 1);
+        let (b, _rb) = turn(2, 2, &[61; 3], 4);
+        s.admit(a);
+        s.admit(b);
+        let plan = step(&mut s, &limits, &[90], &mut t);
+        assert!(
+            plan.row_cuts.iter().any(|c| c.0 == 1),
+            "the cut is a row of the chunk: {:?} {:?}",
+            plan.row_cuts,
+            plan.prefill
+        );
+        assert!(
+            !s.reqs.contains_key(&1),
+            "the turn ended at its first token"
+        );
+        let cut = s.parked.get(&1).and_then(|p| p.cut.as_ref()).map(|c| c.0);
+        assert_eq!(cut, Some(32), "the cut goes with the parked turn");
+        run_all(&mut s, &limits, &[90], &mut t);
+        // Its next turn, whose prompt carries another reply, reads from the checkpoint on.
+        let (a, ra) = turn(1, 3, &[70; 3], 1);
+        s.admit(a);
+        run_all(&mut s, &limits, &[90], &mut t);
+        assert_eq!(cached(&ra), 32);
+        s.check();
+    }
+
+    /// Two overlapping turns of one session with different prompts, both ending in one step: the
+    /// first saves its cut as a row of its last chunk, and the second, planned after it, parks
+    /// last and keeps the session. The first turn's cut, copied out after the step, used to land
+    /// on the second turn's sequence (and in the prefix cache under its block), so the session's
+    /// next turn resumed from another prompt's state. Now it goes with no turn.
+    #[test]
+    fn overlapping_turns_of_a_session_keep_only_their_own_cut() {
+        let limits = lim(Policy::DecodeFirst, 2, 512, 0.95);
+        let mut s = Scheduler::new(128);
+        s.set_state_slots(3);
+        s.configure_prefix_cache(24);
+        s.row_snapshots = true;
+        s.cut_room_parked = true;
+        let mut t = 0;
+        let turn_of = |session, id, prompt: Vec<u32>, history_end: u32| {
+            let (tx, rx) = channel();
+            let r = Request {
+                stop_tokens: vec![STOP],
+                session,
+                keep_kv: true,
+                history_end,
+                ..Request::new(prompt, 1)
+            };
+            (Req::new(id, r, tx, Arc::new(AtomicBool::new(false)), 1), rx)
+        };
+        let turn = |id, prompt, history_end| turn_of(1, id, prompt, history_end);
+        let ours: Vec<u32> = (100..140).chain([60; 3]).collect();
+        let theirs: Vec<u32> = (300..343).collect();
+        let (a, _ra) = turn(1, ours, 40);
+        let (b, _rb) = turn(2, theirs.clone(), 0);
+        // Another session's turn queued behind them: the first turn's snapshot may find no
+        // slot by its history end, so it saves a cut there.
+        let (w, _rw) = turn_of(9, 4, (500..543).collect(), 40);
+        s.admit(a);
+        s.admit(b);
+        s.admit(w);
+        let plan = step(&mut s, &limits, &[90], &mut t);
+        assert!(
+            plan.row_cuts.iter().any(|c| c.0 == 1),
+            "the first turn's cut is a row of its chunk: {:?} {:?}",
+            plan.row_cuts,
+            plan.prefill
+        );
+        assert!(
+            !s.reqs.contains_key(&1) && !s.reqs.contains_key(&2),
+            "both ended"
+        );
+        let p = &s.parked[&1];
+        assert_eq!(p.tokens[..40], theirs[..40], "the second turn parked last");
+        // The second turn saved no cut of its own, so the session holds none.
+        if let Some((n, held)) = &p.cut {
+            let Held::Ram(state) = held else {
+                panic!("a cut in host memory")
+            };
+            let fed: Vec<u32> = (state.chunks_exact(4))
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                .collect();
+            panic!("a cut at {n} holding {fed:?} on {:?}", &p.tokens[..*n]);
+        }
+        // The session's next turn carries the parked turn's prompt and more: the shadow checks
+        // any state it loads against its tokens.
+        run_all(&mut s, &limits, &[90], &mut t);
+        let (c, _rc) = turn(3, [&theirs[..], &[70; 20][..]].concat(), 63);
+        s.admit(c);
+        run_all(&mut s, &limits, &[90], &mut t);
+        s.check();
+    }
+
     /// Identical prompts prefilled in one step publish onto one block and save it once: the
     /// second save would evict another checkpoint for nothing.
     #[test]
@@ -5846,7 +7000,7 @@ mod tests {
         // A second save of one block keeps the first.
         let first = s.prefix.checkpoint(chain[3]).unwrap();
         s.prefix.keep(chain[3], vec![1; 10]);
-        assert!(Arc::ptr_eq(&first, &s.prefix.checkpoint(chain[3]).unwrap()));
+        assert!(first.same(&s.prefix.checkpoint(chain[3]).unwrap()));
         // The leaf's eviction takes its checkpoint; an invalidation takes them all.
         assert!(s.prefix.evict(&mut s.blocks, &HashSet::new()));
         assert!(s.prefix.checkpoint(chain[3]).is_none());
@@ -6378,15 +7532,25 @@ mod tests {
         s.configure_prefix_cache(8);
         let limits = lim(Policy::DecodeFirst, 4, 512, 0.95);
         let mut t = 0;
-        for id in 1..=40 {
+        let bound = s.blocks.total() * s.park_refs;
+        for id in 1..=80 {
             let (r, _, _) = req(id, (0..64).collect(), 1, id);
             s.admit(r);
             run_all(&mut s, &limits, &[90], &mut t);
             let refs: usize = s.parked.values().map(|p| p.blocks.len()).sum();
             assert!(
-                refs <= s.blocks.total(),
-                "parked host metadata exceeds pool-sized reference budget: {refs}"
+                refs <= bound,
+                "parked host metadata exceeds its reference budget: {refs}"
             );
+            if id == 40 {
+                // 160 references to the same 4 physical blocks: all of them stay parked, where
+                // counting each reference against the pool kept only 8.
+                assert_eq!(
+                    s.n_parked(),
+                    40,
+                    "a shared prefix forced parked sequences out"
+                );
+            }
             s.check();
         }
         assert_eq!(
@@ -6394,9 +7558,9 @@ mod tests {
             4,
             "physical occupancy still counts shared blocks once"
         );
-        assert_eq!(s.n_parked(), 8);
+        assert_eq!(s.n_parked(), bound / 4);
         assert_eq!(s.parked_tokens(1), 0);
-        assert_eq!(s.parked_tokens(40), 64);
+        assert_eq!(s.parked_tokens(80), 64);
     }
 
     #[test]
@@ -6583,6 +7747,8 @@ mod tests {
         static REFUSED_PAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Sessions whose next KV write to disk fails, as [`step`] replays the engine.
         static FAILED_WRITES: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// The next plan's checkpoint files that fail to read back (`Checkpoint::read`).
+        static UNREADABLE_CHECKPOINTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// One step, with `tokens` as what the model samples; checks every per-step invariant.
@@ -6697,17 +7863,18 @@ mod tests {
             (p.dirty, p.restart) = (false, false);
         }
         // KV out of the pool before anything else; this model tracks no KV bytes.
-        for (session, blocks) in std::mem::take(&mut s.kv_out) {
+        for (spill, blocks) in s.take_kv_out() {
             assert!(!blocks.is_empty(), "an empty spill");
+            let session = s.spill_session(spill).expect("a live spill");
             if FAILED_WRITES.with_borrow(|f| f.contains(&session)) {
                 FAILED_WRITES.with_borrow_mut(|f| f.retain(|&x| x != session));
-                s.kv_spilled(session, None);
+                s.kv_spilled(spill, None);
                 continue;
             }
             let file = tempfile::tempfile().unwrap();
             file.set_len((blocks.len() * s.kv_block_bytes) as u64)
                 .unwrap();
-            s.kv_spilled(session, Some(file));
+            s.kv_spilled(spill, Some(file));
         }
         for load in &s.kv_in {
             assert!(
@@ -6725,7 +7892,19 @@ mod tests {
             let bytes = fed.iter().flat_map(|t| t.to_le_bytes()).collect();
             s.spilled(session, Some(bytes));
         }
+        // The engine's read of a checkpoint's file failing, after the spills, as its loads run.
+        let unread: Vec<_> = (plan.loads.iter())
+            .filter(|(_, c)| UNREADABLE_CHECKPOINTS.get() && matches!(c, Checkpoint::File(..)))
+            .cloned()
+            .collect();
+        for (slot, state) in &unread {
+            UNREADABLE_CHECKPOINTS.set(false);
+            s.checkpoint_load_failed(*slot, state, &mut plan);
+        }
+        plan.loads
+            .retain(|(slot, _)| !unread.iter().any(|u| u.0 == *slot));
         for (slot, state) in &plan.loads {
+            let state = state.to_vec().unwrap();
             let fed = state
                 .chunks_exact(4)
                 .map(|b| u32::from_le_bytes(b.try_into().unwrap()));
@@ -6739,11 +7918,12 @@ mod tests {
         let fed: Vec<_> = decode.chain(plan.prefill.iter().copied()).collect();
         for (id, start, len) in fed {
             let r = &s.reqs[&id];
-            // A row stops at its history end, and one that starts there takes its snapshot or
-            // dropped it for want of a slot: else the next turn recomputes the whole chat.
+            // A row stops at its history end (with row snapshots, a row of the chunk takes it),
+            // and one that starts there takes its snapshot or dropped it for want of a slot: else
+            // the next turn recomputes the whole chat.
             let end = r.history_end;
             assert!(
-                !(start < end && end < start + len),
+                s.row_snapshots || !(start < end && end < start + len),
                 "request {id} crosses its history end"
             );
             assert!(
@@ -6758,6 +7938,12 @@ mod tests {
                 assert_eq!(state[..], r.seq.tokens[..start], "request {id}'s state");
                 state.extend(&r.seq.tokens[start..start + len]);
             }
+        }
+        // A row snapshot leaves the state after that row of its sequence's chunk in its slot.
+        for &(id, live, row, into) in &plan.row_snaps {
+            let start = plan.prefill.iter().find(|p| p.0 == id).expect("a chunk").1;
+            let state = s.shadow[&live][..start + row as usize + 1].to_vec();
+            s.shadow.insert(into, state);
         }
         let mut rows = Vec::new();
         s.logits(&plan, &mut rows);
@@ -6791,12 +7977,20 @@ mod tests {
                 .collect();
             s.keep_cut(id, n, fed);
         }
+        s.release_scratch();
         for (slot, block) in std::mem::take(&mut s.saves) {
             let fed: Vec<u8> = s.shadow[&slot]
                 .iter()
                 .flat_map(|t| t.to_le_bytes())
                 .collect();
-            if let Some(mut state) = s.prefix.reserve(fed.len()) {
+            // As the engine saves them: to files where it may write to disk and they go to files.
+            if s.kv_spill_bytes > 0 && crate::prefix::checkpoint_files() {
+                if s.prefix.wants_checkpoint(block) && s.prefix.fits(fed.len()) {
+                    let mut file = tempfile::tempfile().unwrap();
+                    std::io::Write::write_all(&mut file, &fed).unwrap();
+                    s.prefix.keep_file(block, file, fed.len());
+                }
+            } else if let Some(mut state) = s.prefix.reserve(fed.len()) {
                 state.copy_from_slice(&fed);
                 s.prefix.keep(block, state);
             }
@@ -7790,7 +8984,7 @@ mod tests {
             // The pool passes no block as pinned, so only `capacity` bounds the cache.
             s.prefix.turn_blocks = 64;
             s.prefix.pin(1, 0, doc.clone());
-            let got = s.carry_in_pin(1, 0, &doc, hybrid.then(|| vec![7; 4]));
+            let got = s.carry_in_pin(1, 0, &doc, hybrid.then(|| vec![7; 4].into()));
             assert_eq!(got.len(), kept, "hybrid {hybrid}, capacity {capacity}");
             assert_eq!(s.prefix.chain((0, 0), &doc).len(), kept);
             assert_eq!(s.prefix.checkpointed(&got) > 0, hybrid && kept > 0);
@@ -7868,7 +9062,7 @@ mod tests {
         s.prefix.pin(1, 0, a_doc.clone());
         s.prefix.pin(2, 0, b_doc.clone());
         let blocks = s.alloc_pin(4).unwrap();
-        s.publish_pin(2, 0, &b_doc, blocks, Some(vec![2; 4]));
+        s.publish_pin(2, 0, &b_doc, blocks, Some(vec![2; 4].into()));
         let chain = s.prefix.chain((0, 0), &b_doc);
         assert_eq!(chain.len(), 4);
         // A ends on block 1, B's old mark; the new mark is block 3.
@@ -8228,6 +9422,8 @@ mod tests {
         s.configure_prefix_cache(8);
         let limits = lim(Policy::DecodeFirst, 4, 512, 0.95);
         let mut t = 0;
+        // One pool's worth of parked references: the tenth shared park goes past it.
+        s.park_refs = 1;
         for id in 1..=10 {
             let (r, _, _) = req(id, (0..64).collect(), 1, id);
             s.admit(r);
@@ -9016,6 +10212,104 @@ mod tests {
         assert_eq!(s.checkable, Some(true));
     }
 
+    /// A pool full of a parked conversation's KV still checks guesses: their blocks come from
+    /// that KV moved to disk, as a start's would, where before every guess was refused for want
+    /// of free blocks. Guesses inside the blocks a sequence holds need none.
+    #[test]
+    fn guesses_take_their_blocks_from_parked_kv() {
+        let mut s = Scheduler::new(16);
+        (s.guess_max, s.drafter) = (4, Box::new(GuessOne));
+        s.costs = Costs::fixed(|_, _| 1.0);
+        s.checkable = Some(true);
+        (s.kv_block_bytes, s.kv_spill_bytes) = (64, 64 * 64);
+        let limits = lim(Policy::DecodeFirst, 2, 512, 1.0);
+        let mut t = 0;
+        // A conversation parks 13 of the 16 blocks.
+        let (r, _rx2, _) = req(2, vec![5; 200], 1, 7);
+        s.admit(r);
+        run_all(&mut s, &limits, &[90], &mut t);
+        assert_eq!(s.parked_blocks(), 13);
+        // Request 1 (the one GuessOne drafts for) takes 2 of the 3 left: none free past one
+        // a running sequence.
+        let (r, _rx1, _) = req(1, vec![5; 31], 64, 0);
+        s.admit(r);
+        let mut checked = 0;
+        for _ in 0..24 {
+            t += 1;
+            let plan = s.schedule(&limits, t);
+            checked += usize::from(plan.guessed > 0);
+            // As the engine's `move_kv`: the spilled KV into a file before the step runs.
+            for (spill, blocks) in s.take_kv_out() {
+                let file = tempfile::tempfile().unwrap();
+                file.set_len((blocks.len() * s.kv_block_bytes) as u64)
+                    .unwrap();
+                s.kv_spilled(spill, Some(file));
+            }
+            s.complete(&plan, [token(1)], t);
+            s.check();
+        }
+        assert_eq!(s.tot.unguessed[Unguessed::Blocks as usize], 0);
+        assert!(checked > 0, "{:?}", s.tot.unguessed);
+        assert!(s.parked[&7].kv.is_some(), "the parked KV moved to disk");
+    }
+
+    /// The KV a check's guesses move to disk comes first from parked conversations with no turn
+    /// waiting, then from those whose next turn waits, the one furthest back in the queue first: a
+    /// check does not move to disk the history of the turn that starts next.
+    #[test]
+    fn guesses_spill_the_kv_whose_turn_waits_longest() {
+        // Which of sessions 7 and 8 (7 parked first) a check moved to disk, with `queued` turns
+        // waiting in that order behind the running request.
+        let spilled = |queued: &[u64]| {
+            let mut s = Scheduler::new(29);
+            (s.guess_max, s.drafter) = (4, Box::new(GuessOne));
+            s.costs = Costs::fixed(|_, _| 1.0);
+            s.checkable = Some(true);
+            (s.kv_block_bytes, s.kv_spill_bytes) = (64, 64 * 64);
+            let limits = lim(Policy::DecodeFirst, 1, 512, 1.0);
+            let (mut t, mut held) = (0, Vec::new());
+            // Two conversations park 13 blocks each.
+            for (id, session) in [(2, 7), (3, 8)] {
+                let (r, rx, _) = req(id, vec![20 + session as u32; 200], 1, session);
+                held.push(rx);
+                s.admit(r);
+                run_all(&mut s, &limits, &[90], &mut t);
+            }
+            assert_eq!(s.parked_blocks(), 26);
+            // Request 1 (the one GuessOne drafts for) takes the one seat; the queued turns wait.
+            let (r, rx, _) = req(1, vec![9; 31], 64, 0);
+            held.push(rx);
+            s.admit(r);
+            for (id, &session) in (4..).zip(queued) {
+                let mut prompt = vec![20 + session as u32; 200];
+                prompt.extend([90, 11, 12]);
+                let (r, rx, _) = req(id, prompt, 8, session);
+                held.push(rx);
+                s.admit(r);
+            }
+            for _ in 0..24 {
+                t += 1;
+                let plan = s.schedule(&limits, t);
+                // As the engine's `move_kv`: the spilled KV into a file before the step runs.
+                for (spill, blocks) in s.take_kv_out() {
+                    let file = tempfile::tempfile().unwrap();
+                    file.set_len((blocks.len() * s.kv_block_bytes) as u64)
+                        .unwrap();
+                    s.kv_spilled(spill, Some(file));
+                }
+                s.complete(&plan, [token(1)], t);
+                s.check();
+                assert_eq!(s.n_waiting(), queued.len(), "the queued turns wait");
+            }
+            assert_eq!(s.tot.unguessed[Unguessed::Blocks as usize], 0);
+            [7, 8].map(|session| s.parked[&session].kv.is_some())
+        };
+        assert_eq!(spilled(&[]), [true, false], "none waits: the first parked");
+        assert_eq!(spilled(&[7]), [false, true], "7's turn waits");
+        assert_eq!(spilled(&[7, 8]), [false, true], "8's turn waits behind 7's");
+        assert_eq!(spilled(&[8, 7]), [true, false], "7's turn waits behind 8's");
+    }
+
     /// A prompt's one-token remainder is a decode row, never a check: a check keeps no prompt
     /// counters and publishes no prefix. The token after it checks.
     #[test]
@@ -9068,6 +10362,169 @@ mod tests {
         );
     }
 
+    /// A queued request whose start finds no blocks keeps the running chat from checking, unless
+    /// [`Scheduler::guess_while_waiting`] (LARCH_GUESS_WHILE_WAITING=1): then, after the step that
+    /// tried it, the chat checks while it waits. Either way it starts once a request leaves and
+    /// frees its blocks, and a request that fits keeps the step from checking as before.
+    #[test]
+    fn a_request_short_of_blocks_leaves_the_running_chat_its_checks() {
+        for on in [false, true] {
+            let mut s = Scheduler::new(8);
+            (s.guess_max, s.drafter) = (4, Box::new(GuessOne));
+            s.costs = Costs::fixed(|_, _| 1.0);
+            s.guess_while_waiting = on;
+            let limits = lim(Policy::DecodeFirst, 8, 128, 0.95);
+            // 100 prompt tokens: 7 of the 8 blocks.
+            let (r, _rx1, cancel) = req(1, vec![5; 100], 1000, 0);
+            s.admit(r);
+            let plan = s.schedule(&limits, 1);
+            assert_eq!(plan.prefill, [(1, 0, 100)]);
+            s.complete(&plan, [token(1)], 1);
+            let plan = s.schedule(&limits, 2);
+            s.complete(&plan, [token(1)], 2);
+            // 20 tokens need 2 blocks: 1 is free, and the watermark leaves 7.
+            let (r, _rx2, _) = req(2, vec![6; 20], 1000, 0);
+            s.admit(r);
+            // The step that tries it decodes plainly; the next ones check where the switch is on.
+            for t in 3..6 {
+                let plan = s.schedule(&limits, t);
+                // A check runs as its sequence's chunk of guessed rows; request 2 waits either way.
+                assert!(
+                    plan.prefill.iter().all(|p| p.0 == 1),
+                    "{on} {t}: {:?}",
+                    plan.prefill
+                );
+                assert_eq!(s.waiting, [2]);
+                assert_eq!(
+                    plan.guessed > 0,
+                    on && t > 3,
+                    "{on} {t}: {:?}",
+                    s.tot.unguessed
+                );
+                s.complete(&plan, [token(1)], t);
+            }
+            assert_eq!(
+                s.tot.unguessed[Unguessed::Prompt as usize],
+                if on { 1 } else { 3 }
+            );
+            // The chat ends: its blocks free, and the waiting request starts.
+            cancel.store(true, Ordering::Relaxed);
+            let plan = s.schedule(&limits, 6);
+            assert_eq!(plan.prefill, [(2, 0, 20)], "{on}");
+        }
+        // A request that fits keeps the step from checking with the switch on too.
+        let (mut s, limits, _rx) = guessing(64, &[(1, 3)]);
+        s.guess_while_waiting = true;
+        let plan = s.schedule(&limits, 1);
+        s.complete(&plan, [token(1)], 1);
+        let plan = s.schedule(&limits, 2);
+        assert!(plan.guessed > 0);
+        s.complete(&plan, [token(1)], 2);
+        let (r, _rx2, _) = req(2, vec![6; 20], 1000, 0);
+        s.admit(r);
+        let plan = s.schedule(&limits, 3);
+        assert_eq!(
+            (plan.guessed, plan.prefill.as_slice()),
+            (0, &[(2, 0, 20)][..])
+        );
+    }
+
+    /// With [`Scheduler::guess_in_prompt`] a running chat checks beside a later prompt's chunk, its
+    /// check first and the chunk after it ([`StepPlan::prompts`]), the chunk taking the check's
+    /// guessed rows from its budget, so the step's rows stay within a plain step's (decode first:
+    /// one a chat beside a full chunk; balanced: the chunk's budget in all). Prefill first plans
+    /// the chunk first, and the check still goes before it. Without the switch the chat decodes
+    /// plainly beside the chunk, as before.
+    #[test]
+    fn checks_go_before_a_prompts_chunk() {
+        for (policy, on) in [
+            (Policy::DecodeFirst, false),
+            (Policy::DecodeFirst, true),
+            (Policy::Balanced, true),
+            (Policy::PrefillFirst, true),
+        ] {
+            let what = format!("{policy:?} {on}");
+            let (mut s, _, _rx) = guessing(64, &[(1, 3)]);
+            let limits = lim(policy, 8, 64, 0.95);
+            s.guess_in_prompt = on;
+            for t in 1..3 {
+                let plan = s.schedule(&limits, t);
+                s.complete(&plan, [token(1)], t);
+            }
+            // Prefill first plans the chunk before the checks: a short prompt leaves them room.
+            let n = if policy == Policy::PrefillFirst {
+                30
+            } else {
+                100
+            };
+            let (r, _rx2, _) = req(2, vec![6; n], 1000, 0);
+            s.admit(r);
+            let plan = s.schedule(&limits, 3);
+            let rows = plan.decode.len() + plan.prefill.iter().map(|p| p.2).sum::<usize>();
+            if !on {
+                assert_eq!((plan.guessed, plan.prompts), (0, 0), "{what}");
+                assert_eq!(plan.decode, [1], "{what}");
+                assert_eq!(plan.prefill, [(2, 0, 64)], "{what}");
+                continue;
+            }
+            assert_eq!((plan.guessed, plan.prompts), (4, 1), "{what}");
+            assert_eq!(plan.checks(), [(1, 4, 5)], "{what}");
+            let chunk = match policy {
+                Policy::DecodeFirst => 60,
+                Policy::Balanced => 59,
+                _ => 30,
+            };
+            assert_eq!(plan.prefill[1], (2, 0, chunk), "{what}");
+            assert!(
+                rows <= 64 + usize::from(policy == Policy::DecodeFirst),
+                "{what}: {rows}"
+            );
+            assert_eq!(plan.counts(), (1, 1, chunk as u32), "{what}");
+        }
+    }
+
+    /// The engine failing to read back a prompt chunk's restore in a step that also checks another
+    /// chat's guesses ([`Scheduler::kv_load_failed`]; a checkpoint's runs the same way): the chunk
+    /// leaves with its place among the prompt chunks, so the check stays the step's check and no
+    /// prompt chunk is left to feed. The counts used to keep the gone chunk, so the engine's batch
+    /// read the check as a prompt chunk (or a tail from before the start of `prefill`), which the
+    /// model refused and `larch serve` stopped on. The check completes, and the turn waits at the
+    /// front of the queue to start again.
+    #[test]
+    fn a_failed_restore_beside_a_check_keeps_the_check() {
+        let (mut s, limits, _rx) = guessing(64, &[(1, 3)]);
+        s.guess_in_prompt = true;
+        for t in 1..3 {
+            let plan = s.schedule(&limits, t);
+            s.complete(&plan, [token(1)], t);
+        }
+        let (r, _rx2, _) = req(2, vec![6; 100], 1000, 0);
+        s.admit(r);
+        let mut plan = s.schedule(&limits, 3);
+        assert_eq!((plan.guessed, plan.prompts), (4, 1));
+        assert_eq!(plan.checks(), [(1, 4, 5)]);
+        let load = KvLoad {
+            session: 0,
+            blocks: vec![s.reqs[&2].seq.blocks[0]],
+            skip: 0,
+            total: 1,
+            file: tempfile::tempfile().unwrap(),
+        };
+        s.kv_load_failed(&load, &mut plan);
+        assert_eq!((plan.guessed, plan.prompts), (4, 0));
+        assert_eq!(plan.checks(), [(1, 4, 5)]);
+        assert_eq!(plan.counts(), (1, 0, 0));
+        assert_eq!(s.waiting.front(), Some(&2));
+        s.complete(&plan, [token(1)], 3);
+        assert_eq!(s.reqs[&1].seq.n_kv, 5, "the check fed its last token");
+        let plan = s.schedule(&limits, 4);
+        assert!(
+            plan.prefill.iter().any(|p| p.0 == 2),
+            "the turn starts again"
+        );
+        s.check();
+    }
+
     /// A check beside a decode row is no prompt chunk, so it arms no pacing wait.
     #[test]
     fn a_check_beside_a_decode_row_does_not_pace() {
@@ -9113,6 +10570,8 @@ mod tests {
         // Blocks to spare: the guard on free blocks never takes a sequence's turn here.
         let mut s = Scheduler::new(256);
         (s.guess_max, s.drafter) = (4, Box::new(GuessAll));
+        // The per-sequence check sizing this test was written for (LARCH_GUESS_POOL=0).
+        s.pool_guesses = false;
         s.costs = Costs::fixed(ns);
         let _rx: Vec<_> = (1..=8)
             .map(|id| {
@@ -9176,6 +10635,62 @@ mod tests {
             assert_eq!(plan.prefill.len(), chats, "{chats}");
             assert_eq!(plan.decode.len(), 3 - chats, "{chats}");
             assert!(plan.guessed > 0, "{chats}");
+        }
+    }
+
+    /// [`taper`]: the load's cap at two chats or fewer, `many` from six, the rounded line between,
+    /// and the load's cap wherever `many` would not lower it.
+    #[test]
+    fn the_guess_cap_tapers_with_the_chats_decoding() {
+        let caps: Vec<usize> = (0..=9).map(|n| taper(7, 3, n)).collect();
+        assert_eq!(caps, [7, 7, 7, 6, 5, 4, 3, 3, 3, 3]);
+        assert_eq!(
+            (1..=9).map(|n| taper(4, 2, n)).collect::<Vec<_>>(),
+            [4, 4, 3, 3, 2, 2, 2, 2, 2]
+        );
+        for n in 0..=9 {
+            assert_eq!(taper(7, 0, n), 7, "off");
+            assert_eq!(taper(3, 3, n), 3, "not below");
+            assert_eq!(taper(3, 5, n), 3, "never above the load's");
+        }
+    }
+
+    /// With [`Scheduler::guess_taper`] a check tries the load's guesses while few chats decode and
+    /// the tapered cap while many do; unset, every check tries the load's.
+    #[test]
+    fn a_check_tries_the_tapered_cap() {
+        for (chats, taper_to, most) in [(1, 3, 7), (2, 3, 7), (4, 3, 5), (6, 3, 3), (6, 0, 7)] {
+            let prompts: Vec<(u64, usize)> = (1..=chats).map(|id| (id, 3)).collect();
+            let (mut s, limits, _rx) = guessing(256, &prompts);
+            (s.guess_max, s.guess_taper, s.drafter) = (7, taper_to, Box::new(GuessRight));
+            s.pool_guesses = false;
+            s.guess_chats = 8;
+            let plan = s.schedule(&limits, 1);
+            complete_right(&mut s, &plan, 1);
+            let plan = s.schedule(&limits, 2);
+            assert_eq!(plan.decoding, chats as usize, "{chats}");
+            let tried: Vec<usize> = (plan.prefill.iter())
+                .map(|p| s.reqs[&p.0].guesses)
+                .collect();
+            assert!(!tried.is_empty(), "{chats} {taper_to}: no check");
+            assert!(
+                tried.iter().all(|&g| g <= most),
+                "{chats} {taper_to}: {tried:?}"
+            );
+            assert!(tried.contains(&most), "{chats} {taper_to}: {tried:?}");
+        }
+    }
+
+    /// A load sets its state slots after the scheduler is built ([`Scheduler::set_state_slots`]):
+    /// the step costs start over and keep the pricing the scheduler was built with
+    /// (LARCH_COST_SLOPE).
+    #[test]
+    fn state_slots_keep_the_cost_pricing() {
+        for slope in [false, true] {
+            let mut s = Scheduler::new(64);
+            s.costs = Costs::sloped(slope);
+            s.set_state_slots(4);
+            assert_eq!(s.costs.slope, slope);
         }
     }
 
@@ -9356,6 +10871,107 @@ mod tests {
         }
     }
 
+    /// Proposes `max` guesses of the token [`token`] samples, one pass a guess as the MTP block's
+    /// chain does, and counts its passes.
+    struct Chain(usize);
+
+    impl Drafter for Chain {
+        fn propose(&mut self, _: u64, _: Namespace, _: &[u32], max: usize, out: &mut Vec<u32>) {
+            self.0 += max;
+            out.extend(std::iter::repeat_n(1, max));
+        }
+
+        fn pass_per_guess(&self) -> bool {
+            true
+        }
+    }
+
+    /// A pooled step prices a chained drafter's check at a pass a guess and a block drafter's at a
+    /// pass a sequence, and counts the passes its draft time records: where a pass costs more than
+    /// a guessed row, the chain checks fewer guesses than the block at the same acceptance, as
+    /// many where its guesses are sure.
+    #[test]
+    fn a_chained_drafters_guesses_each_pay_a_pass() {
+        // A plain step 10, each guessed row 1.5 more, each draft pass 2.
+        let costs = Costs::fixed(|_, g| 10.0 + 1.5 * g as f64).with_drafts(|n| 2.0 * n as f64);
+        for (a, chain, block) in [(0.6, 1, 2), (0.9, 4, 4)] {
+            for chained in [true, false] {
+                let mut s = Scheduler::new(256);
+                (s.guess_max, s.drafter, s.pool_guesses) = (4, Box::new(GuessRight), true);
+                s.costs = costs.clone();
+                let limits = lim(Policy::DecodeFirst, 8, 64, 0.95);
+                let (r, _rx, _) = req(1, vec![5; 3], 100, 0);
+                s.admit(r);
+                let plan = s.schedule(&limits, 1);
+                complete_right(&mut s, &plan, 1);
+                s.reqs.get_mut(&1).unwrap().hits = Hits::from_prior(a);
+                let (mut c, mut b) = (Chain(0), Counted(0));
+                let d: &mut dyn Drafter = if chained { &mut c } else { &mut b };
+                let plan = s.schedule_with(&limits, 2, Some(d));
+                let (k, passes) = match chained {
+                    true => (chain, chain),
+                    false => (block, 1),
+                };
+                let ran = if chained { c.0 } else { b.0 };
+                assert_eq!((plan.guessed, plan.drafts), (k, passes), "{a} {chained}");
+                assert_eq!(ran, if chained { k } else { 1 }, "{a} {chained}");
+            }
+        }
+    }
+
+    /// Proposes as [`Chain`] does with the chances in its list, and counts the guesses it is asked.
+    struct ScoredChain(usize, Vec<f32>);
+
+    impl Drafter for ScoredChain {
+        fn propose(&mut self, _: u64, _: Namespace, _: &[u32], _: usize, _: &mut Vec<u32>) {
+            unreachable!("a scoring drafter is asked to score");
+        }
+
+        fn propose_scored(
+            &mut self,
+            _: u64,
+            _: Namespace,
+            _: &[u32],
+            max: usize,
+            out: &mut Vec<u32>,
+            conf: &mut Vec<f32>,
+        ) -> bool {
+            self.0 += max;
+            out.extend(std::iter::repeat_n(1, max));
+            conf.extend(self.1.iter().take(max));
+            true
+        }
+
+        fn pass_per_guess(&self) -> bool {
+            true
+        }
+    }
+
+    /// A chained drafter that scores its guesses is asked for the guesses the step buys, a pass
+    /// each, not for every guess it may check; its chances then trim the check: sure guesses all
+    /// checked, an unsure one and those after it dropped.
+    #[test]
+    fn a_chained_drafters_chances_trim_its_check() {
+        let costs = Costs::fixed(|_, g| 10.0 + 1.5 * g as f64).with_drafts(|n| 2.0 * n as f64);
+        let (sure, unsure) = ([0.95; 4], [0.95, 0.05, 0.95, 0.95]);
+        for (a, conf, asked, checked) in [(0.6, sure, 1, 1), (0.9, sure, 4, 4), (0.9, unsure, 4, 1)]
+        {
+            let mut s = Scheduler::new(256);
+            (s.guess_max, s.drafter, s.pool_guesses) = (4, Box::new(GuessRight), true);
+            s.costs = costs.clone();
+            let limits = lim(Policy::DecodeFirst, 8, 64, 0.95);
+            let (r, _rx, _) = req(1, vec![5; 3], 100, 0);
+            s.admit(r);
+            let plan = s.schedule(&limits, 1);
+            complete_right(&mut s, &plan, 1);
+            s.reqs.get_mut(&1).unwrap().hits = Hits::from_prior(a);
+            let mut d = ScoredChain(0, conf.to_vec());
+            let plan = s.schedule_with(&limits, 2, Some(&mut d));
+            let got = (d.0, plan.drafts, plan.guessed);
+            assert_eq!(got, (asked, asked, checked), "{a} {conf:?}");
+        }
+    }
+
     /// Proposes `chain` with no confidence in any of it, so the price rule checks none.
     struct Unsure(Vec<u32>);
 
@@ -9383,6 +10999,8 @@ mod tests {
     fn a_priced_out_chain_counts_what_it_would_have_kept() {
         let mut s = Scheduler::new(256);
         (s.guess_max, s.drafter, s.audit_price) = (4, Box::new(GuessRight), true);
+        // The per-sequence check sizing this test was written for (LARCH_GUESS_POOL=0).
+        s.pool_guesses = false;
         s.costs = Costs::fixed(|d, g| 1.0 + 0.25 * (d + g) as f64);
         let limits = lim(Policy::DecodeFirst, 8, 64, 0.95);
         let (r, _rx, _) = req(1, vec![5; 3], 6, 0);
@@ -9506,6 +11124,8 @@ mod tests {
         for (share, alone) in [(1.0, true), (0.5, false)] {
             let mut s = Scheduler::new(256);
             (s.guess_max, s.drafter, s.board) = (4, Box::new(Host(vec![1; 4], share)), true);
+            // The per-sequence check sizing this test was written for (LARCH_GUESS_POOL=0).
+            s.pool_guesses = false;
             s.costs = Costs::fixed(|d, g| 1.0 + 0.25 * d as f64 + 0.05 * g as f64);
             let limits = lim(Policy::DecodeFirst, 8, 64, 0.95);
             let (r, _rx, _) = req(1, vec![5; 3], 100, 0);
@@ -9566,6 +11186,8 @@ mod tests {
     fn a_host_draft_grafts_onto_the_draft_tree() {
         let mut s = Scheduler::new(256);
         (s.guess_max, s.trees, s.board) = (6, true, true);
+        // The per-sequence check sizing this test was written for (LARCH_GUESS_POOL=0).
+        s.pool_guesses = false;
         s.drafter = Box::new(Host(vec![1, 9, 9, 9], 0.5));
         s.costs = Costs::fixed(|d, g| 1.0 + 0.25 * d as f64 + 0.01 * g as f64);
         let limits = lim(Policy::DecodeFirst, 8, 64, 0.95);
@@ -9877,7 +11499,8 @@ mod tests {
             for c in 1..=4u64 {
                 if s.parked.get(&c).is_some_and(|p| p.kv.is_none()) {
                     assert!(s.spill_kv(c));
-                    s.kv_spilled(c, Some(tempfile::tempfile().unwrap()));
+                    let spill = s.kv_out.last().expect("queued").0;
+                    s.kv_spilled(spill, Some(tempfile::tempfile().unwrap()));
                     let file = s.parked[&c].kv.as_ref().unwrap().file.as_ref().unwrap();
                     file.set_len(
                         (s.parked[&c].kv.as_ref().unwrap().blocks * s.kv_block_bytes) as u64,
@@ -9933,6 +11556,237 @@ mod tests {
         }
     }
 
+    /// Where the engine may write to disk, checkpoints go to files; one whose file cannot be read
+    /// back leaves the cache, and the request that was to start there starts again without it, its
+    /// state as fed (the shadow checks every row's).
+    #[test]
+    fn an_unreadable_checkpoint_file_starts_again_without_it() {
+        crate::prefix::FAKE_CHECKPOINT_FILES.set(Some(true));
+        let mut s = Scheduler::new(128);
+        s.set_state_slots(2);
+        s.configure_prefix_cache(24);
+        (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+        let limits = lim(Policy::DecodeFirst, 2, 512, 0.95);
+        let mut t = 0;
+        let prompt: Vec<u32> = (0..64).chain([1]).collect();
+        let (r, _, _) = req(1, prompt.clone(), 1, 0);
+        s.admit(r);
+        run_all(&mut s, &limits, &[90], &mut t);
+        let chain = s.prefix.lookup((0, 0), &prompt);
+        let saved = chain
+            .iter()
+            .filter(|&&b| s.prefix.has_checkpoint(b))
+            .count();
+        assert!(saved > 0, "a checkpoint");
+        for &b in &chain {
+            let c = s.prefix.checkpoint(b);
+            assert!(
+                c.is_none_or(|c| matches!(c, Checkpoint::File(..))),
+                "in a file"
+            );
+        }
+        // The same prompt starts at the last one, read back as saved.
+        let (r, rx, _) = req(2, prompt.clone(), 1, 0);
+        s.admit(r);
+        run_all(&mut s, &limits, &[90], &mut t);
+        let reused = cached(&rx);
+        assert!(reused > 0, "it started at a checkpoint");
+        // Again, but the file fails to read: back to the queue once, and nothing reused there.
+        UNREADABLE_CHECKPOINTS.set(true);
+        let preempted = s.tot.preemptions;
+        let (r, rx, _) = req(3, prompt.clone(), 1, 0);
+        s.admit(r);
+        run_all(&mut s, &limits, &[90], &mut t);
+        assert!(!UNREADABLE_CHECKPOINTS.get(), "the load ran");
+        assert_eq!(s.tot.preemptions, preempted + 1);
+        assert!(cached(&rx) < reused, "it did not start at the unread one");
+        s.check();
+        crate::prefix::FAKE_CHECKPOINT_FILES.set(None);
+    }
+
+    /// Where checkpoints go to files, they may hold half the disk quota and the parked KV the
+    /// other half: a spill that would take the parked KV past its half stays in the pool, so the
+    /// two together stay within the quota. The KV used to count against the whole quota, and the
+    /// checkpoints' files on top of it.
+    #[test]
+    fn checkpoint_files_and_parked_kv_share_the_disk_quota() {
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 0.99);
+        let mut s = Scheduler::new(512);
+        // Each agent parks 24 blocks of 1 byte (a 384-token conversation): room for one in half
+        // the quota, two in all of it.
+        (s.kv_block_bytes, s.kv_spill_bytes) = (1, 60);
+        crate::prefix::FAKE_CHECKPOINT_FILES.set(Some(true));
+        s.configure_prefix_cache(256);
+        assert_eq!((s.prefix.disk_share(), s.disk_quota()), (30, 30));
+        let mut t = 0;
+        for c in 1..=2u32 {
+            agent_turn(&mut s, u64::from(10 + c), c, &conversation(c, 382));
+            run_all(&mut s, &limits, &[90], &mut t);
+        }
+        assert_eq!(s.parked[&1].blocks.len(), 24);
+        assert!(s.spill_kv(1));
+        assert!(
+            !s.spill_kv(2),
+            "the parked KV went past its half of the quota"
+        );
+        s.check();
+        crate::prefix::FAKE_CHECKPOINT_FILES.set(None);
+    }
+
+    /// A copy to disk still being written when its session is released keeps its file on disk
+    /// until the thread ends: its bytes count against the quota until then, so another spill
+    /// cannot take them while they are still held. They used to go free with the session.
+    #[test]
+    fn a_release_during_a_spill_write_keeps_its_bytes_until_the_write_ends() {
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 0.99);
+        let mut s = Scheduler::new(512);
+        (s.kv_block_bytes, s.kv_spill_bytes) = (1, 30);
+        let mut t = 0;
+        for c in 1..=2u32 {
+            agent_turn(&mut s, u64::from(10 + c), c, &conversation(c, 382));
+            run_all(&mut s, &limits, &[90], &mut t);
+        }
+        assert!(s.spill_kv(1));
+        let (spill, _) = s.kv_out.pop().expect("a spill to copy");
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let job = std::thread::spawn(move || {
+            let _ = wait.recv();
+            Ok(())
+        });
+        s.kv_spilled_writing(spill, tempfile::tempfile().unwrap(), job);
+        assert_eq!(s.disk_held(), 24);
+        s.release_session(1);
+        assert_eq!(s.disk_held(), 24, "the write still holds its file");
+        assert!(!s.spill_kv(2), "a spill took the bytes still being written");
+        go.send(()).unwrap();
+        while s.disk_held() != 0 {
+            std::thread::yield_now();
+        }
+        assert!(s.spill_kv(2));
+        s.check();
+    }
+
+    /// A spill queued for its copy whose sequence a later turn of the session replaces, and
+    /// spills again, before the engine copies: the copy and its file are each spill's own, so the
+    /// replacement's next turn loads its own KV, not the older turn's. Both copies used to name
+    /// the session, so the first file (the older turn's blocks) landed on the replacement, whose
+    /// restore then read the older turn's tail under its own tokens.
+    #[test]
+    fn a_replaced_spill_keeps_its_copy_off_the_replacement() {
+        use std::io::{Read, Seek, Write};
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 0.99);
+        let mut s = Scheduler::new(512);
+        (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+        let mut t = 0;
+        // The older turn of session 1, and another turn whose sequence stands in for the session's
+        // overlapping later turn (same history, another tail).
+        let shared = conversation(1, 256);
+        let older = [&shared[..], &conversation(7, 126)[..]].concat();
+        let later = [&shared[..], &conversation(8, 126)[..]].concat();
+        agent_turn(&mut s, 11, 1, &older);
+        run_all(&mut s, &limits, &[90], &mut t);
+        agent_turn(&mut s, 12, 2, &later);
+        run_all(&mut s, &limits, &[90], &mut t);
+        assert!(s.spill_kv(1));
+        let first = s.kv_out[0].0;
+        // As a finish replaces the session's parked sequence with the later turn's.
+        let mut gone = s.parked.remove(&1).expect("parked");
+        free(&mut s.blocks, &mut gone);
+        let replacement = s.parked.remove(&2).expect("parked");
+        let tokens = replacement.tokens.clone();
+        s.parked.insert(1, replacement);
+        assert!(s.spill_kv(1));
+        assert_eq!(s.kv_out.len(), 2, "both copies queued");
+        let out = s.take_kv_out();
+        assert!(
+            out.iter().all(|&(spill, _)| spill != first),
+            "the replaced spill is not copied"
+        );
+        // Each copy's file holds its own turn's bytes.
+        let mut wrote = Vec::new();
+        for (spill, blocks) in [(first, vec![0u32; 1])].into_iter().chain(out) {
+            let mut file = tempfile::tempfile().unwrap();
+            let fill = if spill == first { b'A' } else { b'B' };
+            let n = if spill == first { 1 } else { blocks.len() };
+            file.write_all(&vec![fill; n * s.kv_block_bytes]).unwrap();
+            wrote.push(fill);
+            s.kv_spilled(spill, Some(file));
+        }
+        assert_eq!(wrote, [b'A', b'B']);
+        let k = s.parked[&1].kv.as_ref().expect("spilled");
+        let mut got = Vec::new();
+        let mut file = k.file.as_ref().expect("copied").try_clone().unwrap();
+        file.rewind().unwrap();
+        file.read_to_end(&mut got).unwrap();
+        assert!(
+            !got.is_empty() && got.iter().all(|&b| b == b'B'),
+            "the later turn's own KV"
+        );
+        // Its next turn loads that file back.
+        let mut next = tokens.clone();
+        next.extend(conversation(9, 20));
+        let _rx = agent_turn(&mut s, 13, 1, &next);
+        step(&mut s, &limits, &[90], &mut t);
+        run_all(&mut s, &limits, &[90], &mut t);
+        s.check();
+    }
+
+    /// A parked state's or checkpoint's file still being written or read ahead when its owner
+    /// goes (a release, an eviction, a cut replaced) keeps its bytes counted until the thread
+    /// ends, as a KV spill's write does: the thread holds the file on disk until then. They used
+    /// to go free with the owner.
+    #[test]
+    fn a_state_file_thread_keeps_its_bytes_until_it_ends() {
+        let limits = lim(Policy::DecodeFirst, 2, 2048, 0.99);
+        let mut s = Scheduler::new(512);
+        let mut t = 0;
+        for c in 1..=2u32 {
+            agent_turn(&mut s, u64::from(10 + c), c, &conversation(c, 382));
+            run_all(&mut s, &limits, &[90], &mut t);
+        }
+        s.state_size = 7;
+        assert_eq!(s.disk_held(), 0);
+        let mut go = Vec::new();
+        let mut held = |s: &Scheduler| {
+            let (send, wait) = std::sync::mpsc::channel::<()>();
+            go.push(send);
+            let job = std::thread::spawn(move || {
+                let _ = wait.recv();
+                Err(std::io::Error::other("never read"))
+            });
+            StateFile::Busy(Job::new(job, 7, &s.orphans))
+        };
+        let file = held(&s);
+        s.parked.get_mut(&1).expect("parked").disk = Some(file);
+        let file = held(&s);
+        s.parked.get_mut(&2).expect("parked").cut = Some((100, Held::Disk(file)));
+        let file = held(&s);
+        s.parked.get_mut(&2).expect("parked").disk = Some(file);
+        assert_eq!(s.disk_held(), 21);
+        s.release_session(1);
+        assert_eq!(
+            s.disk_held(),
+            21,
+            "a released state's write still holds its file"
+        );
+        s.parked.get_mut(&2).expect("parked").cut = Some((200, Held::Ram(Arc::default())));
+        assert_eq!(
+            s.disk_held(),
+            21,
+            "a replaced cut's write still holds its file"
+        );
+        s.drop_parked(2, &mut 0);
+        assert_eq!(
+            s.disk_held(),
+            21,
+            "an evicted state's write still holds its file"
+        );
+        go.into_iter().for_each(|g| g.send(()).unwrap());
+        while s.disk_held() != 0 {
+            std::thread::yield_now();
+        }
+    }
+
     /// A restore queued for the engine still holds its file on disk, so it counts against the
     /// disk budget until the engine reads it back.
     #[test]
@@ -9966,6 +11820,8 @@ mod tests {
         let mut s = Scheduler::new(384);
         s.configure_prefix_cache(256);
         (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+        // One pool's worth of parked references, so parking the agents' shared history spills.
+        s.park_refs = 1;
         let mut t = 0;
         for c in 1..=4u32 {
             agent_turn(&mut s, u64::from(10 + c), c, &history(c, 1));
@@ -10087,6 +11943,49 @@ mod tests {
         s.check();
     }
 
+    /// The parked states [`Scheduler::warm_states`] names for a thread to read ahead (the
+    /// engine's LARCH_STATE_WARM=1) are the ones the next starts load: a waiting turn's own state
+    /// in host memory, shared, not a copy; none for a turn whose state is still in its slot, or
+    /// for a waiting request with nothing parked.
+    #[test]
+    fn the_states_read_ahead_are_those_the_starts_load() {
+        let mut s = Scheduler::new(256);
+        s.set_state_slots(2);
+        s.state_size = 1;
+        let limits = lim(Policy::DecodeFirst, 2, 512, 0.99);
+        let mut t = 0;
+        let a = conversation(1, 64);
+        for (id, prompt) in [(1, a.clone()), (3, conversation(3, 64))] {
+            let (r, _rx, _) = req(id, prompt, 1, id);
+            s.admit(r);
+            run_all(&mut s, &limits, &[90], &mut t);
+        }
+        let (r, _b, _) = req(2, conversation(2, 40), 1, 2);
+        s.admit(r);
+        assert!(s.warm_states(4, 2).is_empty(), "nothing parked");
+        let mut next = a.clone();
+        next.extend(conversation(11, 20));
+        let rx = agent_turn(&mut s, 4, 1, &next);
+        assert!(s.warm_states(4, 2).is_empty(), "a state in its slot");
+        let plan = step(&mut s, &limits, &[90], &mut t);
+        assert_eq!(plan.spills.iter().map(|s| s.1).collect::<Vec<_>>(), [1]);
+        // Its state is in host memory now, and its turn waits.
+        let ahead = s.warm_states(4, 2);
+        assert_eq!(ahead.len(), 1, "the waiting turn's state");
+        let mut loaded = None;
+        while !s.is_idle() {
+            let plan = step(&mut s, &limits, &[90], &mut t);
+            for (_, state) in &plan.loads {
+                if let Checkpoint::Ram(state) = state {
+                    loaded.get_or_insert(Arc::ptr_eq(state, &ahead[0]));
+                }
+            }
+        }
+        assert_eq!(loaded, Some(true), "its start loads the state read ahead");
+        assert_eq!(cached(&rx), 64);
+        s.check();
+    }
+
     /// Among parked conversations, those whose last turn ended in tool calls are taken last: a
     /// hybrid's slot and a dense model's KV both come from the oldest of the others first.
     #[test]
@@ -10127,5 +12026,41 @@ mod tests {
             [32, 16, 32]
         );
         s.check();
+    }
+
+    /// A state file gives back the bytes written, read ahead or not, once or twice read ahead, a
+    /// read ahead started while the write still runs included.
+    #[test]
+    fn a_state_file_reads_back_what_it_wrote() {
+        let bytes: Vec<u8> = (0..(3 << 20) + 7)
+            .map(|i: u32| (i * 31 % 251) as u8)
+            .collect();
+        let orphans = Orphans::default();
+        let plain = StateFile::write(None, bytes.clone(), &orphans).expect("written");
+        assert_eq!(plain.take().unwrap(), bytes);
+        let ahead = StateFile::write(None, bytes.clone(), &orphans)
+            .expect("written")
+            .prefetch(&orphans);
+        assert_eq!(ahead.prefetched(), state_files_async());
+        assert_eq!(ahead.prefetch(&orphans).take().unwrap(), bytes);
+        assert!(
+            !StateFile::write(None, bytes.clone(), &orphans)
+                .expect("written")
+                .prefetched()
+        );
+        // A read ahead of a file still being written reads it on its own thread.
+        if let StateFile::Reading(job) = StateFile::write(None, bytes.clone(), &orphans)
+            .expect("written")
+            .prefetch(&orphans)
+        {
+            assert_eq!(job.join().unwrap().1.as_deref(), Some(&bytes[..]));
+        }
+        let mut done = StateFile::write(None, bytes.clone(), &orphans).expect("written");
+        if let StateFile::Busy(job) = done {
+            done = StateFile::Done(job.join().unwrap().0);
+        }
+        assert!(!done.prefetched() || !state_files_async());
+        assert_eq!(done.prefetch(&orphans).take().unwrap(), bytes);
+        assert!(StateFile::Lost.take().is_err());
     }
 }

@@ -547,7 +547,7 @@ pub fn read_rows(file: &File, at: u64, row: u64, ids: &[u64], out: &mut [u8]) ->
 
 /// The most positional reads [`read_rows`] has in flight: an SSD serves a queue that deep far
 /// faster than one read at a time, and the readers mostly wait on it, not on a core.
-const ROW_READERS: usize = 32;
+pub(crate) const ROW_READERS: usize = 32;
 
 /// Fills `buf` from byte `at` of `file` without moving a cursor another reader shares.
 pub(crate) fn read_exact_at(file: &File, at: u64, buf: &mut [u8]) -> io::Result<()> {
