@@ -132,6 +132,7 @@ On macOS use `Cmd` where this table says `Ctrl`.
 | `Ctrl 1` … `Ctrl 5` | Home, Chats, Tasks, Models, Tools |
 | `Ctrl 6` | Dashboard |
 | `Ctrl ,` | Settings |
+| `Ctrl S` | Save the file you are editing beside a chat |
 | `Esc` | Close a popover or dialog |
 | `Ctrl Q` | Quit |
 
