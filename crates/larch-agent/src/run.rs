@@ -4353,6 +4353,15 @@ pub(crate) fn read(
 // `toolcall::parse` finds in all its reasoning), which Codex and Claude Code runs passed on.
 // Move it onto `toolcall::terminal_calls` with this rule when a serve run can check it.
 fn called_in_thinking(family: Family, text: &str, block: &str) -> Option<Parsed> {
+    // A reply that also wrote a call outside the block: which one it meant is unclear, so the
+    // block's calls are not made and the reply is taken as cut, as before.
+    if family
+        .wrappers()
+        .iter()
+        .any(|(open, _)| text.contains(open))
+    {
+        return None;
+    }
     let (at, mut calls) = parse::terminal_calls(family, block)?;
     let first = calls.remove(0);
     Some(Parsed {
@@ -4854,6 +4863,10 @@ mod tests {
         assert_eq!(cut(read(qwen, "", Some(xml), false)), out);
         // Without tools shown there is no call to make.
         assert_eq!(read(None, "", Some(xml), true).call, None);
+        // A call in the reply's words beside one ending a later block: neither is taken for the other.
+        let shown = "<tool_call>\n{\"name\": \"list_dir\", \"arguments\": {}}\n</tool_call>";
+        let p = read(qwen, shown, Some(&format!("hm\n{xml}")), true);
+        assert_ne!(p.call.map(|c| c.name), Some("web_answer".to_string()));
     }
 
     #[test]
