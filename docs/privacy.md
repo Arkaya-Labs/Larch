@@ -44,8 +44,9 @@ agent memory, the document cache and the agent's audit log. They aren't encrypte
 protected by your user account like your other files. `larch-setup uninstall --purge` deletes them.
 
 The Dashboard keeps what it read from your statements, bills and mail in the `dashboard` folder
-there: each amount with the line of your document it came from. `--purge` asks before deleting each
-of its files; delete the folder yourself to clear it at once.
+there: each amount with the line of your document it came from. `--purge` names each of its files in
+the plan and deletes them only if you answer yes, never under `--yes`; delete the folder yourself to clear
+it at once.
 
 ## The local server
 
