@@ -2291,8 +2291,10 @@ static int mixed_store(const side& x) {
 // gives them a column tile each on Metal's staged passes, a slot's four would take the matrix tile); "wide", 16 experts
 // on hot slots up to 599 of 600; "cold + 4", w_cold 4 bytes past the hot slots' end (off 16-byte alignment); "overlap",
 // w_cold starting at the last two hot slots. 4 rows of 2 slots, so LARCH_METAL_MOE_STAGED_ROWS=2 takes Metal's staged
-// passes. staged: the device is Metal on those passes, which answer "cold + 4" at Q4_K or Q5_K (16-byte loads) and
-// "overlap" UNSUPPORTED, as larch.h lets a GPU; every other call there, and every call elsewhere, gives the bytes.
+// passes. staged: LARCH_METAL_MOE_STAGED_ROWS is set on Metal, whose staged passes, where the device has them (macOS
+// 26.4, Apple GPU family 10), answer "cold + 4" at Q4_K or Q5_K (16-byte loads) and "overlap" UNSUPPORTED, as larch.h
+// lets a GPU: those may answer UNSUPPORTED or the bytes (the per-pair kernels, without the passes), never other bytes.
+// Every other call gives the bytes.
 static int mixed_store_layouts(const side& x, bool staged) {
   int wrong = 0;
   const int64_t experts = 16, n = 64, k = 512, rows = 4, slots = 2;
@@ -2375,11 +2377,8 @@ static int mixed_store_layouts(const side& x, bool staged) {
         const bool refuses = staged && ((l == "cold + 4" && (q == LARCH_Q4_K || q == LARCH_Q5_K)) || l == "overlap");
         if (ok && whole == LARCH_ERR_UNSUPPORTED) {  // a device without this dtype's expert kernels
           std::printf("%s: mmvq_id unsupported on this device: NOT RUN\n", name.c_str());
-        } else if (ok && refuses) {
-          if (mixed != LARCH_ERR_UNSUPPORTED) {
-            std::fprintf(stderr, "%s: staged passes answered %d, not UNSUPPORTED\n", name.c_str(), int(mixed));
-            ++wrong;
-          }
+        } else if (ok && refuses && mixed == LARCH_ERR_UNSUPPORTED && whole == LARCH_OK) {
+          // The staged passes' defined refusal.
         } else if (!ok || mixed != LARCH_OK || whole != LARCH_OK) {
           std::fprintf(stderr, "%s: mixed %d, whole %d, setup %s: %s\n", name.c_str(), int(mixed), int(whole),
                        ok ? "ok" : "failed", larch_last_error(x.dev));
@@ -2908,11 +2907,11 @@ int main() {
   // The expert store's layout: the fast CPU device's mmvq_id has its own sums, so it runs on the reference only.
   if (props.backend == LARCH_BACKEND_CUDA || props.backend == LARCH_BACKEND_METAL)
     wrong += mixed_store(dut);
+  else
+    std::printf("ops: mixed store against mmvq_id not run on this device (%s): NOT RUN\n", props.name);
   wrong += mixed_store_layouts(ref, false);
   if (props.backend == LARCH_BACKEND_METAL)  // CUDA's store layouts are its own (larch.h); not run there yet
     wrong += mixed_store_layouts(dut, std::getenv("LARCH_METAL_MOE_STAGED_ROWS") != nullptr);
-  else
-    std::printf("ops: mixed store against mmvq_id not run on this device (%s): NOT RUN\n", props.name);
   // Row equality is CUDA's (and wave32 HIP's) gemm_rows_k promise and the CPU's; wave64 HIP stays on hipBLAS. Metal
   // has its own promise, its GEMV up to the same 8 rows, not run here.
   if (props.backend == LARCH_BACKEND_CPU ||

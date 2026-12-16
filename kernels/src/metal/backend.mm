@@ -2564,7 +2564,8 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
   };
   mtl_stream::kept_route kr;
   bool reuse = false;
-  if (!u)
+  // A kept plan's tiles name the gate/up call's experts as w's rows, never remapped: a mixed call plans its own.
+  if (!u && !m)
     for (size_t i = 0; i < kept.size() && !reuse; ++i)
       if (same(kept[i])) {
         kr = kept[i];
@@ -2863,6 +2864,8 @@ static void id_run(larch_stream* vs, const cpu::mmvq_id_checked& c, const id_mix
     if (m) {
       if ((w.dtype == LARCH_Q4_K || w.dtype == LARCH_Q5_K) && m->cold % 16)
         throw unsupported("mmvq_id_mixed: staged cold slots off 16-byte alignment");
+      if (m->table_rs > UINT32_MAX)  // pl_group_args::table_rs is 32 bits
+        throw unsupported("mmvq_id_mixed: staged over a table of entries 4 GiB or more apart");
       sw.rows = sw.shape[0] = m->places * n;  // the view of every place, which the tiles address
     }
     moe_staged(s, sw, nullptr, x, ids, wt, o, a, nullptr, nullptr, m);
