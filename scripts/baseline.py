@@ -621,8 +621,9 @@ def step_compare(a):
 
 
 def first_event_ttft(d):
-    """Whether a run's TTFT timed the server's first event, text or not (an OpenAI-engine run without
-    params.ttft_on_text), rather than its first token as the other engines and later OpenAI runs do."""
+    """Whether a run's TTFT timed the server's first event, text or not (an OpenAI-engine run that
+    ttft_on_text says timed the first event), rather than its first token as the other engines and later
+    OpenAI runs do."""
     return d["engine"] == "openai" and not ttft_on_text(d)
 
 
