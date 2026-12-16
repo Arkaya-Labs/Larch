@@ -428,6 +428,9 @@ pub fn terminal_calls(family: Family, text: &str) -> Option<(usize, Vec<ToolCall
     if family != Family::Qwen3 {
         return None;
     }
+    // first_json reads a trimmed body, so a call's end is only right where the text has no
+    // whitespace past it: without this, the scan went on past the next opener by that much.
+    let text = text.trim_end();
     // One wrapped call at the start of `s`, and the text after its close tag.
     let one = |s: &str| -> Option<(ToolCall, usize)> {
         let (body, close) = (family.wrappers().iter())
@@ -947,6 +950,34 @@ mod tests {
         // No parameters, and cut off after </function> (as an unclosed JSON call still reads).
         let p = qwen("<tool_call>\n<function=now>\n</function>");
         assert_eq!((p.call.unwrap().args, p.error), (json!({}), None));
+    }
+
+    /// After a JSON call the scan goes on where the call ends, whatever whitespace ends the text:
+    /// it neither skips the next opener (and runs a call another one's argument only quotes), nor
+    /// lands inside a character, nor drops the calls that end the text.
+    #[test]
+    fn terminal_calls_after_a_json_call_keep_their_place() {
+        let calls = |text: &str| terminal_calls(Family::Qwen3, text);
+        let json = |name: &str| {
+            format!("<tool_call>\n{{\"name\": \"{name}\", \"arguments\": {{}}}}\n</tool_call>")
+        };
+        // A broken call quoting a whole one, after a JSON call: the quoted call never runs.
+        let quoted = format!(
+            "{}\n<tool_call>\n{{\"name\": \"write_file\", \"arguments\": {{\"text\": \"Example:\n{}\n\n",
+            json("list_dir"),
+            json("read_file")
+        );
+        assert!(calls(&quoted).is_none());
+        // Words with a multi-byte character after a JSON call: no call, and no panic.
+        let words = format!(
+            "I could:\n{}\n\u{201c}No,\u{201d} I decide.\n\n",
+            json("list_dir")
+        );
+        assert!(calls(&words).is_none());
+        // Two JSON calls ending the text before a blank line: both are read.
+        let (at, two) = calls(&format!("Two.\n{}\n{}\n\n", json("a"), json("b"))).unwrap();
+        let names: Vec<_> = two.into_iter().map(|c| c.name).collect();
+        assert_eq!((at, names), (5, vec!["a".to_string(), "b".to_string()]));
     }
 
     #[test]
