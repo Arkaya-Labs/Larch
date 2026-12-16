@@ -1,0 +1,286 @@
+== m16-ab-round0/larch-r1-n1_4_8-pp512
+fixed pp=512 tg=128 pl=1: T 4.087 s, S 156.61 t/s
+fixed pp=512 tg=128 pl=4: T 9.983 s, S 256.44 t/s
+Error: fixed pp=512 tg=128 pl=8
+Caused by:
+    0 of a prompt's 512 tokens parked after the prefill phase: the KV does not hold 8 prompts, so decode would recompute them
+
+== m16-ab-round0/strata-r1-p1-pp512
+[bench] backend=metal format=gguf parallel=1 gpus=1 kv=fp16 prompt=512 gen=128 | prefill=13.0 ppts (39.29s) | decode=33.9 tps agg (33.9 tps/slot, 3.78s)
+[ink_metal] split-buffer sec1=3.07 GiB + sec4=13.76 GiB across 2 Metal buffers (effMaxBuf=13.32 GiB, overlap=6.2 MiB)
+[ink_metal] loaded <models>/m16.gguf (src=gguf, build=GGUF-NVFP4, 16.83 GiB arena, trunk=646, dspark=0, experts=3072, native_gguf=512, sec4_bufs=2) in 14.03s (workSet=17.8 GiB, maxBuf=13.3 GiB)
+[ink_metal] SWA KV ring=704 (win=1024, chunk=256, span_cap=0)
+[ink_metal] runner ready: slots=1 ctx=704 batch=256 dflash2=0 dspark=0 vision=off mpp=1(trunk_f16=0,trunk_i8=0,kv_fp8=0) m5max=OFF | KV=132.0 MiB SC=3.7 MiB TotalAlloc=17.49 GiB
+[kv] metal: K/V cache fp16 (auto: Mac default)
+
+== m16-ab-round0/strata-r1-p4-pp512
+[ink_metal] split-buffer sec1=3.07 GiB + sec4=13.76 GiB across 2 Metal buffers (effMaxBuf=13.32 GiB, overlap=6.2 MiB)
+[ink_metal] loaded <models>/m16.gguf (src=gguf, build=GGUF-NVFP4, 16.83 GiB arena, trunk=646, dspark=0, experts=3072, native_gguf=512, sec4_bufs=2) in 11.73s (workSet=17.8 GiB, maxBuf=13.3 GiB)
+[ink_metal] SWA KV ring=704 (win=1024, chunk=256, span_cap=0)
+[ink_metal] runner ready: slots=4 ctx=704 batch=256 dflash2=0 dspark=0 vision=off mpp=1(trunk_f16=0,trunk_i8=0,kv_fp8=0) m5max=OFF | KV=528.0 MiB SC=14.6 MiB TotalAlloc=17.88 GiB
+[kv] metal: K/V cache fp16 (auto: Mac default)
+mtl: command buffer failed: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)
+
+== m16-ab-round0/strata-r1-p8-pp512
+[ink_metal] split-buffer sec1=3.07 GiB + sec4=13.76 GiB across 2 Metal buffers (effMaxBuf=13.32 GiB, overlap=6.2 MiB)
+[ink_metal] loaded <models>/m16.gguf (src=gguf, build=GGUF-NVFP4, 16.83 GiB arena, trunk=646, dspark=0, experts=3072, native_gguf=512, sec4_bufs=2) in 13.96s (workSet=17.8 GiB, maxBuf=13.3 GiB)
+[ink_metal] SWA KV ring=704 (win=1024, chunk=256, span_cap=0)
+[ink_metal] runner ready: slots=8 ctx=704 batch=256 dflash2=0 dspark=0 vision=off mpp=1(trunk_f16=0,trunk_i8=0,kv_fp8=0) m5max=OFF | KV=1056.0 MiB SC=29.2 MiB TotalAlloc=18.41 GiB
+[kv] metal: K/V cache fp16 (auto: Mac default)
+mtl: command buffer failed: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)
+
+== m16-ab/larch-r1-n1-pp2048-tg32
+fixed pp=2048 tg=32 pl=1: T 4.866 s, S 427.45 t/s
+       11.34 real         0.47 user         0.69 sys
+          2518025536  peak memory footprint
+
+== m16-ab/larch-r1-n1-pp256-tg32
+fixed pp=256 tg=32 pl=1: T 1.255 s, S 229.49 t/s
+        4.02 real         0.39 user         0.62 sys
+          2517894488  peak memory footprint
+
+== m16-ab/larch-r1-n1_4-pp512-tg128
+fixed pp=512 tg=128 pl=1: T 4.187 s, S 152.86 t/s
+fixed pp=512 tg=128 pl=4: T 10.159 s, S 252.01 t/s
+       19.02 real         1.03 user         1.08 sys
+          2521105752  peak memory footprint
+
+== m16-ab/larch-r2-n1-pp2048-tg32
+fixed pp=2048 tg=32 pl=1: T 4.891 s, S 425.24 t/s
+       11.40 real         0.49 user         0.79 sys
+          2518517080  peak memory footprint
+
+== m16-ab/larch-r2-n1-pp256-tg32
+fixed pp=256 tg=32 pl=1: T 1.204 s, S 239.17 t/s
+        4.04 real         0.39 user         0.65 sys
+          2518648152  peak memory footprint
+
+== m16-ab/larch-r2-n1_4-pp512-tg128
+fixed pp=512 tg=128 pl=1: T 4.021 s, S 159.18 t/s
+fixed pp=512 tg=128 pl=4: T 10.048 s, S 254.78 t/s
+       15.61 real         0.81 user         0.47 sys
+          2518500696  peak memory footprint
+
+== m16-ab/strata-r1-p1-pp2048-tg32
+[bench] backend=metal format=gguf parallel=1 gpus=1 kv=fp16 prompt=2048 gen=32 | prefill=70.9 ppts (28.89s) | decode=34.0 tps agg (34.0 tps/slot, 0.94s)
+[ink_metal] split-buffer sec1=3.07 GiB + sec4=13.76 GiB across 2 Metal buffers (effMaxBuf=13.32 GiB, overlap=6.2 MiB)
+[ink_metal] loaded <models>/m16.gguf (src=gguf, build=GGUF-NVFP4, 16.83 GiB arena, trunk=646, dspark=0, experts=3072, native_gguf=512, sec4_bufs=2) in 13.86s (workSet=17.8 GiB, maxBuf=13.3 GiB)
+[ink_metal] SWA KV ring=1280 (win=1024, chunk=256, span_cap=256)
+[ink_metal] runner ready: slots=1 ctx=2144 batch=256 dflash2=0 dspark=0 vision=off mpp=1(trunk_f16=0,trunk_i8=0,kv_fp8=0) m5max=OFF | KV=267.0 MiB SC=3.7 MiB TotalAlloc=17.62 GiB
+[kv] metal: K/V cache fp16 (auto: Mac default)
+       46.08 real         5.06 user        19.60 sys
+         22415536064  peak memory footprint
+
+== m16-ab/strata-r1-p1-pp256-tg32
+[bench] backend=metal format=gguf parallel=1 gpus=1 kv=fp16 prompt=256 gen=32 | prefill=9.0 ppts (28.51s) | decode=31.6 tps agg (31.6 tps/slot, 1.01s)
+[ink_metal] split-buffer sec1=3.07 GiB + sec4=13.76 GiB across 2 Metal buffers (effMaxBuf=13.32 GiB, overlap=6.2 MiB)
+[ink_metal] loaded <models>/m16.gguf (src=gguf, build=GGUF-NVFP4, 16.83 GiB arena, trunk=646, dspark=0, experts=3072, native_gguf=512, sec4_bufs=2) in 13.76s (workSet=17.8 GiB, maxBuf=13.3 GiB)
+[ink_metal] SWA KV ring=352 (win=1024, chunk=256, span_cap=0)
+[ink_metal] runner ready: slots=1 ctx=352 batch=256 dflash2=0 dspark=0 vision=off mpp=1(trunk_f16=0,trunk_i8=0,kv_fp8=0) m5max=OFF | KV=66.0 MiB SC=3.7 MiB TotalAlloc=17.42 GiB
+[kv] metal: K/V cache fp16 (auto: Mac default)
+       46.06 real         4.90 user        19.32 sys
+         22204444512  peak memory footprint
+
+== m16-ab/strata-r1-p1-pp512-tg128
+[bench] backend=metal format=gguf parallel=1 gpus=1 kv=fp16 prompt=512 gen=128 | prefill=20.1 ppts (25.46s) | decode=34.9 tps agg (34.9 tps/slot, 3.66s)
+[ink_metal] split-buffer sec1=3.07 GiB + sec4=13.76 GiB across 2 Metal buffers (effMaxBuf=13.32 GiB, overlap=6.2 MiB)
+[ink_metal] loaded <models>/m16.gguf (src=gguf, build=GGUF-NVFP4, 16.83 GiB arena, trunk=646, dspark=0, experts=3072, native_gguf=512, sec4_bufs=2) in 13.38s (workSet=17.8 GiB, maxBuf=13.3 GiB)
+[ink_metal] SWA KV ring=704 (win=1024, chunk=256, span_cap=0)
+[ink_metal] runner ready: slots=1 ctx=704 batch=256 dflash2=0 dspark=0 vision=off mpp=1(trunk_f16=0,trunk_i8=0,kv_fp8=0) m5max=OFF | KV=132.0 MiB SC=3.7 MiB TotalAlloc=17.49 GiB
+[kv] metal: K/V cache fp16 (auto: Mac default)
+       44.94 real         6.97 user        18.66 sys
+         22222401280  peak memory footprint
+
+== m16-ab/strata-r2-p1-pp2048-tg32
+[bench] backend=metal format=gguf parallel=1 gpus=1 kv=fp16 prompt=2048 gen=32 | prefill=54.1 ppts (37.83s) | decode=18.2 tps agg (18.2 tps/slot, 1.76s)
+[ink_metal] split-buffer sec1=3.07 GiB + sec4=13.76 GiB across 2 Metal buffers (effMaxBuf=13.32 GiB, overlap=6.2 MiB)
+[ink_metal] loaded <models>/m16.gguf (src=gguf, build=GGUF-NVFP4, 16.83 GiB arena, trunk=646, dspark=0, experts=3072, native_gguf=512, sec4_bufs=2) in 13.63s (workSet=17.8 GiB, maxBuf=13.3 GiB)
+[ink_metal] SWA KV ring=1280 (win=1024, chunk=256, span_cap=256)
+[ink_metal] runner ready: slots=1 ctx=2144 batch=256 dflash2=0 dspark=0 vision=off mpp=1(trunk_f16=0,trunk_i8=0,kv_fp8=0) m5max=OFF | KV=267.0 MiB SC=3.7 MiB TotalAlloc=17.62 GiB
+[kv] metal: K/V cache fp16 (auto: Mac default)
+       55.66 real         5.06 user        20.93 sys
+         22415536136  peak memory footprint
+
+== m16-ab/strata-r2-p1-pp256-tg32
+[bench] backend=metal format=gguf parallel=1 gpus=1 kv=fp16 prompt=256 gen=32 | prefill=8.8 ppts (29.12s) | decode=34.6 tps agg (34.6 tps/slot, 0.93s)
+[ink_metal] split-buffer sec1=3.07 GiB + sec4=13.76 GiB across 2 Metal buffers (effMaxBuf=13.32 GiB, overlap=6.2 MiB)
+[ink_metal] loaded <models>/m16.gguf (src=gguf, build=GGUF-NVFP4, 16.83 GiB arena, trunk=646, dspark=0, experts=3072, native_gguf=512, sec4_bufs=2) in 12.01s (workSet=17.8 GiB, maxBuf=13.3 GiB)
+[ink_metal] SWA KV ring=352 (win=1024, chunk=256, span_cap=0)
+[ink_metal] runner ready: slots=1 ctx=352 batch=256 dflash2=0 dspark=0 vision=off mpp=1(trunk_f16=0,trunk_i8=0,kv_fp8=0) m5max=OFF | KV=66.0 MiB SC=3.7 MiB TotalAlloc=17.42 GiB
+[kv] metal: K/V cache fp16 (auto: Mac default)
+       43.65 real         4.85 user        17.51 sys
+         22204706680  peak memory footprint
+
+== m16-ab/strata-r2-p1-pp512-tg128
+[bench] backend=metal format=gguf parallel=1 gpus=1 kv=fp16 prompt=512 gen=128 | prefill=16.3 ppts (31.38s) | decode=34.4 tps agg (34.4 tps/slot, 3.73s)
+[ink_metal] split-buffer sec1=3.07 GiB + sec4=13.76 GiB across 2 Metal buffers (effMaxBuf=13.32 GiB, overlap=6.2 MiB)
+[ink_metal] loaded <models>/m16.gguf (src=gguf, build=GGUF-NVFP4, 16.83 GiB arena, trunk=646, dspark=0, experts=3072, native_gguf=512, sec4_bufs=2) in 12.09s (workSet=17.8 GiB, maxBuf=13.3 GiB)
+[ink_metal] SWA KV ring=704 (win=1024, chunk=256, span_cap=0)
+[ink_metal] runner ready: slots=1 ctx=704 batch=256 dflash2=0 dspark=0 vision=off mpp=1(trunk_f16=0,trunk_i8=0,kv_fp8=0) m5max=OFF | KV=132.0 MiB SC=3.7 MiB TotalAlloc=17.49 GiB
+[kv] metal: K/V cache fp16 (auto: Mac default)
+       48.87 real         6.90 user        18.47 sys
+         22220287768  peak memory footprint
+
+== m16-fixed-1-16/larch-pool95-n6
+Error: fixed pp=512 tg=128 pl=6
+Caused by:
+    0 of a prompt's 512 tokens parked after the prefill phase: the KV does not hold 6 prompts, so decode would recompute them
+        6.97 real         0.42 user         0.27 sys
+          2583151960  peak memory footprint
+
+== m16-fixed-1-16/larch-pool95-n8
+Error: fixed pp=512 tg=128 pl=8
+Caused by:
+    0 of a prompt's 512 tokens parked after the prefill phase: the KV does not hold 8 prompts, so decode would recompute them
+        8.79 real         0.44 user         0.29 sys
+          2583201136  peak memory footprint
+
+== m16-fixed-1-16/larch-r1-ctx1024
+fixed pp=512 tg=128 pl=1: T 3.997 s, S 160.11 t/s
+Error: fixed pp=512 tg=128 pl=4
+Caused by:
+    0 of a prompt's 512 tokens parked after the prefill phase: the KV does not hold 4 prompts, so decode would recompute them
+        9.40 real         0.61 user         0.44 sys
+          2584610112  peak memory footprint
+
+== m16-fixed-1-16/larch-r2-ctx1024
+fixed pp=512 tg=128 pl=1: T 3.964 s, S 161.45 t/s
+Error: fixed pp=512 tg=128 pl=4
+Caused by:
+    0 of a prompt's 512 tokens parked after the prefill phase: the KV does not hold 4 prompts, so decode would recompute them
+       10.53 real         0.58 user         0.66 sys
+          2585068912  peak memory footprint
+
+== m16-fixed-1-16/strata-r1-p1-fp8
+[bench] backend=metal format=gguf parallel=1 gpus=1 kv=fp8 prompt=512 gen=128 | prefill=18.0 ppts (28.51s) | decode=33.9 tps agg (33.9 tps/slot, 3.78s)
+[ink_metal] split-buffer sec1=3.07 GiB + sec4=13.76 GiB across 2 Metal buffers (effMaxBuf=13.32 GiB, overlap=6.2 MiB)
+[ink_metal] loaded <models>/m16.gguf (src=gguf, build=GGUF-NVFP4, 16.83 GiB arena, trunk=646, dspark=0, experts=3072, native_gguf=512, sec4_bufs=2) in 11.42s (workSet=17.8 GiB, maxBuf=13.3 GiB)
+[ink_metal] SWA KV ring=704 (win=1024, chunk=256, span_cap=0)
+[ink_metal] runner ready: slots=1 ctx=704 batch=256 dflash2=0 dspark=0 vision=off mpp=1(trunk_f16=0,trunk_i8=0,kv_fp8=1) m5max=OFF | KV=66.0 MiB SC=3.7 MiB TotalAlloc=17.42 GiB
+[kv] metal: K/V cache fp8 (--kv given)
+       45.51 real         6.70 user        18.28 sys
+         22204968728  peak memory footprint
+
+== m16-fixed-1-16/strata-r1-p16-fp8
+[ink_metal] split-buffer sec1=3.07 GiB + sec4=13.76 GiB across 2 Metal buffers (effMaxBuf=13.32 GiB, overlap=6.2 MiB)
+[ink_metal] loaded <models>/m16.gguf (src=gguf, build=GGUF-NVFP4, 16.83 GiB arena, trunk=646, dspark=0, experts=3072, native_gguf=512, sec4_bufs=2) in 11.37s (workSet=17.8 GiB, maxBuf=13.3 GiB)
+[ink_metal] SWA KV ring=704 (win=1024, chunk=256, span_cap=0)
+[ink_metal] runner ready: slots=16 ctx=704 batch=256 dflash2=0 dspark=0 vision=off mpp=1(trunk_f16=0,trunk_i8=0,kv_fp8=1) m5max=OFF | KV=1056.0 MiB SC=58.5 MiB TotalAlloc=18.44 GiB
+[kv] metal: K/V cache fp8 (--kv given)
+mtl: command buffer failed: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)
+       28.80 real         4.03 user        17.03 sys
+         23248024088  peak memory footprint
+
+== m16-fixed-1-16/strata-r1-p4-fp8
+[bench] backend=metal format=gguf parallel=4 gpus=1 kv=fp8 prompt=512 gen=128 | prefill=66.0 ppts (31.02s) | decode=71.8 tps agg (18.0 tps/slot, 7.13s)
+[ink_metal] split-buffer sec1=3.07 GiB + sec4=13.76 GiB across 2 Metal buffers (effMaxBuf=13.32 GiB, overlap=6.2 MiB)
+[ink_metal] loaded <models>/m16.gguf (src=gguf, build=GGUF-NVFP4, 16.83 GiB arena, trunk=646, dspark=0, experts=3072, native_gguf=512, sec4_bufs=2) in 11.24s (workSet=17.8 GiB, maxBuf=13.3 GiB)
+[ink_metal] SWA KV ring=704 (win=1024, chunk=256, span_cap=0)
+[ink_metal] runner ready: slots=4 ctx=704 batch=256 dflash2=0 dspark=0 vision=off mpp=1(trunk_f16=0,trunk_i8=0,kv_fp8=1) m5max=OFF | KV=264.0 MiB SC=14.6 MiB TotalAlloc=17.63 GiB
+[kv] metal: K/V cache fp8 (--kv given)
+       51.40 real         7.26 user        17.55 sys
+         22373265296  peak memory footprint
+
+== m16-fixed-1-16/strata-r1-p8-fp8
+[ink_metal] split-buffer sec1=3.07 GiB + sec4=13.76 GiB across 2 Metal buffers (effMaxBuf=13.32 GiB, overlap=6.2 MiB)
+[ink_metal] loaded <models>/m16.gguf (src=gguf, build=GGUF-NVFP4, 16.83 GiB arena, trunk=646, dspark=0, experts=3072, native_gguf=512, sec4_bufs=2) in 10.90s (workSet=17.8 GiB, maxBuf=13.3 GiB)
+[ink_metal] SWA KV ring=704 (win=1024, chunk=256, span_cap=0)
+[ink_metal] runner ready: slots=8 ctx=704 batch=256 dflash2=0 dspark=0 vision=off mpp=1(trunk_f16=0,trunk_i8=0,kv_fp8=1) m5max=OFF | KV=528.0 MiB SC=29.2 MiB TotalAlloc=17.90 GiB
+[kv] metal: K/V cache fp8 (--kv given)
+mtl: command buffer failed: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)
+       31.37 real         4.00 user        16.44 sys
+         22715773080  peak memory footprint
+
+== m16-fixed-1-16/strata-r2-p1-fp8
+[bench] backend=metal format=gguf parallel=1 gpus=1 kv=fp8 prompt=512 gen=128 | prefill=16.9 ppts (30.23s) | decode=34.0 tps agg (34.0 tps/slot, 3.77s)
+[ink_metal] split-buffer sec1=3.07 GiB + sec4=13.76 GiB across 2 Metal buffers (effMaxBuf=13.32 GiB, overlap=6.2 MiB)
+[ink_metal] loaded <models>/m16.gguf (src=gguf, build=GGUF-NVFP4, 16.83 GiB arena, trunk=646, dspark=0, experts=3072, native_gguf=512, sec4_bufs=2) in 11.41s (workSet=17.8 GiB, maxBuf=13.3 GiB)
+[ink_metal] SWA KV ring=704 (win=1024, chunk=256, span_cap=0)
+[ink_metal] runner ready: slots=1 ctx=704 batch=256 dflash2=0 dspark=0 vision=off mpp=1(trunk_f16=0,trunk_i8=0,kv_fp8=1) m5max=OFF | KV=66.0 MiB SC=3.7 MiB TotalAlloc=17.42 GiB
+[kv] metal: K/V cache fp8 (--kv given)
+       47.30 real         6.71 user        17.89 sys
+         22204985136  peak memory footprint
+
+== m16-fixed-1-16/strata-r2-p16-fp8
+[ink_metal] split-buffer sec1=3.07 GiB + sec4=13.76 GiB across 2 Metal buffers (effMaxBuf=13.32 GiB, overlap=6.2 MiB)
+[ink_metal] loaded <models>/m16.gguf (src=gguf, build=GGUF-NVFP4, 16.83 GiB arena, trunk=646, dspark=0, experts=3072, native_gguf=512, sec4_bufs=2) in 11.15s (workSet=17.8 GiB, maxBuf=13.3 GiB)
+[ink_metal] SWA KV ring=704 (win=1024, chunk=256, span_cap=0)
+[ink_metal] runner ready: slots=16 ctx=704 batch=256 dflash2=0 dspark=0 vision=off mpp=1(trunk_f16=0,trunk_i8=0,kv_fp8=1) m5max=OFF | KV=1056.0 MiB SC=58.5 MiB TotalAlloc=18.44 GiB
+[kv] metal: K/V cache fp8 (--kv given)
+mtl: command buffer failed: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)
+       27.77 real         4.00 user        16.28 sys
+         23312790112  peak memory footprint
+
+== m16-fixed-1-16/strata-r2-p4-fp8
+[bench] backend=metal format=gguf parallel=4 gpus=1 kv=fp8 prompt=512 gen=128 | prefill=67.2 ppts (30.46s) | decode=71.7 tps agg (17.9 tps/slot, 7.14s)
+[ink_metal] split-buffer sec1=3.07 GiB + sec4=13.76 GiB across 2 Metal buffers (effMaxBuf=13.32 GiB, overlap=6.2 MiB)
+[ink_metal] loaded <models>/m16.gguf (src=gguf, build=GGUF-NVFP4, 16.83 GiB arena, trunk=646, dspark=0, experts=3072, native_gguf=512, sec4_bufs=2) in 11.95s (workSet=17.8 GiB, maxBuf=13.3 GiB)
+[ink_metal] SWA KV ring=704 (win=1024, chunk=256, span_cap=0)
+[ink_metal] runner ready: slots=4 ctx=704 batch=256 dflash2=0 dspark=0 vision=off mpp=1(trunk_f16=0,trunk_i8=0,kv_fp8=1) m5max=OFF | KV=264.0 MiB SC=14.6 MiB TotalAlloc=17.63 GiB
+[kv] metal: K/V cache fp8 (--kv given)
+       51.40 real         7.07 user        18.63 sys
+         22450581488  peak memory footprint
+
+== m16-fixed-1-16/strata-r2-p8-fp8
+[ink_metal] split-buffer sec1=3.07 GiB + sec4=13.76 GiB across 2 Metal buffers (effMaxBuf=13.32 GiB, overlap=6.2 MiB)
+[ink_metal] loaded <models>/m16.gguf (src=gguf, build=GGUF-NVFP4, 16.83 GiB arena, trunk=646, dspark=0, experts=3072, native_gguf=512, sec4_bufs=2) in 10.73s (workSet=17.8 GiB, maxBuf=13.3 GiB)
+[ink_metal] SWA KV ring=704 (win=1024, chunk=256, span_cap=0)
+[ink_metal] runner ready: slots=8 ctx=704 batch=256 dflash2=0 dspark=0 vision=off mpp=1(trunk_f16=0,trunk_i8=0,kv_fp8=1) m5max=OFF | KV=528.0 MiB SC=29.2 MiB TotalAlloc=17.90 GiB
+[kv] metal: K/V cache fp8 (--kv given)
+mtl: command buffer failed: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)
+       28.02 real         4.00 user        16.56 sys
+         22661754912  peak memory footprint
+
+== sq15/sq15-r1-p1
+[bench] backend=metal format=strata parallel=1 gpus=1 kv=fp16 prompt=512 gen=128 | prefill=134.0 ppts (3.82s) | decode=43.0 tps agg (43.0 tps/slot, 2.98s)
+[ink_metal] loaded <models>/Inkling-2-Mini-SQ-15.strata (build=SQ-15, minor=1, 13.36 GiB, trunk=646, dspark=54, experts=3072, vram_order=3072, sec4_bufs=1) in 0.02s (workSet=17.8 GiB, maxBuf=13.3 GiB)
+[ink_metal] SWA KV ring=704 (win=1024, chunk=512, span_cap=0)
+[ink_metal] runner ready: slots=1 ctx=704 batch=512 dflash2=0 dspark=0 vision=off mpp=1(trunk_f16=0,trunk_i8=0,kv_fp8=0) m5max=OFF | KV=132.0 MiB SC=3.7 MiB TotalAlloc=14.18 GiB
+[kv] metal: K/V cache fp16 (auto: Mac default)
+        7.02 real         2.73 user         1.39 sys
+           988825664  peak memory footprint
+
+== sq15/sq15-r1-p4
+[bench] backend=metal format=strata parallel=4 gpus=1 kv=fp16 prompt=512 gen=128 | prefill=354.6 ppts (5.77s) | decode=72.4 tps agg (18.1 tps/slot, 7.07s)
+[ink_metal] loaded <models>/Inkling-2-Mini-SQ-15.strata (build=SQ-15, minor=1, 13.36 GiB, trunk=646, dspark=54, experts=3072, vram_order=3072, sec4_bufs=1) in 0.01s (workSet=17.8 GiB, maxBuf=13.3 GiB)
+[ink_metal] SWA KV ring=704 (win=1024, chunk=512, span_cap=0)
+[ink_metal] runner ready: slots=4 ctx=704 batch=512 dflash2=0 dspark=0 vision=off mpp=1(trunk_f16=0,trunk_i8=0,kv_fp8=0) m5max=OFF | KV=528.0 MiB SC=14.6 MiB TotalAlloc=14.58 GiB
+[kv] metal: K/V cache fp16 (auto: Mac default)
+       13.03 real         3.03 user         1.49 sys
+          1426737480  peak memory footprint
+
+== sq15/sq15-r1-p8
+[bench] backend=metal format=strata parallel=8 gpus=1 kv=fp16 prompt=512 gen=128 | prefill=491.7 ppts (8.33s) | decode=88.3 tps agg (11.0 tps/slot, 11.60s)
+[ink_metal] loaded <models>/Inkling-2-Mini-SQ-15.strata (build=SQ-15, minor=1, 13.36 GiB, trunk=646, dspark=54, experts=3072, vram_order=3072, sec4_bufs=1) in 0.01s (workSet=17.8 GiB, maxBuf=13.3 GiB)
+[ink_metal] SWA KV ring=704 (win=1024, chunk=512, span_cap=0)
+[ink_metal] runner ready: slots=8 ctx=704 batch=512 dflash2=0 dspark=0 vision=off mpp=1(trunk_f16=0,trunk_i8=0,kv_fp8=0) m5max=OFF | KV=1056.0 MiB SC=29.2 MiB TotalAlloc=15.11 GiB
+[kv] metal: K/V cache fp16 (auto: Mac default)
+       20.20 real         3.23 user         1.57 sys
+          1999571656  peak memory footprint
+
+== sq15/sq15-r2-p1
+[bench] backend=metal format=strata parallel=1 gpus=1 kv=fp16 prompt=512 gen=128 | prefill=132.6 ppts (3.86s) | decode=43.3 tps agg (43.3 tps/slot, 2.96s)
+[ink_metal] loaded <models>/Inkling-2-Mini-SQ-15.strata (build=SQ-15, minor=1, 13.36 GiB, trunk=646, dspark=54, experts=3072, vram_order=3072, sec4_bufs=1) in 0.03s (workSet=17.8 GiB, maxBuf=13.3 GiB)
+[ink_metal] SWA KV ring=704 (win=1024, chunk=512, span_cap=0)
+[ink_metal] runner ready: slots=1 ctx=704 batch=512 dflash2=0 dspark=0 vision=off mpp=1(trunk_f16=0,trunk_i8=0,kv_fp8=0) m5max=OFF | KV=132.0 MiB SC=3.7 MiB TotalAlloc=14.18 GiB
+[kv] metal: K/V cache fp16 (auto: Mac default)
+        7.04 real         2.74 user         1.47 sys
+           996689936  peak memory footprint
+
+== sq15/sq15-r2-p4
+[bench] backend=metal format=strata parallel=4 gpus=1 kv=fp16 prompt=512 gen=128 | prefill=349.6 ppts (5.86s) | decode=72.3 tps agg (18.1 tps/slot, 7.08s)
+[ink_metal] loaded <models>/Inkling-2-Mini-SQ-15.strata (build=SQ-15, minor=1, 13.36 GiB, trunk=646, dspark=54, experts=3072, vram_order=3072, sec4_bufs=1) in 0.04s (workSet=17.8 GiB, maxBuf=13.3 GiB)
+[ink_metal] SWA KV ring=704 (win=1024, chunk=512, span_cap=0)
+[ink_metal] runner ready: slots=4 ctx=704 batch=512 dflash2=0 dspark=0 vision=off mpp=1(trunk_f16=0,trunk_i8=0,kv_fp8=0) m5max=OFF | KV=528.0 MiB SC=14.6 MiB TotalAlloc=14.58 GiB
+[kv] metal: K/V cache fp16 (auto: Mac default)
+       13.15 real         3.02 user         1.61 sys
+          1418217848  peak memory footprint
+
+== sq15/sq15-r2-p8
+[bench] backend=metal format=strata parallel=8 gpus=1 kv=fp16 prompt=512 gen=128 | prefill=492.4 ppts (8.32s) | decode=88.4 tps agg (11.0 tps/slot, 11.59s)
+[ink_metal] loaded <models>/Inkling-2-Mini-SQ-15.strata (build=SQ-15, minor=1, 13.36 GiB, trunk=646, dspark=54, experts=3072, vram_order=3072, sec4_bufs=1) in 0.02s (workSet=17.8 GiB, maxBuf=13.3 GiB)
+[ink_metal] SWA KV ring=704 (win=1024, chunk=512, span_cap=0)
+[ink_metal] runner ready: slots=8 ctx=704 batch=512 dflash2=0 dspark=0 vision=off mpp=1(trunk_f16=0,trunk_i8=0,kv_fp8=0) m5max=OFF | KV=1056.0 MiB SC=29.2 MiB TotalAlloc=15.11 GiB
+[kv] metal: K/V cache fp16 (auto: Mac default)
+       20.21 real         3.23 user         1.57 sys
+          1999653624  peak memory footprint

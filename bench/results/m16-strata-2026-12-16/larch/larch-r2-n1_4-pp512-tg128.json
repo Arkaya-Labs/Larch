@@ -1,0 +1,65 @@
+{
+  "schema": "larch-bench/1",
+  "engine": "larch",
+  "driver": "larch bench",
+  "mode": "fixed",
+  "llama_cpp": null,
+  "system_info": "Metal Apple M5 Pro",
+  "machine": "m5pro",
+  "started_at": "2026-12-16T21:08:00Z",
+  "build": "4853ea8d80fa0d3bf427fd183f4cd0a51f66a62fb0e72784cab5e2ca46f86200",
+  "model": "m16.gguf",
+  "date_string": "26 Jul 2024",
+  "params": {
+    "n_ctx": null,
+    "n_ctx_seq": 8192,
+    "n_seq_max": 16.0,
+    "n_batch": null,
+    "n_ubatch": null,
+    "n_gpu_layers": null,
+    "flash_attn": null,
+    "type_k": null,
+    "type_v": null,
+    "n_threads": null,
+    "n_threads_batch": null,
+    "kv_unified": null,
+    "telemetry": "t1"
+  },
+  "routes": {
+    "quant_i8": null,
+    "prefill_tc": null,
+    "mixed_graphs": false
+  },
+  "fixed": [
+    {
+      "pp": 512,
+      "tg": 128,
+      "pl": 1,
+      "n_kv": 640,
+      "t_pp": 0.908572625,
+      "speed_pp": 563.5212705203395,
+      "t_tg": 3.111957166,
+      "speed_tg": 41.131671540494466,
+      "t": 4.0205297909999995,
+      "speed": 159.18300156179592,
+      "cached_tokens": 512,
+      "graph_replays": 0,
+      "eager_decode_steps": 0
+    },
+    {
+      "pp": 512,
+      "tg": 128,
+      "pl": 4,
+      "n_kv": 2560,
+      "t_pp": 3.646741166,
+      "speed_pp": 561.5973020225039,
+      "t_tg": 6.401000208,
+      "speed_tg": 79.98749935363226,
+      "t": 10.047741374000001,
+      "speed": 254.78362795288243,
+      "cached_tokens": 2048,
+      "graph_replays": 0,
+      "eager_decode_steps": 0
+    }
+  ]
+}

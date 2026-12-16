@@ -79,6 +79,7 @@ tokens per second, Larch against each engine on the same machine and the same mo
 | Qwen 3.5 35B-A3B IQ4_XS · RTX 5070 Ti | llama.cpp | **148** vs 93 (+60 %) | **263** vs 164 (+61 %) | **276** vs 178 (+55 %) | – |
 | Qwen 3.5 35B-A3B Q3_K_M · RTX 5070 Ti | llama.cpp, tuned | **173** vs 130 (+32 %) | **332** vs 262 (+26 %) | **331** vs 308 (+7 %) | – |
 | Qwen 4 35B-A3B Q3_K_M · M5 Mac, 24 GB | Splash 1.8.0 | 44 vs 53 (−16 %) | 78 vs 90 (−13 %) | **105** vs 95 (+10 %) | **130** vs 110 (+18 %) |
+| Inkling 2 Mini UD-Q4_K_M · M5 Pro Mac, 24 GB | Strata 0.1.83 | **40** vs 34 (+16 %) | **80** vs 72 (+11 %) | neither fits | neither fits |
 
 Bold marks Larch's lead. "Even" is within run-to-run noise, and – is not measured. Qwen 3.5 35B-A3B is
 larger than the card: Larch reads the experts that don't fit in place from system memory, and llama.cpp
@@ -86,13 +87,18 @@ had the fewest `--n-cpu-moe` that fit its free memory at IQ4_XS and its tuned `-
 The Ollama row runs over HTTP, and its 1-chat cell is one multi-turn chat. The vLLM row is multi-turn
 chats, with vLLM on AWQ weights rather than the same GGUF. The Mac cells average each side's runs, except
 Splash's at 16 conversations, which is its best run. The Mac runs at 1, 4 and 8 chats were about 11 hours
-apart, so the 8-chat lead is provisional.
+apart, so the 8-chat lead is provisional. The Strata row compares engine against engine in llama.cpp's fixed
+pp512/tg128 shape (decode tokens per second), because Strata's server takes no token-id prompts for this
+model. Strata fits 4 sequences only with FP8 K/V (Larch's is f16), and neither engine fits 8 sequences of
+this 16.6 GB file in a 24 GB Mac's GPU budget.
 
 Where Larch is slower: its first token comes later than llama.cpp's, with p99 33 to 35 % later at 1 chat
 and 17 to 19 % later at 8 on Llama 3.1 8B. On Qwen 3.5 35B-A3B at IQ4_XS with 8 chats, its median first
 token came after 3.5 s against llama.cpp's 0.36 s, because Larch queued requests that llama.cpp took all at
 once. On the Mac it streamed each chat slower than Splash at every load. In llama.cpp's fixed pp512/tg128
-benchmark it was 10 to 16 % slower at 8 and 16 sequences.
+benchmark it was 10 to 16 % slower at 8 and 16 sequences. Strata on its own SQ-15 pack for a 24 GB Mac, a
+smaller file Larch can't load, read prompts 33 to 56 % faster than Larch on the Inkling GGUF, streamed one
+chat 6 % faster and fitted 8 sequences.
 
 Where each number comes from, with the method, the commands and the raw data:
 
@@ -104,6 +110,8 @@ Where each number comes from, with the method, the commands and the raw data:
   [bench/results/35b-moe-kernel-2026-11-28.md](bench/results/35b-moe-kernel-2026-11-28.md).
 - Qwen 4 35B-A3B on the Mac: 13 and 14 December, in
   [bench/results/m18-splash-2026-12-13.md](bench/results/m18-splash-2026-12-13.md).
+- Inkling 2 Mini on the Mac: 16 December (Larch `411b2d1`, Strata `strata-inkling` 0.1.83 at `4f07a6b`), in
+  [bench/results/m16-strata-2026-12-16.md](bench/results/m16-strata-2026-12-16.md).
 
 [Performance](docs/performance.md) explains how to run the same tests on your machine.
 
