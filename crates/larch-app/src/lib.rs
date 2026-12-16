@@ -434,7 +434,8 @@ struct Loaded {
     prefix_cache: bool,
     /// A vision projector beside the model loaded with it (`mmproj_beside`): chats take images.
     vision: bool,
-    /// Why chats take no images: the projector beside the model does not run here, or did not load.
+    /// Why chats take no images: the projector beside the model does not run here, is another
+    /// model's, or did not load.
     vision_error: Option<String>,
     /// Encodes attached images ahead of their turn, with a vision model.
     prepare: Option<Preparer>,
@@ -1182,23 +1183,39 @@ impl App {
         // says why (`AppState::vision_error`).
         let plain = opts.clone();
         let beside = projector_beside(Path::new(path));
-        opts.mmproj = beside.clone().filter(|&(_, runs)| runs).map(|(p, _)| p);
+        opts.mmproj = match &beside {
+            Some(Ok((p, true))) => Some(p.clone()),
+            _ => None,
+        };
         let with_mmproj = opts.mmproj.is_some();
-        // A projector of the model's own that this platform does not run is a gap in larch, not
-        // in the user's files, and the message says so.
-        let mut vision_error = (beside.is_some() && !with_mmproj)
-            .then(|| format!("{name} doesn't support image uploads on Mac yet."));
+        let file = Path::new(path).file_name().unwrap_or_default();
+        let mut vision_error = match &beside {
+            // A projector of the model's own that this platform does not run is a gap in larch,
+            // not in the user's files, and the message says so.
+            Some(Ok(_)) if !with_mmproj => {
+                Some(format!("{name} doesn't support image uploads on Mac yet."))
+            }
+            // Another model's left beside it: NO_VISION's advice to put one there would be wrong.
+            Some(Err(other)) => {
+                eprintln!(
+                    "the vision projector {} beside {} is not the model's width, so it does not load",
+                    other.file_name().unwrap_or_default().to_string_lossy(),
+                    file.to_string_lossy()
+                );
+                Some(format!(
+                    "{name} can't read images: the mmproj file beside it belongs to another model."
+                ))
+            }
+            _ => None,
+        };
         let mut loaded = larch_agent::load_fitting(opts, Larch::load).map(|(larch, _)| larch);
         if with_mmproj && let Err(e) = &loaded {
             // The engine's own reason goes to the log, not to the person attaching an image.
-            let file = Path::new(path).file_name().unwrap_or_default();
             eprintln!(
                 "the vision projector beside {} did not load: {e}",
                 file.to_string_lossy()
             );
-            vision_error = Some(format!(
-                "{name} couldn't load its image support, so it can't see images. Text chat still works."
-            ));
+            vision_error = Some(projector_refused(&name, e));
             loaded = larch_agent::load_fitting(plain, Larch::load).map(|(larch, _)| larch);
         }
         {
@@ -3616,10 +3633,23 @@ fn read_image(file: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// What a person attaching an image to `name` is told when the engine refused its projector with
+/// `e`: a plain cause when there is one, never the engine's own words (those go to the log).
+fn projector_refused(name: &str, e: &larch::LoadError) -> String {
+    let cause = match e {
+        larch::LoadError::DoesNotFit { .. } => " (not enough GPU memory for it)",
+        _ => "",
+    };
+    format!(
+        "{name} couldn't load its image support{cause}, so it can't see images. Text chat still works."
+    )
+}
+
 /// The vision projector beside the model at `model` that loads with it here: [`projector_beside`]'s,
 /// when this platform runs its kind.
 fn mmproj_beside(model: &Path) -> Option<PathBuf> {
-    projector_beside(model)
+    projector_beside(model)?
+        .ok()
         .filter(|&(_, runs)| runs)
         .map(|(p, _)| p)
 }
@@ -3628,13 +3658,13 @@ fn mmproj_beside(model: &Path) -> Option<PathBuf> {
 /// `mmproj*.gguf` in its folder that [`pick_projector`] pairs with it, or the folder's one projector
 /// beside its one model when that projector's name names no model (`mmproj-model-f16.gguf`, as some
 /// repos ship it). Only a projector larch reads by its header (InternVL's, Qwen3-VL's or Inkling
-/// 2's) whose rows are the model's width: the engine refuses any other at load (`MISMATCH`), and a
-/// generic name can pair another model's projector left in the folder. A model whose header does
+/// 2's). One whose rows are not the model's width is `Err`: the engine refuses it at load
+/// (`MISMATCH`), and it is another model's that a generic name paired. A model whose header does
 /// not read here keeps the projector, and its load says why. On a Mac only Inkling 2's runs, the
 /// one whose image gate has run on Metal (InternVL's and Qwen's encoders have not been checked there).
 // ponytail: Metal has every op InternVL's and Qwen's encoders use; widen this once their image gates
 // (vision.rs's and qwen_vision.rs's) pass on a Mac.
-fn projector_beside(model: &Path) -> Option<(PathBuf, bool)> {
+fn projector_beside(model: &Path) -> Option<Result<(PathBuf, bool), PathBuf>> {
     let base = model.file_name()?.to_str()?;
     let (projectors, models) = ggufs_beside(model);
     let names = || projectors.iter().filter_map(|p| p.file_name()?.to_str());
@@ -3650,10 +3680,10 @@ fn projector_beside(model: &Path) -> Option<(PathBuf, bool)> {
         .find(|p| p.file_name() == Some(name.as_ref()))?;
     let config = vision_projector(path)?;
     if model_width(model).is_some_and(|d| d != config.proj_dim()) {
-        return None;
+        return Some(Err(path.clone()));
     }
     let runs = !cfg!(target_os = "macos") || matches!(config, ProjectorConfig::Inkling(_));
-    Some((path.clone(), runs))
+    Some(Ok((path.clone(), runs)))
 }
 
 /// The width of the model at `model` (its `d_model`), from its header; None when that does not read.
@@ -4515,6 +4545,42 @@ mod tests {
         let paired = mmproj_beside(&model);
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(paired, Some(dir.join("mmproj-F16.gguf")));
+    }
+
+    /// A projector its generic name pairs with the model, but of another width, is another model's:
+    /// it is named (`Err`) and does not load. One of the model's width pairs.
+    #[test]
+    fn a_projector_of_another_width_is_another_models() {
+        use larch_model::tiny::{self, Projector};
+        let dir = std::env::temp_dir().join(format!("larch-width-pair-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("Inkling-2-Mini-UD-Q4_K_M.gguf");
+        fs::write(&model, tiny::gguf(larch_model::Arch::Llama, 3)).unwrap();
+        let projector = dir.join("mmproj-F16.gguf");
+        fs::write(&projector, Projector::inkling(32, 1).gguf()).unwrap();
+        let other = (projector_beside(&model), mmproj_beside(&model));
+        fs::write(&projector, Projector::inkling(tiny::D as u32, 1).gguf()).unwrap();
+        let own = projector_beside(&model);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_ne!(tiny::D, 32);
+        assert_eq!(other, (Some(Err(projector.clone())), None));
+        assert_eq!(own, Some(Ok((projector, true))));
+    }
+
+    /// A projector the device has no room for says so in plain words; any other refusal keeps the
+    /// engine's words out of the message.
+    #[test]
+    fn a_projector_without_room_says_so() {
+        let full = larch::LoadError::DoesNotFit { need: 2, have: 1 };
+        assert_eq!(
+            projector_refused("Tiny", &full),
+            "Tiny couldn't load its image support (not enough GPU memory for it), so it can't see \
+             images. Text chat still works."
+        );
+        assert_eq!(
+            projector_refused("Tiny", &larch::LoadError::Backend(3)),
+            "Tiny couldn't load its image support, so it can't see images. Text chat still works."
+        );
     }
 
     #[test]

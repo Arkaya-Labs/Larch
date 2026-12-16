@@ -943,7 +943,8 @@ fn qwen4_reads_images_with_its_own_projector() {
 
 /// Another model's projector left in the folder (Inkling 2's, of another width) does not pair with
 /// Qwen 4 by its generic name: the listing says the model reads no images, it loads for text, and
-/// an image gets the plain no-vision answer, not the engine's width error.
+/// an image is told the file beside it is another model's: not the engine's width error, nor the
+/// advice to put an mmproj file beside it.
 #[test]
 fn another_models_projector_does_not_pair() {
     let (_dir, app, model, d) = qwen4_beside(|_| tiny::Projector::inkling(32, 1).gguf());
@@ -953,8 +954,10 @@ fn another_models_projector_does_not_pair() {
     let state = app.app_state();
     assert_eq!(state.health, Health::Ready);
     assert!(!state.vision);
-    assert_eq!(state.vision_error, None);
-    assert_eq!(send_palette(&app).unwrap_err(), larch_agent::NO_VISION);
+    let message =
+        "Tiny Qwen 4 can't read images: the mmproj file beside it belongs to another model.";
+    assert_eq!(state.vision_error.as_deref(), Some(message));
+    assert_eq!(send_palette(&app).unwrap_err(), message);
 }
 
 /// A chat with a project folder works in it: the agent's file tools start there and its system
