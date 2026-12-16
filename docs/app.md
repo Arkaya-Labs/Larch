@@ -65,6 +65,14 @@ written until you pick **Reload** or **Save mine**. Changes that are not saved a
 without asking: closing the panel, opening another file, quitting and closing the window all stop
 first. The Tab key does not type a tab.
 
+To ask about part of a file, select lines in the panel and click **Add to next message**. The
+lines show above the message box as a chip naming the file and the line numbers; its **×** takes
+it off again. They are sent ahead of what you type, with the file's path, so the model sees exactly
+those lines: at most 8 parts a message, each up to 16,000 bytes. On a picture or a drawing, drag a
+box and click **Add region to next message**: that part joins the message as an image of its own,
+with the same **×** and the same limits as any image you add (8 a message), and it needs a model
+that can see images. A click on the picture clears the box.
+
 When GPU memory is short, an idle chat's working memory (its KV cache) moves to unnamed files in the
 `spill` folder of the app's data folder, so its next message does not read the whole chat again.
 The files are not encrypted, and they are deleted when the chat comes back or the app closes. Set

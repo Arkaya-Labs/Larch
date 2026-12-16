@@ -788,6 +788,8 @@ pub struct Ecl {
     pub docview: Option<DocView>,
     /// The file open beside the chat (files.rs).
     pub file: crate::files::Panel,
+    /// The parts of files picked in the panel that go with the next message.
+    pub quotes: Vec<crate::files::Quote>,
     pub editing: Option<(String, String)>,
     pub hf: Hf,
     pub dls: BTreeMap<String, Dl>,
@@ -1114,6 +1116,7 @@ impl Ecl {
             mem_on: true,
             docview: None,
             file: Default::default(),
+            quotes: Vec::new(),
             editing: None,
             hf: Hf::default(),
             dls: BTreeMap::new(),
@@ -2110,7 +2113,7 @@ impl Ecl {
     /// Adds the image `read` gives to the next message: checked here, converted when its format
     /// is one larch does not decode, then taken by the core (`App::image_add`), which encodes it
     /// while the user types. A refusal is a toast; the chip shows once the core has it.
-    fn add_image(
+    pub fn add_image(
         &mut self,
         read: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
         cx: &mut Context<Self>,
@@ -2183,6 +2186,7 @@ impl Ecl {
         self.set_open(None, cx);
         self.page = Page::Home;
         self.chips.clear();
+        self.quotes.clear();
         self.draft += 1;
         self.attach_later.clear();
         self.repo_later = None;
@@ -2207,7 +2211,7 @@ impl Ecl {
             .filter(|c| !c.sending)
             .map(|c| (c.reference.clone(), Pic::Live(c.image.clone())))
             .unzip();
-        if typed.is_empty() && refs.is_empty() {
+        if typed.is_empty() && refs.is_empty() && self.quotes.is_empty() {
             return;
         }
         let chip = self.chip.take();
@@ -2217,6 +2221,7 @@ impl Ecl {
             chip,
             attach: std::mem::take(&mut self.attach_later),
             repo: self.repo_later.clone(),
+            quotes: std::mem::take(&mut self.quotes),
         };
         let thread = self.open.as_ref().and_then(|id| self.threads.get(id));
         let task = logic::send_task(
@@ -2247,6 +2252,9 @@ impl Ecl {
             },
             None => typed.clone(),
         };
+        // The parts of files picked in the panel lead the message, sent and shown.
+        let lead = crate::files::quotes_text(&draft.quotes);
+        let text = format!("{lead}{text}");
         self.composer.update(cx, |i, cx| {
             i.take(cx);
         });
@@ -2263,7 +2271,7 @@ impl Ecl {
             _ => None,
         };
         let user = Item::User {
-            text: typed.clone(),
+            text: format!("{lead}{typed}"),
             files: Vec::new(),
             images: pics,
         };
@@ -2312,10 +2320,10 @@ impl Ecl {
                 return;
             }
             let title = logic::clip(
-                if typed.is_empty() {
-                    "Image"
-                } else {
-                    &draft.typed
+                match (typed.is_empty(), draft.quotes.first()) {
+                    (false, _) => &draft.typed,
+                    (true, Some(q)) if refs.is_empty() => logic::base_name(&q.path),
+                    (true, _) => "Image",
                 },
                 40,
             );
@@ -2433,6 +2441,7 @@ impl Ecl {
                 chip: self.chip.take(),
                 attach: std::mem::take(&mut self.attach_later),
                 repo: self.repo_later.take(),
+                quotes: std::mem::take(&mut self.quotes),
             },
             images,
         };
@@ -2450,6 +2459,7 @@ impl Ecl {
             self.chip = h.draft.chip;
             self.attach_later = h.draft.attach;
             self.repo_later = h.draft.repo;
+            self.quotes = h.draft.quotes;
             self.chips.extend(h.images);
         }
     }
@@ -2461,6 +2471,7 @@ impl Ecl {
             chip: self.chip.take(),
             attach: std::mem::take(&mut self.attach_later),
             repo: self.repo_later.take(),
+            quotes: std::mem::take(&mut self.quotes),
         };
         let shown = now.typed.clone();
         let back = d.back_into(now);
@@ -2471,6 +2482,7 @@ impl Ecl {
         self.chip = back.chip;
         self.attach_later = back.attach;
         self.repo_later = back.repo;
+        self.quotes = back.quotes;
     }
 
     fn stop_reply(&mut self, cx: &mut Context<Self>) {
@@ -3545,6 +3557,7 @@ struct Draft {
     chip: Option<&'static str>,
     attach: Vec<String>,
     repo: Option<PathBuf>,
+    quotes: Vec<crate::files::Quote>,
 }
 
 impl Draft {
@@ -3564,6 +3577,11 @@ impl Draft {
                 now.attach
             },
             repo: now.repo.or(self.repo),
+            quotes: if now.quotes.is_empty() {
+                self.quotes
+            } else {
+                now.quotes
+            },
         }
     }
 }
@@ -5217,6 +5235,7 @@ impl Ecl {
                 s.add_image_files(pictures, cx);
                 cx.notify();
             }))
+            .children(self.quote_chips(th, cx))
             .when(!waiting.is_empty(), |d| {
                 d.child(
                     div()
@@ -6172,68 +6191,105 @@ impl Ecl {
                     text,
                     files,
                     images,
-                } => div()
-                    .flex()
-                    .flex_col()
-                    .items_end()
-                    .gap(u(8.))
-                    .when(!text.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .max_w(u(620.))
-                                .px(u(18.))
-                                .py(u(11.))
-                                .rounded(u(14.))
-                                .bg(th2.sunk)
-                                .text_size(u(15.))
-                                .line_height(u(22.))
-                                .child(self.sel.text(
-                                    (i, 0, 0),
-                                    text.clone(),
-                                    select::plain(text, font("Figtree"), th2.ink.into()),
-                                    bg,
-                                )),
-                        )
-                    })
-                    .when(!images.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .justify_end()
-                                .gap(u(6.))
-                                .children(images.iter().map(|p| self.pic_el(&th2, p))),
-                        )
-                    })
-                    .when(!files.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_wrap()
-                                .justify_end()
-                                .gap(u(8.))
-                                .children(files.iter().enumerate().map(|(n, f)| {
-                                    let to = f.clone();
-                                    tag(&th2, logic::base_name(f).to_owned())
-                                        .id(gpui::ElementId::Name(format!("sent-{i}-{n}").into()))
-                                        .cursor_pointer()
-                                        .hover(move |s| s.border_color(th2.accent))
-                                        .on_click(cx.listener(move |s, _, _, cx| {
-                                            s.open_file(to.clone(), cx)
-                                        }))
-                                        .max_w_full()
-                                        .truncate()
-                                        .font_family("Figtree")
-                                        .text_size(u(13.))
-                                        .px(u(12.))
-                                        .py(u(5.))
-                                        .border_1()
-                                        .border_color(th2.line)
-                                        .bg(th2.card)
-                                })),
-                        )
-                    }),
+                } => {
+                    // The parts of files the message leads with show as chips, not as its text.
+                    let (quotes, typed) = crate::files::split_quotes(text);
+                    let text = &typed.to_owned();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap(u(8.))
+                        .when(!quotes.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .justify_end()
+                                    .gap(u(8.))
+                                    .children(quotes.into_iter().enumerate().map(|(n, q)| {
+                                        tag(&th2, q.label())
+                                            .id(gpui::ElementId::Name(
+                                                format!("quoted-{i}-{n}").into(),
+                                            ))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.border_color(th2.accent))
+                                            .on_click(cx.listener(move |s, _, _, cx| {
+                                                s.open_file(q.path.clone(), cx)
+                                            }))
+                                            .max_w_full()
+                                            .truncate()
+                                            .font_family("Figtree")
+                                            .text_size(u(13.))
+                                            .px(u(12.))
+                                            .py(u(5.))
+                                            .border_1()
+                                            .border_color(th2.line)
+                                            .bg(th2.card)
+                                    })),
+                            )
+                        })
+                        .when(!text.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .max_w(u(620.))
+                                    .px(u(18.))
+                                    .py(u(11.))
+                                    .rounded(u(14.))
+                                    .bg(th2.sunk)
+                                    .text_size(u(15.))
+                                    .line_height(u(22.))
+                                    .child(self.sel.text(
+                                        (i, 0, 0),
+                                        text.clone(),
+                                        select::plain(text, font("Figtree"), th2.ink.into()),
+                                        bg,
+                                    )),
+                            )
+                        })
+                        .when(!images.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .justify_end()
+                                    .gap(u(6.))
+                                    .children(images.iter().map(|p| self.pic_el(&th2, p))),
+                            )
+                        })
+                        .when(!files.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .justify_end()
+                                    .gap(u(8.))
+                                    .children(files.iter().enumerate().map(|(n, f)| {
+                                        let to = f.clone();
+                                        tag(&th2, logic::base_name(f).to_owned())
+                                            .id(gpui::ElementId::Name(
+                                                format!("sent-{i}-{n}").into(),
+                                            ))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.border_color(th2.accent))
+                                            .on_click(cx.listener(move |s, _, _, cx| {
+                                                s.open_file(to.clone(), cx)
+                                            }))
+                                            .max_w_full()
+                                            .truncate()
+                                            .font_family("Figtree")
+                                            .text_size(u(13.))
+                                            .px(u(12.))
+                                            .py(u(5.))
+                                            .border_1()
+                                            .border_color(th2.line)
+                                            .bg(th2.card)
+                                    })),
+                            )
+                        })
+                }
                 Item::Steps(steps) => {
                     let head = i == 0
                         || !matches!(
@@ -8097,6 +8153,11 @@ mod tests {
             chip: Some("Research"),
             attach: vec!["/notes".into()],
             repo: Some("/repo".into()),
+            quotes: vec![crate::files::Quote {
+                path: "/notes/a.py".into(),
+                lines: Some((1, 2)),
+                text: "x".into(),
+            }],
         };
         assert_eq!(sent.clone().back_into(Draft::default()), sent);
         let refused_by_prompt = Draft {

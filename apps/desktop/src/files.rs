@@ -1,21 +1,26 @@
 //! The files of a chat, shown beside it: which ones it has (what the agent wrote and what the user
 //! attached) and one of them, read for the panel. A file is read only when it is opened, off the
 //! UI thread, and one is held at a time; its lines are drawn as they scroll into view. A small text file can be
-//! edited in place and saved; nothing else here writes.
+//! edited in place and saved; nothing else here writes. Lines selected in a file, or a box drawn
+//! on a picture, can be added to the next message.
 // ponytail: no syntax colours and no file watcher. An open file is read again when a write_file
 // ends or the window comes forward; colours need a highlighter, which the app does not carry yet.
 
+use std::cell::Cell;
 use std::io::Read;
 use std::ops::Range;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use gpui::{
-    AnyElement, App, AppContext, ClipboardItem, Context, Div, Entity, Focusable, FontWeight,
-    InteractiveElement, IntoElement, ListHorizontalSizingBehavior, ObjectFit, ParentElement,
+    AnyElement, App, AppContext, Bounds, ClipboardItem, Context, Div, Entity, Focusable,
+    FontWeight, InteractiveElement, IntoElement, ListHorizontalSizingBehavior, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point,
     PromptLevel, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage,
-    Subscription, UniformListScrollHandle, Window, div, img, prelude::FluentBuilder, uniform_list,
+    Subscription, UniformListScrollHandle, Window, canvas, div, img, prelude::FluentBuilder, px,
+    uniform_list,
 };
 
 use crate::images;
@@ -129,6 +134,8 @@ pub struct Shown {
     pub cut: bool,
     /// The text is what Larch read from a document (a PDF's pages), not the file's own bytes.
     pub extracted: bool,
+    /// A picture's width and height in its own pixels.
+    pub dims: Option<(u32, u32)>,
     pub body: Body,
 }
 
@@ -183,6 +190,7 @@ pub fn read(path: &str) -> Shown {
         modified: meta.as_ref().ok().and_then(|m| m.modified().ok()),
         cut: false,
         extracted: false,
+        dims: None,
         body: Body::No(String::new()),
     };
     shown.body = match meta {
@@ -198,6 +206,13 @@ pub fn read(path: &str) -> Shown {
             }
         },
     };
+    if let Body::Image(i) = &shown.body {
+        // The header alone: the picture is decoded when it is drawn.
+        shown.dims = image::ImageReader::new(std::io::Cursor::new(&i.bytes))
+            .with_guessed_format()
+            .ok()
+            .and_then(|r| r.into_dimensions().ok());
+    }
     shown
 }
 
@@ -465,6 +480,153 @@ pub fn editor_theme(th: &Theme) -> Theme {
     }
 }
 
+/// The most parts of files one message carries, and the most text in one of them.
+pub const MAX_QUOTES: usize = 8;
+pub const MAX_QUOTE: usize = 16_000;
+
+/// A part of a file the user picked in the panel to go with their next message.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Quote {
+    pub path: String,
+    /// The first and last line picked, counted from 1; None for text picked from a laid-out page.
+    pub lines: Option<(usize, usize)>,
+    pub text: String,
+}
+
+impl Quote {
+    /// The quote in a few words, fitted to the chip that shows it: `totals.py · lines 13–20`.
+    pub fn label(&self) -> String {
+        let name = middle(logic::base_name(&self.path), 28);
+        match self.lines {
+            Some((a, b)) if a == b => format!("{name} · line {a}"),
+            Some((a, b)) => format!("{name} · lines {a}–{b}"),
+            None => name,
+        }
+    }
+
+    /// The quote as the message carries it, ahead of what the user typed: a line naming the file
+    /// and the lines, then the text in a fence longer than any run of backticks in it.
+    pub fn sent(&self) -> String {
+        let longest = (self.text.split(|c| c != '`').map(str::len).max()).unwrap_or(0);
+        let fence = "`".repeat(longest.max(2) + 1);
+        let lines = match self.lines {
+            Some((a, b)) if a == b => format!(", line {a}"),
+            Some((a, b)) => format!(", lines {a}-{b}"),
+            None => String::new(),
+        };
+        format!(
+            "From {}{lines}:\n{fence}\n{}\n{fence}\n\n",
+            self.path, self.text
+        )
+    }
+
+    /// The quote at the start of `text`, as `sent` wrote it, and what follows it.
+    fn leading(text: &str) -> Option<(Quote, &str)> {
+        let (head, rest) = text.strip_prefix("From ")?.split_once(":\n")?;
+        let (fence, rest) = rest.split_once('\n')?;
+        if head.contains('\n') || fence.len() < 3 || fence.bytes().any(|b| b != b'`') {
+            return None;
+        }
+        // The closing fence is the first line that is the fence alone.
+        let close = format!("\n{fence}");
+        let (mut from, body) = (0, format!("\n{rest}"));
+        let end = loop {
+            let i = body[from..].find(&close)? + from;
+            let after = &body[i + close.len()..];
+            if after.is_empty() || after.starts_with('\n') {
+                break i;
+            }
+            from = i + 1;
+        };
+        // `body` is `rest` behind one newline, so `end` in it is `end - 1` in `rest`; an empty
+        // quote closes on that added newline.
+        let quoted = &rest[..end.saturating_sub(1)];
+        let after = &rest[(end + close.len() - 1).min(rest.len())..];
+        let after = (after.strip_prefix("\n\n"))
+            .or(after.strip_prefix('\n'))
+            .unwrap_or(after);
+        let number = |n: &str| n.parse::<usize>().ok().filter(|n| *n > 0);
+        let (path, lines) = if let Some((p, l)) = head.rsplit_once(", lines ")
+            && let Some((a, b)) = l.split_once('-')
+            && let (Some(a), Some(b)) = (number(a), number(b))
+        {
+            (p, Some((a, b)))
+        } else if let Some((p, l)) = head.rsplit_once(", line ")
+            && let Some(a) = number(l)
+        {
+            (p, Some((a, a)))
+        } else {
+            (head, None)
+        };
+        let quote = Quote {
+            path: path.to_owned(),
+            lines,
+            text: quoted.to_owned(),
+        };
+        Some((quote, after))
+    }
+}
+
+/// What a message's quotes add ahead of its text.
+pub fn quotes_text(quotes: &[Quote]) -> String {
+    quotes.iter().map(Quote::sent).collect()
+}
+
+/// A message as it was sent, split into the quotes it leads with and what the user typed.
+pub fn split_quotes(mut text: &str) -> (Vec<Quote>, &str) {
+    let mut quotes = Vec::new();
+    while let Some((q, rest)) = Quote::leading(text) {
+        quotes.push(q);
+        text = rest;
+    }
+    (quotes, text)
+}
+
+/// Left, top, width and height.
+pub type Rect = (f32, f32, f32, f32);
+
+/// Where the picture's part of the panel was last drawn, and its padding; set as it is drawn.
+type Drawn = Rc<Cell<Option<(Bounds<Pixels>, Pixels)>>>;
+
+/// What a press on a button in the panel runs.
+type Press = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
+
+/// Where a picture of `dims` pixels is drawn in a box `room` wide and high: whole, centred, and
+/// no larger than its own size. Left, top, width and height, in the box's units.
+pub fn fit(dims: (u32, u32), room: (f32, f32)) -> Rect {
+    let (w, h) = (dims.0.max(1) as f32, dims.1.max(1) as f32);
+    let scale = (room.0 / w).min(room.1 / h).clamp(0., 1.);
+    let (w, h) = (w * scale, h * scale);
+    ((room.0 - w) / 2., (room.1 - h) / 2., w, h)
+}
+
+/// The pixels of a picture of `dims` that a box drawn from `a` to `b` covers, each a point as
+/// fractions of the picture's width and height: left, top, width, height. None when the box is
+/// under a pixel either way.
+pub fn region(dims: (u32, u32), a: (f32, f32), b: (f32, f32)) -> Option<(u32, u32, u32, u32)> {
+    let side = |a: f32, b: f32, n: u32| {
+        let (lo, hi) = (a.min(b).clamp(0., 1.), a.max(b).clamp(0., 1.));
+        let (lo, hi) = (
+            (lo * n as f32).floor() as u32,
+            (hi * n as f32).ceil() as u32,
+        );
+        (lo.min(n), hi.min(n).saturating_sub(lo.min(n)))
+    };
+    let ((x, w), (y, h)) = (side(a.0, b.0, dims.0), side(a.1, b.1, dims.1));
+    (w > 0 && h > 0).then_some((x, y, w, h))
+}
+
+/// The part `at` (left, top, width, height) of the picture in `bytes`, as a PNG.
+pub fn crop(bytes: &[u8], at: (u32, u32, u32, u32)) -> Result<Vec<u8>, String> {
+    let whole =
+        image::load_from_memory(bytes).map_err(|e| format!("Cannot read the image: {e}"))?;
+    let part = whole.crop_imm(at.0, at.1, at.2, at.3);
+    let mut png = Vec::new();
+    part.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|e| format!("Cannot cut the image: {e}"))?;
+    Ok(png)
+}
+
 /// The file open beside the chat, kept on `Ecl` (`file`).
 #[derive(Default)]
 pub struct Panel {
@@ -478,6 +640,11 @@ pub struct Panel {
     /// The field the edit is typed in, made the first time a file is edited.
     pub editor: Option<Entity<TextInput>>,
     _enter: Option<Subscription>,
+    /// What places the picture and turns a mouse point into a place on it.
+    at: Drawn,
+    /// The box drawn on the picture, corner to corner, each as fractions of its width and height.
+    boxed: Option<((f32, f32), (f32, f32))>,
+    boxing: bool,
 }
 
 impl Ecl {
@@ -488,6 +655,7 @@ impl Ecl {
                 return;
             }
             self.file.edit = None;
+            (self.file.boxed, self.file.boxing) = (None, false);
             self.file.scroll = UniformListScrollHandle::new();
         }
         if self.sel.holds(select::FILE) {
@@ -745,6 +913,269 @@ impl Ecl {
             }
         })
         .detach();
+    }
+
+    /// What the selection in the open file would add to the next message; None with nothing
+    /// selected there, and while the file is being edited.
+    pub fn file_quote(&self) -> Option<Quote> {
+        let shown = self.file.shown.as_ref()?;
+        if self.file.edit.is_some() || Some(&shown.path) != self.file.want.as_ref() {
+            return None;
+        }
+        let ((a, i), (b, j)) = self.sel.span(select::FILE)?;
+        let (lines, text) = match &shown.body {
+            Body::Text { lines, .. } => {
+                // A selection that stops at a line's start does not take that line.
+                let last = if j == 0 && b.2 > a.2 { b.2 - 1 } else { b.2 };
+                // A document's text has no lines of its own to name.
+                let range = (!shown.extracted).then_some((a.2 + 1, last + 1));
+                (range, picked(lines, (a.2, i), (b.2, j)))
+            }
+            Body::Markdown(_) => (None, self.sel.copied()?),
+            Body::Image(_) | Body::No(_) => return None,
+        };
+        let text = text.trim_end_matches('\n').to_owned();
+        (!text.trim().is_empty()).then(|| Quote {
+            path: shown.path.clone(),
+            lines,
+            text,
+        })
+    }
+
+    /// Adds the selection in the open file to the next message.
+    pub fn add_quote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(q) = self.file_quote() else {
+            return;
+        };
+        if q.text.len() > MAX_QUOTE {
+            self.say("That is too much to add at once. Select less, or attach the whole file.");
+        } else if self.quotes.len() >= MAX_QUOTES && !self.quotes.contains(&q) {
+            self.say(format!(
+                "A message can carry at most {MAX_QUOTES} parts of files."
+            ));
+        } else {
+            if !self.quotes.contains(&q) {
+                self.quotes.push(q);
+            }
+            self.sel.clear();
+            window.focus(&self.composer.focus_handle(cx));
+        }
+        cx.notify();
+    }
+
+    /// The parts of files that go with the next message, above the composer's text: each opens
+    /// its file on a click and has a button that takes it off the message.
+    pub fn quote_chips(&self, th: &Theme, cx: &mut Context<Self>) -> Option<Div> {
+        if self.quotes.is_empty() {
+            return None;
+        }
+        let th2 = *th;
+        let rows = self.quotes.iter().enumerate().map(|(n, q)| {
+            let (open, gone) = (q.path.clone(), q.clone());
+            div()
+                .flex()
+                .items_center()
+                .gap(u(8.))
+                .pl(u(12.))
+                .pr(u(6.))
+                .py(u(5.))
+                .rounded(u(10.))
+                .border_1()
+                .border_color(th.line)
+                .bg(th.sunk)
+                .text_size(u(13.))
+                .child(icon("page", 13., th.ink2))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("quote-{n}")))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .cursor_pointer()
+                        .hover(move |s| s.text_color(th2.accent))
+                        .child(q.label())
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            cx.stop_propagation();
+                            s.open_file(open.clone(), cx)
+                        })),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("quote-rm-{n}")))
+                        .flex_none()
+                        .size(u(24.))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(th2.card))
+                        .child(icon("x", 11., th.ink2))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            cx.stop_propagation();
+                            s.quotes.retain(|q| *q != gone);
+                            cx.notify()
+                        })),
+                )
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(u(6.))
+                .child(
+                    div()
+                        .text_size(u(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(th.eyebrow)
+                        .child("GOES WITH YOUR NEXT MESSAGE"),
+                )
+                .children(rows),
+        )
+    }
+
+    /// Where the open picture is drawn: its part of the panel's corner in the window, and the
+    /// picture's left, top, width and height from that corner. None until that part was drawn.
+    fn file_drawn(&self) -> Option<(Point<Pixels>, Rect)> {
+        let dims = self.file.shown.as_ref()?.dims?;
+        let (b, pad) = self.file.at.get()?;
+        let pad = f32::from(pad);
+        let room = |side: Pixels| (f32::from(side) - 2. * pad).max(0.);
+        let (x, y, w, h) = fit(dims, (room(b.size.width), room(b.size.height)));
+        Some((b.origin, (x + pad, y + pad, w, h)))
+    }
+
+    /// The window point `p` as a place on the open picture: fractions of its width and height,
+    /// kept inside it.
+    fn file_point(&self, p: Point<Pixels>) -> Option<(f32, f32)> {
+        let (o, (x, y, w, h)) = self.file_drawn()?;
+        let at = |p: Pixels, o: Pixels, from: f32, len: f32| {
+            ((f32::from(p - o) - from) / len.max(1.)).clamp(0., 1.)
+        };
+        Some((at(p.x, o.x, x, w), at(p.y, o.y, y, h)))
+    }
+
+    /// The pixels of the open picture under the box drawn on it.
+    fn file_region(&self) -> Option<(u32, u32, u32, u32)> {
+        let (a, b) = self.file.boxed?;
+        region(self.file.shown.as_ref()?.dims?, a, b)
+    }
+
+    /// Adds the boxed part of the open picture to the next message, as an image of its own.
+    pub fn add_region(&mut self, cx: &mut Context<Self>) {
+        let (Some(at), Some(shown)) = (self.file_region(), &self.file.shown) else {
+            return;
+        };
+        let Body::Image(image) = &shown.body else {
+            return;
+        };
+        let image = image.clone();
+        // A model that cannot see images refuses with a toast; the box stays for another try.
+        if self.st.vision {
+            self.file.boxed = None;
+        }
+        self.add_image(move || crop(&image.bytes, at), cx);
+        cx.notify();
+    }
+
+    /// The open picture, placed by hand so a box can be drawn on it: a drag draws one, a click
+    /// clears it.
+    fn file_picture(
+        &self,
+        th: &Theme,
+        image: Arc<gpui::Image>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let at = self.file.at.clone();
+        let drawn = self.file_drawn().map(|(_, d)| d);
+        let boxed = self.file.boxed.zip(drawn).map(|((a, b), (x, y, w, h))| {
+            let (l, t) = (a.0.min(b.0), a.1.min(b.1));
+            div()
+                .absolute()
+                .left(px(x + l * w))
+                .top(px(y + t * h))
+                .w(px((a.0 - b.0).abs() * w))
+                .h(px((a.1 - b.1).abs() * h))
+                .border_2()
+                .border_color(th.gold)
+                .bg(fade(th.gold, 0.18))
+        });
+        div()
+            .id("file-picture")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(th.sunk)
+            .cursor_crosshair()
+            .child(
+                canvas(
+                    move |b, w, _| {
+                        let now = Some((b, u(20.).to_pixels(w.rem_size())));
+                        if at.get() != now {
+                            at.set(now);
+                            // The picture is placed from these bounds, so draw again with them.
+                            w.request_animation_frame();
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .when_some(drawn, |d, (x, y, w, h)| {
+                d.child(
+                    img(image)
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(w))
+                        .h(px(h))
+                        .object_fit(ObjectFit::Fill),
+                )
+            })
+            .children(boxed)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                    if let Some(p) = s.file_point(e.position) {
+                        (s.file.boxed, s.file.boxing) = (Some((p, p)), true);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+                if s.file.boxing
+                    && e.pressed_button == Some(MouseButton::Left)
+                    && let (Some(p), Some((a, _))) = (s.file_point(e.position), s.file.boxed)
+                {
+                    s.file.boxed = Some((a, p));
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|s, _: &MouseUpEvent, _, cx| s.file_boxed(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|s, _: &MouseUpEvent, _, cx| s.file_boxed(cx)),
+            )
+            .into_any_element()
+    }
+
+    /// The drag on the picture ended: a box too small to mean one (a click) is none.
+    fn file_boxed(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.file.boxing) {
+            return;
+        }
+        let small = (self.file.boxed.zip(self.file_drawn())).is_none_or(|((a, b), (_, d))| {
+            (a.0 - b.0).abs() * d.2 < 6. || (a.1 - b.1).abs() * d.3 < 6.
+        });
+        if small || self.file_region().is_none() {
+            self.file.boxed = None;
+        }
+        cx.notify();
     }
 
     /// What Copy takes when the selection is in the open file's lines: read from the file as
@@ -1053,27 +1484,68 @@ impl Ecl {
                         right,
                     ),
                     Body::Image(i) => (
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .bg(th.sunk)
-                            .p(u(20.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                img(i.clone())
-                                    .max_w_full()
-                                    .max_h_full()
-                                    .object_fit(ObjectFit::Contain),
-                            )
-                            .into_any_element(),
+                        self.file_picture(th, i.clone(), cx),
                         format!("Image · {}", size(s.bytes)),
-                        right,
+                        "Drag a box to add a part",
                     ),
                     Body::No(why) => (self.file_note(th, why), size(s.bytes), right),
                 }
             }
+        };
+        // What is picked in the file, offered to the next message: lines of text, or a box on a
+        // picture. It floats over the foot of the file.
+        let offer = |id: &'static str, label: &'static str, add: Press| {
+            div()
+                .absolute()
+                .bottom(u(14.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id(id)
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .gap(u(7.))
+                        .px(u(14.))
+                        .py(u(7.))
+                        .rounded_full()
+                        .bg(th2.ink)
+                        .text_color(th2.app)
+                        .text_size(u(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .shadow(shadow(&th2))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(th2.accent))
+                        .child(icon("plus", 12., th2.app))
+                        .child(label)
+                        // On the press, ahead of the file under it, which would take it as the
+                        // start of a new selection or box.
+                        .on_mouse_down(MouseButton::Left, add),
+                )
+        };
+        let add = if self.file_quote().is_some() {
+            Some(offer(
+                "file-add",
+                "Add to next message",
+                Box::new(cx.listener(|s, _, w, cx| {
+                    cx.stop_propagation();
+                    s.add_quote(w, cx)
+                })),
+            ))
+        } else if !self.file.boxing && self.file_region().is_some() {
+            Some(offer(
+                "file-add-region",
+                "Add region to next message",
+                Box::new(cx.listener(|s, _, _, cx| {
+                    cx.stop_propagation();
+                    s.add_region(cx)
+                })),
+            ))
+        } else {
+            None
         };
         let foot = div()
             .flex_none()
@@ -1102,7 +1574,16 @@ impl Ecl {
             .child(head)
             .child(under)
             .children(conflict)
-            .child(body)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(body)
+                    .children(add),
+            )
             .child(foot);
         Some(if self.file_over() {
             (panel.absolute().top_0().right_0().w(u(WIDTH)).max_w_full()).shadow(shadow(th))
@@ -1365,6 +1846,76 @@ mod tests {
         assert!(load_edit(&at("fits.txt", &vec![b'a'; MAX_EDIT as usize])).is_ok());
         assert!(load_edit(dir.join("none.txt").to_str().unwrap()).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A quote reads back from the message that carried it, whatever its text holds.
+    #[test]
+    fn a_quote_goes_out_ahead_of_the_message_and_reads_back_from_it() {
+        let quote = |lines, text: &str| Quote {
+            path: "/home/me/Receipts/totals.py".into(),
+            lines,
+            text: text.into(),
+        };
+        let one = quote(Some((13, 20)), "def totals(rows):\n    return rows");
+        assert_eq!(
+            one.sent(),
+            "From /home/me/Receipts/totals.py, lines 13-20:\n```\ndef totals(rows):\n    return rows\n```\n\n"
+        );
+        assert_eq!(one.label(), "totals.py · lines 13–20");
+        assert_eq!(quote(Some((4, 4)), "x").label(), "totals.py · line 4");
+        // Backticks, a fence of its own, blank lines and no text at all survive the trip.
+        let all = [
+            one,
+            quote(Some((4, 4)), "a `b` c"),
+            quote(None, "```rust\nlet x = 1;\n```\n\n````\nmore"),
+            quote(Some((1, 2)), "\n"),
+            quote(None, ""),
+        ];
+        for typed in ["Why is this slow?", "", "From here on:\nnothing"] {
+            let sent = quotes_text(&all) + typed;
+            assert_eq!(split_quotes(&sent), (all.to_vec(), typed), "{typed:?}");
+        }
+        // A message saved with its end trimmed still shows its quote.
+        let trimmed = quotes_text(&all[..1]);
+        assert_eq!(split_quotes(trimmed.trim_end()), (all[..1].to_vec(), ""));
+        // What only looks like a quote is the user's own text.
+        for own in ["From the top:\nno fence", "From a:\n``\nx\n``\n\n", "plain"] {
+            assert_eq!(split_quotes(own), (vec![], own));
+        }
+    }
+
+    /// A box on a picture becomes the pixels under it, and the cut is those pixels.
+    #[test]
+    fn a_box_on_a_picture_cuts_the_pixels_under_it() {
+        // Drawn whole and centred, never larger than itself.
+        assert_eq!(fit((800, 400), (400., 400.)), (0., 100., 400., 200.));
+        assert_eq!(fit((100, 50), (400., 400.)), (150., 175., 100., 50.));
+        assert_eq!(fit((100, 50), (0., 0.)).2, 0.);
+        // Either corner first; past the edge is the edge; a box with no area is none.
+        assert_eq!(
+            region((200, 100), (0.25, 0.5), (0.75, 1.)),
+            Some((50, 50, 100, 50))
+        );
+        assert_eq!(
+            region((200, 100), (0.75, 1.), (0.25, 0.5)),
+            Some((50, 50, 100, 50))
+        );
+        assert_eq!(
+            region((200, 100), (-1., -1.), (2., 2.)),
+            Some((0, 0, 200, 100))
+        );
+        assert_eq!(region((200, 100), (0.5, 0.2), (0.5, 0.8)), None);
+
+        let mut picture = image::RgbaImage::from_pixel(4, 2, image::Rgba([255, 0, 0, 255]));
+        picture.put_pixel(3, 1, image::Rgba([0, 0, 255, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::from(picture)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let cut = image::load_from_memory(&crop(&png, (2, 1, 2, 1)).unwrap()).unwrap();
+        assert_eq!((cut.width(), cut.height()), (2, 1));
+        assert_eq!(cut.to_rgba8().get_pixel(1, 0).0, [0, 0, 255, 255]);
+        assert!(crop(b"not a picture", (0, 0, 1, 1)).is_err());
     }
 
     #[test]
