@@ -578,7 +578,7 @@ impl Reader {
             ranges.append(&mut given);
             let a = sent.answer;
             self.held = u64::from(a.usage.prompt_tokens) + count(larch, &a.text);
-            let parsed = run::read(s.family.filter(|_| tools), &a.text, false);
+            let parsed = run::read(s.family.filter(|_| tools), &a.text, None, true);
             let mut calls: Vec<ToolCall> =
                 (parsed.call.iter().chain(&parsed.later)).cloned().collect();
             if calls.is_empty() {
