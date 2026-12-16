@@ -2198,6 +2198,71 @@ static int mixed_wrapped(const side& x) {
   return wrong;
 }
 
+// mmvq_id_mixed over `store` (its hot slots from its start, `cold` cold slots at cold_at bytes into it) against
+// mmvq_id on `full` (each expert's rows where `table` reads them, larch.h), for `ids` (rows x slots), weighted or not,
+// x and the weights drawn from g. One buffer, each part 256-byte aligned. refuses: an UNSUPPORTED mixed call is right
+// too (a GPU's defined refusal), never other bytes. 1 when wrong.
+static int mixed_vs_whole(const side& x, const std::string& name, larch_dtype q, int64_t n, int64_t k, const bytes& full,
+                          const bytes& store, int64_t hot, uint64_t cold_at, int64_t cold,
+                          const std::vector<int32_t>& table, const std::vector<int32_t>& ids, int64_t rows,
+                          int64_t slots, bool weighted, rng& g, bool refuses) {
+  const int64_t experts = int64_t(table.size());
+  const larch_dtype ot = weighted ? LARCH_F32 : LARCH_F16;
+  const bytes xb = halves(size_t(rows * (weighted ? slots : 1) * k), g), ib = raw(ids), tb = raw(table),
+              wb = floats(size_t(rows * slots), g, 0, 1);
+  const std::vector<int64_t> os = weighted ? std::vector<int64_t>{rows, n} : std::vector<int64_t>{rows, slots, n};
+  const uint64_t ob = nbytes(ot, os);
+  const auto up = [](uint64_t v) { return (v + 255) / 256 * 256; };
+  const uint64_t of = 0, os_ = up(full.size()), ot_ = os_ + up(store.size()), ox = ot_ + up(tb.size()),
+                 oi = ox + up(xb.size()), ow = oi + up(ib.size()), o1 = ow + up(wb.size()), o2 = o1 + up(ob);
+  larch_buffer* d = nullptr;
+  bool ok = larch_buffer_alloc(x.dev, o2 + ob, &d) == LARCH_OK;
+  const std::vector<std::pair<uint64_t, const bytes*>> parts = {{of, &full}, {os_, &store}, {ot_, &tb},
+                                                                {ox, &xb},   {oi, &ib},     {ow, &wb}};
+  for (size_t i = 0; i < parts.size() && ok; ++i)
+    ok = larch_upload(x.s, d, parts[i].first, parts[i].second->data(), parts[i].second->size()) == LARCH_OK;
+  const auto t = [d](uint64_t o, larch_dtype dt, std::vector<int64_t> shape) {
+    larch_tensor r = {d, o, dt, uint32_t(shape.size()), {}, {}};
+    for (int64_t i = int64_t(shape.size()) - 1, stride = 1; i >= 0; --i) {
+      r.shape[i] = shape[size_t(i)];
+      r.stride[i] = stride;
+      stride *= i + 1 == int64_t(shape.size()) ? shape[size_t(i)] / block_of(dt) : shape[size_t(i)];
+    }
+    return r;
+  };
+  const larch_tensor wf = t(of, q, {experts * n, k}), wh = t(os_, q, {hot * n, k}),
+                     wc = t(os_ + cold_at, q, {cold * n, k}), tt = t(ot_, LARCH_I32, {experts}),
+                     xt = t(ox, LARCH_F16, weighted ? std::vector<int64_t>{rows, slots, k} : std::vector<int64_t>{rows, k}),
+                     it = t(oi, LARCH_I32, {rows, slots}), wt = t(ow, LARCH_F32, {rows, slots});
+  const larch_tensor out1 = t(o1, ot, os), out2 = t(o2, ot, os);
+  larch_status mixed = LARCH_OK, whole = LARCH_OK;
+  bytes got(ob), want(ob);
+  if (ok) {
+    whole = larch_mmvq_id(x.s, &wf, &xt, &it, nullptr, weighted ? &wt : nullptr, &out2);
+    mixed = larch_mmvq_id_mixed(x.s, &wh, &wc, &tt, &xt, &it, weighted ? &wt : nullptr, &out1);
+    ok = larch_download(x.s, d, o1, got.data(), ob) == LARCH_OK &&
+         larch_download(x.s, d, o2, want.data(), ob) == LARCH_OK && larch_stream_sync(x.s) == LARCH_OK;
+  }
+  int wrong = 0;
+  if (ok && whole == LARCH_ERR_UNSUPPORTED) {  // a device without this dtype's expert kernels
+    std::printf("%s: mmvq_id unsupported on this device: NOT RUN\n", name.c_str());
+  } else if (ok && refuses && mixed == LARCH_ERR_UNSUPPORTED && whole == LARCH_OK) {
+    // The defined refusal.
+  } else if (!ok || mixed != LARCH_OK || whole != LARCH_OK) {
+    std::fprintf(stderr, "%s: mixed %d, whole %d, setup %s: %s\n", name.c_str(), int(mixed), int(whole),
+                 ok ? "ok" : "failed", larch_last_error(x.dev));
+    wrong = 1;
+  } else if (got != want) {
+    std::fprintf(stderr, "%s: differs from mmvq_id on one tensor\n", name.c_str());
+    wrong = 1;
+  } else if (got == bytes(ob)) {
+    std::fprintf(stderr, "%s: all zeros\n", name.c_str());
+    wrong = 1;
+  }
+  larch_buffer_free(d);
+  return wrong;
+}
+
 // The SSD expert store's prompt step (larch-model store.rs): mmvq_id_mixed with the hot experts in slots of one buffer,
 // in no order, and the cold ones in a temporary area of the same buffer past a gap, at the hot ones' dtype, one spare
 // cold slot unused, gives mmvq_id's bytes on one tensor holding every expert, for every row. 16 experts, 12 kept, 8
@@ -2229,59 +2294,73 @@ static int mixed_store(const side& x) {
         cold.insert(cold.end(), unused.begin(), unused.end());
         std::vector<int32_t> ids(size_t(rows * slots));
         for (int32_t& e : ids) e = int32_t(g() % uint32_t(experts));
-        const larch_dtype ot = weighted ? LARCH_F32 : LARCH_F16;
-        const bytes xb = halves(size_t(rows * (weighted ? slots : 1) * k), g), ib = raw(ids), tb = raw(table),
-                    wb = floats(size_t(rows * slots), g, 0, 1), gap(512, 0x5A);
-        const std::vector<int64_t> os = weighted ? std::vector<int64_t>{rows, n} : std::vector<int64_t>{rows, slots, n};
-        const uint64_t ob = nbytes(ot, os);
-        // One buffer: the whole tensor, the hot slots, a gap, the cold slots, table, x, ids, weights, then the two
-        // outputs, each 256-byte aligned.
-        const std::vector<const bytes*> parts = {&full, &hot, &gap, &cold, &tb, &xb, &ib, &wb};
-        std::vector<uint64_t> off;
-        uint64_t end = 0;
-        for (const bytes* b : parts) off.push_back(end), end += (b->size() + 255) / 256 * 256;
-        const uint64_t o1 = end, o2 = end + (ob + 255) / 256 * 256;
-        larch_buffer* d = nullptr;
-        bool ok = larch_buffer_alloc(x.dev, o2 + ob, &d) == LARCH_OK;
-        for (size_t i = 0; i < parts.size() && ok; ++i)
-          ok = larch_upload(x.s, d, off[i], parts[i]->data(), parts[i]->size()) == LARCH_OK;
-        const auto t = [d](uint64_t o, larch_dtype dt, std::vector<int64_t> shape) {
-          larch_tensor r = {d, o, dt, uint32_t(shape.size()), {}, {}};
-          for (int64_t i = int64_t(shape.size()) - 1, stride = 1; i >= 0; --i) {
-            r.shape[i] = shape[size_t(i)];
-            r.stride[i] = stride;
-            stride *= i + 1 == int64_t(shape.size()) ? shape[size_t(i)] / block_of(dt) : shape[size_t(i)];
-          }
-          return r;
-        };
-        const larch_tensor wf = t(off[0], q, {experts * n, k}), wh = t(off[1], q, {kept * n, k}),
-                           wc = t(off[3], q, {(experts - kept + spare) * n, k}), tt = t(off[4], LARCH_I32, {experts}),
-                           xt = t(off[5], LARCH_F16,
-                                  weighted ? std::vector<int64_t>{rows, slots, k} : std::vector<int64_t>{rows, k}),
-                           it = t(off[6], LARCH_I32, {rows, slots}), wt = t(off[7], LARCH_F32, {rows, slots});
-        const larch_tensor out1 = t(o1, ot, os), out2 = t(o2, ot, os);
-        larch_status mixed = LARCH_OK, whole = LARCH_OK;
-        bytes got(ob), want(ob);
-        if (ok) {
-          whole = larch_mmvq_id(x.s, &wf, &xt, &it, nullptr, weighted ? &wt : nullptr, &out2);
-          mixed = larch_mmvq_id_mixed(x.s, &wh, &wc, &tt, &xt, &it, weighted ? &wt : nullptr, &out1);
-          ok = larch_download(x.s, d, o1, got.data(), ob) == LARCH_OK &&
-               larch_download(x.s, d, o2, want.data(), ob) == LARCH_OK && larch_stream_sync(x.s) == LARCH_OK;
+        // The store: the hot slots, a gap, the cold slots, each 256-byte aligned.
+        const auto up = [](size_t v) { return (v + 255) / 256 * 256; };
+        bytes store = hot;
+        store.resize(up(store.size()));
+        store.insert(store.end(), 512, 0x5A);
+        store.resize(up(store.size()));
+        const uint64_t cold_at = store.size();
+        store.insert(store.end(), cold.begin(), cold.end());
+        wrong += mixed_vs_whole(x, name, q, n, k, full, store, kept, cold_at, experts - kept + spare, table, ids, rows,
+                                slots, weighted, g, false);
+      }
+  return wrong;
+}
+
+// mmvq_id_mixed over store layouts mixed_store's does not take, against mmvq_id on one tensor of the bytes each expert
+// reads there (larch.h): "aliased", experts 3 and 5 on one hot slot, each with two of the call's routes (one tensor
+// gives them a column tile each on Metal's staged passes, a slot's four would take the matrix tile); "wide", 16 experts
+// on hot slots up to 599 of 600; "cold + 4", w_cold 4 bytes past the hot slots' end (off 16-byte alignment); "overlap",
+// w_cold starting at the last two hot slots. 4 rows of 2 slots, so LARCH_METAL_MOE_STAGED_ROWS=2 takes Metal's staged
+// passes. staged: LARCH_METAL_MOE_STAGED_ROWS is set on Metal, whose staged passes, where the device has them (macOS
+// 26.4, Apple GPU family 10), answer "cold + 4" at Q4_K or Q5_K (16-byte loads) and "overlap" UNSUPPORTED, as larch.h
+// lets a GPU: those may answer UNSUPPORTED or the bytes (the per-pair kernels, without the passes), never other bytes.
+// Every other call gives the bytes.
+static int mixed_store_layouts(const side& x, bool staged) {
+  int wrong = 0;
+  const int64_t experts = 16, n = 64, k = 512, rows = 4, slots = 2;
+  for (const larch_dtype q : {LARCH_Q4_K, LARCH_Q6_K, LARCH_Q8_0})
+    for (const char* layout : {"aliased", "wide", "cold + 4", "overlap"})
+      for (const bool weighted : {false, true}) {
+        const std::string name = std::string("mixed store layout ") + layout + ", " + DTYPE[q] +
+                                 (weighted ? ", weighted" : "");
+        const std::string l = layout;
+        rng g = seeded(name);
+        const uint64_t eb = nbytes(q, {n, k});
+        // The store: hot slots, then w_cold `cold_at` bytes from the hot slots' start; table: hot slot s, or -1 - c.
+        int64_t hot = 8, cold = 4;
+        uint64_t cold_at = 0;
+        std::vector<int32_t> table(static_cast<size_t>(experts));
+        if (l == "wide") {
+          hot = 600, cold = 1;  // a spare cold slot no expert maps to, as the store keeps
+          for (int64_t e = 0; e < experts; ++e) table[size_t(e)] = int32_t(e * 599 / (experts - 1));
+        } else {
+          // Experts 0..7 on hot slots 0..7 except 5 on 3's slot, 8..11 on cold slots 0..3, 12..15 on hot 4..7 again
+          // (unrouted: an expert's entry is read only where a route picks it).
+          for (int64_t e = 0; e < experts; ++e)
+            table[size_t(e)] = e < 8 ? int32_t(e) : e < 12 ? -1 - int32_t(e - 8) : int32_t(e - 8);
+          if (l == "aliased") table[5] = 3;
         }
-        if (ok && whole == LARCH_ERR_UNSUPPORTED) {  // a device without this dtype's expert kernels
-          std::printf("%s: mmvq_id unsupported on this device: NOT RUN\n", name.c_str());
-        } else if (!ok || mixed != LARCH_OK || whole != LARCH_OK) {
-          std::fprintf(stderr, "%s: mixed %d, whole %d, setup %s: %s\n", name.c_str(), int(mixed), int(whole),
-                       ok ? "ok" : "failed", larch_last_error(x.dev));
-          ++wrong;
-        } else if (got != want) {
-          std::fprintf(stderr, "%s: differs from mmvq_id on one tensor\n", name.c_str());
-          ++wrong;
-        } else if (got == bytes(ob)) {
-          std::fprintf(stderr, "%s: all zeros\n", name.c_str());
-          ++wrong;
+        cold_at = l == "cold + 4" ? uint64_t(hot) * eb + 4 : l == "overlap" ? uint64_t(hot - 2) * eb : uint64_t(hot) * eb;
+        const uint64_t store_bytes = std::max(uint64_t(hot) * eb, cold_at + uint64_t(cold) * eb);
+        bytes store = quant(q, (int64_t(store_bytes / eb) + 1) * n, k, g);  // random rows, past store_bytes
+        store.resize(size_t(store_bytes));
+        // The one tensor: each expert's rows where its table entry reads them.
+        bytes full;
+        for (int64_t e = 0; e < experts; ++e) {
+          const int32_t s = table[size_t(e)];
+          const uint64_t at = s >= 0 ? uint64_t(s) * eb : cold_at + uint64_t(-1 - s) * eb;
+          full.insert(full.end(), store.begin() + ptrdiff_t(at), store.begin() + ptrdiff_t(at + eb));
         }
-        larch_buffer_free(d);
+        // Routes: rows 0-1 pick 3, rows 2-3 pick 5 (aliased: one slot, two experts, two routes each), the other slot
+        // a distinct expert (0, 1, 2, 4); elsewhere routes over experts 0..11 (cold ones included where there are any).
+        std::vector<int32_t> ids = {3, 0, 3, 1, 5, 2, 5, 4};
+        if (l != "aliased")
+          for (int32_t& e : ids) e = int32_t(g() % uint32_t(l == "wide" ? experts : 12));
+        const bool refuses = staged && ((l == "cold + 4" && (q == LARCH_Q4_K || q == LARCH_Q5_K)) || l == "overlap");
+        wrong += mixed_vs_whole(x, name, q, n, k, full, store, hot, cold_at, cold, table, ids, rows, slots, weighted, g,
+                                refuses);
       }
   return wrong;
 }
@@ -2405,6 +2484,16 @@ static int store_route(const side& x, bool must) {
       if (st == LARCH_OK) st = larch_moe_store_route(x.s, &r, &it, live, &table, &rt);
       if (st != LARCH_OK) return st;
       if ((st = larch_mmvq_id(x.s, &ws, &xt, &rt, nullptr, nullptr, &y1)) != LARCH_OK) return st;
+      // The whole tensor's padding rows read the expert the route gave them (slot 0's, once the call's asks are
+      // answered), since the staged passes (LARCH_METAL_MOE_STAGED_ROWS) are not row-invariant.
+      if (live < rows) {
+        if ((st = larch_stream_sync(x.s)) != LARCH_OK) return st;
+        word(1).load(std::memory_order_acquire);  // held as of the host's last answer
+        std::vector<int32_t> ref = picks;
+        std::fill(ref.begin() + ptrdiff_t(live) * used, ref.end(), held[0]);
+        const bytes rb = raw(ref);
+        if ((st = larch_upload(x.s, d, o_ids, rb.data(), rb.size())) != LARCH_OK) return st;
+      }
       if ((st = larch_mmvq_id(x.s, &wf, &xt, &it, nullptr, nullptr, &y2)) != LARCH_OK) return st;
       const uint64_t yb = uint64_t(live) * used * n * 2;
       bytes a(yb), b(yb);
@@ -2790,6 +2879,15 @@ int main() {
     wrong += mixed_store(dut);
   else
     std::printf("ops: mixed store against mmvq_id not run on this device (%s): NOT RUN\n", props.name);
+  wrong += mixed_store_layouts(ref, false);
+  if (props.backend == LARCH_BACKEND_METAL) {  // CUDA's store layouts are its own (larch.h); not run there yet
+    // The layouts' 4 rows take the staged passes from LARCH_METAL_MOE_STAGED_ROWS = 1 to 4 (staged_fits).
+    const char* from = std::getenv("LARCH_METAL_MOE_STAGED_ROWS");
+    const long rows = from ? std::strtol(from, nullptr, 10) : 0;
+    wrong += mixed_store_layouts(dut, rows >= 1 && rows <= 4);
+  } else {
+    std::printf("ops: mixed store layouts not run on this device (%s): NOT RUN\n", props.name);
+  }
   // Row equality is CUDA's (and wave32 HIP's) gemm_rows_k promise and the CPU's; wave64 HIP stays on hipBLAS. Metal
   // has its own promise, its GEMV up to the same 8 rows, not run here.
   if (props.backend == LARCH_BACKEND_CPU ||
