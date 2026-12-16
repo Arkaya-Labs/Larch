@@ -703,32 +703,29 @@ fn a_second_setup_process_exits_busy_while_the_first_fetches() {
     f.good(&["install", "--cli", "--yes", "--flavour", FLAVOUR]);
     f.publish("1.2.4", &app, &setup);
     let server_files = f.server.files.lock().unwrap();
-    let spawn = || {
-        f.command(&["update", "--yes"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
-    };
-    let mut first = spawn();
-    // A freshly built binary can take seconds to start on Windows (its first scan).
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        match Transaction::acquire(&f.root) {
-            Err(larch_setup::manifest::Error::Busy) => break,
-            Ok(lock) => drop(lock),
-            Err(e) => panic!("{e}"),
-        }
-        // The probe holds the lock for a moment; a first setup that tried it then exits busy.
+    let asked = f.server.requests.lock().unwrap().len();
+    let mut first = f
+        .command(&["update", "--yes"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Only the setup holding the lock fetches, so a request waiting on the held files means the
+    // first holds it. Seeing the lock busy is not enough: on Windows the first takes it, starts its
+    // run copy and lets it go for the copy to take, and a second setup can start in between.
+    // Freshly written binaries can take seconds to start on Windows (their first scan).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while f.server.requests.lock().unwrap().len() == asked {
         if first.try_wait().unwrap().is_some() {
             let out = first.wait_with_output().unwrap();
-            let err = String::from_utf8_lossy(&out.stderr);
-            assert!(err.contains("Another larch-setup is running"), "{err}");
-            first = spawn();
+            panic!(
+                "first setup exited: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "first setup did not take the lock"
+            "first setup sent no request"
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -736,7 +733,8 @@ fn a_second_setup_process_exits_busy_while_the_first_fetches() {
     let log = fs::read(f.root.join("setup.log")).unwrap();
     let second = f.run(&["update", "--yes"]);
     assert!(!second.status.success());
-    assert!(String::from_utf8_lossy(&second.stderr).contains("Another larch-setup is running"));
+    let err = String::from_utf8_lossy(&second.stderr);
+    assert!(err.contains("Another larch-setup is running"), "{err}");
     assert_eq!(fs::read(f.root.join("receipt.json")).unwrap(), receipt);
     assert_eq!(fs::read(f.root.join("setup.log")).unwrap(), log);
     drop(server_files);
