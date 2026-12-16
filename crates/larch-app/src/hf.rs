@@ -135,11 +135,16 @@ impl Plan {
             (Some(dir), Some(sha)) => dir.join("blobs").join(sha),
             _ => self.library.join(p.name()),
         };
-        let len = |path: &Path| fs::metadata(path).map_or(0, |m| m.len());
-        match len(&dest) {
-            whole if whole == p.size => p.size,
-            _ => len(&larch_fetch::part_path(&dest)).min(p.size),
-        }
+        present_at(&dest, p)
+    }
+}
+
+/// Bytes of `p` already at `dest`: whole, or in its partial file.
+fn present_at(dest: &Path, p: &Part) -> u64 {
+    let len = |path: &Path| fs::metadata(path).map_or(0, |m| m.len());
+    match len(dest) {
+        whole if whole == p.size => p.size,
+        _ => len(&larch_fetch::part_path(dest)).min(p.size),
     }
 }
 
@@ -984,6 +989,9 @@ struct Progress {
     received: u64,
     /// Bytes fetched in this run (not resumed ones), for the rate.
     fetched: u64,
+    /// Bytes of the files after the one being fetched still to come: a disk that fills up during
+    /// it is short of those too.
+    after: u64,
     started: Instant,
     last: Instant,
 }
@@ -1097,6 +1105,7 @@ impl Inner {
         let mut progress = Progress {
             received: 0,
             fetched: 0,
+            after: 0,
             started: now,
             last: now,
         };
@@ -1106,8 +1115,11 @@ impl Inner {
                 .and_then(|()| fs::create_dir_all(dir.join("snapshots")))
                 .map_err(|e| Stop::Failed(format!("cannot write {}: {e}", dir.display())))?;
         }
-        for p in remote.files() {
+        for (i, p) in remote.files().enumerate() {
             let (dest, path) = to.paths(p);
+            progress.after = (remote.files().skip(i + 1))
+                .map(|q| q.size - present_at(&to.paths(q).0, q))
+                .sum();
             if let Target::Cache(dir, commit) = to {
                 // Not indexed: the cache is every tool's, and uninstalling Larch leaves it.
                 let at = (dir.as_path(), commit.as_str());
@@ -1296,7 +1308,8 @@ impl Inner {
             E::Save(e) => Stop::Failed(format!("cannot save {}: {e}", dest.display())),
             E::Read(e) => Stop::Failed(format!("The download of {what} stopped: {e}. Try again to resume it.")),
             E::Short => Stop::Failed(format!("The download of {what} stopped early. Try again to resume it.")),
-            E::NoSpace { need, free } => Stop::Failed(format!("{} What came down so far is kept: the next try resumes it.", no_space(&what, need, free))),
+            // A split model's later parts need the room too.
+            E::NoSpace { need, free } => Stop::Failed(format!("{} What came down so far is kept: the next try resumes it.", no_space(&what, need + progress.after, free))),
             E::Range => Stop::Failed(format!("Hugging Face sent the wrong part of {what}.")),
             E::Oversize => Stop::Failed(format!("Hugging Face sent more of {what} than its size; the download was deleted. Try again.")),
             E::Checksum => {
