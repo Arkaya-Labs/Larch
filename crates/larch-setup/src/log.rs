@@ -126,6 +126,13 @@ impl Log {
                 self.token.as_deref(),
             ));
         }
-        eprintln!("{line}");
+        eprintln!("{}", sentence(&line));
     }
+}
+/// A line as the CLI prints it: starting with a capital, as its questions do.
+pub fn sentence(line: &str) -> String {
+    let mut chars = line.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
 }

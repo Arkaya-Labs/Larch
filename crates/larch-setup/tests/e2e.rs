@@ -67,7 +67,11 @@ impl Fixture {
         }
     }
     fn command(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_larch-setup"));
+        self.command_at(env!("CARGO_BIN_EXE_larch-setup"), args)
+    }
+    /// The same command, run by the setup program at `exe`.
+    fn command_at(&self, exe: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Command {
+        let mut c = Command::new(exe);
         c.args(args)
             .env("LARCH_INSTALL_ROOT", &self.root)
             .env("LARCH_SETUP_TEST_ROOTS", &self.temp.0)
@@ -285,7 +289,7 @@ fn locks_refuse_without_writes_and_name_the_shared_holder() {
     let guard = Transaction::acquire(&f.root).unwrap();
     let out = f.run(&["repair", "--yes"]);
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("another larch-setup is running"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Another larch-setup is running"));
     assert_eq!(fs::read(f.root.join("setup.log")).unwrap(), log);
     drop(guard);
     let exe = f
@@ -313,9 +317,32 @@ fn locks_refuse_without_writes_and_name_the_shared_holder() {
     writeln!(holder.stdin.take().unwrap(), "exit").unwrap();
     assert!(holder.wait().unwrap().success());
 }
-#[test]
-fn purge_removes_known_data_and_asks_about_unknown_files() {
-    let f = Fixture::new();
+/// The folders and files Larch writes in the data directory, which a purge deletes without naming.
+const LARCH_DIRS: [&str; 9] = [
+    "faster",
+    "chat",
+    "agent",
+    "memory",
+    "logs",
+    "doc-cache",
+    "spill",
+    "runtime-service",
+    "mcp-logs",
+];
+const LARCH_FILES: [&str; 8] = [
+    "mcp.json.bad",
+    "desktop.json.bad",
+    "settings.json",
+    "desktop.json",
+    "mcp.json",
+    "mcp-auth.json",
+    "models/m4.gguf.part",
+    "models/m4.gguf.part.etag",
+];
+/// Installs, then fills the data directory with a recorded model, Larch's own files and two files
+/// setup does not recognize (one the Dashboard's, which docs/dashboard.md says the plan names);
+/// returns the data directory, the model and those two files.
+fn purge_fixture(f: &Fixture) -> (PathBuf, PathBuf, [PathBuf; 2]) {
     f.initial();
     f.good(&["install", "--cli", "--app", "--flavour", FLAVOUR, "--yes"]);
     let data = f.roots.data_dir();
@@ -334,33 +361,185 @@ fn purge_removes_known_data_and_asks_about_unknown_files() {
         },
     )
     .unwrap();
-    for name in ["chat", "agent", "memory", "logs"] {
+    for name in LARCH_DIRS {
         fs::create_dir_all(data.join(name)).unwrap();
         fs::write(data.join(name).join("known"), "fixture").unwrap();
     }
-    let unknown = data.join("user.txt");
-    fs::write(&unknown, "keep").unwrap();
+    for name in LARCH_FILES {
+        fs::write(data.join(name), "fixture").unwrap();
+    }
+    let unknown = [
+        data.join("user.txt"),
+        data.join("dashboard").join("entries.jsonl"),
+    ];
+    fs::create_dir_all(data.join("dashboard")).unwrap();
+    for p in &unknown {
+        fs::write(p, "keep").unwrap();
+    }
+    (data, model, unknown)
+}
+/// The known data goes either way; the uninstall finishes and leaves no install root behind.
+fn assert_purged(f: &Fixture, data: &std::path::Path, model: &std::path::Path) {
+    assert!(!model.exists());
+    for name in LARCH_DIRS.iter().chain(&LARCH_FILES) {
+        assert!(!data.join(name).exists(), "{name} left");
+    }
+    // The index goes with the models: no models folder is left (reading the index would remake it).
+    assert!(!data.join("models").exists());
+    // Windows removes the run copy and the root just after setup exits (command::after_exit).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while f.root.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(!f.root.exists(), "install root left behind");
+}
+#[test]
+fn purge_under_yes_keeps_unrecognized_files() {
+    let f = Fixture::new();
+    let (data, model, unknown) = purge_fixture(&f);
+    // The dry run prints the same purge lines, as text: --json still prints one line.
+    let dry = f.good(&["uninstall", "--purge", "--yes", "--dry-run", "--json"]);
+    assert_eq!(lines(&dry).len(), 1);
+    let text = String::from_utf8_lossy(&dry.stderr);
+    assert!(
+        text.contains(&format!("Delete your data at {}", data.display())),
+        "{text}"
+    );
+    for p in &unknown {
+        assert!(
+            text.contains(&format!("Keep unrecognized file {}", p.display())),
+            "{text}"
+        );
+    }
+    let out = f.run(&["uninstall", "--purge", "--yes"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(!err.contains("[y/n]"), "--yes asked: {err}");
+    assert_purged(&f, &data, &model);
+    for p in unknown {
+        assert!(err.contains(&format!("Keep unrecognized file {}", p.display())));
+        assert_eq!(fs::read_to_string(p).unwrap(), "keep");
+    }
+}
+#[test]
+fn purge_asks_once_and_deletes_only_the_files_its_plan_named() {
+    let f = Fixture::new();
+    let (data, model, unknown) = purge_fixture(&f);
+    let dry = f.good(&["uninstall", "--purge", "--dry-run"]);
+    let text = String::from_utf8_lossy(&dry.stderr);
+    assert!(!text.contains("[y/n]"), "the dry run asked: {text}");
+    for p in &unknown {
+        assert!(
+            text.contains(&format!("Delete unrecognized file {}", p.display())),
+            "{text}"
+        );
+        assert!(p.exists(), "the dry run deleted {}", p.display());
+    }
     let mut child = f
-        .command(&["uninstall", "--purge", "--yes"])
+        .command(&["uninstall", "--purge"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    writeln!(child.stdin.take().unwrap(), "n").unwrap();
+    writeln!(child.stdin.take().unwrap(), "y").unwrap();
     let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(err.matches("[y/n]").count(), 1, "{err}");
+    assert_purged(&f, &data, &model);
+    for p in unknown {
+        assert!(err.contains(&format!("Delete unrecognized file {}", p.display())));
+        assert!(!p.exists());
+    }
+    assert!(!data.exists(), "data directory left behind");
+}
+/// Puts this build of setup where the install put setup's (a fake), so a command runs from the
+/// installed setup, as `larch-setup` on PATH does; an uninstall's Delete steps check no hashes.
+#[cfg(unix)]
+fn installed_setup(f: &Fixture) -> PathBuf {
+    let exe = f.root.join("setup/larch-setup");
+    // A new file, not one written over: macOS kills a program whose signed file changed in place.
+    fs::remove_file(&exe).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_larch-setup"), &exe).unwrap();
+    exe
+}
+/// The installed setup deletes its own folder, so it finishes the uninstall from a copy. (On
+/// Windows the installed setup hands over to its copy and exits; that is not awaited here.)
+#[cfg(unix)]
+#[test]
+fn uninstall_finishes_from_the_installed_setup() {
+    let f = Fixture::new();
+    f.initial();
+    f.good(&["install", "--cli", "--app", "--flavour", FLAVOUR, "--yes"]);
+    // Run from a copy outside setup's folder (a downloaded installer window, a test build), it copies
+    // nothing to restart from:
+    // a declined plan (no input is No) says so and leaves no run copy (it clears the install's).
+    let out = f.good(&["uninstall"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("Apply this plan? [y/n] Nothing changed."),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read_dir(f.root.join(".run")).map_or(0, |d| d.count()),
+        0,
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(f.root.join("receipt.json").exists());
+    let out = f
+        .command_at(installed_setup(&f), &["uninstall", "--yes"])
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(String::from_utf8_lossy(&out.stderr).contains("Unrecognized data file"));
-    assert!(!model.exists());
-    for name in ["chat", "agent", "memory", "logs"] {
-        assert!(!data.join(name).exists());
+    assert!(!f.root.exists(), "install root left behind");
+}
+#[cfg(unix)]
+#[test]
+fn purge_finishes_from_the_installed_setup() {
+    let f = Fixture::new();
+    let (data, model, unknown) = purge_fixture(&f);
+    let out = f
+        .command_at(installed_setup(&f), &["uninstall", "--purge", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_purged(&f, &data, &model);
+    assert!(unknown.iter().all(|p| p.exists()));
+}
+/// A models folder that is a symlink keeps its index with the models it leaves outside the data
+/// directory: nothing is deleted through the link.
+#[cfg(unix)]
+#[test]
+fn purge_leaves_a_symlinked_models_folders_index() {
+    let f = Fixture::new();
+    let (data, model, _) = purge_fixture(&f);
+    let outside = f.temp.0.join("outside-models");
+    fs::rename(data.join("models"), &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, data.join("models")).unwrap();
+    let out = f.run(&["uninstall", "--purge", "--yes"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains(&format!(
+        "Left model outside the data directory: {}",
+        model.display()
+    )));
+    for name in ["m3.gguf", "index.json", ".index.lock"] {
+        assert!(
+            outside.join(name).exists(),
+            "{name} deleted through the link"
+        );
     }
-    assert_eq!(fs::read_to_string(unknown).unwrap(), "keep");
-    assert!(larch_fetch::index_read(&data).unwrap().is_empty());
+    assert!(!f.root.exists(), "install root left behind");
 }
 
 #[test]
@@ -420,7 +599,7 @@ fn interactive_model_failure_happens_after_commit_and_yes_keeps_data() {
     assert!(!out.status.success());
     let text = String::from_utf8_lossy(&out.stderr);
     assert!(
-        text.contains("components committed; model download failed"),
+        text.contains("Components committed; model download failed"),
         "{text}"
     );
     assert!(text.contains("https://example.invalid/license"));
@@ -544,7 +723,7 @@ fn a_second_setup_process_exits_busy_while_the_first_fetches() {
         if first.try_wait().unwrap().is_some() {
             let out = first.wait_with_output().unwrap();
             let err = String::from_utf8_lossy(&out.stderr);
-            assert!(err.contains("another larch-setup is running"), "{err}");
+            assert!(err.contains("Another larch-setup is running"), "{err}");
             first = spawn();
         }
         assert!(
@@ -557,7 +736,7 @@ fn a_second_setup_process_exits_busy_while_the_first_fetches() {
     let log = fs::read(f.root.join("setup.log")).unwrap();
     let second = f.run(&["update", "--yes"]);
     assert!(!second.status.success());
-    assert!(String::from_utf8_lossy(&second.stderr).contains("another larch-setup is running"));
+    assert!(String::from_utf8_lossy(&second.stderr).contains("Another larch-setup is running"));
     assert_eq!(fs::read(f.root.join("receipt.json")).unwrap(), receipt);
     assert_eq!(fs::read(f.root.join("setup.log")).unwrap(), log);
     drop(server_files);
