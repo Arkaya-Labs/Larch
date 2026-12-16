@@ -598,6 +598,12 @@ impl Live {
         matches!(self.mode, Mode::On(..))
     }
 
+    /// It waits for a trigger: its free text, before the trigger and after each match, is
+    /// sampled as with no grammar.
+    pub(crate) fn triggered(&self) -> bool {
+        self.c.trigger.is_some()
+    }
+
     /// The ids to gather this step; empty means filter the candidates.
     pub(crate) fn gather(&self) -> &[u32] {
         &self.ids

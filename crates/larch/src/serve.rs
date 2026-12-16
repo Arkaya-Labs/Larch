@@ -44,7 +44,9 @@ use anyhow::{Context, Result, anyhow, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use clap::Args;
 use larch_engine::ImageSpan;
-use larch_model::{ToolCall as HistoryCall, ToolMessage, gguf::Gguf, vision::Image};
+use larch_model::{
+    Arch, ModelConfig, ToolCall as HistoryCall, ToolMessage, gguf::Gguf, vision::Image,
+};
 use larch_records::{
     DeviceSample, EngineSample, HealthState, Outcome, ReadFrom, Record, RequestSpan, RingReader,
     knob_id,
@@ -79,6 +81,10 @@ const PING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 /// 27 Nov 2026); past it the context only takes memory no layer needs. `--set max_context=8192`
 /// keeps the old plan.
 const SERVE_CONTEXT: u32 = 32_768;
+
+/// `max_batch_seqs` serve runs with a drafter beside the model and no `--set max_batch_seqs`.
+const SERVE_DRAFTER_SEATS: u32 = 8;
+
 /// `/v1/completions`' `max_tokens` when unset, as OpenAI and vLLM have it.
 const COMPLETION_TOKENS: u32 = 16;
 /// How far back `/api/status`'s throughput reaches, in buckets of [`BUCKET_MS`].
@@ -130,9 +136,45 @@ pub struct Options {
     /// `chat_template_kwargs.enable_thinking` or Ollama's `think`, or with Anthropic's `thinking`.
     #[arg(long, value_parser = ["on", "off"])]
     pub thinking: Option<String>,
+    /// Chats answered at once (`max_batch_seqs`). Fewer stream each chat's tokens faster while the
+    /// rest wait longer for their first token; more finish more in total. The default is 8 for a
+    /// model with a drafter beside it. Qwen 4 sets none: it keeps guessing as chats join until they
+    /// need the guesser's memory, and on a Mac then turns the guessing off for a plan that answers
+    /// up to 16 at once. Another hybrid model (Qwen 3.5/3.6) answers at most 8. `--set
+    /// max_batch_seqs` wins over it.
+    // `--help` prints this text as written: keep the defaults' numbers in step with
+    // SERVE_DRAFTER_SEATS and the engine's hybrid slot caps.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
+    pub seats: Option<u32>,
     /// Startup knob assignment, repeatable.
     #[arg(long = "set")]
     pub set: Vec<String>,
+}
+
+/// The `max_batch_seqs` serve sets, None where it leaves the knob to `--set` or its default:
+/// `--set max_batch_seqs` (`set`) wins, then `--seats` (`asked`); else, unless LARCH_SERVE_SEATS=0
+/// (`env_off`), [`SERVE_DRAFTER_SEATS`] with a drafter beside the model (`drafter`) that is not Qwen
+/// 4 (`qwen4`). Qwen 4 keeps the knob's default 16 unasked, with its own MTP block or none (no
+/// drafter file fits it): the automatic plan keeps the block beside one chat's state where it
+/// costs a chat, and on a Mac the engine switches it off once more chats need its memory (KV, or
+/// a chat waiting for the one seat it left) for a plan that pays for 16 state slots, as asked
+/// seats do (the engine's crowd plan). Asked at load, 16 seats left that plan no room for
+/// the MTP block on the 24 GB M5 with m18 (13 Dec: it loaded none), so one chat (one Claude Code
+/// session) lost its guessing to slots it never used.
+fn serve_seats(
+    asked: Option<u32>,
+    set: bool,
+    drafter: bool,
+    qwen4: bool,
+    env_off: bool,
+) -> Option<u32> {
+    match (set, asked) {
+        (true, _) => None,
+        (false, Some(n)) => Some(n),
+        (false, None) if env_off => None,
+        (false, None) if qwen4 => None,
+        (false, None) => drafter.then_some(SERVE_DRAFTER_SEATS),
+    }
 }
 
 /// Loads the model, then serves until the process is stopped.
@@ -174,6 +216,7 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     let gguf = Gguf::read(BufReader::new(&file), file.metadata()?.len())?;
     let template = gguf.get("tokenizer.chat_template").and_then(|t| t.as_str());
     let xml = template.is_some_and(toolcall::xml_body);
+    let qwen4 = ModelConfig::from_gguf(&gguf).is_ok_and(|c| c.arch == Arch::Qwen4);
     drop(gguf);
     let mut load = LoadOptions::new(model, device);
     load.mmproj = opts.mmproj;
@@ -207,6 +250,37 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     // way moves there too, and goes on where it stopped. On a 24 GB Mac four agents' KV past the
     // pool is about 1 GB; one 1M-token chat on the 35B is about 20 GB.
     crate::set_kv_spill(&mut load, larch_fetch::data_dir().ok().as_deref());
+    // On a Mac the pool's pages are 8-bit (`crate::set_kv_dtype`): the same memory holds about 1.9x
+    // the tokens, so the drafter below seats 4 chats where 16-bit pages seated 2 (+9.7% at 16
+    // conversations and +16.6% at 4 chats on the 24 GB M5, 10 Dec). LARCH_KV_DTYPE=f16 keeps 16-bit.
+    crate::set_kv_dtype(&mut load);
+    // On a Mac (elsewhere with LARCH_DRAFTER_BESIDE=1) a DFlash drafter beside the model guesses
+    // for as many chats as memory allows (`crate::set_drafter_beside`), and with it serve answers
+    // eight chats at once unless `--seats` or `--set max_batch_seqs` says otherwise, and the
+    // drafter's plan keeps the draft seats that fit beside them (4 on the 24 GB M5 with q36, as
+    // with four seats). There, plain serve at 16 conversations (11 Dec, back to back 8 4 8) ran
+    // 155.2 and 156.9 tok/s at eight seats against 146.6 at four (+6.5%): first token after 10.9 s
+    // against 17.7, each turn done in 20.6 s against 23.0, but 39-41 ms between tokens against 25.
+    // One chat ran 80.4 tok/s at eight seats against 79.1 at four. `--seats` serves a chat that
+    // wants its tokens faster. Without a seat count the knob's default 16 gave 4 chats 8 state
+    // slots and 2 draft seats (9 Dec: 99.7-101.6 tok/s against 110.7-110.9 at four seats). Qwen 4
+    // sets no seat count with or without a drafter (serve_seats): its own MTP block guesses for one
+    // chat where the automatic plan keeps it (no drafter file fits Qwen 4:
+    // `larch_model::DraftShape::fits`), and more chats needing its memory switch that off for 16
+    // state slots.
+    // LARCH_SERVE_SEATS=0 keeps the knob's default.
+    // ponytail: eight is one 24 GB Mac's measurement (q36, 16 conversations); revisit when a 16 GB
+    // or 64 GB Mac shows another count winning there.
+    let drafter = crate::set_drafter_beside(&mut load);
+    if let Some(drafter) = &drafter {
+        writeln!(err, "larch: drafter {}", drafter.display())?;
+    }
+    let seats_set = (load.knob_overrides.iter()).any(|(k, _)| *k == knob_id::MAX_BATCH_SEQS);
+    let env_off = env::var("LARCH_SERVE_SEATS").is_ok_and(|v| v == "0");
+    if let Some(n) = serve_seats(opts.seats, seats_set, drafter.is_some(), qwen4, env_off) {
+        load.knob_overrides
+            .push((knob_id::MAX_BATCH_SEQS, f64::from(n)));
+    }
     // An agent waits on its whole next turn, so a new prompt runs at once beside the others'
     // replies rather than in paced pieces: on a 24 GB Mac four agents' first-token p50 fell from
     // 9.3 s to 3.5 s and the replay's wall time by 11 % (29 Nov 2026). LARCH_DECODE_SHARE still
@@ -469,7 +543,7 @@ impl Server {
             0 => tokens.len(),
             n => n.min(tokens.len()),
         };
-        let kept = (session.id(), tokens[..end].to_vec());
+        let kept = (session.id(), tokens[..end].to_vec(), history == 0);
         let r = retry(
             &|tokens, p| session.generate_tokens(tokens, history, p),
             tokens,
@@ -508,14 +582,15 @@ impl Server {
     }
 }
 
-/// The conversations [`Convs`] keeps an engine session for: past it, short ones go first (an
-/// agent's one-shot side requests, such as a command check or a title), then the least recently
-/// used. Each keeps its host-side history; its KV and a hybrid model's state stay in the engine's pool and
-/// state slots (a state whose slot another needs moves to host memory), which the engine reclaims
-/// least recently parked first, a conversation awaiting its tool results last, when it needs the
-/// room. States moved to host memory stay within the engine's `SPILL_BYTES` (2 GiB) whatever the
-/// count: about 32 of m13's (roughly 64 MB each, an estimate from its shapes), so 32 conversations
-/// may fill it where 16 held half; past it a state goes to the disk budget, or goes.
+/// The conversations [`Convs`] keeps an engine session for: past it, raw prompts kept whole go
+/// first ([`Conv::whole`]), then short ones (an agent's one-shot side requests, such as a command
+/// check or a title), then the least recently used. Each keeps its host-side history; its KV and
+/// a hybrid model's state stay in the engine's pool and state slots (a state whose slot another
+/// needs moves to host memory), which the engine reclaims least recently parked first, a
+/// conversation awaiting its tool results last, when it needs the room. States moved to host
+/// memory stay within the engine's `SPILL_BYTES` (2 GiB) whatever the count: about 32 of m13's
+/// (roughly 64 MB each, an estimate from its shapes), so 32 conversations may fill it where 16
+/// held half; past it a state goes to the disk budget, or goes.
 const CONVERSATIONS: usize = 32;
 /// A conversation this short costs about two seconds of prefill to read again on a 35B MoE on the
 /// 24 GB M5 (less on a faster GPU), so it goes before a longer one, which is a main agent or a
@@ -533,6 +608,9 @@ struct Conv {
     id: u64,
     /// Its last prompt up to the history end: what this conversation's next request starts with.
     history: Vec<u32>,
+    /// `history` is its last prompt whole, with no chat history end known (a raw completion whose
+    /// prompt ends in no generation prompt): such a conversation goes first past the cap.
+    whole: bool,
     used: u64,
     /// Picked by a request that has not submitted yet.
     reserved: bool,
@@ -599,6 +677,7 @@ impl Convs {
                 session: Arc::new(session),
                 id: 0,
                 history: Vec::new(),
+                whole: false,
                 used: 0,
                 reserved: false,
             });
@@ -609,8 +688,9 @@ impl Convs {
     }
 
     /// Ends `session`'s reservation: `kept` is the session ID and history a successful submit
-    /// left, `None` after a failed one.
-    fn done(&mut self, session: &Arc<Session>, kept: Option<(u64, Vec<u32>)>) {
+    /// left, and whether that history is the prompt whole with no chat history end known
+    /// ([`Conv::whole`]); `None` after a failed one.
+    fn done(&mut self, session: &Arc<Session>, kept: Option<(u64, Vec<u32>, bool)>) {
         self.clock += 1;
         let at = (self.list.iter())
             .position(|c| Arc::ptr_eq(&c.session, session))
@@ -618,8 +698,8 @@ impl Convs {
         let c = &mut self.list[at];
         c.reserved = false;
         match kept {
-            Some((id, history)) => {
-                (c.id, c.history, c.used) = (id, history, self.clock);
+            Some((id, history, whole)) => {
+                (c.id, c.history, c.whole, c.used) = (id, history, whole, self.clock);
             }
             // A failed submit leaves the KV as it was; a conversation it opened goes again, so a
             // rejected request never retires a kept one.
@@ -629,19 +709,28 @@ impl Convs {
         self.prune();
     }
 
-    /// Past the cap after a burst of parallel requests, the idle ones go: short ones first, so a
-    /// main agent waiting out its sub-agents' side requests keeps its history, then the oldest.
+    /// Past the cap after a burst of parallel requests, the idle ones go: those kept whole first
+    /// ([`Conv::whole`]), so a run of one-shot raw completions leaves the chats that go on their
+    /// parked KV, then short ones, so a main agent waiting out its sub-agents' side requests keeps
+    /// its history, then the oldest.
     /// Run after each submit, and every second ([`serve`]): a burst's turns may all still run at
     /// their last submit, and no later request may come.
     fn prune(&mut self) {
         // ponytail: a conversation awaiting its tool results is not told apart here; the engine
         // reclaims its parked KV last. Track it here if a measured agent loses one to the cap.
+        let idle = |c: &Conv| !c.reserved && !c.session.busy();
+        // Raw prompts kept whole still running, and new conversations not yet told apart, go over
+        // the cap for now: they give way once they end, and an idle chat does not go for them.
+        let pending = (self.list.iter())
+            .filter(|c| !idle(c) && (c.whole || c.used == 0))
+            .count();
         while self.list.len() > CONVERSATIONS
             && let Some(old) = (0..self.list.len())
-                .filter(|&i| !self.list[i].reserved && !self.list[i].session.busy())
+                .filter(|&i| idle(&self.list[i]))
+                .filter(|&i| self.list[i].whole || self.list.len() > CONVERSATIONS + pending)
                 .min_by_key(|&i| {
                     let c = &self.list[i];
-                    (c.history.len() > SHORT_CONVERSATION, c.used)
+                    (!c.whole, c.history.len() > SHORT_CONVERSATION, c.used)
                 })
         {
             self.list.swap_remove(old);
@@ -1665,7 +1754,23 @@ fn completions(
         hide_thinking: false,
         ..GenParams::default()
     };
-    let stream = server.larch.generate(Prompt::Tokens(tokens), p)?;
+    // A client that resends the whole conversation as one raw prompt (a bench's chats, a
+    // completion agent) gets a kept conversation as a chat does: its next prompt repeats this
+    // one's chat history, the prompt without the template's generation prompt where it ends with
+    // one, else the whole prompt. Through the prefix cache alone, 16 such conversations of q36 on
+    // the 24 GB M5 (1276 KV blocks) reused 12% of their prompts, against Splash's 75% on the same
+    // requests (10 Dec 2026): evicted chains are gone, where a parked conversation's KV moves to
+    // the disk quota. With the whole prompt as history, the next turn, which renders the answer
+    // where the generation prompt was, matched no kept conversation (S8, 10 Dec). A prompt kept
+    // whole goes first past the cap (`Convs::prune`): it may be one-shot text that never comes
+    // back, and a run of long ones would otherwise take the places of short chats that do.
+    let history = server.larch.runtime.history_end(&tokens);
+    let prompt = Rendered {
+        tokens,
+        history,
+        images: Vec::new(),
+    };
+    let stream = server.generate(prompt, p, false)?;
     let id = server.id("cmpl-", stream.request_id());
     let (model, created) = (&server.name, server.started);
     let choice = |text: &str, finish: Option<Finish>| {
@@ -2874,6 +2979,35 @@ fn event(out: &mut impl Write, v: &Value) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// `--set max_batch_seqs` wins, then `--seats`, then unless LARCH_SERVE_SEATS=0 the drafter's
+    /// seats for a model that is not Qwen 4; Qwen 4, with or without a drafter, and another model
+    /// without one keep the knob's default.
+    #[test]
+    fn seats_come_from_the_set_then_the_flag_then_the_drafter_but_not_for_qwen_4() {
+        use super::{SERVE_DRAFTER_SEATS, serve_seats};
+        let (d, q) = (Some(SERVE_DRAFTER_SEATS), None);
+        for (asked, set, drafter, qwen4, env_off, want) in [
+            (None, false, true, false, false, d),
+            (None, false, true, true, false, q),
+            (None, false, false, true, false, q),
+            (None, false, true, false, true, None),
+            (None, false, false, true, true, None),
+            (None, false, false, false, false, None),
+            (Some(4), false, true, false, false, Some(4)),
+            (Some(4), false, false, true, false, Some(4)),
+            (Some(4), false, false, false, true, Some(4)),
+            (Some(4), true, true, false, false, None),
+            (None, true, true, false, false, None),
+            (None, true, false, true, false, None),
+        ] {
+            assert_eq!(
+                serve_seats(asked, set, drafter, qwen4, env_off),
+                want,
+                "{asked:?} {set} {drafter} {qwen4} {env_off}"
+            );
+        }
+    }
+
     use std::{
         net::Shutdown,
         sync::{
@@ -3215,6 +3349,79 @@ mod tests {
         assert_eq!(
             chunks.last().unwrap()["choices"][0]["finish_reason"],
             "tool_calls"
+        );
+    }
+
+    /// A client that resends its conversation as one raw prompt goes on in the conversation it
+    /// started, as a chat does, so its KV parks (and may move to disk) instead of living only in
+    /// the prefix cache; a prompt that repeats none starts another.
+    #[test]
+    fn raw_prompts_keep_their_conversation() {
+        let f = Fixture::new(None, Duration::ZERO);
+        let started = || (f.server.convs.lock().unwrap()).started;
+        let before = started();
+        f.say("a b");
+        let first = json!({"prompt": [5, 6, 7, 8], "max_tokens": 2});
+        assert_eq!(f.post("/v1/completions", &first).0, 200);
+        assert_eq!(started(), before + 1);
+        f.say("c");
+        let next = json!({"prompt": [5, 6, 7, 8, 9, 10, 11], "max_tokens": 1});
+        assert_eq!(f.post("/v1/completions", &next).0, 200);
+        assert_eq!(
+            started(),
+            before + 1,
+            "the longer prompt goes on in the same conversation"
+        );
+        f.say("d");
+        let other = json!({"prompt": [12, 13, 14], "max_tokens": 1});
+        assert_eq!(f.post("/v1/completions", &other).0, 200);
+        assert_eq!(started(), before + 2);
+        // Kept whole, as a prompt with no chat history end known ([`Conv::whole`]).
+        let whole = |history: &[u32]| {
+            let convs = f.server.convs.lock().unwrap();
+            let c = convs.list.iter().find(|c| c.history == history);
+            c.map(|c| c.whole)
+        };
+        assert_eq!(whole(&[12, 13, 14]), Some(true));
+        // A rendered chat whose next turn renders the answer where the generation prompt was,
+        // differently from it (as Qwen's template does with its think block).
+        let rt = &f.server.larch.runtime;
+        let user = [ToolMessage {
+            role: "user".into(),
+            content: "hi there".into(),
+            ..ToolMessage::default()
+        }];
+        let first = rt.encode_messages(&user, &[], None).unwrap();
+        let end = rt.history_end(&first) as usize;
+        assert!(end > 0 && end < first.len());
+        f.say("e");
+        assert_eq!(
+            f.post(
+                "/v1/completions",
+                &json!({"prompt": first, "max_tokens": 1})
+            )
+            .0,
+            200
+        );
+        assert_eq!(started(), before + 3);
+        assert_eq!(
+            whole(&first[..end]),
+            Some(false),
+            "a rendered chat's history"
+        );
+        let mut next = first[..end].to_vec();
+        next.extend([20, 21, 22, 23]);
+        assert!(!next.starts_with(&first));
+        f.say("f");
+        assert_eq!(
+            f.post("/v1/completions", &json!({"prompt": next, "max_tokens": 1}))
+                .0,
+            200
+        );
+        assert_eq!(
+            started(),
+            before + 3,
+            "the next turn goes on in the rendered chat's conversation"
         );
     }
 
@@ -5369,7 +5576,7 @@ mod tests {
             .collect();
         assert_eq!(convs.list.len(), CONVERSATIONS + 3);
         for (i, session) in burst.iter().enumerate() {
-            convs.done(session, Some((session.id(), vec![i as u32])));
+            convs.done(session, Some((session.id(), vec![i as u32], false)));
         }
         assert_eq!(convs.list.len(), CONVERSATIONS);
         assert!(
@@ -5395,7 +5602,7 @@ mod tests {
             .map(|s| s.generate_tokens(vec![1, 2], 0, p.clone()).unwrap())
             .collect();
         for (i, session) in burst.iter().enumerate() {
-            convs.done(session, Some((session.id(), vec![i as u32])));
+            convs.done(session, Some((session.id(), vec![i as u32], false)));
         }
         assert_eq!(convs.list.len(), CONVERSATIONS + 3, "running turns stay");
         for stream in streams {
@@ -5419,17 +5626,17 @@ mod tests {
             h
         };
         let main = convs.pick(&larch, &long(1));
-        convs.done(&main, Some((main.id(), long(1))));
+        convs.done(&main, Some((main.id(), long(1), false)));
         let mut next = long(1);
         next.push(8);
         let again = convs.pick(&larch, &next);
         assert!(Arc::ptr_eq(&again, &main), "the main agent's second turn");
-        convs.done(&main, Some((main.id(), next)));
+        convs.done(&main, Some((main.id(), next, false)));
         let sub = convs.pick(&larch, &long(2));
-        convs.done(&sub, Some((sub.id(), long(2))));
+        convs.done(&sub, Some((sub.id(), long(2), false)));
         for i in 0..CONVERSATIONS as u32 + 3 {
             let side = convs.pick(&larch, &[100 + i, 100 + i]);
-            convs.done(&side, Some((side.id(), vec![100 + i])));
+            convs.done(&side, Some((side.id(), vec![100 + i], false)));
         }
         assert_eq!(convs.list.len(), CONVERSATIONS);
         for (agent, what) in [(&main, "main agent"), (&sub, "sub-agent")] {
@@ -5444,13 +5651,67 @@ mod tests {
         );
     }
 
+    /// Raw prompts kept whole (no chat history end known) go past the cap before any chat, a
+    /// short one too: a run of long one-shot completions leaves a chat that goes on its parked KV.
+    #[test]
+    fn whole_raw_prompts_give_way_before_a_chat() {
+        let (larch, _) = tiny_model(larch_model::Arch::Qwen35);
+        let mut convs = Convs::default();
+        let chat = convs.pick(&larch, &[1, 2]);
+        convs.done(&chat, Some((chat.id(), vec![1], false)));
+        for i in 0..CONVERSATIONS as u32 + 3 {
+            let long = vec![100 + i; SHORT_CONVERSATION + 1];
+            let raw = convs.pick(&larch, &long);
+            convs.done(&raw, Some((raw.id(), long, true)));
+        }
+        assert_eq!(convs.list.len(), CONVERSATIONS);
+        assert!(
+            (convs.list.iter()).any(|c| Arc::ptr_eq(&c.session, &chat)),
+            "the chat went for a one-shot completion"
+        );
+    }
+
+    /// A burst of raw completions at the cap, every one still running: they go over the cap for
+    /// now instead of taking an idle chat's place, and once they end, they give way and the chat
+    /// stays. The chat used to go at their submits, before any of them ended.
+    #[test]
+    fn running_raw_prompts_at_the_cap_leave_an_idle_chat() {
+        let (larch, _) = tiny_model(larch_model::Arch::Llama);
+        let mut convs = Convs::default();
+        let chat = convs.pick(&larch, &[1, 2]);
+        convs.done(&chat, Some((chat.id(), vec![1], false)));
+        let p = GenParams {
+            max_tokens: 64,
+            ..GenParams::default()
+        };
+        let raw = |i: u32| vec![100 + i; 4];
+        let burst: Vec<_> = (0..CONVERSATIONS as u32 + 2)
+            .map(|i| convs.pick(&larch, &raw(i)))
+            .collect();
+        let streams: Vec<_> = (burst.iter().zip(0..))
+            .map(|(s, i)| s.generate_tokens(raw(i), 0, p.clone()).unwrap())
+            .collect();
+        for (session, i) in burst.iter().zip(0..) {
+            convs.done(session, Some((session.id(), raw(i), true)));
+        }
+        let kept = |convs: &Convs| (convs.list.iter()).any(|c| Arc::ptr_eq(&c.session, &chat));
+        assert!(kept(&convs), "the chat went for a running raw completion");
+        assert_eq!(convs.list.len(), CONVERSATIONS + 3, "running turns stay");
+        for stream in streams {
+            stream.for_each(drop);
+        }
+        convs.prune();
+        assert_eq!(convs.list.len(), CONVERSATIONS);
+        assert!(kept(&convs), "the chat went for an ended raw completion");
+    }
+
     #[test]
     fn a_rejected_request_keeps_every_conversation() {
         let (larch, _) = tiny_model(larch_model::Arch::Qwen35);
         let mut convs = Convs::default();
         for i in 0..CONVERSATIONS as u32 {
             let session = convs.pick(&larch, &[i, i]);
-            convs.done(&session, Some((session.id(), vec![i])));
+            convs.done(&session, Some((session.id(), vec![i], false)));
         }
         let before: Vec<_> = convs.list.iter().map(|c| c.session.clone()).collect();
         let rejected = convs.pick(&larch, &[99, 99]);
@@ -5467,9 +5728,9 @@ mod tests {
         let (larch, _) = tiny_model(larch_model::Arch::Qwen35);
         let mut convs = Convs::default();
         let (a, b) = (convs.pick(&larch, &[1, 2]), convs.pick(&larch, &[1, 2]));
-        convs.done(&a, Some((a.id(), vec![1])));
+        convs.done(&a, Some((a.id(), vec![1], false)));
         // B went on to [1, 2], and that turn was cancelled: its ID moved on.
-        convs.done(&b, Some((b.id() + 1, vec![1, 2])));
+        convs.done(&b, Some((b.id() + 1, vec![1, 2], false)));
         assert!(Arc::ptr_eq(&convs.pick(&larch, &[1, 2, 3]), &a));
     }
 

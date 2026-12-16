@@ -71,12 +71,46 @@ const CHUNK: u64 = 64 << 20;
 /// steps' slices ([`ID_ROWS`]) stay under it.
 const FUSED_ID_ROWS: i64 = 33;
 
-/// Whether a hybrid's checks fold on `backend` where it has the tree ops (`LARCH_CHECK_FOLD`: `1` on, `0` off).
-/// Unset: on, but off on Metal, where folding reruns each check's kept rows through the GDN layers at check end and
-/// that pass is untimed; Metal's draft trees need it on.
-// ponytail: on everywhere once a Mac A/B of fold against spares at 1/4/8 guessing chats shows no loss.
-fn check_fold(backend: Backend) -> bool {
-    std::env::var("LARCH_CHECK_FOLD").map_or(backend != Backend::Metal, |v| v != "0")
+/// Whether a hybrid's checks fold where the backend has the tree ops (on unless `LARCH_CHECK_FOLD=0`, where they
+/// snapshot into spare states and replay their kept rows at check end). On Metal too since 10 Dec: Metal was off
+/// because its fold ran at check end, untimed, and the late fold ([`late_folds`]) now runs it inside the next step's
+/// Gated DeltaNet layers. The Mac measurements of multi-chat guessing folded (the bench sets LARCH_CHECK_FOLD=1),
+/// while a plain serve did not: on the M5 (q36, its drafter beside it, 16 conversations) the plain serve priced most
+/// guesses out and ran 16% below the bench's setup (which also sets the context and the guessing chats).
+// ponytail: the 10 Dec Mac A/B of fold against spares (plain serve at 1, 4 and 8 chats and 16 conversations) decides
+// whether this stays; =0 is the old Metal path.
+fn check_fold() -> bool {
+    !std::env::var("LARCH_CHECK_FOLD").is_ok_and(|v| v == "0")
+}
+
+/// Whether a guessing load's checks on `backend` fold, so a hybrid without Qwen 4's n-gram conv takes no
+/// spare state ([`Transformer::check_bytes`]): [`check_fold`] and the backend has the tree ops (the CPU and
+/// Metal devices; `alloc_checks` probes them). The fit prices a load's spares by it before the load.
+pub fn checks_fold(backend: Backend) -> bool {
+    check_fold() && matches!(backend, Backend::Cpu | Backend::Metal)
+}
+
+/// Whether a hybrid's unfolded checks queue their replays for one batched pass a step
+/// (`LARCH_GDN_BATCH_REPLAY=1`; unset or anything else, each `end_check` replays its own at once).
+// ponytail: off until a Mac A/B at 1/4/8 guessing chats shows the batched pass no slower; then on.
+fn batch_replays() -> bool {
+    std::env::var("LARCH_GDN_BATCH_REPLAY").is_ok_and(|v| v == "1")
+}
+
+/// Whether a folding load runs its checks' folds late, in the next step's Gated DeltaNet layers as Splash does
+/// (on unless `LARCH_LATE_FOLD=0`, which folds at the step's end), where the backend has the fold ops (larch.h ABI
+/// 15: the CPU and Metal devices): see `States::late`. Measured on the M5 with q36 and the drafter, back to back:
+/// +1.9% tok/s at 4 chats (a 4-chat check step 2.2 ms shorter) and +1.0% at 16 conversations with prompt reuse
+/// unchanged, though its second record half takes the room of 139 KV blocks.
+pub(crate) fn late_folds() -> bool {
+    std::env::var("LARCH_LATE_FOLD").map_or(true, |v| v != "0")
+}
+
+/// Whether a hybrid's live grow ([`Model::grow_state`]) may move the old state through the host when
+/// the new one does not fit beside it, so the room pays only for the slots it adds (on unless
+/// `LARCH_GROW_VIA_HOST=0`, which grows only beside the old state, as before).
+fn grow_via_host() -> bool {
+    std::env::var("LARCH_GROW_VIA_HOST").map_or(true, |v| v != "0")
 }
 
 /// The fused entries on by default (`LARCH_FUSED` unset): each at least 1.3x its op sequence at one row in
@@ -103,6 +137,16 @@ struct Fused {
     attn_in: bool,
     /// `fused_gdn`: the conv, delta rule, per-head norm and gate of a Gated DeltaNet layer.
     gdn: bool,
+    /// `moe` past [`MMVQ_SLICE_ROWS`] rows to `FUSED_ID_ROWS - 1` where the matrix tile takes them
+    /// ([`metal_matrix_rows`]), a shared expert then running as its ops ([`Transformer::moe_fusable`]).
+    moe_wide: bool,
+    /// `moe` from `FUSED_ID_ROWS` rows (prompt steps) on Apple10 Metal, the shared expert as its ops beside it, so
+    /// a prompt chunk's routed experts group once for gate, up and down and their down adds in the tail.
+    moe_prompt: bool,
+    /// A check step's shared expert inside the routed experts' passes (larch.h ABI 16:
+    /// `fused_moe_gate_up_shared`, with `fused_moe_in` taking its gate input alone), on Metal
+    /// ([`Transformer::moe_shared_inside`]).
+    moe_shared: bool,
 }
 const FUSED: Fused = Fused {
     moe: true,
@@ -111,12 +155,25 @@ const FUSED: Fused = Fused {
     proj_add: false,
     attn_in: true,
     gdn: false,
+    moe_wide: false,
+    moe_prompt: false,
+    moe_shared: false,
 };
-/// Metal's fused entries on by default: attn_in alone. It gives the sequence's bytes (kernels/tests/fused.cpp) and
-/// drops the gated split's two selector gemms. Metal also runs moe (opt-in, [`fused_defaults`]); the others answer
-/// UNSUPPORTED.
+/// Metal's fused entries on by default: attn_in, proj_add, gdn, moe_in and gdn_in, each the sequence's bytes
+/// (kernels/tests/fused.cpp) in fewer dispatches (attn_in drops the gated split's two selector gemms; proj_add the
+/// residual add, at 1 and 2 rows; gdn one of its four kernels; moe_in 4 of its 7 at a decode row, joining the router,
+/// the shared gate input and the shared gate, up and silu_mul in one kernel; gdn_in 3 of its 5, the four
+/// in-projections in one kernel), and moe ([`fused_defaults`]). The backend's own switches
+/// (LARCH_METAL_FUSED_PROJ_ADD=0, LARCH_METAL_FUSED_GDN=0, LARCH_METAL_FUSED_MOE_IN=0, LARCH_METAL_FUSED_GDN_IN=0)
+/// or `LARCH_FUSED=0` give the op sequences back, for an A/B on one build.
+// ponytail: proj_add, gdn, moe_in and gdn_in on by dispatch count alone (q36 decode, 1,103 dispatches a step against
+// Splash's 506); turn any off here if a Mac A/B at 1 and 4 chats shows it slower.
 const METAL_FUSED: Fused = Fused {
+    moe_in: true,
+    gdn_in: true,
     attn_in: true,
+    proj_add: true,
+    gdn: true,
     ..NO_FUSED
 };
 const NO_FUSED: Fused = Fused {
@@ -126,6 +183,9 @@ const NO_FUSED: Fused = Fused {
     proj_add: false,
     attn_in: false,
     gdn: false,
+    moe_wide: false,
+    moe_prompt: false,
+    moe_shared: false,
 };
 
 /// What the MoE block's inputs leave for its experts: the route's ids and weights, and the shared expert's down
@@ -152,6 +212,22 @@ fn quant_gemm_device(backend: Backend, arch_code: u32, profiled: bool) -> bool {
     backend == Backend::Cuda && (arch_code == 120 || profiled)
 }
 
+/// The most rows a step's dense projection sends to Metal's quant_gemm, Splash's matrix tile (backend.mm
+/// `LARCH_METAL_QUANT_GEMM`), which Splash's selection runs every dense plan of a decode step of 3 to 128 rows on
+/// (eight chats' checks).
+pub(crate) const METAL_MATRIX_ROWS: i64 = 128;
+
+/// Whether a dense projection of `rows` rows tries Metal's quant_gemm first: past mmvq's [`MMVQ_SLICE_ROWS`], up to
+/// [`METAL_MATRIX_ROWS`], on Apple GPU family 10 (the tile's MPP kernels; older GPUs would refuse every call). There,
+/// dequant + gemm ran gemm_q_small: about 40 ms a q36 check step at 18 rows (M5, G4b, 8 Dec). A refusal (no tile for
+/// the format or the OS, `LARCH_METAL_QUANT_GEMM=0`) keeps dequant + gemm.
+pub(crate) fn metal_matrix_rows(backend: Backend, arch_code: u32, rows: i64) -> bool {
+    backend == Backend::Metal
+        && arch_code >= planes::APPLE10
+        && rows > MMVQ_SLICE_ROWS
+        && rows <= METAL_MATRIX_ROWS
+}
+
 /// The CUDA archs where the fused entries' defaults ([`FUSED`]) apply with `LARCH_FUSED` unset.
 // ponytail: measured on sm_120 (5070 Ti, 15 and 28 Nov 2026). sm_86 and sm_89 by judgment, 28 Nov 2026, not run: the
 // same 32-lane kernels, and llama.cpp b12723 fuses its own MoE gate/up mmvq on every CUDA arch (ggml-cuda.cu's
@@ -166,10 +242,24 @@ const FUSED_DEFAULT_ARCHES: [u32; 3] = [86, 89, 120];
 fn fused_defaults(backend: Backend, arch_code: u32) -> Fused {
     match backend {
         Backend::Cuda if FUSED_DEFAULT_ARCHES.contains(&arch_code) => FUSED,
-        // LARCH_METAL_FUSED_MOE=1: Metal's fused_moe_gate_up and fused_moe_down (the sequence's bytes, fewer
-        // dispatches), opt-in until a bench on the Mac shows the gain.
+        // Metal's fused_moe_gate_up and fused_moe_down (the sequence's bytes, 4 dispatches fewer a MoE block at
+        // decode); LARCH_METAL_FUSED_MOE=0 runs the op sequence, for an A/B on the Mac. From 17 rows (a check step
+        // past 16 rows, 4 chats of 5 rows) the routed experts take them too: 12 dispatches of their sequence (gate's
+        // and up's grouping, gather and pass each, silu_mul, the down's grouping, gather, pass and reduce, the add)
+        // become 8 (6 where the down reuses the gate/up's grouping, LARCH_METAL_MOE_KEEP). LARCH_METAL_FUSED_MOE_WIDE=0
+        // keeps the sequence there.
         Backend::Metal => Fused {
-            moe: std::env::var("LARCH_METAL_FUSED_MOE").is_ok_and(|v| v == "1"),
+            moe: !std::env::var("LARCH_METAL_FUSED_MOE").is_ok_and(|v| v == "0"),
+            moe_wide: !std::env::var("LARCH_METAL_FUSED_MOE_WIDE").is_ok_and(|v| v == "0"),
+            // Prompt steps (33 rows up) keep the sequence by default. Fused there, a q36 prompt step ran 54
+            // fewer dispatches but 1.6% more GPU time a prompt token (1.006 against 0.990 ms: its down pass and
+            // tail reduce cost more than the grouping, gather and silu_mul they replace; profiled 4-chat prompt
+            // steps, M5, 10 Dec), and 16 conversations ran 1.0% slower. LARCH_METAL_FUSED_MOE_PROMPT=1 runs it:
+            // measure it again after a change to the fused down pass or tail at prompt rows.
+            moe_prompt: std::env::var("LARCH_METAL_FUSED_MOE_PROMPT").is_ok_and(|v| v == "1"),
+            // A check step's shared expert as more tiles of the routed passes (Splash's moe.metal): 2 dispatches
+            // fewer a MoE layer. LARCH_METAL_MOE_SHARED=0 (the backend's switch too) keeps its own ops.
+            moe_shared: !std::env::var("LARCH_METAL_MOE_SHARED").is_ok_and(|v| v == "0"),
             ..METAL_FUSED
         },
         _ => NO_FUSED,
@@ -973,18 +1063,50 @@ fn beside_gpu_threads(logical: usize) -> u32 {
     logical.saturating_sub(2).max(1) as u32
 }
 
+thread_local! {
+    /// Weight uploads this thread made whose destination offset is not a multiple of 4: Metal's
+    /// blit on macOS takes only 4-byte multiples ([`unaligned_weight_uploads`]).
+    static UNALIGNED_UPLOADS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many weight uploads this thread's loads made to an offset off 4-byte alignment, which a
+/// Metal blit refuses (tests).
+#[doc(hidden)]
+pub fn unaligned_weight_uploads() -> u64 {
+    UNALIGNED_UPLOADS.get()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: an upload on any device keeps its host embedding in the file map, as one on Metal does.
+    static MAP_ROWS_ON_UPLOAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether an upload keeps a host embedding's table in the file map ([`MapRows`]) as a mapped load
+/// does: on Metal, whose memory is the host's (a planes load uploads its weights), so a whole table
+/// in host memory would take memory the plan counts off the device; not on a discrete device, whose
+/// CPU device gathers a step's rows from the whole table in host memory.
+fn map_rows_on_upload(b: Backend) -> bool {
+    #[cfg(test)]
+    if MAP_ROWS_ON_UPLOAD.get() {
+        return true;
+    }
+    b == Backend::Metal
+}
+
 /// The token embedding in host memory, as llama.cpp keeps it beside a GPU's MoE: the table `w`
 /// (`[vocab, d]` as the GGUF stores it) on the CPU device, which gathers a step's rows into `out`
 /// (f32 `[rows, d]`) by `ids` (i32 `[rows]`), staged in `x` for one upload into the scratch x.
 /// `primed`: the rows [`Model::embed_tokens`] put in x for the next pass, which it then keeps.
-// ponytail: an upload copies the table into host memory (218 MB on the hybrid MoE target); a mapped
-// load gathers each step's rows from the file map instead (`rows`).
+// ponytail: an upload on a discrete device copies the table into host memory (218 MB on the hybrid
+// MoE target); a mapped load, or an upload on Metal, gathers each step's rows from the file map
+// instead (`rows`).
 struct HostEmbed {
     s: Stream,
     w: W,
     /// The whole table, or with `rows` only the step's rows, in row order.
     table: Buffer,
-    /// A mapped load's table, left in the file map ([`MapRows`]).
+    /// A table left in the file map ([`MapRows`]).
     rows: Option<MapRows>,
     ids: Buffer,
     out: Buffer,
@@ -1137,6 +1259,14 @@ pub struct Transformer {
     /// A hybrid's checks fold where the backend can ([`check_fold`];
     /// [`Transformer::set_check_fold`]).
     fold_checks: bool,
+    /// A hybrid's unfolded checks queue their replays for one pass a step ([`batch_replays`];
+    /// [`Transformer::set_batch_replays`]).
+    batch_replays: bool,
+    /// A folding hybrid runs its folds in the next step ([`late_folds`]; [`Transformer::set_late_folds`]).
+    late_folds: bool,
+    /// A hybrid's live grow may move its state through the host where the new state does not fit
+    /// beside the old ([`grow_via_host`]; [`Transformer::set_grow_via_host`]).
+    grow_via_host: bool,
     /// Rows a check step's mmvq_id takes at a time on this device ([`ID_ROWS`], [`METAL_ID_ROWS`]).
     id_rows: i64,
     /// A check step's own kernels ran once on this backend ([`Transformer::probe_check`]).
@@ -1403,8 +1533,62 @@ fn routed(
     weights: &Tensor,
     out: &Tensor,
 ) -> Result<(), KError> {
-    let act = routed_act(s, check, [&gate, &up], [gb, ub, ab], m, h, ids)?;
+    let act = match planes_act(s, check, [&gate, &up], ab, m, h, ids)? {
+        Some(act) => act,
+        None => routed_act(s, check, [&gate, &up], [gb, ub, ab], m, h, ids)?,
+    };
     mmvq_id(s, check, &down, &act, ids, Some(weights), out)
+}
+
+/// LARCH_PREFILL_FUSED_GU (default 1, 0: [`routed_act`]'s sequence): a prompt chunk's gate and up on planes
+/// experts ([`planes::is_planes`], Metal's whole-resident load), [`FUSED_ID_ROWS`] rows or more outside a check,
+/// as one `fused_moe_gate_up` into `ab`. Metal runs it as one staged pass over one grouping of the routes
+/// (vv_pl_moe_st_gu), where the sequence runs a grouping, a gather and a pass each for gate and up, then
+/// silu_mul: both take the staged passes on the same tiles at these rows, so the same sums, the same f16
+/// roundings and silu_mul's expression, the sequence's bytes. On 10 Dec (M5, q36) prompt steps ran gate and up
+/// as those two passes, ~2.5 expert passes and groupings a layer. None where it does not apply or the device
+/// refuses it, which it does before writing anything (larch.h's fused entries).
+fn planes_act<'a>(
+    s: &Stream,
+    check: i64,
+    [gate, up]: [&Experts; 2],
+    ab: &'a Buffer,
+    m: MoeCfg,
+    h: &Tensor,
+    ids: &Tensor,
+) -> Result<Option<Tensor<'a>>, KError> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| !std::env::var("LARCH_PREFILL_FUSED_GU").is_ok_and(|v| v == "0"));
+    let (g, u) = match (gate, up) {
+        (
+            Experts {
+                hot: g,
+                cold: None,
+                i8: false,
+            },
+            Experts {
+                hot: u,
+                cold: None,
+                i8: false,
+            },
+        ) => (g, u),
+        _ => return Ok(None),
+    };
+    let rows = h.shape()[0];
+    if !on
+        || check != 0
+        || rows < FUSED_ID_ROWS
+        || !planes::is_planes(g.dtype())
+        || g.dtype() != u.dtype()
+    {
+        return Ok(None);
+    }
+    let act = Tensor::new(ab, 0, DType::F16, &[rows, ids.shape()[1], i64::from(m.ffn)])?;
+    match ops::fused_moe_gate_up(s, g, u, h, ids, &act) {
+        Ok(()) => Ok(Some(act)),
+        Err(KError::Unsupported) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// The most rows [`host_routed`] runs as one fused gate and up: a decode step's, up to the hybrid's
@@ -1860,9 +2044,32 @@ impl Transformer {
         };
         // The SSD expert store takes the plan's split layers: their experts leave the weights as a
         // split layer's do, into the store buffer and the file, not host memory.
+        // LARCH_STORE_PLANES (Metal): the store's slots hold its experts as planes, repacked as each read
+        // lands, so prompts and checks read them through the planes passes (mmvq_id_mixed's hot slots and
+        // cold temporary area alike) where a store load otherwise keeps them native. On for Qwen 4 on Metal
+        // unless =0, and for other archs only with =1. m18 on the 24 GB M5 (13 Dec, XP1, dense planes in both
+        // arms, back to back): pp1024 +7.7 %, pp8192 +10.7 %, plain serve +2.6 %, +9.4 % and +18.4 % at 4 and 8
+        // chats and 16 conversations (ahead in both halves of each), parity as native.
+        let store_planes = || -> Result<bool, LoadError> {
+            let on = match std::env::var("LARCH_STORE_PLANES") {
+                Ok(v) => v == "1",
+                Err(_) => cfg.arch == Arch::Qwen4 && device_backend == Backend::Metal,
+            };
+            if !on {
+                return Ok(false);
+            }
+            let why = match () {
+                () if device_backend != Backend::Metal => "not_metal",
+                () if crate::exact_checks(device_backend) => "exact_checks",
+                () if !planes::runs(dev, s).map_err(backend)? => "unsupported",
+                () => return Ok(true),
+            };
+            planes::native(why);
+            Ok(false)
+        };
         let (splits, stored) = match (plan.is_some_and(|p| p.store), moe) {
             (true, Some(m)) => {
-                let layout = store::Layout::plan(&g, &splits, m, d)?;
+                let layout = store::Layout::plan(&g, &splits, m, d, store_planes()?)?;
                 (
                     Vec::new(),
                     splits.iter().any(Option::is_some).then_some(layout),
@@ -1994,15 +2201,73 @@ impl Transformer {
             .max()
             .map_or(len, |e| e.min(len));
         // Routed experts the upload rewrites into planes for Metal's planes expert kernels
-        // ([`planes::wanted`]: on by default for qwen35moe on Apple GPU family 10): a whole-resident load only (no host experts,
-        // expert tables, SSD expert store, host embedding or mixed layer), so each is one span of `gpu`, and never with
-        // exact checks, whose rows the planes kernels do not keep apart; there, and on a device
-        // without the planes kernels, the load stays native. The same bytes as the map plus one
-        // staging chunk; only tensors the upload copies whole.
-        let planes_spans: Vec<planes::Span> = match planes::wanted(&props, cfg.arch) {
-            false => Vec::new(),
+        // ([`planes::wanted`]: on by default for qwen35moe on Apple GPU family 10), and with them dense projections for
+        // its dense planes kernels ([`planes::dense_wanted`], unless LARCH_METAL_DENSE_PLANES=0): a whole-resident
+        // load only (no host experts, expert tables, SSD expert store, host embedding or mixed layer), so each is one
+        // span of `gpu`, and never with exact checks, whose rows the planes kernels do not keep apart; there, and on
+        // a device without the planes kernels, the load stays native. The same bytes as the map plus one staging
+        // chunk; only tensors the upload copies whole.
+        let want_experts = planes::wanted(&props, cfg.arch);
+        let want_dense = planes::dense_wanted(&props, cfg.arch);
+        let native = |why: &str| {
+            if want_experts {
+                planes::native(why);
+            }
+            if want_dense {
+                planes::dense_native(why);
+            }
+        };
+        // Qwen 4's row views of a planes matrix are checked to fall on tiles where the loader splits them.
+        let views = cfg.arch == Arch::Qwen4;
+        // Its fused `attn_qkv_gate` splits at the conv channels (qkv, then z: `qwen35::Gdn::load`),
+        // and `split` below refuses a view of a planes matrix off a tile: it converts only where
+        // that row is on one, and loads native elsewhere.
+        let split_at = qwen35::Hybrid::from_gguf(&g, &cfg)?.map(|h| h.channels().unsigned_abs());
+        let views_on_tiles = |name: &str| {
+            !name.ends_with(".attn_qkv_gate.weight")
+                || split_at.is_some_and(|row| planes::views_on_tiles(&[row]))
+        };
+        let dense_spans = |dense: bool| -> Vec<planes::Span> {
+            (g.tensors.iter())
+                .filter(|t| t.offset + t.bytes <= end.saturating_sub(g.data_offset))
+                .filter_map(|t| {
+                    let native = gguf::dtype(t.ggml_type).ok()?;
+                    let (name, dims, off, bytes) = (&t.name, &t.dims, t.offset, t.bytes);
+                    (want_experts
+                        .then(|| planes::span(name, native, dims, off, bytes))
+                        .flatten())
+                    .or_else(|| {
+                        let views = views && views_on_tiles(name);
+                        dense.then(|| planes::dense_span(name, native, dims, off, bytes, views))?
+                    })
+                })
+                .collect()
+        };
+        let mut planes_spans: Vec<planes::Span> = match want_experts {
+            // Dense planes alone (Qwen 4 under LARCH_METAL_DENSE_PLANES=1): its experts may be in the SSD store or
+            // expert tables, which the dense projections never are, and a host embedding stays in the file map
+            // as a mapped load's does (`rows_map` below); host layers or a mixed layer keep the load native, as
+            // exact checks and a device without the kernels do.
+            false if !want_dense => Vec::new(),
+            false if device_backend != Backend::Metal => {
+                native("not_metal");
+                Vec::new()
+            }
+            false if !(host.is_empty() && cold.iter().all(Option::is_none)) => {
+                native("not_whole_resident");
+                Vec::new()
+            }
+            false if crate::exact_checks(device_backend) => {
+                native("exact_checks");
+                Vec::new()
+            }
+            false if !planes::dense_runs(dev, s).map_err(backend)? => {
+                native("unsupported");
+                Vec::new()
+            }
+            false => dense_spans(true),
             true if device_backend != Backend::Metal => {
-                planes::native("not_metal");
+                native("not_metal");
                 Vec::new()
             }
             // ponytail: planes and the SSD expert store do not meet: a store layer's experts leave the
@@ -2014,24 +2279,24 @@ impl Transformer {
                 && !host_embed
                 && cold.iter().all(Option::is_none)) =>
             {
-                planes::native("not_whole_resident");
+                native("not_whole_resident");
                 Vec::new()
             }
             true if crate::exact_checks(device_backend) => {
-                planes::native("exact_checks");
+                native("exact_checks");
                 Vec::new()
             }
             true if !planes::runs(dev, s).map_err(backend)? => {
-                planes::native("unsupported");
+                native("unsupported");
                 Vec::new()
             }
-            true => (g.tensors.iter())
-                .filter(|t| t.offset + t.bytes <= end.saturating_sub(g.data_offset))
-                .filter_map(|t| {
-                    let native = gguf::dtype(t.ggml_type).ok()?;
-                    planes::span(&t.name, native, &t.dims, t.offset, t.bytes)
-                })
-                .collect(),
+            true => {
+                let dense = want_dense && planes::dense_runs(dev, s).map_err(backend)?;
+                if want_dense && !dense {
+                    planes::dense_native("unsupported");
+                }
+                dense_spans(dense)
+            }
         };
         // A host embedding's table, by file offset: a mapped load wraps around it and gathers each
         // step's rows from the map, so the GPU's working set leaves it out as llama.cpp's does.
@@ -2079,7 +2344,6 @@ impl Transformer {
             _ => None,
         };
         let file_mapped = mapped.is_some();
-        let expert_planes = !planes_spans.is_empty();
         let base = if file_mapped { g.data_offset } else { 0 };
         // What the weights buffer leaves out, by data-section offset: the host experts and, on an
         // upload, the side-only floats (the side buffer reads them from the file), a host
@@ -2104,9 +2368,15 @@ impl Transformer {
         if let Some(w) = gone.windows(2).find(|w| w[0].0 + w[0].1 > w[1].0) {
             return Err(LoadError::BadGguf(code::TENSOR, g.data_offset + w[1].0));
         }
+        // A planes load uploads, without what is gone, in whole 32-byte units
+        // ([`planes::left_out`]): every tensor keeps its file offset modulo 32, though Qwen 4's
+        // Q8_0 n-gram table need not be whole 32 bytes. A planes weight the file itself places off
+        // Metal's 16 bytes loads native, as one the planes kernels refuse would fail its first step.
+        planes::keep_placed(&mut planes_spans, &gone);
+        let expert_planes = !planes_spans.is_empty();
         // A tensor's offset in its buffer: a host expert's among the host experts, the host
         // embedding's at the start of its table, any other's in the data section without what is
-        // gone. Any other tensor that meets gone bytes (an alias at its start, or inside it, or a
+        // gone (as the upload leaves it out, [`planes::left_out`]). Any other tensor that meets gone bytes (an alias at its start, or inside it, or a
         // read of a side-only float) would sit in none: BadGguf.
         let sum_before = |spans: &[(u64, u64)], off: u64| -> u64 {
             spans.iter().take_while(|r| r.0 < off).map(|r| r.1).sum()
@@ -2125,7 +2395,7 @@ impl Transformer {
             // A mapped load's gone bytes are only host and store experts, in the gaps between its wraps.
             match file_mapped {
                 true => Ok(t.offset),
-                false => Ok(t.offset - sum_before(&gone, t.offset)),
+                false => Ok(t.offset - planes::gone_before(&gone, t.offset)),
             }
         };
 
@@ -2263,7 +2533,15 @@ impl Transformer {
                 .is_some_and(|t| matches!(t, DType::F32 | DType::F16));
             match float {
                 true => side_rows(name, shape, r0, rows),
-                false => Ok(qwen4::rows_of(need(name, shape)?, r0, rows)),
+                false => {
+                    let w = need(name, shape)?;
+                    // A planes matrix is whole 64-row tiles: a view must start and end on one.
+                    let tile = planes::TILE_ROWS as i64;
+                    if planes::is_planes(w.dtype) && (r0 % tile != 0 || rows % tile != 0) {
+                        return Err(LoadError::BadGguf(code::TENSOR, 0));
+                    }
+                    Ok(qwen4::rows_of(w, r0, rows))
+                }
             }
         };
         // A float matrix `side` has checked, where the GGUF stores it: the trainer reads the router so.
@@ -2499,9 +2777,18 @@ impl Transformer {
         let mut host_at: Vec<(u64, u64, u64)> = Vec::new();
         let mut cache_dev = None;
         let host_bytes: u64 = host.iter().map(|r| r.1).sum();
-        // The CPU device of the host experts and of an uploaded host embedding (a mapped one
-        // gathers its rows from the map on its own).
-        let cpu = match host.is_empty() && (embd.is_none() || file_mapped) {
+        // An upload keeps a host embedding's table in the file map as a mapped load does, where the
+        // device's memory is the host's ([`map_rows_on_upload`]: a planes load on Metal uploads its
+        // weights): the whole table there would hold memory the plan counts off the device.
+        let rows_map = match embd.is_some() && !file_mapped && map_rows_on_upload(device_backend) {
+            true => (f.get_ref().file())
+                .and_then(|f| Mmap::map(f).ok())
+                .filter(|m| m.bytes() == len),
+            false => None,
+        };
+        // The CPU device of the host experts and of an uploaded host embedding's whole table (a
+        // table in the map gathers its rows on its own).
+        let cpu = match host.is_empty() && (embd.is_none() || file_mapped || rows_map.is_some()) {
             true => None,
             false => {
                 let cpu = Device::open(CPU_COMPUTE).map_err(backend)?;
@@ -2563,39 +2850,41 @@ impl Transformer {
                 })
             }
         };
+        // A table left in the file `map` from data offset `off` ([`MapRows`]): `max_rows` rows on the
+        // CPU device and on the GPU (1.9 MB at the hybrid MoE target's 2,112 rows), not the 218 MB table.
+        let map_rows = |map: Mmap, off: u64| -> Result<HostEmbed, LoadError> {
+            let cpu = Device::open(CPU_COMPUTE).map_err(backend)?;
+            let calloc =
+                |bytes: u64| Buffer::alloc(&cpu, bytes.max(1)).map_err(|e| fit_err(&cpu, bytes, e));
+            let row = tok_embd.dtype.bytes(d as u64);
+            let iota = alloc(DType::I32.bytes(r as u64))?;
+            s.upload(&iota, 0, &(0..r as i32).collect::<Vec<_>>())
+                .map_err(backend)?;
+            Ok(HostEmbed {
+                s: Stream::new(&cpu).map_err(backend)?,
+                w: W {
+                    shape: [r, d],
+                    ..tok_embd
+                },
+                table: calloc(row * r as u64)?,
+                rows: Some(MapRows {
+                    map,
+                    at: g.data_offset + off,
+                    row,
+                    bytes: RefCell::new(vec![0; (row * r as u64) as usize]),
+                    table: alloc(row * r as u64)?,
+                    iota,
+                }),
+                ids: calloc(1)?,
+                out: calloc(1)?,
+                x: RefCell::new(Vec::new()),
+                primed: Cell::new(None),
+            })
+        };
         let (weights, hi) = match mapped {
             Some(b) => {
-                // A mapped table ([`MapRows`]): `max_rows` rows on the CPU device and on the GPU
-                // (1.9 MB at the hybrid MoE target's 2,112 rows), not the 218 MB table.
                 if let (Some(map), Some((off, _))) = (file_map.clone(), embd) {
-                    let cpu = Device::open(CPU_COMPUTE).map_err(backend)?;
-                    let calloc = |bytes: u64| {
-                        Buffer::alloc(&cpu, bytes.max(1)).map_err(|e| fit_err(&cpu, bytes, e))
-                    };
-                    let row = tok_embd.dtype.bytes(d as u64);
-                    let iota = alloc(DType::I32.bytes(r as u64))?;
-                    s.upload(&iota, 0, &(0..r as i32).collect::<Vec<_>>())
-                        .map_err(backend)?;
-                    host_embd = Some(HostEmbed {
-                        s: Stream::new(&cpu).map_err(backend)?,
-                        w: W {
-                            shape: [r, d],
-                            ..tok_embd
-                        },
-                        table: calloc(row * r as u64)?,
-                        rows: Some(MapRows {
-                            map,
-                            at: g.data_offset + off,
-                            row,
-                            bytes: RefCell::new(vec![0; (row * r as u64) as usize]),
-                            table: alloc(row * r as u64)?,
-                            iota,
-                        }),
-                        ids: calloc(1)?,
-                        out: calloc(1)?,
-                        x: RefCell::new(Vec::new()),
-                        primed: Cell::new(None),
-                    });
+                    host_embd = Some(map_rows(map, off)?);
                 }
                 // The host experts in file order, where `place_of` puts them, read through the map.
                 if let (Some(he), Some(map)) = (&he, &file_map) {
@@ -2618,7 +2907,7 @@ impl Transformer {
                 }
                 // The device's tensors without what is gone; past maxBufferLength (14.3 GB on a
                 // 24 GB M5) in two buffers split as the wraps are.
-                let dev_len = data_len - gone.iter().map(|r| r.1).sum::<u64>();
+                let dev_len = data_len - gone.iter().map(|r| planes::left_out(r.1)).sum::<u64>();
                 let whole = match dev_len <= max_buffer {
                     true => alloc(dev_len),
                     false => Err(LoadError::DoesNotFit {
@@ -2675,26 +2964,29 @@ impl Transformer {
                             let hi = (at + c.len() as u64).min(start + b.bytes());
                             if lo < hi {
                                 let piece = &c[(lo - at) as usize..(hi - at) as usize];
+                                if !(lo - start).is_multiple_of(4) {
+                                    UNALIGNED_UPLOADS.set(UNALIGNED_UPLOADS.get() + 1);
+                                }
                                 s.upload(b, lo - start, piece).map_err(backend)?;
                             }
                         }
                     }
                     Ok::<(), LoadError>(())
                 };
-                let he_embd = embd
-                    .map(|(_, bytes)| {
-                        Ok::<_, LoadError>(HostEmbed {
-                            s: cstream()?,
-                            w: tok_embd,
-                            table: calloc(bytes)?,
-                            rows: None,
-                            ids: calloc(DType::I32.bytes(r as u64))?,
-                            out: calloc(DType::F32.bytes((r * d) as u64))?,
-                            x: RefCell::new(vec![0f32; (r * d) as usize]),
-                            primed: Cell::new(None),
-                        })
-                    })
-                    .transpose()?;
+                let he_embd = match (embd, rows_map) {
+                    (Some((off, _)), Some(map)) => Some(map_rows(map, off)?),
+                    (Some((_, bytes)), None) => Some(HostEmbed {
+                        s: cstream()?,
+                        w: tok_embd,
+                        table: calloc(bytes)?,
+                        rows: None,
+                        ids: calloc(DType::I32.bytes(r as u64))?,
+                        out: calloc(DType::F32.bytes((r * d) as u64))?,
+                        x: RefCell::new(vec![0f32; (r * d) as usize]),
+                        primed: Cell::new(None),
+                    }),
+                    (None, _) => None,
+                };
                 // The data section in file order, each piece to the end of its buffer.
                 // ponytail: one buffer for every split's slots, which max_buffer refuses and the
                 // load falls back to whole layers (a 24 GB M5 past 14.3 GB of resident experts);
@@ -2724,13 +3016,21 @@ impl Transformer {
                             host_at.push((start, bytes, cpu_at));
                             cpu_at += bytes;
                         }
-                        (None, _, _, Some(e)) if embd == Some((start, bytes)) => {
+                        // A whole host table; one left in the map holds only a step's rows.
+                        (None, _, _, Some(e))
+                            if embd == Some((start, bytes)) && e.rows.is_none() =>
+                        {
                             copy(start, bytes, &e.s, &[(&e.table, 0)], 0)?;
                         }
                         // A side-only float: the side buffer reads it from the file below.
                         _ => {}
                     }
-                    (gpu_at, at) = (gpu_at + start - at, start + bytes);
+                    // The run's bytes past whole 32-byte units stay as padding, so the tensors
+                    // after it keep their file offsets modulo 32 (`place_of`). The next copy
+                    // starts at that padding, with the run's last bytes in it, so it begins where
+                    // the run began modulo 32 and not past an odd run's end: a Metal blit takes
+                    // only 4-byte offsets and lengths.
+                    (gpu_at, at) = (gpu_at + start - at, start + planes::left_out(bytes));
                 }
                 copy(at, data_len - at, s, &gpu, gpu_at)?;
                 cache_dev = slots;
@@ -2999,7 +3299,10 @@ impl Transformer {
             arch_code: props.arch_code,
             check: std::cell::Cell::new(false),
             exact_checks: crate::exact_checks(props.backend),
-            fold_checks: check_fold(props.backend),
+            fold_checks: check_fold(),
+            batch_replays: batch_replays(),
+            late_folds: late_folds(),
+            grow_via_host: grow_via_host(),
             id_rows: match props.backend {
                 Backend::Metal => METAL_ID_ROWS,
                 _ => ID_ROWS,
@@ -3026,27 +3329,41 @@ impl Transformer {
         if let Some(q4) = &self.q4 {
             q4.refuse_unsupported(dev, s)?;
         }
-        // A store's prompt steps take mmvq_id_mixed at each of its experts' dtypes: one row on zeros
-        // each, the table at 512, x at 1024, the id at 1536, the output at 2048.
+        // A store's prompt steps take mmvq_id_mixed at each of its experts' dtypes, on zeros. Native: one row, the
+        // table at 512, x at 1024, the id at 1536, the output at 2048. Planes (LARCH_STORE_PLANES): the planes passes
+        // take whole 64-row tiles and a cold area past the hot slots, so one tile of hot experts at 0, one of cold at
+        // 17,408 (a Q8_0 tile, every planes format's largest, 16-byte aligned), the table at 34,816, x at 35,328, the
+        // id at 35,840 and the output [1, 1, 64] at 36,352.
         for dtype in self
             .store
             .as_ref()
             .map_or_else(Vec::new, store::Store::dtypes)
         {
+            let tile = planes::is_planes(dtype);
             let ran = (|| {
-                let b = Buffer::alloc(dev, 4096)?;
-                s.upload(&b, 0, &[0u8; 4096])?;
-                let w = Tensor::new(&b, 0, dtype, &[1, 256])?;
-                let table = Tensor::new(&b, 512, DType::I32, &[1])?;
-                let x = Tensor::new(&b, 1024, DType::F16, &[1, 256])?;
-                let ids = Tensor::new(&b, 1536, DType::I32, &[1, 1])?;
-                let out = Tensor::new(&b, 2048, DType::F16, &[1, 1, 1])?;
-                ops::mmvq_id_mixed(s, &w, &w, &table, &x, &ids, None, &out)?;
+                let (n, cold, at) = match tile {
+                    true => (planes::TILE_ROWS as i64, 17_408, 34_816),
+                    false => (1, 0, 512),
+                };
+                let b = Buffer::alloc(dev, at + 2048)?;
+                s.upload(&b, 0, &vec![0u8; (at + 2048) as usize])?;
+                let w = Tensor::new(&b, 0, dtype, &[n, 256])?;
+                let c = Tensor::new(&b, cold, dtype, &[n, 256])?;
+                let table = Tensor::new(&b, at, DType::I32, &[1])?;
+                let x = Tensor::new(&b, at + 512, DType::F16, &[1, 256])?;
+                let ids = Tensor::new(&b, at + 1024, DType::I32, &[1, 1])?;
+                let out = Tensor::new(&b, at + 1536, DType::F16, &[1, 1, n])?;
+                ops::mmvq_id_mixed(s, &w, &c, &table, &x, &ids, None, &out)?;
                 s.sync()
             })();
             match ran {
                 Err(KError::Unsupported) => {
-                    let ty = gguf::ggml_type(dtype).unwrap_or(0);
+                    // A planes dtype names its file's (GGUF) type.
+                    let native = [DType::Q3K, DType::Q4K, DType::Q5K, DType::Q6K, DType::Q8_0]
+                        .into_iter()
+                        .find(|&t| planes::planes(t) == Some(dtype))
+                        .unwrap_or(dtype);
+                    let ty = gguf::ggml_type(native).unwrap_or(0);
                     return Err(LoadError::UnsupportedQuant(ty));
                 }
                 r => r.map_err(backend)?,
@@ -3137,6 +3454,13 @@ impl Transformer {
     #[doc(hidden)]
     pub fn refuse_h2_fused(&mut self, refuse: bool) {
         self.refuse_h2 = refuse;
+    }
+
+    /// Runs the shared expert inside the routed experts' passes where it may, as Metal does by default
+    /// ([`Fused::moe_shared`]), so a test reaches that path on the CPU devices, which run its sequence.
+    #[doc(hidden)]
+    pub fn set_moe_shared(&mut self, on: bool) {
+        self.fused_on.moe_shared = on;
     }
 
     /// A fused entry's `call`, or UNSUPPORTED without it under [`Transformer::refuse_fused`], or under
@@ -3345,8 +3669,9 @@ impl Transformer {
             .then(|| quant_i8_route(w, rows, units, self.arch_code, card))
             .flatten();
         let profiled = card.contains(&Route::QuantGemm);
-        let quant_gemm = quant_gemm_device(self.backend, self.arch_code, profiled)
-            && use_quant_gemm(w, rows, units);
+        let quant_gemm = (quant_gemm_device(self.backend, self.arch_code, profiled)
+            && use_quant_gemm(w, rows, units))
+            || metal_matrix_rows(self.backend, self.arch_code, rows);
         (i8, quant_gemm)
     }
 
@@ -3664,7 +3989,9 @@ impl Transformer {
 
     /// The MoE block's inputs through `fused_moe_in`: the norm of the residual `x` into `h` where `norm` = (x, its
     /// weight), else `h` as it is (Qwen 4's mix made it), the route, and the shared expert's activation (in t) and
-    /// gate ([`Transformer::shared_in`]) with its down weight; refused, the same through their ops.
+    /// gate ([`Transformer::shared_in`]) with its down weight; refused, the same through their ops. `inside`
+    /// ([`Transformer::moe_shared_inside`]): the shared expert's gate input alone, its activation left to
+    /// [`Transformer::fused_moe`].
     #[allow(clippy::too_many_arguments)]
     fn fused_moe_in(
         &self,
@@ -3675,6 +4002,7 @@ impl Transformer {
         router: W,
         host: bool,
         shared: Option<qwen35::Shared>,
+        inside: bool,
     ) -> Result<MoeIn<'_>, KError> {
         let rows = h.shape()[0];
         let [logits, ids, weights] = self.route_tensors(s, layer, host, rows)?;
@@ -3692,20 +4020,30 @@ impl Transformer {
             .transpose()?;
         let five = sh
             .as_ref()
+            .filter(|_| !inside)
             .map(|(_, act, sg, [g, u, i])| [g, u, act, i, sg]);
+        let two = sh
+            .as_ref()
+            .filter(|_| inside)
+            .map(|(_, _, sg, [_, _, i])| [i, sg]);
         let out = [&logits, &ids, &weights];
         let eps = self.cfg.rms_eps;
         let xn = norm.as_ref().map(|(x, w)| (*x, w));
-        match self.fused_call(true, || {
-            ops::fused_moe_in(s, xn, eps, h, &router_t, out, five)
+        match self.fused_call(true, || match two {
+            Some(two) => ops::fused_moe_in_gate_input(s, xn, eps, h, &router_t, out, two),
+            None => ops::fused_moe_in(s, xn, eps, h, &router_t, out, five),
         }) {
             Err(KError::Unsupported) => {
                 if let Some((x, w)) = &norm {
                     ops::rmsnorm(s, x, w, eps, h)?;
                 }
                 self.route(s, layer, router, host, h)?;
-                if let Some((sh, ..)) = &sh {
-                    self.shared_in(s, sh, h)?;
+                match &sh {
+                    Some((sh, _, sg, _)) if inside => self.linear(s, sh.gate_inp, None, h, sg)?,
+                    Some((sh, ..)) => {
+                        self.shared_in(s, sh, h)?;
+                    }
+                    None => {}
                 }
             }
             r => r?,
@@ -3770,7 +4108,8 @@ impl Transformer {
     /// `fused_moe_gate_up` and `fused_moe_down`.
     /// A fused call the backend refuses runs as its ops, whose scratch (gate, up, act and t) this path shares:
     /// the shared expert's activation waits in t, so a refused down writes gate. `None` where the block
-    /// cannot take this path ([`Transformer::moe_fusable`]).
+    /// cannot take this path ([`Transformer::moe_fusable`]). `inside`: `made` by `fused_moe_in` without the shared
+    /// expert's activation, which `fused_moe_gate_up_shared` makes beside the routed one.
     #[allow(clippy::too_many_arguments)]
     fn fused_moe(
         &self,
@@ -3782,6 +4121,7 @@ impl Transformer {
         h: &Tensor,
         x: &Tensor,
         made: Option<MoeIn>,
+        inside: bool,
     ) -> Result<(), KError> {
         let (rows, d) = (h.shape()[0], h.shape()[1]);
         let (ids, weights, sh) = match made {
@@ -3793,19 +4133,29 @@ impl Transformer {
             }
         };
         let ids = self.store_ids(s, layer, h, &ids)?;
-        let act = self.fused_act(s, [experts[0], experts[1]], h, &ids)?;
+        let act = match (shared.as_ref(), sh.as_ref()) {
+            (Some(shr), Some((_, sa, _))) if inside => {
+                self.fused_act_shared(s, [experts[0], experts[1]], shr, h, &ids, sa)?
+            }
+            _ => self.fused_act(s, [experts[0], experts[1]], h, &ids)?,
+        };
         let down = self.t(experts[2])?;
         let sd = sh.as_ref().map(|(w, a, g)| (self.t(*w), a, g));
         let sd = match sd {
             Some((w, a, g)) => Some((w?, a, g)),
             None => None,
         };
-        let three = sd.as_ref().map(|(w, a, g)| [w, *a, *g]);
+        // Past mmvq's rows the shared expert's down runs as its ops first, the order the refused path adds in.
+        let wide = sh.is_some() && self.moe_wide(rows);
+        if let (true, Some(sh)) = (wide, &sh) {
+            self.shared_down_add(s, sh, x)?;
+        }
+        let three = sd.as_ref().filter(|_| !wide).map(|(w, a, g)| [w, *a, *g]);
         match self.fused_call(three.is_some(), || {
             ops::fused_moe_down(s, &down, &act, &ids, &weights, three, x)
         }) {
             Err(KError::Unsupported) => {
-                if let Some(sh) = &sh {
+                if let Some(sh) = sh.as_ref().filter(|_| !wide) {
                     self.shared_down_add(s, sh, x)?;
                 }
                 let t = Tensor::new(&self.sc.gate, 0, DType::F16, &[rows, d])?;
@@ -3842,6 +4192,50 @@ impl Transformer {
         Ok(act)
     }
 
+    /// [`Transformer::fused_act`] with the shared expert's activation of `h` into `shared_act` in the same call
+    /// (`fused_moe_gate_up_shared`); refused, its ops ([`Transformer::shared_act_in`]) then [`Transformer::fused_act`].
+    fn fused_act_shared(
+        &self,
+        s: &Stream,
+        [gate, up]: [W; 2],
+        sh: &qwen35::Shared,
+        h: &Tensor,
+        ids: &Tensor,
+        shared_act: &Tensor,
+    ) -> Result<Tensor<'_>, KError> {
+        let m = self.moe.ok_or(KError::InvalidArg)?;
+        let (rows, k, ef) = (h.shape()[0], i64::from(m.used), i64::from(m.ffn));
+        let act = Tensor::new(&self.sc.act, 0, DType::F16, &[rows, k, ef])?;
+        let (g, u) = (self.t(gate)?, self.t(up)?);
+        let (sg, su) = (self.t(sh.gate)?, self.t(sh.up)?);
+        match self.fused_call(true, || {
+            ops::fused_moe_gate_up_shared(s, &g, &u, h, ids, &act, [&sg, &su, shared_act])
+        }) {
+            Err(KError::Unsupported) => {
+                self.shared_act_in(s, sh, h)?;
+                self.fused_act(s, [gate, up], h, ids)
+            }
+            r => r.map(|()| act),
+        }
+    }
+
+    /// Whether a MoE block at `rows` rows runs its shared expert inside the routed experts' passes
+    /// ([`Fused::moe_shared`]): from 3 rows (the staged passes) to mmvq's rows, where `fused_moe_in` and the fused
+    /// path both run. The backend may still refuse (shapes, LARCH_METAL_MOE_SHARED=0): its ops then run.
+    fn moe_shared_inside(
+        &self,
+        layer: usize,
+        host: bool,
+        shared: Option<&qwen35::Shared>,
+        rows: i64,
+    ) -> bool {
+        shared.is_some()
+            && self.fused_on.moe_shared
+            && (3..=MMVQ_SLICE_ROWS).contains(&rows)
+            && self.moe_in_fusable(layer, shared, rows)
+            && self.moe_fusable(layer, host, shared, rows)
+    }
+
     /// The shared expert's down projection of its activation (in t) through the scratch gate, times its gate, added
     /// onto `x`: [`Transformer::shared_ffn`]'s end and the residual add, on the fused path's placement.
     fn shared_down_add(
@@ -3856,9 +4250,24 @@ impl Transformer {
         ops::add(s, x, &y, x)
     }
 
+    /// Whether a MoE block at `rows` rows takes the fused entries past mmvq's rows, its shared expert beside them:
+    /// [`Fused::moe_wide`] to `FUSED_ID_ROWS - 1` on the matrix tile's rows, [`Fused::moe_prompt`] from there on
+    /// Apple10 Metal.
+    fn moe_wide(&self, rows: i64) -> bool {
+        let apple10 = self.backend == Backend::Metal && self.arch_code >= planes::APPLE10;
+        match rows {
+            ..=MMVQ_SLICE_ROWS => false,
+            r if r < FUSED_ID_ROWS => {
+                self.fused_on.moe_wide && metal_matrix_rows(self.backend, self.arch_code, r)
+            }
+            _ => self.fused_on.moe_prompt && apple10,
+        }
+    }
+
     /// Whether layer `layer`'s MoE block at `rows` rows takes [`Transformer::fused_moe`]: a resident layer, no
     /// adapters or router deltas, every projection on mmvq, room for the shared expert's activation in t (and
-    /// for its refused down's output in gate), and a store layer's picks in its slots.
+    /// for its refused down's output in gate), and a store layer's picks in its slots. Past mmvq's rows
+    /// ([`Transformer::moe_wide`]) the shared expert's projections take their own routes instead.
     fn moe_fusable(
         &self,
         layer: usize,
@@ -3866,12 +4275,20 @@ impl Transformer {
         shared: Option<&qwen35::Shared>,
         rows: i64,
     ) -> bool {
-        let shared_ok =
-            shared.is_none_or(|sh| self.shared_fits(sh, rows) && self.takes_mmvq(sh.down, rows));
+        let shared_ok = match self.moe_wide(rows) {
+            // fused_moe_down's shared mmvq takes 16 rows (larch.h): the shared expert runs as its ops beside it.
+            true => {
+                let d = i64::from(self.cfg.d_model);
+                self.gate_holds_d() && shared.is_none_or(|sh| sh.gate.shape[0] <= 2 * d)
+            }
+            false => {
+                shared.is_none_or(|sh| self.shared_fits(sh, rows) && self.takes_mmvq(sh.down, rows))
+            }
+        };
         self.fusing_moe(self.fused_on.moe)
             && !host
             && !self.check.get()
-            && rows < FUSED_ID_ROWS
+            && (rows < FUSED_ID_ROWS || self.moe_wide(rows))
             && self.gate_holds_d()
             && shared_ok
             && self.adapters.get(layer).is_none_or(Option::is_none)
@@ -4499,6 +4916,14 @@ impl Model for Transformer {
         self.copy_slot(s, from, to)
     }
 
+    fn row_snapshots(&self) -> bool {
+        Transformer::row_snapshots(self)
+    }
+
+    fn snapshot_row(&mut self, slot: u32, row: u32, into: u32) -> Result<(), KError> {
+        Transformer::snapshot_row(self, slot, row, into)
+    }
+
     fn state_size(&self) -> usize {
         Transformer::state_size(self)
     }
@@ -4507,11 +4932,15 @@ impl Model for Transformer {
         self.read_state(s, slot, out)
     }
 
+    fn queue_state(&self, s: &Stream, slot: u32, into: &Buffer) -> Result<(), KError> {
+        Transformer::queue_state(self, s, slot, into)
+    }
+
     fn load_state(&mut self, s: &Stream, slot: u32, bytes: &[u8]) -> Result<(), KError> {
         self.set_state_bytes(s, slot, bytes)
     }
 
-    fn grow_state(&mut self, s: &Stream, want: u32, room: u64) -> Result<u32, KError> {
+    fn grow_state(&mut self, s: &Stream, want: u32, room: u64) -> Result<crate::Grown, KError> {
         self.grow_slots(s, want, room)
     }
 
@@ -4525,7 +4954,9 @@ impl Model for Transformer {
         st.map(qwen35::States::spares_free)
     }
 
-    fn begin_check(&mut self, _s: &Stream, slot: u32, rows: u32) -> Result<(), KError> {
+    fn begin_check(&mut self, s: &Stream, slot: u32, rows: u32) -> Result<(), KError> {
+        // The last step's queued replays free spares this check may take.
+        self.settle_step(s)?;
         self.check_begin(slot, rows)
     }
 
@@ -4537,8 +4968,13 @@ impl Model for Transformer {
         self.states.as_ref().is_some_and(qwen35::States::folds)
     }
 
-    fn begin_tree_check(&mut self, _s: &Stream, slot: u32, parents: &[i32]) -> Result<(), KError> {
+    fn mixed_checks(&self) -> bool {
+        self.mixed_check_steps()
+    }
+
+    fn begin_tree_check(&mut self, s: &Stream, slot: u32, parents: &[i32]) -> Result<(), KError> {
         let rows = u32::try_from(parents.len()).map_err(|_| KError::InvalidArg)?;
+        self.settle_step(s)?;
         self.tree_check_begin(slot, rows, parents.to_vec())
     }
 
@@ -4546,8 +4982,12 @@ impl Model for Transformer {
         self.check_end_path(s, slot, path)
     }
 
+    fn settle_checks(&mut self, s: &Stream) -> Result<(), KError> {
+        self.settle_step(s)
+    }
+
     fn route_table(&mut self, s: &Stream, slots: &[i32], lens: &[i32]) -> Result<(), KError> {
-        self.route_rows(s, slots.to_vec(), lens, true)
+        self.route_rows(s, slots.to_vec(), lens, true, 0)
     }
 
     fn forward_state(
@@ -4914,9 +5354,23 @@ impl Transformer {
                 router,
                 host,
                 shared,
+                cold,
                 ..
             } if self.moe_in_fusable(i, shared.as_ref(), rows) => {
-                Some(self.fused_moe_in(s, i, Some((&x, l.ffn_norm)), h, router, host, shared)?)
+                // A mixed layer's experts take no fused entry (below), so its shared expert's
+                // activation is made here, not left to their passes.
+                let inside =
+                    cold.is_none() && self.moe_shared_inside(i, host, shared.as_ref(), rows);
+                Some(self.fused_moe_in(
+                    s,
+                    i,
+                    Some((&x, l.ffn_norm)),
+                    h,
+                    router,
+                    host,
+                    shared,
+                    inside,
+                )?)
             }
             _ => {
                 ops::rmsnorm(s, &x, &w(l.ffn_norm)?, eps, h)?;
@@ -4940,7 +5394,9 @@ impl Transformer {
                 cold: None,
                 ..
             } if self.moe_fusable(i, host, shared.as_ref(), rows) => {
-                return self.fused_moe(s, i, router, [gate, up, down], shared, h, &x, made);
+                let inside =
+                    made.is_some() && self.moe_shared_inside(i, host, shared.as_ref(), rows);
+                return self.fused_moe(s, i, router, [gate, up, down], shared, h, &x, made, inside);
             }
             Ffn::Moe {
                 router,
@@ -5088,37 +5544,48 @@ impl Transformer {
                     &ar,
                 )?;
             }
-            if np > 0 && (b.check || b.tree_mask.is_some()) {
+            // A check step's prompt chunks ([`StepBatch::prompt_chunks`]) attend as a prompt step's,
+            // after its checks' spans.
+            let chunks = b.prefill_q_len.shape()[0];
+            let (pc, pr) = (i64::from(b.prompt_chunks), i64::from(b.prompt_rows));
+            let (cc, cr) = (chunks - pc, np - pr);
+            if cr > 0 && (b.check || b.tree_mask.is_some()) {
                 // Causal or tree spans: with exact checks at decode's splits, each row as
                 // attn_decode of that row alone over its branch; else at splits 0, where a backend
                 // may read a span's K and V once for all its rows.
-                let table = b.block_table.rows(nd, b.prefill_q_len.shape()[0])?;
-                let (qr, ar) = (q.rows(nd, np)?, attn.rows(nd, np)?);
+                let table = b.block_table.rows(nd, cc)?;
+                let (qr, ar) = (q.rows(nd, cr)?, attn.rows(nd, cr)?);
+                let mask = b.tree_mask.map(|m| m.rows(0, cr)).transpose()?;
                 ops::attn(
                     s,
                     &qr,
                     kv,
                     layer,
                     &table,
-                    &b.prefill_q_start,
-                    &b.prefill_q_len,
-                    b.tree_mask.as_ref(),
+                    &b.prefill_q_start.rows(0, cc)?,
+                    &b.prefill_q_len.rows(0, cc)?,
+                    mask.as_ref(),
                     0,
                     self.span_splits(b),
                     *scale,
                     &ar,
                 )?;
-            } else if np > 0 {
-                let table = b.block_table.rows(nd, b.prefill_q_len.shape()[0])?;
-                let (qr, ar) = (q.rows(nd, np)?, attn.rows(nd, np)?);
+            }
+            let prompt = match b.check || b.tree_mask.is_some() {
+                true => (pr > 0).then_some((cc, nd + cr, pc, pr)),
+                false => (np > 0).then_some((0, nd, chunks, np)),
+            };
+            if let Some((first, row, n, rows)) = prompt {
+                let table = b.block_table.rows(nd + first, n)?;
+                let (qr, ar) = (q.rows(row, rows)?, attn.rows(row, rows)?);
                 ops::attn_prefill(
                     s,
                     &qr,
                     kv,
                     layer,
                     &table,
-                    &b.prefill_q_start,
-                    &b.prefill_q_len,
+                    &b.prefill_q_start.rows(first, n)?,
+                    &b.prefill_q_len.rows(first, n)?,
                     *scale,
                     &ar,
                 )?;
@@ -5140,12 +5607,11 @@ impl Transformer {
     /// one-row decode (larch.h's verify contract); else 0, where a span's rows may share K and V
     /// reads (Metal's vv_attn_span). A row a threadgroup took 1.73 ms more at 8 rows than at 1 in
     /// an M5 check step, Splash's shared reads 0.08 ms (profiled, 8 Dec). LARCH_CHECK_SPAN=0, a
-    /// measuring switch, keeps decode's splits without exact checks (see dflash.rs span_attend).
+    /// measuring switch, keeps decode's splits without exact checks (see dflash.rs span_attend;
+    /// the engine pins decode's splits for a guessing load only where checks take them,
+    /// [`crate::checks_take_decode_splits`]).
     fn span_splits(&self, b: &StepBatch) -> u32 {
-        static SHARED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let shared =
-            *SHARED.get_or_init(|| !std::env::var("LARCH_CHECK_SPAN").is_ok_and(|v| v == "0"));
-        match self.exact_checks || !shared {
+        match self.exact_checks || !crate::check_spans_shared() {
             true => b.attn_splits,
             false => 0,
         }
@@ -5168,23 +5634,27 @@ impl Transformer {
             Mixer::Attn(a) => Some(a.kv_layer),
             Mixer::Gdn(_) => None,
         });
-        if let Some(layer) = attn.filter(|_| np > 0) {
+        // The check chunks only: a step's prompt chunks take the prompt kernels.
+        let cc = b.prefill_q_len.shape()[0] - i64::from(b.prompt_chunks);
+        let cr = np - i64::from(b.prompt_rows);
+        if let Some(layer) = attn.filter(|_| cr > 0) {
             let q = Tensor::new(&self.sc.q, 0, DType::F16, &qs)?;
             let out = Tensor::new(&self.sc.attn, 0, DType::F16, &qs)?;
-            let table = b.block_table.rows(nd, b.prefill_q_len.shape()[0])?;
+            let table = b.block_table.rows(nd, cc)?;
+            let mask = b.tree_mask.map(|m| m.rows(0, cr)).transpose()?;
             ops::attn(
                 s,
-                &q.rows(nd, np)?,
+                &q.rows(nd, cr)?,
                 kv,
                 layer,
                 &table,
-                &b.prefill_q_start,
-                &b.prefill_q_len,
-                b.tree_mask.as_ref(),
+                &b.prefill_q_start.rows(0, cc)?,
+                &b.prefill_q_len.rows(0, cc)?,
+                mask.as_ref(),
                 0,
                 self.span_splits(b),
                 1.0,
-                &out.rows(nd, np)?,
+                &out.rows(nd, cr)?,
             )?;
         }
         let h = Tensor::new(&self.sc.h, 0, DType::F16, &[1, c.d_model as i64])?;
@@ -5424,9 +5894,25 @@ impl Transformer {
         }
         // The taps' layers, dtypes and shapes are checked before the first op; row values are not.
         // ponytail: Qwen 4 taps only its final streams, the MTP block's input; tap its layers' streams
-        // when a drafter reads them.
+        // when a drafter reads them, and let `DraftShape::fits` take Qwen 4 then.
         if taps.is_some_and(|t| !t.layers.is_empty()) && self.q4.is_some() {
             return Err(KError::Unsupported);
+        }
+        // A check step's prompt chunks follow at least one check chunk, on a model that takes them, eagerly.
+        if b.prompt_chunks > 0 || b.prompt_rows > 0 {
+            let chunks = i64::from(b.prompt_chunks);
+            let ok = b.check
+                && b.prompt_chunks > 0
+                && chunks < b.prefill_q_len.shape()[0]
+                && i64::from(b.prompt_rows) >= chunks
+                && i64::from(b.prompt_rows) < np
+                && !s.capturing();
+            if !ok {
+                return Err(KError::InvalidArg);
+            }
+            if !self.mixed_check_steps() {
+                return Err(KError::Unsupported);
+            }
         }
         let taps = taps.map(|t| t.blocks(c).map(|out| (t, out))).transpose()?;
         self.check.set(b.check && self.exact_checks);
@@ -5453,8 +5939,8 @@ impl Transformer {
         {
             p.borrow_mut().begin(s, i64::from(b.prefill_rows))?;
         }
-        if let Some(b) = state {
-            self.route_state(s, b)?;
+        if let Some(st) = state {
+            self.route_state(s, st, b.prompt_chunks)?;
         }
         let c = &self.cfg;
         let (d, eps) = (c.d_model as i64, c.rms_eps);
@@ -5954,6 +6440,31 @@ mod tests {
         }
     }
 
+    /// The routed experts past 16 rows take the fused entries on Metal only: every other backend keeps the
+    /// sequence there (CUDA's fused entries run per pair, and its shared expert's mmvq stops at 16 rows).
+    #[test]
+    fn fused_moe_wide_is_metal_only() {
+        for arch in [75, 86, 89, 120] {
+            assert!(!fused_defaults(Backend::Cuda, arch).moe_wide, "sm_{arch}");
+        }
+        for backend in [Backend::Cpu, Backend::Hip] {
+            assert!(!fused_defaults(backend, 120).moe_wide, "{backend:?}");
+        }
+        for backend in [Backend::Cpu, Backend::Hip, Backend::Cuda] {
+            assert!(!fused_defaults(backend, 120).moe_prompt, "{backend:?}");
+            assert!(!fused_defaults(backend, 120).moe_shared, "{backend:?}");
+        }
+        if std::env::var_os("LARCH_METAL_MOE_SHARED").is_none() {
+            assert!(fused_defaults(Backend::Metal, planes::APPLE10).moe_shared);
+        }
+        if std::env::var_os("LARCH_METAL_FUSED_MOE_WIDE").is_none() {
+            assert!(fused_defaults(Backend::Metal, planes::APPLE10).moe_wide);
+        }
+        if std::env::var_os("LARCH_METAL_FUSED_MOE_PROMPT").is_none() {
+            assert!(!fused_defaults(Backend::Metal, planes::APPLE10).moe_prompt);
+        }
+    }
+
     #[test]
     fn no_profile_keeps_todays_routes_on_sm86_sm89_sm120() {
         for arch in [86, 89, 120] {
@@ -6163,6 +6674,32 @@ mod tests {
     /// Every measured sm_120 point of m1, m5 and m8 (70 SMs): the rows each projection routes and
     /// the measured rows it leaves on mmvq or dequant + gemm; and the model shapes never measured
     /// stay off the direct path at any row.
+    /// Metal's matrix tile takes a step's dense projections past mmvq's 16 rows to 128, on Apple GPU family 10 only;
+    /// no other backend, and mmvq's own rows keep mmvq (and the fused entries' routes).
+    #[test]
+    fn metal_matrix_rows_take_17_to_128_rows_on_apple10() {
+        for rows in [17, 18, 33, 64, 65, 100, 128] {
+            assert!(
+                metal_matrix_rows(Backend::Metal, planes::APPLE10, rows),
+                "{rows}"
+            );
+        }
+        for rows in [1, 2, 8, 16, 129, 512] {
+            assert!(
+                !metal_matrix_rows(Backend::Metal, planes::APPLE10, rows),
+                "{rows}"
+            );
+        }
+        for (backend, arch) in [
+            (Backend::Metal, 1009),
+            (Backend::Cuda, 120),
+            (Backend::Cpu, 0),
+            (Backend::Hip, 1100),
+        ] {
+            assert!(!metal_matrix_rows(backend, arch, 32), "{backend:?} {arch}");
+        }
+    }
+
     #[test]
     fn direct_quant_routes_follow_measured_sm120_points() {
         for backend in [Backend::Cuda, Backend::Cpu, Backend::Metal, Backend::Hip] {
@@ -6530,10 +7067,13 @@ mod tests {
 
     /// The token embedding a step gathers on the host (CPU_COMPUTE, then one upload into x) is the
     /// device's gather of the same rows, byte for byte, and its table is not in the weights buffer;
-    /// a default load keeps the table on the device (on a discrete CUDA device too).
-    fn host_embedding_is_the_device_gather(ordinal: i32) {
+    /// a default load keeps the table on the device (on a discrete CUDA device too). `in_map`: the
+    /// upload keeps the table in the file map, as one on Metal does, so it holds a step's rows only.
+    fn host_embedding_is_the_device_gather(ordinal: i32, in_map: bool) {
         let bytes = tiny::gguf(Arch::Qwen35Moe, 3);
-        let path = std::env::temp_dir().join(format!("larch-embd-{}.gguf", std::process::id()));
+        // Its own file: the tests run at once in one process.
+        let name = format!("larch-embd-{}-{in_map}.gguf", std::process::id());
+        let path = std::env::temp_dir().join(name);
         std::fs::write(&path, &bytes).unwrap();
         let dev = Device::open(ordinal).unwrap();
         let s = Stream::new(&dev).unwrap();
@@ -6552,7 +7092,10 @@ mod tests {
                 false,
             )
         };
-        let (on_host, on_dev) = (load(true).unwrap(), load(false).unwrap());
+        MAP_ROWS_ON_UPLOAD.set(in_map);
+        let on_host = load(true);
+        MAP_ROWS_ON_UPLOAD.set(false);
+        let (on_host, on_dev) = (on_host.unwrap(), load(false).unwrap());
         // A default load keeps the device table, even where the engine's loader would not: a
         // caller that never runs embed_tokens reads its input from it.
         let default = Transformer::load(&path, &dev, &s, 8).unwrap();
@@ -6564,6 +7107,14 @@ mod tests {
             .unwrap()
             .bytes;
         assert_eq!(on_dev.weights.bytes() - on_host.weights.bytes(), table);
+        // The host holds the whole table, or from the map only a step's rows (`max_rows`: 8).
+        let e = on_host.embd.as_ref().expect("a host embedding");
+        assert_eq!(e.rows.is_some(), in_map);
+        let held = match in_map {
+            true => table / tiny::VOCAB as u64 * 8,
+            false => table,
+        };
+        assert_eq!(e.table.bytes(), held);
         assert!(
             on_host.embed_and_head().is_none(),
             "lends a table it does not hold"
@@ -6600,7 +7151,12 @@ mod tests {
 
     #[test]
     fn a_host_embedding_is_the_device_gather_on_cpu() {
-        host_embedding_is_the_device_gather(CPU);
+        host_embedding_is_the_device_gather(CPU, false);
+    }
+
+    #[test]
+    fn a_host_embedding_in_the_map_is_the_device_gather_on_an_upload() {
+        host_embedding_is_the_device_gather(CPU, true);
     }
 
     /// [`host_embedding_is_the_device_gather`] on GPU 0 (discrete CUDA in practice):
@@ -6608,7 +7164,7 @@ mod tests {
     #[test]
     #[ignore = "needs a GPU"]
     fn a_host_embedding_is_the_device_gather_on_a_gpu() {
-        host_embedding_is_the_device_gather(0);
+        host_embedding_is_the_device_gather(0, false);
     }
 
     /// Qwen 4's n-gram table stays out of the weights buffer, and the fit plan prices it so.
@@ -7009,6 +7565,8 @@ mod tests {
             attn_splits: 0,
             check: false,
             tree_mask: None,
+            prompt_chunks: 0,
+            prompt_rows: 0,
         };
         let kv_bytes = u64::from(tiny::LAYERS) * 4 * 16 * tiny::KV_HEADS * tiny::HEAD_DIM * 2;
         let (k, v) = (
@@ -7067,6 +7625,8 @@ mod tests {
             attn_splits: 0,
             check: false,
             tree_mask: None,
+            prompt_chunks: 0,
+            prompt_rows: 0,
         };
         let n = ints[7].0.len();
         let out = Buffer::alloc(dev, (n * tiny::VOCAB as usize * 4) as u64)?;
