@@ -50,19 +50,15 @@ pub(crate) fn size(path: &Path) -> u64 {
     total
 }
 
-/// The folders counted so far, where they really are and what each added, and how much of them
-/// lies in the data folder.
+/// The folders counted so far, where they really are and what each added.
 struct Count {
-    data: Option<PathBuf>,
     seen: Vec<(PathBuf, u64)>,
-    in_data: u64,
 }
 
 impl Count {
     /// What `path` adds: nothing if it is, or is inside, a folder counted before; else its size
     /// less the folders counted before that it holds (a library added inside another, counted
-    /// first), so overlapping folders count once in either order. What lies in the data folder is
-    /// also added to `in_data`, so it is not counted again as other.
+    /// first), so overlapping folders count once in either order.
     fn add(&mut self, path: &Path) -> u64 {
         let Ok(real) = fs::canonicalize(path) else {
             return 0;
@@ -75,9 +71,6 @@ impl Count {
             .map(|(_, n)| n)
             .sum();
         let n = size(&real).saturating_sub(inner);
-        if self.data.as_ref().is_some_and(|d| real.starts_with(d)) {
-            self.in_data = self.in_data.saturating_add(n);
-        }
         self.seen.push((real, n));
         n
     }
@@ -88,24 +81,26 @@ impl Count {
 }
 
 /// `data`'s use by kind, with the libraries' files as models. A library inside the data folder
-/// (`<data>/models`, the first) is counted once, as models.
+/// (`<data>/models`, the first) is counted once, as models. A library that holds the data folder
+/// is counted after it, so the data folder's files count once, by kind, and the library adds only
+/// what lies outside it.
 pub(crate) fn disk_use(data: &Path, libraries: &[PathBuf]) -> DiskUse {
-    let mut c = Count {
-        data: fs::canonicalize(data).ok(),
-        seen: Vec::new(),
-        in_data: 0,
-    };
-    let models = libraries.iter().map(|l| c.add(l)).sum();
+    let mut c = Count { seen: Vec::new() };
+    let real = fs::canonicalize(data).ok();
+    let (holders, rest): (Vec<&PathBuf>, Vec<&PathBuf>) = libraries.iter().partition(|l| {
+        (real.as_ref().zip(fs::canonicalize(l).ok())).is_some_and(|(d, l)| d.starts_with(l))
+    });
     let mut use_ = DiskUse {
-        models,
+        models: rest.iter().map(|l| c.add(l)).sum(),
         faster: c.sum(data, FASTER),
         doc_cache: c.sum(data, DOC_CACHE),
         web: c.sum(data, WEB),
         logs: c.sum(data, LOGS),
         chats: c.sum(data, CHATS),
-        other: 0,
+        // The rest of the data folder: what the libraries and kinds above did not count.
+        other: c.add(data),
     };
-    use_.other = size(data).saturating_sub(c.in_data);
+    use_.models += holders.iter().map(|l| c.add(l)).sum::<u64>();
     use_
 }
 
@@ -190,6 +185,29 @@ mod tests {
         ] {
             assert_eq!(disk_use(&data, &libs).models, 110, "{libs:?}");
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A library that holds the data folder adds to models only what lies outside it: the data
+    /// folder's files count once, by kind.
+    #[test]
+    fn a_library_holding_the_data_folder_counts_its_files_once() {
+        let dir = scratch("holds-data");
+        let data = dir.join("data");
+        write(&dir.join("a.gguf"), 1000);
+        write(&data.join("models/b.gguf"), 100);
+        write(&data.join("chat/x.jsonl"), 10);
+        write(&data.join("desktop.json"), 7);
+        let got = disk_use(&data, &[data.join("models"), dir.clone()]);
+        assert_eq!(
+            got,
+            DiskUse {
+                models: 1100,
+                chats: 10,
+                other: 7,
+                ..DiskUse::default()
+            }
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
