@@ -642,10 +642,19 @@ def compare_table(files, runs):
     return lines
 
 
+# 14845f9 made larch bench time an OpenAI stream's TTFT to its first event with text (an empty first event goes
+# to t_first_event_ms); params.ttft_on_text came later.
+TEXT_TTFT_SINCE = "2026-12-10T17:25:50Z"
+
+
 def ttft_on_text(d):
-    """Whether an OpenAI-engine run's TTFT timed its first event with text (params.ttft_on_text); results
-    from before 15 Dec 2026 have no field and timed the first event, text or not."""
-    return bool(d["params"].get("ttft_on_text", False))
+    """Whether an OpenAI-engine run's TTFT timed its first event with text: params.ttft_on_text where the run
+    has it; else a request with t_first_event_ms, or a start after 14845f9, says text; else (the vLLM rows of
+    fresh-sweep-2026-11-25) the first event, text or not."""
+    if "ttft_on_text" in d["params"]:
+        return bool(d["params"]["ttft_on_text"])
+    return (any("t_first_event_ms" in r for r in d.get("requests", []))
+            or d.get("started_at", "") >= TEXT_TTFT_SINCE)
 
 
 def compare_problems(files, runs):
