@@ -2600,7 +2600,7 @@ pub fn engine(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
         );
     let total = s.gpu_bytes();
     let (w, kvb) = sm.map_or((0, 0), |x| (x.weights_bytes, x.kv_total_bytes));
-    let used = sm.and_then(|x| x.gpu_used_bytes).unwrap_or(w + kvb);
+    let (w, kvb, used) = logic::memory_split(w, kvb, sm.and_then(|x| x.gpu_used_bytes));
     // Beside a 500 wide memory card, a narrow page left the throughput a sliver ("10 min agonow"):
     // there the two stack.
     let stack = s.room - PAGE_X * 2. < ENGINE_ROW;

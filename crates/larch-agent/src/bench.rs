@@ -2473,7 +2473,7 @@ impl Ask<'_> {
         r.margin = reading.map(|g| g.margin);
         r.call = reading.map(|g| g.call);
         let close = reading.is_none_or(|g| g.margin < self.routing.margin);
-        r.again = close && self.family == Family::Qwen3 && self.thinking.budget > 0;
+        r.again = close && run::thinks(Some(self.family)) && self.thinking.budget > 0;
         *routed = Some(r);
         let p = match r.again {
             true => self.params(Kind::Chat, false, false),

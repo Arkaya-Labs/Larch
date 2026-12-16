@@ -996,6 +996,7 @@ impl<'a> Turn<'a> {
         };
         let parked = a.session.tokens_in_kv();
         let blocks = |text: &str| blocks_of(turn_tokens(parked, text.len(), reply, close));
+        let family = a.family;
         let session = &mut a.session;
         let stream = match next {
             Next::Turn(text) | Next::User(text)
@@ -1004,7 +1005,7 @@ impl<'a> Turn<'a> {
                 let images = std::mem::take(&mut a.run.images);
                 let blocks = blocks(&text);
                 seats.seat_sized(class, &never, blocks, || {
-                    session.send_images(&text, &images, reading(params))
+                    session.send_images(&text, &images, reading(params, family))
                 })
             }
             Next::Turn(text) | Next::User(text) => {
@@ -1319,7 +1320,7 @@ impl<'a> Turn<'a> {
         };
         let read = read.ok();
         let close = failed.is_none() && reading.is_none_or(|r| r.margin < a.margin);
-        let thinks = a.family == Some(Family::Qwen3) && a.thinking.budget > 0;
+        let thinks = thinks(a.family) && a.thinking.budget > 0;
         let again = close && thinks;
         let event = AuditEvent {
             kind: EventKind::Step,
@@ -3516,7 +3517,7 @@ impl NoRoom {
 /// Checks that the largest step `thinking` allows fits `context` tokens after a prompt of at
 /// least `prompt` tokens, as the facade reserves it: a chat step's thinking budget, the `close`
 /// it feeds after a cut, and the larger of the largest `call` and `answer_max_tokens`. The
-/// budget counts on Qwen3 only, the family that thinks.
+/// budget counts on the families that think ([`thinks`]).
 pub(crate) fn check_room(
     thinking: Thinking,
     family: Option<Family>,
@@ -3525,7 +3526,7 @@ pub(crate) fn check_room(
     close: u32,
     context: u32,
 ) -> Result<(), NoRoom> {
-    let thinks = family == Some(Family::Qwen3) && thinking.budget > 0;
+    let thinks = thinks(family) && thinking.budget > 0;
     let (budget, close) = if thinks {
         (thinking.budget, close)
     } else {
@@ -3601,10 +3602,19 @@ pub(crate) enum Kind {
     Worker,
 }
 
+/// Whether `family`'s models think before they answer, so a step sets its thinking and budget:
+/// Qwen3's format (Qwen 3.x and 4), and Inkling 2, which thinks at its template's default effort
+/// (0.9) unless told not to; with no thinking field its thinking was unbounded and ate the answer's
+/// cap (a web answer's 1,024 tokens went to thinking and the answer was empty).
+pub(crate) fn thinks(family: Option<Family>) -> bool {
+    matches!(family, Some(Family::Qwen3 | Family::Inkling))
+}
+
 /// One model step's parameters: greedy, thinking hidden, the allowed tools shown, and the
-/// thinking policy of its `kind`, set here only. Qwen3 thinks in chat and answer steps on
-/// `thinking.budget` (0 is off) and never in a retry or a worker; Llama 3 and Mistral get no
-/// thinking field. A step that may call a tool gets the budget plus the largest `max_args_tokens`
+/// thinking policy of its `kind`, set here only. A family that [`thinks`] does so in chat and
+/// answer steps on `thinking.budget` (0 is off) and never in a retry or a worker (Inkling 2 with
+/// its effort left on and a budget of 0, which closes its thinking at once); Llama 3 and
+/// Mistral get no thinking field. A step that may call a tool gets the budget plus the largest `max_args_tokens`
 /// of the tools shown (or `answer_max_tokens` when that is more), so the hidden block never eats
 /// a call's room; an answer step has no cap unless `answer_max_tokens` sets one, and then still
 /// the room of a call, as the model may call another tool after a result.
@@ -3617,8 +3627,8 @@ pub(crate) fn params(
     namespace: u64,
 ) -> GenParams {
     let specs = registry.specs(allow);
-    let qwen3 = family == Some(Family::Qwen3);
-    let thinks = qwen3 && thinking.budget > 0 && matches!(kind, Kind::Chat | Kind::Answer);
+    let thinker = thinks(family);
+    let thinks = thinker && thinking.budget > 0 && matches!(kind, Kind::Chat | Kind::Answer);
     let budget = if thinks { thinking.budget } else { 0 };
     let call = specs.iter().map(|s| s.max_args_tokens).max();
     let reply = match (call, thinking.answer_max_tokens) {
@@ -3627,14 +3637,23 @@ pub(crate) fn params(
         (None, answer) => Some(answer),
         (Some(call), answer) => Some(call.max(answer)),
     };
+    // Inkling 2 writes its effort near the prompt's top, before the whole chat, so a step that
+    // switched it would have the chat read again from its first token (its state is reused all or
+    // nothing): its steps keep the effort on and close any thinking at once (a budget of 0).
+    let (thinking, thinking_budget) = match (thinker, thinks) {
+        (false, _) => (None, None),
+        (true, true) => (Some(true), Some(budget)),
+        (true, false) if family == Some(Family::Inkling) => (Some(true), Some(0)),
+        (true, false) => (Some(false), None),
+    };
     GenParams {
         max_tokens: reply.map_or(0, |reply| budget.saturating_add(reply)),
         temperature: Some(0.0),
         cache_namespace: namespace,
         tools: specs.iter().map(ToolSpec::function).collect(),
         hide_thinking: true,
-        thinking: qwen3.then_some(thinks),
-        thinking_budget: thinks.then_some(budget),
+        thinking,
+        thinking_budget,
         ..GenParams::default()
     }
 }
@@ -3642,15 +3661,18 @@ pub(crate) fn params(
 /// The step that sends the user's images: the same step without thinking, its budget given
 /// back. On the image eval (bench/image-eval, 256 items), the chat's hidden 100-token think block
 /// made answers worse (Qwen3.5-0.8B −0.045, p=0.05; 2B −0.016) and showed the first words 1-1.5 s
-/// later. A model without a thinking field is left as it is.
-pub(crate) fn reading(mut p: GenParams) -> GenParams {
+/// later. A model without a thinking field is left as it is; Inkling 2 keeps its effort and closes
+/// its thinking at once (`params`).
+pub(crate) fn reading(mut p: GenParams, family: Option<Family>) -> GenParams {
     if let Some(budget) = p.thinking_budget.take()
         && p.max_tokens > 0
     {
         p.max_tokens = p.max_tokens.saturating_sub(budget).max(1);
     }
-    if p.thinking.is_some() {
-        p.thinking = Some(false);
+    match (p.thinking, family) {
+        (None, _) => {}
+        (Some(_), Some(Family::Inkling)) => p.thinking_budget = Some(0),
+        (Some(_), _) => p.thinking = Some(false),
     }
     p
 }
@@ -4585,7 +4607,10 @@ mod tests {
         let chat = &crate::CHAT_TOOLS[..];
         let on = Thinking::default();
         let read = |allow: &[&str], family, kind| {
-            let p = reading(params(&Registry::builtin(), allow, family, kind, on, 0));
+            let p = reading(
+                params(&Registry::builtin(), allow, family, kind, on, 0),
+                family,
+            );
             (p.thinking, p.thinking_budget, p.max_tokens)
         };
         // Qwen3's chat step loses its think block and the budget's room, and keeps a call's.
@@ -4604,6 +4629,13 @@ mod tests {
                 "{family:?}"
             );
         }
+        // Inkling 2 keeps its effort, so the next step reuses the chat, and closes its thinking.
+        let inkling = Some(Family::Inkling);
+        assert_eq!(read(chat, inkling, Kind::Chat), (Some(true), Some(0), 1024));
+        assert_eq!(
+            read(chat, inkling, Kind::Retry),
+            policy(chat, inkling, Kind::Retry, on)
+        );
     }
 
     #[test]
@@ -4628,7 +4660,26 @@ mod tests {
             (&[][..], Kind::Worker, (Some(false), None, 0)),
         ] {
             assert_eq!(policy(allow, qwen3, kind, on), want, "{kind:?} {allow:?}");
+            // Inkling 2 thinks unless told not to: unbudgeted, it spent a web answer's whole cap.
+            // Its effort sits before the whole chat, so a step without thinking keeps it on and
+            // closes its thinking at once (a budget of 0): the next step reuses the chat.
+            let inkling = Some(Family::Inkling);
+            let want = match want {
+                (Some(false), None, cap) => (Some(true), Some(0), cap),
+                want => want,
+            };
+            assert_eq!(
+                policy(allow, inkling, kind, on),
+                want,
+                "Inkling {kind:?} {allow:?}"
+            );
         }
+        let inkling = Some(Family::Inkling);
+        let off = Thinking { budget: 0, ..on };
+        assert_eq!(
+            policy(chat, inkling, Kind::Chat, off),
+            (Some(true), Some(0), 1024)
+        );
         // Llama 3, Mistral and a model without a tool format get no thinking field, in any step.
         for family in [Some(Family::Llama3), Some(Family::Mistral), None] {
             for kind in [Kind::Chat, Kind::Answer, Kind::Retry, Kind::Worker] {

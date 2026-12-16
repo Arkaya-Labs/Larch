@@ -981,7 +981,9 @@ impl WebAnswer {
         };
         // A think block cut at its budget, then "not found": the thinking stopped before it
         // weighed the pages, so the reader answers again without it, as the writer does.
-        let cut = a.timings.thinking_cut;
+        // A budget of 0 (Inkling 2 with thinking off) closes every thinking message unread: no
+        // thought was cut short, and the same request would refuse the same way.
+        let cut = a.timings.thinking_cut && thinking.budget > 0;
         if cut && refuses(&a.text) {
             log.write(AuditEvent {
                 wall_ms: Some(ms(start)),

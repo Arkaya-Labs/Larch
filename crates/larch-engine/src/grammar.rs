@@ -12,13 +12,17 @@ use regex_automata::dfa::{Automaton, StartKind, dense};
 use regex_automata::nfa::thompson;
 use regex_automata::util::{primitives::StateID, start};
 use regex_automata::{Anchored, MatchKind};
+/// `text` as a pattern that matches it literally, for callers building one.
+pub use regex_syntax::escape;
 use serde_json::{Map, Value};
 
 use crate::sample::{Row, sample, top};
 use crate::{MAX_SCORE_IDS, SampledToken, SamplingParams};
 
-/// The DFA's (and its determinization's) memory limit; a pattern past it is refused.
-const DFA_LIMIT: usize = 32 << 20;
+/// The DFA's (and its determinization's) memory limit; a pattern past it is refused. 64 MiB: the
+/// app's chat-title pattern is about 17 MB alone and 33.8 MB inside Inkling 2's message tags
+/// (`Runtime::framed`), so at 32 MiB every Inkling title failed ("invalid request 21").
+const DFA_LIMIT: usize = 64 << 20;
 /// Whitespace between JSON tokens: one space, or one newline and at most 16 spaces of indent, so
 /// a model cannot loop on whitespace.
 const WS: &str = r"(?: |\n {0,16})?";
@@ -71,6 +75,54 @@ impl fmt::Display for GrammarError {
 }
 
 impl std::error::Error for GrammarError {}
+
+/// `pattern` held between the literal texts `open` and `close`, as a [`Grammar::pattern`] matched
+/// whole: a model whose answer sits in a message's tags (Inkling 2's
+/// `<|message_model|><|content_text|>...<|end_message|>`) is held to the caller's pattern inside
+/// them. Its `^` and `$` (in any mode) held at the whole output's ends, where the tags now stand,
+/// so they become the answer text's ends: they are dropped, as a whole match already starts and
+/// ends there. A pattern that does not parse, or an empty one, comes back as it is, so its
+/// compile refuses it as before rather than the tags making it valid.
+pub fn between(pattern: &str, open: &str, close: &str) -> String {
+    use regex_syntax::hir::{Capture, Hir, HirKind, Look, Repetition};
+    let Some(hir) = (!pattern.is_empty())
+        .then(|| regex_syntax::parse(pattern).ok())
+        .flatten()
+    else {
+        return pattern.to_owned();
+    };
+    let anchor = |l: Look| {
+        matches!(
+            l,
+            Look::Start | Look::End | Look::StartLF | Look::EndLF | Look::StartCRLF | Look::EndCRLF
+        )
+    };
+    fn unanchored(h: &Hir, anchor: &dyn Fn(Look) -> bool) -> Hir {
+        let all = |hs: &[Hir]| hs.iter().map(|h| unanchored(h, anchor)).collect::<Vec<_>>();
+        match h.kind() {
+            HirKind::Look(l) if anchor(*l) => Hir::empty(),
+            HirKind::Concat(hs) => Hir::concat(all(hs)),
+            HirKind::Alternation(hs) => Hir::alternation(all(hs)),
+            HirKind::Repetition(r) => Hir::repetition(Repetition {
+                sub: Box::new(unanchored(&r.sub, anchor)),
+                ..r.clone()
+            }),
+            HirKind::Capture(c) => Hir::capture(Capture {
+                sub: Box::new(unanchored(&c.sub, anchor)),
+                ..c.clone()
+            }),
+            _ => h.clone(),
+        }
+    }
+    let looks = hir.properties().look_set();
+    let anchored = looks.iter().any(anchor);
+    let inner = match anchored {
+        true => unanchored(&hir, &anchor).to_string(),
+        false => pattern.to_owned(),
+    };
+    let (open, close) = (regex_syntax::escape(open), regex_syntax::escape(close));
+    format!("{open}(?:{inner}){close}")
+}
 
 /// The JSON a schema describes, as a [`Grammar::pattern`]: `type` (and type lists), `properties`
 /// in schema order with `required` (optional ones skippable), `enum`, `const`, `items`,
@@ -870,6 +922,32 @@ mod tests {
         assert!(matches!(
             json_schema_regex(&json!({"allOf": [{"type": "integer"}]})),
             Err(GrammarError::Unsupported(_))
+        ));
+    }
+
+    /// A pattern held between a message's tags keeps its anchors at the answer text's ends, and
+    /// an empty or broken one stays refused rather than the tags making it valid.
+    #[test]
+    fn between_tags_anchors_hold_at_the_text() {
+        let (open, close) = ("<|m|><|t|>", "<|e|>");
+        let held = |p: &str, text: &str| {
+            let g = untriggered(&between(p, open, close));
+            matches(&g, &format!("{open}{text}{close}")).unwrap()
+        };
+        for p in ["^foo$", "foo", "(?m)^foo$", r"\Afoo\z", "^(?:foo|bar)$"] {
+            assert!(held(p, "foo"), "{p}");
+            assert!(!held(p, "fooo"), "{p}");
+        }
+        assert!(held("^a+$|^b$", "b") && held("^a+$|^b$", "aaa"));
+        assert_eq!(between("", open, close), "");
+        assert_eq!(between("(", open, close), "(");
+        assert!(matches!(
+            matches(&untriggered(&between("", open, close)), ""),
+            Err(GrammarError::Empty)
+        ));
+        assert!(matches!(
+            matches(&untriggered(&between("(", open, close)), ""),
+            Err(GrammarError::Pattern(_))
         ));
     }
 

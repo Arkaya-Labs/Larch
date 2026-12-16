@@ -3881,9 +3881,9 @@ impl Engine {
 
     /// The DeviceSample after each DeploymentSnapshot, with `sample_tick` 0: it is not one of the
     /// sampler's (`lifecycle::sampler`). Read through NVML where the engine opened it; else, on
-    /// CUDA, the VRAM fields from the device props (both Missing if that read fails) and the rest
-    /// Missing, since the device has them; elsewhere every field Unsupported, at T0, so a T0 ring
-    /// knows.
+    /// CUDA and Metal, the VRAM fields from the device props (both Missing if that read fails) and
+    /// the rest Missing on CUDA, since the device has them, and Unsupported on Metal; elsewhere
+    /// every field Unsupported, at T0, so a T0 ring knows.
     fn push_device(&mut self, caps: &Capabilities) {
         let tier =
             if caps.backend == Backend::Cuda && self.value(knob_id::TELEMETRY_TIER) as u32 == 1 {
@@ -3900,9 +3900,16 @@ impl Engine {
                     (MU64::unsupported(), MF32::unsupported())
                 };
                 // CUDA's props trim the memory pool, so without NVML VRAM is read at load only.
+                // Metal's free is the working set less currentAllocatedSize: what a model
+                // streaming experts from the SSD really holds, not its file size. It is read when
+                // this sample is pushed, at load and reload only (no NVML sampler runs on Metal),
+                // so memory allocated later, such as state slots `grow_state` adds, shows after
+                // the next reload.
+                // ponytail: push a Metal sample on the engine's tick (one property read) if the
+                // memory card is found stale after a grow.
                 let (used, total) =
                     match caps.backend {
-                        Backend::Cuda => self.s.device().props().map_or(
+                        Backend::Cuda | Backend::Metal => self.s.device().props().map_or(
                             (MU64::missing(), MU64::missing()),
                             |p| {
                                 (

@@ -4712,6 +4712,17 @@ mod tests {
             "Mount Fuji is a majestic dormantstratovolcanoinJapan"
         ));
         assert!(!held(" Leading Space"));
+        // Held in Inkling 2's text message (`Runtime::framed`) it still compiles: it sits near
+        // the DFA size limit, and at 32 MiB it did not ("could not name this chat: invalid
+        // request 21").
+        let framed = larch_engine::grammar::between(
+            NAME_PATTERN,
+            "<|message_model|><|content_text|>",
+            "<|end_message|>",
+        );
+        let vocab: Arc<[Vec<u8>]> = vec![b"a".to_vec()].into();
+        larch_engine::grammar::Compiled::new(&framed, vocab)
+            .expect("the title pattern compiles framed for Inkling 2");
     }
 
     /// The kept title loses words past 40 characters and its loose ends; punctuation alone is
