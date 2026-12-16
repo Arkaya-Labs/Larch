@@ -164,9 +164,14 @@ struct pl_moe_args {
 // scatter (LARCH_METAL_MOE_GROUP_SCATTER): 1 places the routes as Splash's moe_group_routes_phase does, each thread
 // its routes t, t + threads, .. at its expert's next row from a threadgroup atomic cursor, so an expert's routes come
 // in no fixed order; 0 scans every route in order (ascending within an expert).
+// remap (mmvq_id_mixed): 1 groups the routes by their ids, the table's experts, as mmvq_id on one tensor of them
+// does, and writes each tile's expert as its place in the store, table[e] for a hot slot and split - 1 - table[e] for
+// a cold one (vv_moe_remap's), the table's entries table_rs bytes apart: two experts on one slot keep their own tiles,
+// so their routes take the column tile or the matrix tile as they would on one tensor; 0 writes the ids' experts.
 struct pl_group_args {
   pl_u32 pairs, experts, tile_rows, column_rows;
-  pl_u32 grids, gather_parts, pass_columns, down_columns, sh_tiles, scatter, pad1, pad2;
+  pl_u32 grids, gather_parts, pass_columns, down_columns, sh_tiles, scatter, remap, split;
+  pl_u32 table_rs, pad1, pad2, pad3;
 };
 // What vv_pl_moe_group writes past the tiles with pl_group_args::grids: each a MTLDispatchThreadgroupsIndirectArguments
 // (x, y, z) of `count` live tiles, which an indirect dispatch launches as Splash's MoeTileCount grids launch its live

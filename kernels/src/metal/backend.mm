@@ -2512,13 +2512,33 @@ void pl_cold(pl_moe_args& p, const id_args& a, const view& w) {
   p.cold = a.cold - before;
 }
 
+// mmvq_id_mixed's places (mmvq_id_mixed below): w binds every hot and cold slot's bytes (w_hot's start to w_cold's
+// end), ids vv_moe_remap's places (ids_rs apart), cold w_cold's bytes past w_hot, experts the table's (the one tensor
+// mmvq_id would read), places the hot and cold slots, split the hot ones; table its i32 entries, table_rs apart.
+struct id_mixed {
+  arg w, ids, table;
+  uint64_t ids_rs, cold, table_rs;
+  int64_t experts, places;
+  uint32_t split;
+};
+
+// m (mmvq_id_mixed, GGUF rows): ids are the table's experts, which the grouping cuts into tiles as mmvq_id's on one
+// tensor of them does, then points each tile at its expert's place (pl_group_args::remap) in w, the view of every
+// place; the passes bind m's w, whose range holds the cold slots past a gap that w's places alone would not reach.
 void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, const view& ids, const view& wt,
-                const view& o, const id_args& a, arg* sums_out = nullptr, const sh_pass* sh = nullptr) {
+                const view& o, const id_args& a, arg* sums_out = nullptr, const sh_pass* sh = nullptr,
+                const id_mixed* m = nullptr) {
   writable(o);
+  // mmvq_id_mixed's places, on planes or GGUF rows (the passes' cold offset reads either): a layout pl_cold refuses
+  // is refused here, before anything is kept or encoded.
+  pl_moe_args p = {};
+  pl_cold(p, a, w);
   const kernels& kk = s->dev->k;
   const bool weighted = wt.b != nullptr;
-  const int64_t slots = ids.cols, n = o.shape[o.ndim - 1], k = w.cols, pairs = x.rows * slots, experts = w.rows / n;
+  const int64_t slots = ids.cols, n = o.shape[o.ndim - 1], k = w.cols, pairs = x.rows * slots,
+                experts = m ? m->experts : w.rows / n;
   const bool planes = pl_planes_of(w.dtype) != PL_FORMATS;
+  const arg wb = m ? m->w : input(w);  // the weights' binding: m's covers its cold slots past the gap
   const int tile = planes ? pl_tile(s, x.rows, pairs, experts) : 0;
   const uint32_t tile_rows = 8u << tile, max_tiles = pl_max_tiles(u32(pairs), u32(experts), tile_rows);
   // LARCH_METAL_MOE_IN_PLACE: a planes gate/up pass of at most 16 rows and at most its tiles' rows reads x's rows in
@@ -2548,7 +2568,8 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
   };
   mtl_stream::kept_route kr;
   bool reuse = false;
-  if (!u)
+  // A kept plan's tiles name the gate/up call's experts as w's rows, never remapped: a mixed call plans its own.
+  if (!u && !m)
     for (size_t i = 0; i < kept.size() && !reuse; ++i)
       if (same(kept[i])) {
         kr = kept[i];
@@ -2587,7 +2608,6 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
   const auto grid = [&](uint64_t field) {
     return input(arg{plan, base + uint64_t(pairs) * sizeof(pl_moe_tile) + field, 16});
   };
-  pl_moe_args p = {};
   if (!reuse) {
     pl_group_args ga = pl_grouping(u32(pairs), u32(experts), tile_rows);
     ga.scatter = s->dev->fed.moe_group_scatter ? 1u : 0u;
@@ -2598,7 +2618,12 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
       ga.down_columns = u32(k / 64);  // the kept down pass's: this gate/up call's k is that pass's n
       ga.sh_tiles = sh_tiles;
     }
-    groups(s, kk.moe_st_group, {input(ids), tl, rt}, ga, 1, 256);
+    if (m) {
+      ga.remap = 1;
+      ga.split = m->split;
+      ga.table_rs = u32(m->table_rs);
+    }
+    groups(s, kk.moe_st_group, {input(ids), tl, rt, m ? m->table : input(ids)}, ga, 1, 256);
     p.x_rs = x.ndim == 3 ? uint64_t(k) * 2 : x.rs;  // x per slot: route r slots + j is x's row r slots + j
     p.k = u32(k);
     p.slots = x.ndim == 3 ? 1u : u32(slots);
@@ -2621,7 +2646,6 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
     const pl_offsets l = pl_layout(p.fmt, uint64_t(w.rows), uint64_t(k));
     p.plane1 = l.plane1, p.meta = l.meta;
   }
-  pl_cold(p, a, w);  // mmvq_id_mixed's places, on planes or GGUF rows (the passes' cold offset reads either)
   p.sh_first = exact ? 1u : 0u;  // the shared tiles before the routed ones, which the live grids end at
   // A pass of `columns` threadgroups a tile: over the live tiles from the plan's grid entry `live` where there is one
   // (exact), else over pl_max_tiles' grid.
@@ -2657,8 +2681,8 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
     // Without shared tiles their four bindings repeat ones the pass already has, unread.
     const arg gu_grid = grid(offsetof(pl_moe_grids, pass));
     pass(planes ? kk.pl_st_gu[tile] : kk.moe_st_gu,
-         {xs, input(w), input(*u), input(tl), input(rt), at(o), ka, sh ? input(sh->x) : xs,
-          sh ? input(sh->w) : input(w), sh ? input(sh->up) : input(*u), sh ? at(sh->o) : ka},
+         {xs, wb, input(*u), input(tl), input(rt), at(o), ka, sh ? input(sh->x) : xs,
+          sh ? input(sh->w) : wb, sh ? input(sh->up) : input(*u), sh ? at(sh->o) : ka},
          exact ? &gu_grid : nullptr, n / 32);
     if (keep) {
       mtl_stream::kept_route c;
@@ -2688,8 +2712,8 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
   const bool down_live = exact && (!reuse || (kr.grids && kr.down_columns == u32(n / 64) && kr.sh_tiles == sh_tiles));
   const arg down_grid = grid(reuse ? offsetof(pl_moe_grids, down) : offsetof(pl_moe_grids, pass));
   pass(planes ? kk.pl_st_down[tile] : kk.moe_st_down,
-       {input(xg), input(w), input(tl), input(rt), weighted ? part : at(o), sh ? input(sh->x) : input(xg),
-        sh ? input(sh->w) : input(w)},
+       {input(xg), wb, input(tl), input(rt), weighted ? part : at(o), sh ? input(sh->x) : input(xg),
+        sh ? input(sh->w) : wb},
        down_live ? &down_grid : nullptr, n / 64);
   if (weighted && sums_out) {  // the caller adds them by weight itself (fused_moe_down's tail)
     *sums_out = part;
@@ -2743,7 +2767,8 @@ void moe_planes(mtl_stream* s, const view& w, const view* u, const view& x, cons
                    sums = weighted ? uint64_t(pairs * n) * 4 : 0;
     id<MTLBuffer> scratch = moe_scratch(s, tiles + routes + sums);
     const arg tl{scratch, 0, tiles}, rt{scratch, tiles, routes}, part{scratch, tiles + routes, sums};
-    groups(s, kk.moe_st_group, {input(ids), tl, rt}, pl_grouping(u32(pairs), u32(w.rows / n), 2), 1, 256);
+    groups(s, kk.moe_st_group, {input(ids), tl, rt, input(ids)}, pl_grouping(u32(pairs), u32(w.rows / n), 2), 1,
+           256);
     pl_moe_args p = {};
     p.x_rs = x.ndim == 3 ? uint64_t(k) * 2 : x.rs;  // the gate/up pass reads row route / slots, the down pass route
     p.out_rs = uint64_t(n) * ((weighted || o.dtype == LARCH_F32) ? 4 : 2);
@@ -2791,16 +2816,8 @@ void moe_planes(mtl_stream* s, const view& w, const view* u, const view& x, cons
   }
 }
 
-// mmvq_id_mixed's places for mmvq_id's kernels (id_run): w spans w_hot's rows through w_cold's, ids are
-// vv_moe_remap's (ids_rs apart), split and cold are id_args'. experts (the table's) picks the kernels as mmvq_id
-// picks them on one tensor of that many experts; places (hot slots plus cold ones) sizes the grouped kernels' lists.
-struct id_mixed {
-  arg w, ids;
-  uint64_t ids_rs, cold;
-  int64_t experts, places;
-  uint32_t split;
-};
-
+// mmvq_id_mixed's id_mixed (above moe_staged) for mmvq_id's kernels: experts (the table's) picks the kernels as
+// mmvq_id picks them on one tensor of that many experts; places sizes the grouped kernels' lists.
 // 4 simdgroups per threadgroup over w's columns, by (row, slot) pairs, or by rows when weighted. m: mmvq_id_mixed's
 // places, null for mmvq_id.
 static void id_run(larch_stream* vs, const cpu::mmvq_id_checked& c, const id_mixed* m) {
@@ -2836,24 +2853,23 @@ static void id_run(larch_stream* vs, const cpu::mmvq_id_checked& c, const id_mix
     return;
   }
   // LARCH_METAL_MOE_STAGED_ROWS: the staged passes where mmvq_id on one tensor of the table's experts takes them, so
-  // mmvq_id_mixed keeps mmvq_id's bytes (larch.h) though the passes are not row-invariant. Mixed, they read the
-  // store's places (vv_moe_remap's ids, a's cold), as the planes branch above does.
+  // mmvq_id_mixed keeps mmvq_id's bytes (larch.h) though the passes are not row-invariant. Mixed, the routes are
+  // grouped by the table's experts, as on that tensor, so experts sharing a slot keep their own tiles (and so the
+  // column tile or the matrix tile mmvq_id gives them), and each tile reads its expert's place (moe_staged's m).
+  // Mixed calls the passes cannot read are UNSUPPORTED, never another kernel's bytes: Q4_K and Q5_K load 16 bytes at
+  // a time (staged_fits' w.off test), from the cold slots too, and pl_cold (moe_staged's first step) takes no w_cold
+  // that starts before the hot slots' end. The store's slots and temporary area are whole 16-byte copies, one after the other (store.rs).
   view sw = w;
   if (m) sw.rows = sw.shape[0] = m->experts * n;
   if (!b.b && staged_fits(s, sw, x, ids, o, weighted)) {
-    view si = ids;
-    mtl_buffer sib{};
     if (m) {
-      if (m->places > MOE_ROUTE_MAX) throw unsupported("mmvq_id_mixed: staged over more than 512 hot and cold slots");
-      // Q4_K and Q5_K blocks load 16 bytes at a time (staged_fits' w.off test), from the cold slots too.
       if ((w.dtype == LARCH_Q4_K || w.dtype == LARCH_Q5_K) && m->cold % 16)
         throw unsupported("mmvq_id_mixed: staged cold slots off 16-byte alignment");
-      sib.buf = m->ids.buf;
-      sib.bytes = m->ids.off + m->ids.len;
-      si.b = &sib, si.off = m->ids.off, si.rs = m->ids_rs;
-      sw.rows = sw.shape[0] = m->places * n;
+      if (m->table_rs > UINT32_MAX)  // pl_group_args::table_rs is 32 bits
+        throw unsupported("mmvq_id_mixed: staged over a table of entries 4 GiB or more apart");
+      sw.rows = sw.shape[0] = m->places * n;  // the view of every place, which the tiles address
     }
-    moe_staged(s, sw, nullptr, x, si, wt, o, a);
+    moe_staged(s, sw, nullptr, x, ids, wt, o, a, nullptr, nullptr, m);
     return;
   }
   // ponytail: grouped only up to k = 1024 MOE_GROUP_T (qwen3moe's 2048); raise MOE_GROUP_T when a model's k does.
@@ -2996,8 +3012,8 @@ larch_status mmvq_id_mixed(larch_stream* vs, const larch_tensor* w_hot, const la
     const arg idx{s->moe_ids, 0, bytes};
     each(s, ks(vs).moe_remap, {input(ids), input(table), idx}, remap_args{ids.rs, table.rs, u32(slots), u32(hot)},
          slots, c.id.x.rows);
-    const id_mixed m{input(arg{w.b->buf, w.off, ca.off + ca.len - w.off}), input(idx), uint64_t(slots) * 4,
-                     cold.off - w.off, table.rows, hot + cold.rows / n, u32(hot)};
+    const id_mixed m{input(arg{w.b->buf, w.off, ca.off + ca.len - w.off}), input(idx), input(table),
+                     uint64_t(slots) * 4, cold.off - w.off, table.rs, table.rows, hot + cold.rows / n, u32(hot)};
     id_run(vs, c.id, &m);
   });
 }

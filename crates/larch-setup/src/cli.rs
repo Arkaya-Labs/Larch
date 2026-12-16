@@ -128,7 +128,7 @@ fn progress(json: bool, component: &str, total: u64) -> impl FnMut(u64, u64) -> 
 }
 /// A default-No answer is safe for EOF, redirected input and unattended runs.
 fn ask(question: &str) -> Result<bool> {
-    eprint!("{question} [y/N] ");
+    eprint!("{question} [y/n] ");
     io::stderr().flush()?;
     let mut line = String::new();
     io::stdin().read_line(&mut line)?;
@@ -189,7 +189,7 @@ fn acquire(root: &Path, wait: bool) -> Result<Transaction> {
         match Transaction::acquire(root) {
             Err(Error::Busy) if wait => {
                 if !shown {
-                    eprintln!("waiting for the app and installation lock to close");
+                    eprintln!("Waiting for the app and installation lock to close");
                     shown = true;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
@@ -235,7 +235,7 @@ fn recover(t: &Transaction, roots: &Roots) -> Result<()> {
     let mut h = hooks(j.to.clone(), t.receipt()?, j.txn.clone(), roots)?;
     let direction = t.recover(&mut h, unpack::staged_ok)?;
     h.report_warnings()?;
-    eprintln!("recovered transaction {}: {direction:?}", j.txn);
+    eprintln!("Recovered transaction {}: {direction:?}", j.txn);
     Ok(())
 }
 fn saved(client: &Client, root: &Path) -> Result<Manifest> {
@@ -368,7 +368,7 @@ fn dry_run(
     root: &Path,
 ) -> Result<()> {
     for line in &plan.lines {
-        eprintln!("{line}");
+        eprintln!("{}", crate::log::sentence(line));
     }
     let components: serde_json::Map<_, _> = plan
         .downloads
@@ -527,13 +527,33 @@ fn mutate(
         }
         let paths = files::snapshot(t.root(), roots, &machine.target, &txn, os)?;
         let mut plan = plan::plan(old.as_ref(), &manifest, &req, &choice, &paths, os)?;
+        let purge = matches!(
+            req,
+            Request::Uninstall {
+                component: None,
+                purge: true
+            }
+        );
         if args.dry_run {
-            return dry_run(args, &plan, &choice, &manifest, machine.memory, roots, root);
+            dry_run(args, &plan, &choice, &manifest, machine.memory, roots, root)?;
+            // The purge lines are the plan's too: text on stderr, so --json is unchanged.
+            if purge {
+                models::plan_purge(roots, old.as_ref(), args.yes)?;
+            }
+            return Ok(());
         }
-        let changes_setup = plan
-            .steps
-            .iter()
-            .any(|s| matches!(s,txn::Step::Rename{to,..} if to==&paths.dest("setup",os)));
+        // Deleting setup's own files (an uninstall) needs the run copy as much as replacing them
+        // when the installed setup runs it (from PATH, or the installed Larch Setup window): it
+        // would delete itself, then fail to find itself. A copy outside setup's folder (a downloaded
+        // installer window, a test build) deletes them in place.
+        let setup = paths.dest("setup", os);
+        let exe = fs::canonicalize(env::current_exe()?)?;
+        let installed = fs::canonicalize(&setup).is_ok_and(|s| exe.starts_with(s));
+        let changes_setup = plan.steps.iter().any(|s| match s {
+            txn::Step::Rename { to, .. } => to == &setup,
+            txn::Step::Delete { path } => installed && path.starts_with(&setup),
+            _ => false,
+        });
         if !cfg!(windows) && changes_setup && !args.txn_child {
             return running::restart(
                 &t,
@@ -545,7 +565,7 @@ fn mutate(
             .map(drop);
         }
         for line in &plan.lines {
-            eprintln!("{line}");
+            eprintln!("{}", crate::log::sentence(line));
         }
         if let Request::Uninstall {
             component: None, ..
@@ -554,33 +574,28 @@ fn mutate(
         {
             for (name, c) in &r.components {
                 eprintln!(
-                    "remove {name}: {} bytes at {}",
+                    "Remove {name}: {} bytes at {}",
                     c.files.iter().map(|f| f.2).sum::<u64>(),
                     c.dest.display()
                 );
             }
         }
-        let purge = if matches!(
-            req,
-            Request::Uninstall {
-                component: None,
-                purge: true
-            }
-        ) {
-            true
-        } else if matches!(
-            req,
-            Request::Uninstall {
-                component: None,
-                purge: false
-            }
-        ) && !args.yes
-        {
-            models::ask_purge(roots)?
+        let purge = purge
+            || (matches!(
+                req,
+                Request::Uninstall {
+                    component: None,
+                    ..
+                }
+            ) && !args.yes
+                && models::ask_purge(roots)?);
+        let unrecognized = if purge {
+            models::plan_purge(roots, old.as_ref(), args.yes)?
         } else {
-            false
+            Vec::new()
         };
         if !args.yes && !ask("Apply this plan?")? {
+            eprintln!("Nothing changed.");
             return Ok(());
         }
         let model = if interactive {
@@ -660,7 +675,7 @@ fn mutate(
             }
         ) {
             if purge {
-                models::purge(roots, old.as_ref())?;
+                models::purge(roots, old.as_ref(), &unrecognized)?;
             }
             cleanup_install(&t, old.as_ref().unwrap_or(&plan.to), roots)?;
             fs::remove_file(t.root().join("receipt.json"))?;
@@ -682,7 +697,7 @@ fn mutate(
             if args.json {
                 println!("{}", serde_json::to_string(&t.receipt()?)?);
             } else {
-                eprintln!("committed transaction {txn}");
+                eprintln!("Committed transaction {txn}");
             }
         }
         Ok(())
@@ -724,14 +739,14 @@ pub fn run() -> Result<()> {
                 println!("{}", serde_json::to_string(&r)?);
             } else if let Some(r) = r {
                 eprintln!(
-                    "channel: {}; pin: {:?}; flavour: {}; why: {}; last_txn: {}",
+                    "Channel: {}; pin: {:?}; flavour: {}; why: {}; last_txn: {}",
                     r.channel, r.pinned, r.detect.flavour, r.detect.why, r.last_txn
                 );
                 for (n, c) in r.components {
                     println!("{n} {} {} {}", c.version, c.flavour, c.dest.display());
                 }
             } else {
-                println!("not installed");
+                println!("Not installed");
             }
             Ok(())
         }
@@ -746,7 +761,7 @@ pub fn run() -> Result<()> {
                     result.components.join(", ")
                 );
             } else {
-                println!("up to date");
+                println!("Up to date");
             }
             Ok(())
         }
@@ -788,7 +803,7 @@ pub fn main() {
         if busy {
             eprintln!(
                 "{}; state: unchanged; next: close the holder and retry",
-                crate::log::clean(&error.to_string(), token.as_deref())
+                crate::log::sentence(&crate::log::clean(&error.to_string(), token.as_deref()))
             );
         } else {
             let root =

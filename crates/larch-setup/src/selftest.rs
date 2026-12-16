@@ -259,10 +259,10 @@ impl SystemHooks {
     pub fn report_warnings(&mut self) -> Result<()> {
         for warning in self.effects.take_messages() {
             self.log.line(&warning)?;
-            eprintln!("{warning}");
+            eprintln!("{}", crate::log::sentence(&warning));
         }
         for warning in &self.unverified {
-            eprintln!("{warning}");
+            eprintln!("{}", crate::log::sentence(warning));
         }
         Ok(())
     }

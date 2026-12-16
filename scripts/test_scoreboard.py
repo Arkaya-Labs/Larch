@@ -466,7 +466,7 @@ class CompareProblems(unittest.TestCase):
 
     def test_openai_runs_must_time_ttft_alike(self):
         # A committed vLLM W1 result and a copy that differs only in which first event TTFT timed: no field is the
-        # first event (results before 15 Dec 2026), so the copy timed on text and the two are not like for like.
+        # first event (results before 14845f9, 10 Dec 2026), so the copy timed on text and the two are not alike.
         f = sb.baseline.BENCH / "results" / "fresh-sweep-2026-11-25" / "wsl5070-m1-vllm-awq-w1-r1.json"
         x = json.loads(f.read_text())
         self.assertNotIn("ttft_on_text", x["params"])
