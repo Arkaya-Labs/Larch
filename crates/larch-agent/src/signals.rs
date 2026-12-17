@@ -376,7 +376,8 @@ pub(crate) fn user_paths(user: &str) -> Vec<&str> {
 /// message is pasted text or a how-to question, and so does a question about the user's files
 /// (`about_files`) in a chat with nothing attached (`NO_FOLDER`); a web search (not "why did you search"), or a
 /// dispute of a fact that changes, web_answer; a sentence that asks to "remember that",
-/// remember; a PDF path, or a URL of a host on the web, read_papers, which opens the link
+/// remember; a PDF path, or a URL of a host on the web in a `short` message (a longer one
+/// that only mentions a link leaves reading it to the model), read_papers, which opens the link
 /// (web_answer would search instead); another path in the allowed folders, any call that reads;
 /// a chat's `first` message that asks the web for the latest (`latest_on_web`), web_answer;
 /// "the paper", or the name of a paper read before (`papers`, the files' stems), read_papers;
@@ -426,7 +427,7 @@ pub(crate) fn force(user: &str, ctx: &ToolCtx, papers: &[String], first: bool) -
         Some(Force::Tool("web_answer"))
     } else if asks_to_remember(user) {
         Some(Force::Tool("remember"))
-    } else if url || inside.iter().any(|p| p.to_lowercase().ends_with(".pdf")) {
+    } else if (url && short(user)) || inside.iter().any(|p| p.to_lowercase().ends_with(".pdf")) {
         Some(Force::Tool("read_papers"))
     } else if !inside.is_empty() {
         Some(Force::Any)
@@ -957,6 +958,20 @@ mod tests {
                 None,
             ),
             (&format!("error at {app}:3:5"), false, None),
+            // A long request that only mentions a link is not a page to read.
+            (
+                "Reply with all of these: (1) a Python function fib(n) in a code block, (2) the \
+                 quadratic formula as display LaTeX, (3) a markdown table of the four inner \
+                 planets with their diameters in km, (4) a numbered list of three steps to boil \
+                 an egg with one bold word each, (5) a link to https://example.com.",
+                false,
+                None,
+            ),
+            (
+                "what does this page say: https://example.com/a",
+                false,
+                Some(Force::Tool("read_papers")),
+            ),
             (&format!("how do I add {name} to my PATH"), false, None),
             ("why did you search the web for that?", false, None),
             ("how do I look up a key in a HashMap", false, None),

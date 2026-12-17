@@ -4057,12 +4057,11 @@ fn stopped_research(history: &[ChatMessage]) -> Option<String> {
 }
 
 /// Said once in a chat whose `remember` added a fact.
-const REMEMBERED: &str = "saved to memory: the fact is in the system prompt from the next chat \
-on, so this chat's prompt, and its cached prefix, stay as they are";
+const REMEMBERED: &str = "Saved to memory. It is used from the next chat on.";
 
 /// Said for each `remember` that updated a fact in place.
-const REPLACED: &str = "updated in memory: every open chat, this one too, shows the new fact in \
-its system prompt from its next message";
+const REPLACED: &str =
+    "Updated in memory. Every open chat, this one too, uses it from its next message.";
 
 /// The memory block of a system prompt (`memory::system_prefix`), or `None` while memory is off.
 pub(crate) fn memory_block(data_dir: &Path) -> Option<String> {

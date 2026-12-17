@@ -2285,12 +2285,7 @@ impl Ecl {
             .and_then(|id| self.threads.get(id))
             .and_then(|t| t.repo.clone())
             .or(self.repo_later.clone());
-        let intent = match chip {
-            Some("Code") if repo.is_some() => Some(Intent::Change),
-            Some("Code") => Some(Intent::Code),
-            Some("Write") => Some(Intent::Chat),
-            _ => None,
-        };
+        let intent = logic::send_intent(chip, repo.is_some(), self.st.code_mode);
         let user = Item::User {
             text: format!("{lead}{typed}"),
             files: Vec::new(),

@@ -1090,7 +1090,11 @@ impl Ecl {
 
     /// Leaves the editor. Changes that are not saved are dropped only after the user says so.
     pub fn discard_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.ask_unsaved("Discard", window, cx, |_, _, cx| cx.notify());
+        // The file may have changed under the edit (a reload, a refused save): show it as it is.
+        self.ask_unsaved("Discard", window, cx, |s, _, cx| {
+            s.refresh_file(cx);
+            cx.notify()
+        });
     }
 
     /// Ends the edit and runs `then`: at once when nothing is unsaved; otherwise only after the
@@ -2261,6 +2265,37 @@ mod tests {
         assert_eq!((cut.width(), cut.height()), (2, 1));
         assert_eq!(cut.to_rgba8().get_pixel(1, 0).0, [0, 0, 255, 255]);
         assert!(crop(b"not a picture", (0, 0, 1, 1)).is_err());
+    }
+
+    /// Done shows the file as it is on disk, not as it was read before the edit: a reload or a
+    /// refused save leaves the read-only text behind the file.
+    #[gpui::test]
+    fn done_shows_the_file_as_it_is_on_disk(cx: &mut gpui::TestAppContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        let file = std::env::temp_dir().join(format!("larch-done-{}.txt", std::process::id()));
+        std::fs::write(&file, "ours\n").unwrap();
+        let path = file.to_str().unwrap().to_owned();
+        app.update_in(cx, |s, _, cx| s.open_file(path.clone(), cx));
+        cx.run_until_parked();
+        std::fs::write(&file, "ours\ntheirs\n").unwrap();
+        app.update_in(cx, |s, w, cx| {
+            s.file.edit = Some(Edit {
+                id: 1,
+                path: path.clone(),
+                crlf: false,
+                was: "ours\ntheirs\n".into(),
+                saving: false,
+                conflict: false,
+            });
+            s.discard_file(w, cx);
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, _| {
+            let shown = s.file.shown.as_ref().and_then(Shown::text);
+            assert_eq!(shown.as_deref(), Some("ours\ntheirs"));
+        });
+        std::fs::remove_file(&file).unwrap();
     }
 
     /// An edit that is not saved, or still being saved, keeps the panel on its file and the

@@ -243,6 +243,15 @@ fn library(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
             libs.push(m.library.clone());
         }
     }
+    // Where downloads go, as Settings > Models shows it: None is the Hugging Face cache.
+    let target = (s.prefs.download_to.clone())
+        .filter(|l| s.st.libraries.contains(l))
+        .or_else(|| {
+            s.st.libraries
+                .first()
+                .cloned()
+                .filter(|_| s.st.hf_cache.is_none())
+        });
     let lib_cards = libs
         .iter()
         .enumerate()
@@ -309,16 +318,16 @@ fn library(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                                 }),
                         ),
                 )
-                .child(
-                    div()
-                        .text_size(u(13.))
-                        .text_color(th.ink3)
-                        .child(if i == 0 {
-                            "Downloads land here unless you pick another folder.".to_owned()
-                        } else {
-                            format!("Read in place from {source}.")
-                        }),
-                )
+                .child(div().text_size(u(13.)).text_color(th.ink3).child(
+                    if target.as_ref() == Some(l) || (target.is_none() && source == "Hugging Face")
+                    {
+                        "Downloads land here.".to_owned()
+                    } else if i == 0 {
+                        "Larch's own folder.".to_owned()
+                    } else {
+                        format!("Read in place from {source}.")
+                    },
+                ))
         })
         .collect::<Vec<_>>();
     let add = div()

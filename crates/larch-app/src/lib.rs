@@ -3462,7 +3462,9 @@ fn remove_orphan(path: &Path, branch: &str) -> Result<(), String> {
 
 /// A chat's title as the chat list shows it: the first words of its first message.
 fn title(first: &str) -> String {
-    larch_agent::user_text(first).chars().take(40).collect()
+    let text = larch_agent::user_text(first);
+    // Punctuation alone is no title to `short_title`: such a message shows as it is.
+    short_title(text).unwrap_or_else(|| text.chars().take(NAME_CHARS).collect())
 }
 
 /// What the model is told when it names a chat.
@@ -4960,6 +4962,16 @@ mod tests {
 
     /// The kept title loses words past 40 characters and its loose ends; punctuation alone is
     /// no title.
+    #[test]
+    fn a_first_message_is_cut_at_a_word() {
+        assert_eq!(
+            title("Write a 600 word story about a lighthouse keeper"),
+            "Write a 600 word story about a"
+        );
+        assert_eq!(title("hello"), "hello");
+        assert_eq!(title("?!"), "?!");
+    }
+
     #[test]
     fn a_long_title_is_cut_at_a_word() {
         assert_eq!(

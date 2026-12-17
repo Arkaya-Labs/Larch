@@ -592,6 +592,10 @@ fn parse(p: Provider, body: &str) -> Result<Vec<Hit>, String> {
             let (link, snippet, none) = &HTML[p as usize - Provider::DuckDuckGoHtml as usize];
             let links: Vec<_> = link.captures_iter(body).collect();
             if links.is_empty() && !body.contains(none) {
+                // Mojeek answers a client it suspects with HTTP 200 and a page titled Captcha.
+                if body.contains("<title>Captcha</title>") {
+                    return Err("rate-limited (captcha page)".into());
+                }
                 return Err(changed("no result links and no no-results notice"));
             }
             let hits = links.iter().enumerate().map(|(i, c)| {
@@ -843,6 +847,13 @@ mod tests {
                 "{p:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_captcha_page_is_a_rate_limit_not_a_changed_layout() {
+        let page = "<html><head><title>Captcha</title></head><body>Verify</body></html>";
+        let e = parse(Provider::Mojeek, page).unwrap_err();
+        assert_eq!(e, "rate-limited (captcha page)");
     }
 
     #[test]

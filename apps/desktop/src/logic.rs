@@ -10,7 +10,7 @@ use larch_agent::folio::{
     cite::{self, CiteResult},
     map,
 };
-use larch_app::contract::DocState;
+use larch_app::contract::{DocState, Intent};
 use regex::Regex;
 use serde_json::Value;
 
@@ -823,6 +823,19 @@ pub fn send_task(chip: Option<&str>, typed: &str, repo: bool, files: bool) -> Op
     }
 }
 
+/// The intent a send carries. The Code chip on a folder is a change only where code mode is on
+/// (`AppState::code_mode`): off, the core answers a change with no tool, so the turn goes as any
+/// other, with its file tools in the folder.
+pub fn send_intent(chip: Option<&str>, repo: bool, code_mode: bool) -> Option<Intent> {
+    match chip {
+        Some("Code") if repo && code_mode => Some(Intent::Change),
+        Some("Code") if repo => None,
+        Some("Code") => Some(Intent::Code),
+        Some("Write") => Some(Intent::Chat),
+        _ => None,
+    }
+}
+
 /// What to tell the user about a local server's HTTP status.
 pub fn http_message(code: u16) -> String {
     match code {
@@ -1138,6 +1151,8 @@ pub fn tidy_sum(name: &str, sum: &str) -> String {
         "write_file" if sum.starts_with("wrote ") && sum.contains(" bytes to ") => {
             format!("{} bytes", &sum[6..sum.find(" bytes").unwrap_or(6)])
         }
+        // The fact's file name: the step's line already quotes the fact.
+        "remember" => String::new(),
         "search" if sum.starts_with("no line matches ") => "no matches".into(),
         "search" => lines.map_or("1 match".into(), |n| format!("{n} matches")),
         "view" => lines.map_or("1 line".into(), |n| format!("{n} lines")),
@@ -2092,6 +2107,16 @@ mod tests {
         assert_eq!(research_mode("What does the word research mean?"), None);
     }
 
+    /// The Code chip on a folder is a change only with code mode on; off, it is an ordinary turn.
+    #[test]
+    fn the_code_chip_is_a_change_only_with_code_mode_on() {
+        assert_eq!(send_intent(Some("Code"), true, true), Some(Intent::Change));
+        assert_eq!(send_intent(Some("Code"), true, false), None);
+        assert_eq!(send_intent(Some("Code"), false, false), Some(Intent::Code));
+        assert_eq!(send_intent(Some("Write"), true, true), Some(Intent::Chat));
+        assert_eq!(send_intent(None, true, true), None);
+    }
+
     /// With files attached, a message's words never send it to research or the web; the chips
     /// still do (#591 review).
     #[test]
@@ -2255,6 +2280,7 @@ mod tests {
             "Looking for *.rs"
         );
         assert_eq!(tidy_sum("list_dir", "1 lines"), "1 item");
+        assert_eq!(tidy_sum("remember", "user-s-dog-is-named-biscuit"), "");
         assert_eq!(tidy_sum("write_file", "wrote 120 bytes to /a"), "120 bytes");
         assert_eq!(
             tidy_sum("run_tests", "4 passed, 1 failed"),
