@@ -22,8 +22,9 @@ before 1.0, a minor version can change interfaces and file formats.
   pictures and SVG drawings, and the text read from a PDF. Select and copy work.
   See [The desktop app](docs/app.md#files-beside-the-chat).
 - **Edit a file beside the chat**: **Edit** in the file panel turns a small text file into an editor,
-  and **Save** (`Ctrl S`) writes it back whole, keeping its line endings. A file that changed on disk
-  meanwhile is not overwritten without asking, and unsaved changes are not dropped without asking.
+  and **Save** (`Ctrl S`) writes it back whole, keeping its line endings. A file that no longer
+  holds the text you began from is not overwritten without asking, and unsaved changes are not
+  dropped without asking: they keep the panel on the file and the app on its chat.
 - **Point at part of a file**: select lines in the file panel, or drag a box on a picture, and add
   it to your next message. It shows as a chip above the message box that one click removes.
 - **Dashboard** (preview): a month of your money from the statements, bills, receipts, pay slips

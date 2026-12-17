@@ -895,6 +895,9 @@ pub fn home_card(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Option<Div> {
             )
             .on_click(cx.listener(move |s, _, w, cx| {
                 s.go(Page::Dashboard, cx);
+                if s.page != Page::Dashboard {
+                    return;
+                }
                 s.dashboard.go_to(month, to);
                 w.focus(&s.dash_focus);
                 reveal(s);

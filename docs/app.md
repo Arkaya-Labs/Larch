@@ -60,11 +60,19 @@ fonts, and pictures inside an SVG do not show.
 
 **Edit** turns a text file of up to 64 KB into a plain editor, with lines wrapped and no line
 numbers. **Save** (`Ctrl S`) replaces the file through a temporary copy, so a save that fails leaves
-the old file whole, and keeps its line endings. Larch saves only a file that still exists, and never
-one in a `.git` folder or its own data folder. A file that is not exact UTF-8 text, or that mixes
-line endings, stays read only. If the file changed on disk while you were editing, nothing is
-written until you pick **Reload** or **Save mine**. Changes that are not saved are never dropped
-without asking: closing the panel, opening another file, quitting and closing the window all stop
+the old file whole, and keeps its line endings. Larch never saves a file in a `.git` folder or its
+own data folder. A file that is not exact UTF-8 text, or that mixes line endings, stays read only.
+
+A save first compares the file with the text you began from, and Larch's own tools cannot write
+between that check and the save. If the file holds anything else, or is gone, nothing is written
+until you pick **Reload** or **Save mine**. Reload replaces what you typed only once the file has
+loaded; if it cannot be loaded, your text stays. Save mine writes your text over whatever is there,
+and writes the file again if it is gone. Another program that writes the file in the instant between
+the check and the save is not noticed, and its change is replaced.
+
+Changes that are not saved are never dropped without asking, and an edit stays with its chat:
+closing the panel, opening another file or chat, going to Home or another page, starting a new chat
+and deleting the chat all stop until you save or discard, and quitting and closing the window ask
 first. The Tab key does not type a tab.
 
 To ask about part of a file, select lines in the panel and click **Add to next message**. The

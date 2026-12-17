@@ -67,6 +67,7 @@ use tempfile::NamedTempFile;
 pub use context::{is_turn, turns};
 pub use run::{AgentEvent, AnswerSource, LOOPED, NO_VISION, Turn, knows_until, user_text};
 pub use signals::NO_FOLDER;
+pub use tools::files::save_over;
 
 use crate::runtime::inference::SeatAdmission;
 use crate::{
