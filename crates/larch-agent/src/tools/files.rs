@@ -528,6 +528,58 @@ pub(crate) fn deep_target(path: &str, ctx: &ToolCtx) -> Result<PathBuf, ToolErro
 /// write_file's write of `text` to `real`, the path `path` resolved to (`allowed_target`,
 /// `deep_target`), and of the folders it goes in.
 pub(crate) fn write_at(path: &str, real: &Path, text: &str) -> Result<String, ToolError> {
+    let _one = writing();
+    write_held(path, real, text)
+}
+
+/// One write at a time in this process: `save_over` reads the file it is about to replace, and no
+/// write of a tool's may land between that read and its rename.
+fn writing() -> std::sync::MutexGuard<'static, ()> {
+    static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    WRITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The user's own save, from the app, of `text` over the file at the full path `path`, under
+/// every check write_file runs. With `was`, the file is replaced only while it still holds
+/// exactly those bytes, and `false` says it does not (changed, replaced by something else, or
+/// gone) and nothing was written. Without `was` the user chose their text over whatever is there
+/// now, and a file that is gone is written again.
+// ponytail: another program can still write between the comparison and the rename, and that write
+// is lost; closing it needs a lock every writer honours, which files do not have across platforms.
+pub fn save_over(
+    path: &str,
+    ctx: &ToolCtx,
+    was: Option<&str>,
+    text: &str,
+) -> Result<bool, ToolError> {
+    let args = prepare_write(&json!({ "path": path }), ctx)?;
+    let path = str_arg(&args, "path")?;
+    let real = allowed_target(path, ctx)?;
+    let _one = writing();
+    if was.is_some_and(|was| !holds(&real, was)) {
+        return Ok(false);
+    }
+    write_held(path, &real, text).map(|_| true)
+}
+
+/// Whether the regular file at `real` holds exactly `was`. Its length is checked before it is
+/// opened, so a pipe put there is never waited on and no more than `was` is read.
+fn holds(real: &Path, was: &str) -> bool {
+    let same = |m: fs::Metadata| m.is_file() && m.len() == was.len() as u64;
+    if !fs::metadata(real).is_ok_and(same) {
+        return false;
+    }
+    let mut now = Vec::new();
+    fs::File::open(real)
+        .and_then(|f| f.take(was.len() as u64 + 1).read_to_end(&mut now))
+        .is_ok()
+        && now == was.as_bytes()
+}
+
+/// `write_at`, by a caller that holds `writing`.
+fn write_held(path: &str, real: &Path, text: &str) -> Result<String, ToolError> {
     let io = |e| ToolError::Io(path.into(), e);
     // Shallow, the folder exists, or the check failed; deep, `target` checked the new ones.
     fs::create_dir_all(real.parent().expect("a file in a folder")).map_err(io)?;

@@ -56,6 +56,10 @@ larch-task = { path = "../../crates/larch-task" }
 [build-dependencies]
 embed-resource = "3"
 
+# The view's own tests drive it in gpui's test window (files.rs, an unsaved edit keeping its chat).
+[dev-dependencies]
+gpui = { version = "0.2.2", features = ["test-support"] }
+
 # Under WSL the window's X server needs a root cursor (main.rs, `wsl_display`); gpui's own version.
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.13", features = ["cursor", "resource_manager"] }
