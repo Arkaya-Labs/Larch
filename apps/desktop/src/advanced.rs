@@ -535,8 +535,12 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
             thousands(n.into())
         ),
         (0, None) => "As much as memory holds, up to the model's own.".to_owned(),
-        _ => "Every model loads with this window, or does not load if it does not fit in memory. \
-              A model's own limit still caps it."
+        (_, Some(actual)) if !st.max_context_pending && st.max_context.is_some() => format!(
+            "Requested {} tokens; currently using {}. The model and available memory may limit the window. Choose Auto to reset.",
+            thousands(st.max_context.unwrap_or(actual).into()),
+            thousands(actual.into())
+        ),
+        _ => "Requests this window on the next start. The model and available memory may limit it; Larch tries smaller windows if it cannot fit. Choose Auto to reset."
             .to_owned(),
     };
     let window = stack()

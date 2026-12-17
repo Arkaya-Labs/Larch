@@ -239,6 +239,7 @@ pub struct SnippetOptions<'a> {
     pub model: &'a str,
     pub id: &'a str,
     pub folder: &'a str,
+    pub context: Option<u32>,
     pub powershell: bool,
 }
 
@@ -250,6 +251,7 @@ impl Default for SnippetOptions<'_> {
             model: "",
             id: "",
             folder: "",
+            context: None,
             powershell: cfg!(windows),
         }
     }
@@ -296,32 +298,14 @@ pub fn snippets(o: &SnippetOptions) -> Result<Snippets, String> {
     };
     let body = serde_json::json!({"model": id, "messages": [{"role": "user", "content": "Hello."}], "max_tokens": 128})
         .to_string();
-    let vars = [
-        ("ANTHROPIC_BASE_URL", base.as_str()),
-        ("ANTHROPIC_AUTH_TOKEN", "local"),
-        ("ANTHROPIC_DEFAULT_OPUS_MODEL", id),
-        ("ANTHROPIC_DEFAULT_SONNET_MODEL", id),
-        ("ANTHROPIC_DEFAULT_HAIKU_MODEL", id),
-        ("CLAUDE_CODE_ATTRIBUTION_HEADER", "0"),
-    ];
-    let claude = if o.powershell {
-        vars.iter()
-            .map(|(k, v)| format!("$env:{k}={}\n", ps_quote(v)))
-            .collect::<String>()
-            + "claude"
-    } else {
-        vars.iter()
-            .map(|(k, v)| match *k {
-                "ANTHROPIC_AUTH_TOKEN" | "CLAUDE_CODE_ATTRIBUTION_HEADER" => {
-                    format!("export {k}={v}\n")
-                }
-                _ => format!("export {k}={}\n", shell(v)),
-            })
-            .collect::<String>()
-            + "claude"
-    };
+    // The separate API server may have clamped or reduced the requested context. Launch
+    // probes /v1/models instead of copying the desktop model's possibly different window.
+    let claude = format!("larch launch claude --port {p}");
+    let context = o.context.map_or_else(String::new, |n| {
+        format!(" --set max_context={n} --fit-context")
+    });
     Ok(Snippets {
-        start: format!("larch serve -m {} --host 127.0.0.1 --port {p} --name {}", quote(model), quote(id)),
+        start: format!("larch serve -m {} --host 127.0.0.1 --port {p} --name {} --seats 1{context}", quote(model), quote(id)),
         curl: format!(
             "curl {} \\\n  -H 'Content-Type: application/json' \\\n  -d {}",
             shell(&format!("{base}/v1/chat/completions")),
@@ -1833,18 +1817,15 @@ mod tests {
             model: "/my models/local.gguf",
             folder: "/documents",
             id: "local",
+            context: Some(262_144),
             powershell: false,
         })
         .unwrap();
         assert_eq!(s.base, "http://127.0.0.1:8123");
         assert!(s.python.contains("base_url=\"http://127.0.0.1:8123/v1\""));
         assert!(s.anthropic.contains("base_url=\"http://127.0.0.1:8123\""));
-        assert!(
-            s.claude
-                .contains("ANTHROPIC_BASE_URL='http://127.0.0.1:8123'")
-        );
-        assert!(s.claude.contains("ANTHROPIC_DEFAULT_HAIKU_MODEL='local'"));
-        assert!(s.start.contains("--name 'local'"));
+        assert_eq!(s.claude, "larch launch claude --port 8123");
+        assert!(s.start.contains("--name 'local' --seats 1 --set max_context=262144 --fit-context"));
         assert!(s.mcp_http.ends_with("--http 8124"));
         let mcp: Value = serde_json::from_str(&s.mcp).unwrap();
         assert_eq!(
@@ -2125,11 +2106,9 @@ mod tests {
             s.powershell
                 .contains("'http://127.0.0.1:8080/v1/chat/completions'")
         );
-        assert!(
-            s.claude
-                .contains("$env:ANTHROPIC_BASE_URL='http://127.0.0.1:8080'")
-        );
-        assert!(!s.claude.contains("export "));
+        assert_eq!(s.claude, "larch launch claude --port 8080");
+        assert!(s.start.ends_with("--seats 1"));
+        assert!(!s.start.contains("max_context"));
         assert!(s.mcp_http.contains("author''s model.gguf"));
     }
 
