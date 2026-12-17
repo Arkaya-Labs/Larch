@@ -26,7 +26,11 @@ most for now, since their decode attention is not yet tuned for wider windows; `
 still goes past it. The ready line prints the context it got. `--set max_context=8192` keeps the old
 plan. Explicit windows above 32,768 default to one seat (override with `--seats` or
 `--set max_batch_seqs`). If a chosen window cannot fit, the strict server reports how to recover;
-add `--fit-context` to retry smaller windows down to 32,768 instead. For example:
+add `--fit-context` to retry smaller windows down to 32,768 instead. The terminal prints each
+memory refusal with the required and available memory, the next attempted window, and a warning
+with the requested and actual context before `larch: ready`. If loading still fails, the server
+prints the error and exits nonzero (78); it does not report Ready or leave a listener running.
+For example:
 
 ```sh
 larch serve -m model.gguf --seats 1 --set max_context=262144 --fit-context
