@@ -8,6 +8,7 @@ use gpui::{
     App, AppContext, ClipboardItem, Context, Div, Entity, Hsla, ParentElement, Styled, div,
     prelude::FluentBuilder,
 };
+use larch_app::SEARCH_PROVIDERS;
 use larch_app::contract::*;
 
 use crate::input::TextInput;
@@ -21,6 +22,8 @@ use crate::ui::*;
 const PRESETS: [u32; 3] = [8192, 16384, 32768];
 /// The segmented control's labels: Auto, the presets, Custom.
 const WINDOWS: [&str; 5] = ["Auto", "8K", "16K", "32K", "Custom"];
+/// The search services a key can be saved for, in `larch_app::SEARCH_PROVIDERS`' order.
+const SEARCH_NAMES: [&str; 4] = ["Brave", "Serper", "Tavily", "Exa"];
 /// The disk bar's width.
 const BAR_W: f32 = 560.;
 
@@ -36,6 +39,10 @@ pub struct Advanced {
     pub token_edit: bool,
     /// The Hub address being typed.
     pub hub_in: Entity<TextInput>,
+    /// The web search key being typed; shown masked and never copied out.
+    pub key_in: Entity<TextInput>,
+    /// Which of `SEARCH_PROVIDERS` the typed key is for.
+    pub key_for: usize,
     /// What the data folder and libraries take, read when the tab opens; `None` until then.
     pub disk: Option<DiskUse>,
     /// The diagnostics preview is open.
@@ -66,6 +73,8 @@ impl Advanced {
             token_in: one(cx, "hf_…", true),
             token_edit: false,
             hub_in: one(cx, "https://huggingface.co", false),
+            key_in: one(cx, "Paste the key", true),
+            key_for: 0,
             disk: None,
             diag_open: false,
             reset_ask: false,
@@ -367,6 +376,35 @@ impl Ecl {
                 s.st = st;
                 s.hf_forget();
                 s.say("Token saved.");
+            },
+        );
+    }
+
+    /// Saves the typed web search key for the picked provider, or with `remove` takes the saved
+    /// provider's key away.
+    fn save_search_key(&mut self, remove: Option<String>, cx: &mut Context<Self>) {
+        let key = self.adv.key_in.read(cx).text.trim().to_owned();
+        if remove.is_none() && key.is_empty() {
+            self.say("Paste a key first.");
+            return;
+        }
+        let removed = remove.is_some();
+        let provider = remove.unwrap_or_else(|| SEARCH_PROVIDERS[self.adv.key_for].to_owned());
+        self.adv.saves += 1;
+        self.call(
+            cx,
+            move |c| {
+                c.set_search_key(&provider, (!removed).then_some(key.as_str()))?;
+                Ok(c.app_state())
+            },
+            move |s, st, cx| {
+                s.adv.key_in.update(cx, |t, cx| t.set_text("", cx));
+                s.st = st;
+                s.say(if removed {
+                    "Search key removed."
+                } else {
+                    "Search key saved. Web search uses it from the next search."
+                });
             },
         );
     }
@@ -816,6 +854,47 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
             ))
     };
 
+    // Web search.
+    let search = stack()
+        .child(match st.search_key.clone() {
+            Some(provider) => line()
+                .child(div().text_size(u(14.)).child(format!(
+                    "Saved for {}",
+                    SEARCH_NAMES[SEARCH_PROVIDERS.iter().position(|p| *p == provider).unwrap_or(0)]
+                )))
+                .child(button(
+                    th,
+                    "search-key-remove",
+                    "Remove",
+                    Btn::Ghost,
+                    click(cx, move |s, cx| s.save_search_key(Some(provider.clone()), cx)),
+                )),
+            None => line()
+                .child(seg(
+                    th,
+                    "search-key-for",
+                    &SEARCH_NAMES,
+                    a.key_for,
+                    set(cx, |s, i, _| s.adv.key_for = i),
+                ))
+                .child(
+                    div()
+                        .w(u(300.))
+                        .child(field(th, a.key_in.clone()).font_family("JetBrains Mono")),
+                )
+                .child(button(
+                    th,
+                    "search-key-save",
+                    "Save",
+                    Btn::Outline,
+                    click(cx, |s, cx| s.save_search_key(None, cx)),
+                )),
+        })
+        .child(help(
+            th,
+            "Optional. Without a key, web search and Research ask free search engines, which often refuse automated requests. A key from one of these services makes search reliable. It is sent to that service alone and kept in the data folder, readable by you alone.",
+        ));
+
     // Storage.
     let disk = match &a.disk {
         None => stack().child(help(th, "Measuring…")),
@@ -1066,6 +1145,8 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
         .child(section(th, "Downloads"))
         .child(setrow(th, "Hugging Face token", token))
         .child(setrow(th, "Hugging Face address", hub))
+        .child(section(th, "Web search"))
+        .child(setrow(th, "Search key", search))
         .child(section(th, "Storage"))
         .child(setrow(th, "Disk use", disk))
         .child(setrow(th, "Data folder", folder))
@@ -1156,6 +1237,7 @@ mod tests {
             hf_token: Some("hf_…WXYZ".into()),
             hf_token_hub: Some("https://mirror.internal.example".into()),
             hf_token_env: false,
+            search_key: Some("brave".into()),
         };
         let text = diagnostics(
             "Larch 0.1.2",

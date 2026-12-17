@@ -157,6 +157,10 @@ pub struct AppState {
     /// `HF_TOKEN` is set, and is sent instead of a saved token.
     #[serde(default)]
     pub hf_token_env: bool,
+    /// The web search provider a key is saved for (`SEARCH_PROVIDERS`, the first with one in
+    /// config.toml); never the key.
+    #[serde(default)]
+    pub search_key: Option<String>,
 }
 
 /// What the data folder and the model libraries take on disk, in bytes, by kind.

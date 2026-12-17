@@ -331,7 +331,9 @@ fn chain(
     let limited = reasons.iter().any(|r| r.contains(": rate-limited"));
     Err(ToolError::Search(match (limited, keys.is_empty()) {
         (true, true) => {
-            format!("search is rate-limited; add a key in Settings to lift it ({list})")
+            format!(
+                "search is rate-limited; add a search key in Settings > Advanced to lift it ({list})"
+            )
         }
         (true, false) => format!("search is rate-limited ({list})"),
         (false, _) => format!("search failed ({list})"),
@@ -1062,7 +1064,8 @@ mod tests {
         assert_eq!(paid.paths(), ["Serper"]);
     }
 
-    const RATE_LIMITED: &str = "search is rate-limited; add a key in Settings to lift it";
+    const RATE_LIMITED: &str =
+        "search is rate-limited; add a search key in Settings > Advanced to lift it";
 
     #[test]
     fn a_429_marks_the_provider_down_and_the_next_one_answers() {

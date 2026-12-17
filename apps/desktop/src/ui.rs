@@ -412,7 +412,10 @@ impl Thread {
         let s = &mut steps[i];
         (s.st, s.sum) = if summary == "declined" {
             (StepState::No, "you said not now".into())
-        } else if summary.starts_with("failed") {
+        } else if summary.starts_with("failed")
+            || summary.starts_with(larch_agent::skills::web_answer::SEARCH_FAILED)
+        {
+            // web_answer's failed search is its answer, not a tool error: still no "Found".
             (StepState::Fail, summary)
         } else {
             (StepState::Ok, logic::tidy_sum(&name, &summary))
@@ -1078,6 +1081,7 @@ impl Ecl {
                 hf_token: None,
                 hf_token_hub: None,
                 hf_token_env: false,
+                search_key: None,
             },
             models: Vec::new(),
             chats: Vec::new(),

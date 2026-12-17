@@ -859,6 +859,7 @@ impl App {
         let saved = *lock(&self.inner.max_context_saved);
         let (hf_endpoint, hf_endpoint_env) = self.inner.hub.endpoint_state();
         let (hf_token, hf_token_hub, hf_token_env) = self.inner.hub.token_state();
+        let config = config::load(&self.inner.data).ok();
         AppState {
             health,
             model: st.model.as_ref().map(|m| m.path.clone()),
@@ -873,7 +874,10 @@ impl App {
             libraries: self.libraries(),
             hf_cache: self.inner.hf_cache().map(|d| d.display().to_string()),
             // A config.toml that does not read shows the default, which a chat's own load reports.
-            docs_keep_ready: config::load(&self.inner.data).map_or(true, |c| c.docs_keep_ready),
+            docs_keep_ready: config.as_ref().is_none_or(|c| c.docs_keep_ready),
+            search_key: (config.as_ref())
+                .and_then(|c| c.search_keys.first())
+                .map(|(p, _)| format!("{p:?}").to_lowercase()),
             tasks_web: self.inner.web.load(Ordering::Relaxed),
             // A chat's relative paths start at its first attachment, which the UI has.
             agent_folder: None,
@@ -2413,6 +2417,38 @@ impl App {
     /// Sets `docs_keep_ready` in config.toml (a pinned document is exported to disk and read back
     /// after a restart), from the next chat turn; off deletes the pin files already kept.
     pub fn set_docs_keep_ready(&self, on: bool) -> Result<(), String> {
+        self.set_config("docs_keep_ready", Some(&on.to_string()))?;
+        // Off frees the disk the kept documents took (#590 F10); a chat reads them again.
+        if on {
+            return Ok(());
+        }
+        self.clear_kept_documents().map(drop)
+    }
+
+    /// Saves `key` as `provider`'s web search key (config.toml `brave_key = "…"`; `provider` is
+    /// one of `SEARCH_PROVIDERS`), or removes it with None. Searches use it from the next one:
+    /// the keyed provider is asked first, and the key goes to it alone, in a header.
+    pub fn set_search_key(&self, provider: &str, key: Option<&str>) -> Result<(), String> {
+        if !SEARCH_PROVIDERS.contains(&provider) {
+            return Err(format!(
+                "{provider} is not a search provider Larch has a key for."
+            ));
+        }
+        let plain = |k: &&str| {
+            k.chars()
+                .all(|c| c.is_ascii_graphic() && c != '"' && c != '\\')
+        };
+        let value = match key.map(str::trim) {
+            None => None,
+            Some(k) if !k.is_empty() && plain(&k) => Some(format!("\"{k}\"")),
+            Some(_) => return Err("A key is one word of letters, digits and marks.".into()),
+        };
+        self.set_config(&format!("{provider}_key"), value.as_deref())
+    }
+
+    /// Sets `name` to `value` (as TOML) in config.toml, or removes its line with None. The file
+    /// is written readable by the user alone, as it may hold a search key.
+    fn set_config(&self, name: &str, value: Option<&str>) -> Result<(), String> {
         let path = config::path(&self.inner.data);
         let old = match fs::read_to_string(&path) {
             Ok(text) => text,
@@ -2421,13 +2457,7 @@ impl App {
         };
         let dir = path.parent().unwrap_or(&self.inner.data);
         fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
-        let new = with_docs_keep_ready(&old, on);
-        write_synced(&path, &path.with_extension("tmp"), new.as_bytes())?;
-        // Off frees the disk the kept documents took (#590 F10); a chat reads them again.
-        if on {
-            return Ok(());
-        }
-        self.clear_kept_documents().map(drop)
+        mcp::write_private(&path, with_setting(&old, name, value).as_bytes())
     }
 
     /// The chat's documents as its next question reads them (from the agent's extract cache), for
@@ -4213,24 +4243,31 @@ fn write_synced(path: &Path, temp: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
-/// config.toml's text with `docs_keep_ready` set: its line replaced where there is one, else added.
-fn with_docs_keep_ready(text: &str, on: bool) -> String {
-    let line = format!("docs_keep_ready = {on}");
+/// The web search providers a key can be saved for, as config.toml names them (`<name>_key`).
+pub const SEARCH_PROVIDERS: [&str; 4] = ["brave", "serper", "tavily", "exa"];
+
+/// config.toml's text with `name` set to `value`: its line replaced where there is one, else
+/// added; with None its line is gone. Every other line stays as written.
+fn with_setting(text: &str, name: &str, value: Option<&str>) -> String {
+    let line = value.map(|v| format!("{name} = {v}"));
     let mut found = false;
     let mut out: Vec<&str> = text
         .lines()
-        .map(|l| match l.split_once('=') {
-            Some((k, _)) if k.trim() == "docs_keep_ready" => {
+        .filter_map(|l| match l.split_once('=') {
+            Some((k, _)) if k.trim() == name => {
                 found = true;
-                line.as_str()
+                line.as_deref()
             }
-            _ => l,
+            _ => Some(l),
         })
         .collect();
-    if !found {
-        out.push(&line);
+    if let Some(line) = line.as_deref().filter(|_| !found) {
+        out.push(line);
     }
-    out.join("\n") + "\n"
+    match out.is_empty() {
+        true => String::new(),
+        false => out.join("\n") + "\n",
+    }
 }
 
 fn engine_error(e: EngineError) -> String {
@@ -5369,12 +5406,54 @@ mod tests {
     /// The setting replaces its line, or is added, and leaves the other lines as they are.
     #[test]
     fn docs_keep_ready_is_set_in_config_text() {
-        assert_eq!(with_docs_keep_ready("", false), "docs_keep_ready = false\n");
+        let set = |text| with_setting(text, "docs_keep_ready", Some("false"));
+        assert_eq!(set(""), "docs_keep_ready = false\n");
         let kept = "# mine\nthinking = \"off\"\n  docs_keep_ready=true # old\nweb_pages = 3\n";
         assert_eq!(
-            with_docs_keep_ready(kept, false),
+            set(kept),
             "# mine\nthinking = \"off\"\ndocs_keep_ready = false\nweb_pages = 3\n"
         );
+        // Removed, its line goes and the others stay; removing what is not there changes nothing.
+        assert_eq!(
+            with_setting(kept, "docs_keep_ready", None),
+            "# mine\nthinking = \"off\"\nweb_pages = 3\n"
+        );
+        assert_eq!(with_setting("", "brave_key", None), "");
+    }
+
+    /// A search key is saved in config.toml for the agent's search to read, shown by its
+    /// provider alone, kept from other users, and removed again; a key that would break the
+    /// file's line is refused.
+    #[test]
+    fn a_search_key_is_saved_private_and_removed() {
+        let dir = std::env::temp_dir().join(format!("larch-search-key-{}", std::process::id()));
+        let app = App::new(dir.clone(), larch_kernels::CPU, |_| {}).unwrap();
+        assert_eq!(app.app_state().search_key, None);
+        app.set_search_key("serper", Some(" sk-123_ab ")).unwrap();
+        assert_eq!(app.app_state().search_key.as_deref(), Some("serper"));
+        let path = config::path(&dir);
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "serper_key = \"sk-123_ab\"\n");
+        assert_eq!(config::load(&dir).unwrap().search_keys.len(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        // Another setting keeps the key and the file's privacy.
+        app.set_docs_keep_ready(true).unwrap();
+        assert_eq!(app.app_state().search_key.as_deref(), Some("serper"));
+        for bad in ["", "two words", "a\"b", "a\\b"] {
+            assert!(app.set_search_key("serper", Some(bad)).is_err(), "{bad:?}");
+        }
+        assert!(app.set_search_key("bing", Some("k")).is_err());
+        app.set_search_key("serper", None).unwrap();
+        assert_eq!(app.app_state().search_key, None);
+        drop(app);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Unload stops a naming job and waits for it to let go of its engine, refusing while it
