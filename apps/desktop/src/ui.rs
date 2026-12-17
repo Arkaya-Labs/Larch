@@ -49,6 +49,7 @@ actions!(
         Dismiss,
         FocusComposer,
         ToggleSidePanel,
+        SaveFile,
         Quit
     ]
 );
@@ -75,6 +76,7 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new(&k("M-."), StopReply, Some("Ecl")),
         KeyBinding::new(&k("M-l"), FocusComposer, Some("Ecl")),
         KeyBinding::new(&k("M-alt-b"), ToggleSidePanel, Some("Ecl")),
+        KeyBinding::new(&k("M-s"), SaveFile, Some("Ecl")),
         KeyBinding::new("escape", Dismiss, Some("Ecl")),
         // App-wide, so it quits wherever the focus is.
         KeyBinding::new(&k("M-q"), Quit, None),
@@ -92,6 +94,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("M-6", "Dashboard"),
     ("M-,", "Settings"),
     ("M-Alt-B", "Show or hide a chat's side panel (Advanced)"),
+    ("M-s", "Save the file you are editing beside a chat"),
     ("Tab … Enter", "Dashboard: go to a figure, show its sources"),
     ("M-q", "Quit"),
     ("Esc", "Close a popover or a dialog"),
@@ -991,6 +994,19 @@ impl Ecl {
                 }
             }),
         ];
+        // The title bar's close with an unsaved edit in the file panel asks first, and closes
+        // only on a yes.
+        let me = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |w, cx| {
+            me.update(cx, |s, cx| {
+                let dirty = s.file_held(cx);
+                if dirty {
+                    s.ask_unsaved("Close", w, cx, |_, w, _| w.remove_window());
+                }
+                !dirty
+            })
+            .unwrap_or(true)
+        });
         let install = (installed && !demo)
             .then(|| larch_fetch::install_root().ok())
             .flatten()
@@ -1421,6 +1437,9 @@ impl Ecl {
     /// Hands over to Larch Setup, which installs once this app has quit and then opens it again.
     /// Quitting stops replies and task runs, so it asks first while any is going.
     pub fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_unsaved(cx) {
+            return;
+        }
         let replies = self.threads.values().filter(|t| t.live).count();
         let runs = self.tasks.running();
         let Some(going) = going(replies, runs) else {
@@ -1977,8 +1996,10 @@ impl Ecl {
 
     /// Opens chat `id`, reading its saved messages the first time.
     pub fn open_chat(&mut self, id: String, cx: &mut Context<Self>) {
+        if !self.set_open(Some(id.clone()), cx) {
+            return;
+        }
         self.page = Page::Chat;
-        self.set_open(Some(id.clone()), cx);
         self.sel.clear();
         self.ctx = None;
         self.popover = false;
@@ -2161,7 +2182,9 @@ impl Ecl {
 
     /// A new, empty chat in the composer.
     pub fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_open(None, cx);
+        if !self.set_open(None, cx) {
+            return;
+        }
         self.page = Page::Home;
         self.chips.clear();
         self.draft += 1;
@@ -2315,9 +2338,12 @@ impl Ecl {
                     t.items.insert(0, user);
                     t.live = true;
                     s.threads.insert(id.clone(), t);
-                    s.set_open(Some(id.clone()), cx);
-                    s.sel.clear();
-                    s.page = Page::Chat;
+                    // Home has no file beside it to hold the page; were one there, the new
+                    // chat would run in the list and the user stay with the edit.
+                    if s.set_open(Some(id.clone()), cx) {
+                        s.sel.clear();
+                        s.page = Page::Chat;
+                    }
                     let (failed, shown) = (id.clone(), id.clone());
                     let (sent, unsent) = (refs.clone(), refs.clone());
                     s.try_call(
@@ -2392,17 +2418,36 @@ impl Ecl {
             self.go(Page::Home, cx);
         }
         self.images_unsent(refs);
-        self.say(e);
-        self.redraft(draft, cx);
+        if self.open.as_deref() == Some(id.as_str()) {
+            // An unsaved edit beside the chat kept its page (`set_open`), and that page has no
+            // composer now: the draft waits in Home's.
+            let (now, images) = match self.drafts.remove(&None) {
+                Some(h) => (h.draft, h.images),
+                None => Default::default(),
+            };
+            let draft = draft.back_into(now);
+            self.drafts.insert(None, Held { draft, images });
+        } else {
+            self.say(e);
+            self.redraft(draft, cx);
+        }
         self.delete_chat(id, cx);
     }
 
     /// Opens `to` (None is Home) under the composer: what was typed for the place it leaves waits
     /// for it, and `to` gets its own draft back, so one chat's half-typed message never follows
     /// into another. Images still sending stay with their send.
-    fn set_open(&mut self, to: Option<String>, cx: &mut Context<Self>) {
+    ///
+    /// Returns false, having changed nothing, when the file beside the chat has an edit that is
+    /// not saved (`file_unsaved` says so): the edit keeps its chat until it is saved or
+    /// discarded, so the caller must not go on to show another page.
+    #[must_use]
+    fn set_open(&mut self, to: Option<String>, cx: &mut Context<Self>) -> bool {
         if self.open == to {
-            return;
+            return true;
+        }
+        if self.file_unsaved(cx) {
+            return false;
         }
         let (images, sending) = std::mem::take(&mut self.chips)
             .into_iter()
@@ -2419,7 +2464,7 @@ impl Ecl {
         };
         let from = std::mem::replace(&mut self.open, to);
         // The file beside the chat was that chat's.
-        self.close_file();
+        self.close_file(cx);
         if left.draft != Draft::default() || !left.images.is_empty() {
             self.drafts.insert(from, left);
         }
@@ -2433,6 +2478,7 @@ impl Ecl {
             self.repo_later = h.draft.repo;
             self.chips.extend(h.images);
         }
+        true
     }
 
     /// Puts a refused send's draft back in the composer (`Draft::back_into`).
@@ -4229,7 +4275,13 @@ impl Page {
 }
 
 impl Ecl {
+    ///
+    /// An edit that is not saved in the file beside the chat keeps the chat's page: nothing
+    /// changes, and `page` still names the chat.
     pub fn go(&mut self, p: Page, cx: &mut Context<Self>) {
+        if p != Page::Chat && self.file_unsaved(cx) {
+            return;
+        }
         self.page = p;
         // Another page's pieces would take the old keys.
         self.sel.clear();
@@ -4238,7 +4290,8 @@ impl Ecl {
         self.armed = None;
         // Off the chat, the composer starts a new one.
         if p != Page::Chat {
-            self.set_open(None, cx);
+            let left = self.set_open(None, cx);
+            debug_assert!(left, "checked above");
         }
         if self.core.is_none() {
             cx.notify();
@@ -5891,6 +5944,10 @@ impl Ecl {
                         return;
                     }
                     (s.armed, s.menu) = (None, None);
+                    // Its file's unsaved edit would be left with no chat.
+                    if s.open.as_deref() == Some(d.as_str()) && s.file_unsaved(cx) {
+                        return;
+                    }
                     s.delete_chat(d.clone(), cx)
                 }),
             ));
@@ -6069,8 +6126,9 @@ impl Ecl {
             |s, id, cx| {
                 s.threads.remove(&id);
                 s.chats.retain(|c| c.id != id);
-                if s.open.as_deref() == Some(id.as_str()) {
-                    s.set_open(None, cx);
+                // An unsaved edit beside the chat keeps its page, which shows the file alone
+                // (`chat_page`) until the edit is saved or discarded.
+                if s.open.as_deref() == Some(id.as_str()) && s.set_open(None, cx) {
                     // The chat page has nothing to show without it: an empty page, no composer.
                     if s.page == Page::Chat {
                         s.go(Page::Home, cx);
@@ -6092,7 +6150,9 @@ impl Ecl {
             return div();
         };
         let Some(t) = self.threads.get(&id) else {
-            return div();
+            // A chat deleted under an unsaved edit: its file stays until the edit ends.
+            return (div().relative().size_full().flex().justify_end())
+                .children(self.file_panel(th, cx));
         };
         // Decided each frame, before layout, so the view keeps up with any growth (text, steps, a
         // rewrap), not only the events that bring text; a reader who scrolled back keeps their place.
@@ -7404,6 +7464,9 @@ impl Render for Ecl {
         for i in &self.task_steps {
             i.update(cx, |i, _| i.theme = th);
         }
+        if let Some(i) = &self.file.editor {
+            i.update(cx, |i, _| i.theme = crate::files::editor_theme(&th));
+        }
         self.half = px(if cfg!(any(target_os = "windows", target_os = "linux")) {
             0.5 / window.scale_factor()
         } else {
@@ -7579,6 +7642,16 @@ impl Render for Ecl {
             .key_context("Ecl")
             .track_focus(&self.focus)
             .on_action(cx.listener(|s, _: &NewChat, w, cx| s.new_chat(w, cx)))
+            .on_action(cx.listener(|s, _: &SaveFile, _, cx| s.save_file(false, cx)))
+            // A quit with an unsaved edit in the file panel asks first; any other goes on to
+            // the app's own handler.
+            .on_action(cx.listener(|s, _: &Quit, w, cx| {
+                if s.file_held(cx) {
+                    s.ask_unsaved("Quit", w, cx, |_, _, cx| cx.quit())
+                } else {
+                    cx.propagate()
+                }
+            }))
             .on_action(cx.listener(|s, _: &GoHome, _, cx| s.go(Page::Home, cx)))
             .on_action(cx.listener(|s, _: &GoDashboard, _, cx| s.go(Page::Dashboard, cx)))
             .on_action(cx.listener(|s, _: &GoChats, _, cx| s.go(Page::Chats, cx)))

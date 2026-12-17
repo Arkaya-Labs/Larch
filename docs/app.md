@@ -42,7 +42,7 @@ When the agent wants to write a file or run a command, the chat pauses and the r
 
 A file Larch wrote shows as a card under the steps that wrote it. Click the card, or the name of a
 file you attached, to open it in a panel beside the chat; in a narrow window the panel lies over the
-chat. The panel is read only for now.
+chat.
 
 | File | How it shows |
 |---|---|
@@ -57,6 +57,23 @@ with a line feed, without a final one, and bytes that are not UTF-8 are copied a
 for them. Only an ordinary file is opened, never a pipe or a device. There are no syntax colours yet. An open file is read again when Larch
 writes to it and when the window comes back to the front. A drawing's own words use your system's
 fonts, and pictures inside an SVG do not show.
+
+**Edit** turns a text file of up to 64 KB into a plain editor, with lines wrapped and no line
+numbers. **Save** (`Ctrl S`) replaces the file through a temporary copy, so a save that fails leaves
+the old file whole, and keeps its line endings. Larch never saves a file in a `.git` folder or its
+own data folder. A file that is not exact UTF-8 text, or that mixes line endings, stays read only.
+
+A save first compares the file with the text you began from, and Larch's own tools cannot write
+between that check and the save. If the file holds anything else, or is gone, nothing is written
+until you pick **Reload** or **Save mine**. Reload replaces what you typed only once the file has
+loaded; if it cannot be loaded, your text stays. Save mine writes your text over whatever is there,
+and writes the file again if it is gone. Another program that writes the file in the instant between
+the check and the save is not noticed, and its change is replaced.
+
+Changes that are not saved are never dropped without asking, and an edit stays with its chat:
+closing the panel, opening another file or chat, going to Home or another page, starting a new chat
+and deleting the chat all stop until you save or discard, and quitting and closing the window ask
+first. The Tab key does not type a tab.
 
 When GPU memory is short, an idle chat's working memory (its KV cache) moves to unnamed files in the
 `spill` folder of the app's data folder, so its next message does not read the whole chat again.
@@ -125,6 +142,7 @@ On macOS use `Cmd` where this table says `Ctrl`.
 | `Ctrl 1` … `Ctrl 5` | Home, Chats, Tasks, Models, Tools |
 | `Ctrl 6` | Dashboard |
 | `Ctrl ,` | Settings |
+| `Ctrl S` | Save the file you are editing beside a chat |
 | `Esc` | Close a popover or dialog |
 | `Ctrl Q` | Quit |
 

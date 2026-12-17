@@ -1751,6 +1751,12 @@ impl App {
         Ok(shown(&list))
     }
 
+    /// Saves the user's own edit of the file at `path` (the app's file panel). See
+    /// [`save_file_in`].
+    pub fn save_file(&self, path: &str, text: &str, was: Option<&str>) -> Result<bool, String> {
+        save_file_in(&self.inner.data, path, text, was)
+    }
+
     /// Starts a plain reply, with no tool, on a foreground seat, which never waits; its text and
     /// end arrive as `chat:<id>` events. A cancel that lands before the reply starts is this
     /// call's cancelled error, with no event; one after it ends with `Done { finish: "cancelled" }`.
@@ -4321,6 +4327,29 @@ fn chat_helper(h: &larch_agent::workers::Helper) -> ChatHelper {
     }
 }
 
+/// Writes `text` over the file at the full path `path`, as the agent's write_file writes one:
+/// through a temporary file renamed over it, so a failed save leaves the old file whole; the
+/// file's permissions kept; and never inside a `.git` folder or Larch's own data folder (`data`),
+/// nor through a link that leads elsewhere. The user asked for this write themselves, so nothing
+/// is asked and nothing goes in the agent's audit log.
+///
+/// `was` is what the file held when the user began: the file is replaced only while it still
+/// holds exactly that, compared under the lock the agent's own writes take, and `Ok(false)` says
+/// it changed (or is gone) and nothing was written. With None the user has chosen their text
+/// over whatever is there now, and a file that is gone is written again. A write by another
+/// program between the comparison and the rename is still lost (`larch_agent::save_over`).
+fn save_file_in(data: &Path, path: &str, text: &str, was: Option<&str>) -> Result<bool, String> {
+    let file = Path::new(path);
+    let folder = (file.parent().filter(|_| file.is_absolute()))
+        .ok_or_else(|| format!("'{path}' is not a full path"))?;
+    let ctx = larch_agent::tool::ToolCtx {
+        allowed: vec![folder.to_path_buf()],
+        data_dir: data.to_path_buf(),
+        source: String::new(),
+    };
+    larch_agent::save_over(path, &ctx, was, text).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4342,6 +4371,130 @@ mod tests {
         assert_eq!((ctx, floor), (default, Some(default)));
         let (ctx, floor, default) = at(None, true);
         assert_eq!((ctx, floor), (default, None));
+    }
+
+    /// The file panel's Save replaces a file whole only while it holds what the edit began
+    /// from, and refuses what write_file refuses: a path that is not full, a `.git` folder and
+    /// Larch's own data. A file that changed, even to the same length, or is gone, is left as it
+    /// is unless the user chose their own text.
+    #[test]
+    fn a_users_save_writes_only_over_what_the_edit_began_from() {
+        let dir = std::env::temp_dir().join(format!(
+            "larch-app-save-file-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (data, work) = (dir.join("data"), dir.join("work"));
+        fs::create_dir_all(data.join("agent")).unwrap();
+        fs::create_dir_all(work.join(".git")).unwrap();
+        let at = |p: PathBuf| p.to_str().unwrap().to_owned();
+        let file = at(work.join("totals.py"));
+        fs::write(&file, "old\n").unwrap();
+        assert_eq!(
+            save_file_in(&data, &file, "new\r\ntext\n", Some("old\n")),
+            Ok(true)
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new\r\ntext\n");
+        // Nothing but the file is left beside it.
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 2);
+
+        // Another writer's text of the same length, put back at the same time stamp, is still
+        // another text: a size-and-time check would have passed it.
+        let then = fs::metadata(&file).unwrap().modified().unwrap();
+        fs::write(&file, "NEW\r\nTEXT\n").unwrap();
+        (fs::File::options().write(true).open(&file).unwrap())
+            .set_modified(then)
+            .unwrap();
+        for stale in ["new\r\ntext\n", "new", ""] {
+            assert_eq!(save_file_in(&data, &file, "mine", Some(stale)), Ok(false));
+            assert_eq!(fs::read_to_string(&file).unwrap(), "NEW\r\nTEXT\n");
+        }
+        // The agent's write lands first: the save that began from the older text is refused.
+        let ctx = larch_agent::tool::ToolCtx {
+            allowed: vec![work.clone()],
+            data_dir: data.clone(),
+            source: String::new(),
+        };
+        let tools = larch_agent::tool::Registry::builtin();
+        let write = tools.get("write_file").unwrap();
+        let args = serde_json::json!({ "path": file, "text": "agent's" });
+        write
+            .call(&write.prepare(&args, &ctx).unwrap(), &ctx)
+            .unwrap();
+        assert_eq!(
+            save_file_in(&data, &file, "mine", Some("NEW\r\nTEXT\n")),
+            Ok(false)
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "agent's");
+        // The user's own choice replaces it.
+        assert_eq!(save_file_in(&data, &file, "mine", None), Ok(true));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "mine");
+
+        // Gone: changed, and nothing is made there unless the user says so. A folder in its
+        // place is never written over.
+        fs::remove_file(&file).unwrap();
+        assert_eq!(save_file_in(&data, &file, "x", Some("mine")), Ok(false));
+        assert!(!Path::new(&file).exists());
+        fs::create_dir(&file).unwrap();
+        for was in [None, Some("mine")] {
+            assert!(save_file_in(&data, &file, "x", was).is_err());
+        }
+        fs::remove_dir(&file).unwrap();
+        assert_eq!(save_file_in(&data, &file, "back", None), Ok(true));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "back");
+
+        assert!(save_file_in(&data, "totals.py", "x", None).is_err());
+        for kept in [
+            work.join(".git").join("config"),
+            data.join("agent").join("audit.log"),
+        ] {
+            fs::write(&kept, "kept").unwrap();
+            for was in [None, Some("kept")] {
+                assert!(
+                    save_file_in(&data, &at(kept.clone()), "x", was).is_err(),
+                    "{kept:?}"
+                );
+            }
+            assert_eq!(fs::read_to_string(&kept).unwrap(), "kept");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Saves that began from the same text race: one writes, and every other is told the file
+    /// changed, so none silently replaces another's.
+    #[test]
+    fn of_saves_begun_from_one_text_only_one_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "larch-app-save-race-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (data, work) = (dir.join("data"), dir.join("work"));
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let file = work.join("notes.txt").to_str().unwrap().to_owned();
+        fs::write(&file, "first").unwrap();
+        let wrote: Vec<bool> = std::thread::scope(|s| {
+            let saves: Vec<_> = (0..8)
+                .map(|n| {
+                    let (data, file) = (&data, &file);
+                    s.spawn(move || {
+                        save_file_in(data, file, &format!("writer {n}"), Some("first")).unwrap()
+                    })
+                })
+                .collect();
+            saves.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(wrote.iter().filter(|w| **w).count(), 1, "{wrote:?}");
+        let n = wrote.iter().position(|w| *w).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), format!("writer {n}"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// A tool result names the tool whose call it answers: by the call's ID, or by its place

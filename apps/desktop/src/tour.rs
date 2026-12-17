@@ -161,9 +161,13 @@ fn show(s: &mut Ecl, i: usize, cx: &mut Context<Ecl>) {
         Page::Settings => s.stab = STab::General,
         _ => {}
     }
+    s.go(stop.page, cx);
+    // An unsaved edit beside a chat keeps its page, and the tour the stop it is on.
+    if s.page != stop.page {
+        return;
+    }
     s.tour = Some(At::Stop(i));
     s.tour_refocus = true;
-    s.go(stop.page, cx);
 }
 
 /// Show me around, Next or Finish.

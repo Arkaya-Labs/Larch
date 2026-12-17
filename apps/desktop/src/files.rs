@@ -1,6 +1,7 @@
 //! The files of a chat, shown beside it: which ones it has (what the agent wrote and what the user
 //! attached) and one of them, read for the panel. A file is read only when it is opened, off the
-//! UI thread, and one is held at a time; its lines are drawn as they scroll into view. Read only.
+//! UI thread, and one is held at a time; its lines are drawn as they scroll into view. A small text file can be
+//! edited in place and saved; nothing else here writes.
 // ponytail: no syntax colours and no file watcher. An open file is read again when a write_file
 // ends or the window comes forward; colours need a highlighter, which the app does not carry yet.
 
@@ -11,13 +12,14 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use gpui::{
-    AnyElement, AppContext, ClipboardItem, Context, Div, FontWeight, InteractiveElement,
-    IntoElement, ListHorizontalSizingBehavior, ObjectFit, ParentElement, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, StyledImage, UniformListScrollHandle, div, img,
-    prelude::FluentBuilder, uniform_list,
+    AnyElement, App, AppContext, ClipboardItem, Context, Div, Entity, Focusable, FontWeight,
+    InteractiveElement, IntoElement, ListHorizontalSizingBehavior, ObjectFit, ParentElement,
+    PromptLevel, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage,
+    Subscription, UniformListScrollHandle, Window, div, img, prelude::FluentBuilder, uniform_list,
 };
 
 use crate::images;
+use crate::input::{Submitted, TextInput};
 use crate::logic;
 use crate::pages::home_short;
 use crate::select::{self, Key};
@@ -421,6 +423,85 @@ fn folder(path: &str) -> String {
     home_short(parent.unwrap_or(""))
 }
 
+/// The largest file the panel edits. The editor is the app's text field, which lays its whole
+/// text out on every frame: a 238 KB file of 3,800 lines took 1.3 s of CPU to open and 50 ms a
+/// key (release build, software renderer), so the limit is a quarter of that. Past it a file is
+/// for a code editor, and the panel still shows it. Revisit if the field learns to lay out only
+/// the rows in view.
+pub const MAX_EDIT: u64 = 64 << 10;
+
+/// The file being edited in the panel.
+pub struct Edit {
+    /// Which edit this is. A save or a reload that ends late is taken only by the edit that
+    /// began it, not by a later one of the same path.
+    id: u64,
+    path: String,
+    /// The file's lines end in CR LF, which a save puts back; the editor holds LF alone.
+    crlf: bool,
+    /// The text as loaded or last saved: the editor's text differs while there are changes.
+    was: String,
+    saving: bool,
+    /// The file changed on disk under the edit; the panel asks which to keep.
+    conflict: bool,
+}
+
+impl Edit {
+    /// `text`, of the editor, as the file holds it: with the line endings it was loaded with.
+    fn on_disk(&self, text: &str) -> String {
+        if self.crlf {
+            text.replace('\n', "\r\n")
+        } else {
+            text.to_owned()
+        }
+    }
+
+    /// Takes the file as just read again (`load_edit`) in place of what was typed, and gives the
+    /// editor's new text. A file that can no longer be loaded changes nothing: what was typed
+    /// stays, still unsaved, with the choice still asked.
+    fn reload(&mut self, loaded: Result<(String, bool), String>) -> Result<String, String> {
+        let (text, crlf) = loaded?;
+        (self.was, self.crlf, self.conflict) = (text.clone(), crlf, false);
+        Ok(text)
+    }
+}
+
+/// `text` with its lines ending in LF, and whether they ended in CR LF. A text that mixes the two,
+/// or has a CR alone, is refused: a save could not put its endings back as they were.
+pub fn endings(text: String) -> Result<(String, bool), String> {
+    let (lf, crlf) = (text.matches('\n').count(), text.matches("\r\n").count());
+    if text.matches('\r').count() != crlf || (crlf != 0 && crlf != lf) {
+        return Err("This file mixes line endings, so it cannot be edited here.".into());
+    }
+    Ok(if crlf == 0 {
+        (text, false)
+    } else {
+        (text.replace("\r\n", "\n"), true)
+    })
+}
+
+/// Reads `path` whole for the editor: exact UTF-8 text of at most `MAX_EDIT` bytes, so a save
+/// writes back nothing the file did not hold.
+pub fn load_edit(path: &str) -> Result<(String, bool), String> {
+    // Bounded, and of a regular file only, as every read here is.
+    let (bytes, cut) = bounded(Path::new(path), MAX_EDIT as usize).map_err(unread)?;
+    if cut {
+        return Err("This file is too large to edit here.".into());
+    }
+    let text = (String::from_utf8(bytes).ok().filter(|t| !t.contains('\0')))
+        .ok_or("This file is not plain UTF-8 text, so it cannot be edited here.")?;
+    endings(text)
+}
+
+/// The editor's colours: light ink and a gold caret on the night sky, as the lines are shown.
+pub fn editor_theme(th: &Theme) -> Theme {
+    Theme {
+        ink: th.code_ink,
+        ink3: fade(th.code_ink, 0.5).into(),
+        accent: th.gold,
+        ..*th
+    }
+}
+
 /// The file open beside the chat, kept on `Ecl` (`file`).
 #[derive(Default)]
 pub struct Panel {
@@ -429,6 +510,13 @@ pub struct Panel {
     /// That file as last read; of another path, or None, while the read runs.
     pub shown: Option<Shown>,
     scroll: UniformListScrollHandle,
+    /// The edit of that file, while it is being edited.
+    pub edit: Option<Edit>,
+    /// Edits begun so far, the newest's `Edit::id`.
+    edits: u64,
+    /// The field the edit is typed in, made the first time a file is edited.
+    pub editor: Option<Entity<TextInput>>,
+    _enter: Option<Subscription>,
     /// The number of the newest read begun; only that read's result is taken (`takes`).
     reads: u64,
 }
@@ -446,25 +534,34 @@ impl Panel {
 impl Ecl {
     /// Opens `path` in the panel beside the chat, reading it off the UI thread.
     pub fn open_file(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.file.want.as_deref() != Some(&path) {
+            if self.file_unsaved(cx) {
+                return;
+            }
+            self.file.edit = None;
+            self.file.scroll = UniformListScrollHandle::new();
+        }
         if self.sel.holds(select::FILE) {
             self.sel.clear();
-        }
-        if self.file.want.as_deref() != Some(&path) {
-            self.file.scroll = UniformListScrollHandle::new();
         }
         self.file.want = Some(path.clone());
         self.read_file(path, false, cx);
         cx.notify();
     }
 
-    /// Closes the panel's file.
-    pub fn close_file(&mut self) {
+    /// Closes the panel's file, unless it has changes that are not saved or a save still
+    /// running: those stay, and a toast says so.
+    pub fn close_file(&mut self, cx: &mut Context<Self>) {
+        if self.file_unsaved(cx) {
+            return;
+        }
         if self.sel.holds(select::FILE) {
             self.sel.clear();
         }
         // The count goes on, so a read begun before the close is not taken after it.
         self.file = Panel {
             reads: self.file.reads + 1,
+            edits: self.file.edits,
             ..Panel::default()
         };
     }
@@ -516,6 +613,234 @@ impl Ecl {
                 }
             })
             .ok();
+        })
+        .detach();
+    }
+
+    /// Whether the file being edited has changes that are not saved.
+    pub fn file_dirty(&self, cx: &App) -> bool {
+        match (&self.file.edit, &self.file.editor) {
+            (Some(e), Some(i)) => i.read(cx).text != e.was,
+            _ => false,
+        }
+    }
+
+    /// Whether an edit holds the panel to its file and chat: changes that are not saved, or a
+    /// save still running, which must end before the edit can.
+    pub fn file_held(&self, cx: &App) -> bool {
+        self.file_dirty(cx) || self.file.edit.as_ref().is_some_and(|e| e.saving)
+    }
+
+    /// `file_held`, saying so in a toast: what keeps the panel, and the chat it is beside, from
+    /// leaving an unsaved edit.
+    pub fn file_unsaved(&mut self, cx: &mut Context<Self>) -> bool {
+        let held = self.file_held(cx);
+        if let (true, Some(e)) = (held, &self.file.edit) {
+            let name = middle(logic::base_name(&e.path), 28);
+            self.say(if e.saving {
+                format!("{name} is still being saved.")
+            } else {
+                format!("{name} has changes that are not saved. Save or discard them first.")
+            });
+            cx.notify();
+        }
+        held
+    }
+
+    /// Whether the open file can be edited: text shown whole, as the file holds it, and small.
+    fn file_editable(&self) -> bool {
+        (self.file.shown.as_ref()).is_some_and(|s| {
+            Some(&s.path) == self.file.want.as_ref()
+                && matches!(s.body, Body::Text { .. } | Body::Markdown(_))
+                && !s.cut
+                && !s.extracted
+                && s.bytes <= MAX_EDIT
+        })
+    }
+
+    /// Starts editing the open file: reads it again, whole and exact, into the editor.
+    pub fn edit_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file.edit.is_none() {
+            self.load_editor(None, window, cx);
+        }
+    }
+
+    /// Loads the file again in place of the edit, when it changed on disk. The edit is replaced
+    /// only once the file has loaded: one that is gone, too large or no longer text leaves what
+    /// was typed in the editor, unsaved, and says why.
+    pub fn reload_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file.edit.as_ref().is_some_and(|e| e.saving) {
+            self.file_unsaved(cx);
+        } else if let Some(id) = self.file.edit.as_ref().map(|e| e.id) {
+            self.load_editor(Some(id), window, cx);
+        }
+    }
+
+    /// Reads the panel's file for the editor off the UI thread: to begin an edit, or over edit
+    /// `over` (`Edit::reload`).
+    fn load_editor(&mut self, over: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.file.want.clone() else {
+            return;
+        };
+        let editor = match &self.file.editor {
+            Some(e) => e.clone(),
+            None => {
+                let th = editor_theme(&Theme::light(self.prefs.light));
+                let e = cx.new(|cx| {
+                    let mut i = TextInput::new(cx, "", true, 1, th);
+                    i.fill = true;
+                    i
+                });
+                // Enter is a new line here, not a send.
+                self.file._enter = Some(cx.subscribe_in(
+                    &e,
+                    window,
+                    |_, input, _: &Submitted, w, cx| {
+                        input.update(cx, |i, cx| {
+                            gpui::EntityInputHandler::replace_text_in_range(i, None, "\n", w, cx)
+                        })
+                    },
+                ));
+                self.file.editor = Some(e.clone());
+                e
+            }
+        };
+        let read = path.clone();
+        let task = cx.background_spawn(async move { load_edit(&read) });
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = task.await;
+            this.update_in(cx, |s, w, cx| {
+                // Another file may have been opened, or an edit begun, ended or put to a save,
+                // while this one was read.
+                let now = s.file.edit.as_ref();
+                if s.file.want.as_deref() != Some(&path)
+                    || now.map(|e| e.id) != over
+                    || now.is_some_and(|e| e.saving)
+                {
+                    return;
+                }
+                let text = match (&mut s.file.edit, loaded) {
+                    (Some(e), loaded) => e.reload(loaded),
+                    (edit @ None, Ok((text, crlf))) => {
+                        s.file.edits += 1;
+                        *edit = Some(Edit {
+                            id: s.file.edits,
+                            path,
+                            crlf,
+                            was: text.clone(),
+                            saving: false,
+                            conflict: false,
+                        });
+                        Ok(text)
+                    }
+                    (None, Err(e)) => Err(e),
+                };
+                match text {
+                    Ok(text) => {
+                        editor.update(cx, |i, cx| i.set_text_at_start(&text, cx));
+                        w.focus(&editor.focus_handle(cx));
+                        if s.sel.holds(select::FILE) {
+                            s.sel.clear();
+                        }
+                    }
+                    Err(e) => s.say(e),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Saves the edit over its file. Unless `force`, the file is replaced only while it still
+    /// holds what the edit was loaded from or last saved as (`larch_app::App::save_file`);
+    /// otherwise it is left alone and the panel asks which to keep.
+    pub fn save_file(&mut self, force: bool, cx: &mut Context<Self>) {
+        let (Some(e), Some(i)) = (&mut self.file.edit, &self.file.editor) else {
+            return;
+        };
+        let text = i.read(cx).text.clone();
+        if e.saving || (text == e.was && !force) {
+            return;
+        }
+        e.saving = true;
+        let (id, path, out) = (e.id, e.path.clone(), e.on_disk(&text));
+        let was = (!force).then(|| e.on_disk(&e.was));
+        self.try_call(
+            cx,
+            move |core| core.save_file(&path, &out, was.as_deref()),
+            move |s, wrote, cx| {
+                let Some(e) = s.file.edit.as_mut().filter(|e| e.id == id) else {
+                    return;
+                };
+                e.saving = false;
+                if wrote {
+                    (e.was, e.conflict) = (text, false);
+                    s.say("Saved");
+                    s.refresh_file(cx);
+                } else {
+                    e.conflict = true;
+                }
+            },
+            move |s, e, _| {
+                if let Some(edit) = s.file.edit.as_mut().filter(|e| e.id == id) {
+                    edit.saving = false;
+                }
+                s.say(e)
+            },
+        );
+        cx.notify();
+    }
+
+    /// Leaves the editor. Changes that are not saved are dropped only after the user says so.
+    pub fn discard_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_unsaved("Discard", window, cx, |_, _, cx| cx.notify());
+    }
+
+    /// Ends the edit and runs `then`: at once when nothing is unsaved; otherwise only after the
+    /// user agrees to drop the changes, with `verb` on the button that does. While a save runs
+    /// neither happens and a toast says so: the save's end decides what there is to lose.
+    pub fn ask_unsaved(
+        &mut self,
+        verb: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let (id, name) = match &self.file.edit {
+            Some(e) if e.saving => {
+                self.file_unsaved(cx);
+                return;
+            }
+            // Short, so the line fits the narrow prompt gpui draws itself off macOS.
+            Some(e) if self.file_dirty(cx) => (e.id, middle(logic::base_name(&e.path), 20)),
+            _ => {
+                self.file.edit = None;
+                return then(self, window, cx);
+            }
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("{verb} without saving?"),
+            Some(&format!("{name} is not saved.")),
+            &[verb, "Keep editing"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                this.update_in(cx, |s, w, cx| {
+                    // The edit asked about, and not one a save has since taken up.
+                    if s.file
+                        .edit
+                        .as_ref()
+                        .is_some_and(|e| e.id == id && !e.saving)
+                    {
+                        s.file.edit = None;
+                        then(s, w, cx)
+                    }
+                })
+                .ok();
+            }
         })
         .detach();
     }
@@ -607,9 +932,12 @@ impl Ecl {
         let path = self.file.want.clone()?;
         let shown = self.file.shown.as_ref().filter(|s| s.path == path);
         let th2 = *th;
-        let copy = shown.is_some_and(|s| matches!(s.body, Body::Text { .. } | Body::Markdown(_)));
+        let edit = self.file.edit.as_ref().zip(self.file.editor.as_ref());
+        let dirty = self.file_dirty(cx);
+        let copy = edit.is_none()
+            && shown.is_some_and(|s| matches!(s.body, Body::Text { .. } | Body::Markdown(_)));
         let reveal = path.clone();
-        let quiet = |id: &'static str, label: &'static str| {
+        let pill = |id: &'static str, label: &'static str| {
             div()
                 .id(id)
                 .flex_none()
@@ -620,9 +948,9 @@ impl Ecl {
                 .border_color(th2.line)
                 .text_size(u(13.))
                 .cursor_pointer()
-                .hover(move |s| s.bg(th2.card))
                 .child(label)
         };
+        let quiet = |id, label| pill(id, label).hover(move |s| s.bg(th2.card));
         let head = div()
             .flex_none()
             .h(u(52.))
@@ -633,13 +961,17 @@ impl Ecl {
             .pr(u(10.))
             .border_b_1()
             .border_color(th.line)
+            // The dot of an edit that is not saved.
+            .when(dirty, |d| {
+                d.child(div().flex_none().size(u(8.)).rounded_full().bg(th.gold))
+            })
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(middle(logic::base_name(&path), 24)),
+                    .child(middle(logic::base_name(&path), 18)),
             )
             .when(copy, |d| {
                 // The text is joined on the click, not on every frame.
@@ -655,10 +987,39 @@ impl Ecl {
                     })),
                 )
             })
-            .child(
-                quiet("file-reveal", "Show in folder")
-                    .on_click(move |_, _, cx| cx.reveal_path(Path::new(&reveal))),
-            )
+            .when(edit.is_none() && self.file_editable(), |d| {
+                d.child(
+                    quiet("file-edit", "Edit")
+                        .on_click(cx.listener(|s, _, w, cx| s.edit_file(w, cx))),
+                )
+            })
+            .when(edit.is_none(), |d| {
+                d.child(
+                    quiet("file-reveal", "Show in folder")
+                        .on_click(move |_, _, cx| cx.reveal_path(Path::new(&reveal))),
+                )
+            })
+            .when(edit.is_some() && !dirty, |d| {
+                d.child(
+                    quiet("file-done", "Done")
+                        .on_click(cx.listener(|s, _, w, cx| s.discard_file(w, cx))),
+                )
+            })
+            .when(dirty, |d| {
+                d.child(
+                    quiet("file-discard", "Discard")
+                        .on_click(cx.listener(|s, _, w, cx| s.discard_file(w, cx))),
+                )
+                .child(
+                    pill("file-save", "Save")
+                        .bg(th.accent)
+                        .border_color(th.accent)
+                        .text_color(th.on_accent)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .hover(move |s| s.bg(fade(th2.accent, 0.85)))
+                        .on_click(cx.listener(|s, _, _, cx| s.save_file(false, cx))),
+                )
+            })
             .child(
                 div()
                     .id("file-x")
@@ -672,7 +1033,7 @@ impl Ecl {
                     .hover(move |s| s.bg(th2.card))
                     .child(icon("x", 12., th.ink))
                     .on_click(cx.listener(|s, _, _, cx| {
-                        s.close_file();
+                        s.close_file(cx);
                         cx.notify()
                     })),
             );
@@ -699,11 +1060,74 @@ impl Ecl {
                 div()
                     .flex_none()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Read only"),
+                    .when(dirty, |d| d.text_color(th.ink))
+                    .child(match edit {
+                        None => "Read only",
+                        Some((e, _)) if e.saving => "Saving…",
+                        Some(_) if dirty => "Editing · not saved",
+                        Some(_) => "Editing",
+                    }),
             );
-        let (body, left, right) = match shown {
-            None => (self.file_note(th, "Reading…"), String::new(), ""),
-            Some(s) => {
+        // The file changed on disk under the edit: the user picks which text stays.
+        let conflict = edit.filter(|(e, _)| e.conflict).map(|_| {
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(u(8.))
+                .pl(u(16.))
+                .pr(u(10.))
+                .py(u(7.))
+                .border_b_1()
+                .border_color(th.line)
+                .bg(fade(th.gold, 0.16))
+                .text_size(u(12.5))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child("This file changed on disk since you opened it."),
+                )
+                .child(
+                    quiet("file-reload", "Reload")
+                        .on_click(cx.listener(|s, _, w, cx| s.reload_file(w, cx))),
+                )
+                .child(
+                    quiet("file-mine", "Save mine")
+                        .on_click(cx.listener(|s, _, _, cx| s.save_file(true, cx))),
+                )
+        });
+        let (body, left, right) = match (edit, shown) {
+            (Some((_, editor)), _) => {
+                let text = &editor.read(cx).text;
+                let lines = text.strip_suffix('\n').unwrap_or(text).split('\n').count();
+                (
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .bg(th.code_bg)
+                        .font_family("JetBrains Mono")
+                        .text_size(u(12.))
+                        .line_height(u(LINE))
+                        .px(u(16.))
+                        .py(u(10.))
+                        .child(editor.clone())
+                        .into_any_element(),
+                    format!(
+                        "{} line{} · {}",
+                        crate::tasks::thousands(lines as u64),
+                        if lines == 1 { "" } else { "s" },
+                        size(text.len() as u64)
+                    ),
+                    if cfg!(target_os = "macos") {
+                        "Cmd+S saves"
+                    } else {
+                        "Ctrl+S saves"
+                    },
+                )
+            }
+            (None, None) => (self.file_note(th, "Reading…"), String::new(), ""),
+            (None, Some(s)) => {
                 let right = match (s.cut, s.extracted) {
                     (true, _) => "The first 2 MB is shown",
                     (_, true) => "The text Larch read from this file",
@@ -785,6 +1209,7 @@ impl Ecl {
             .occlude()
             .child(head)
             .child(under)
+            .children(conflict)
             .child(body)
             .child(foot);
         Some(if self.file_over() {
@@ -1017,6 +1442,160 @@ mod tests {
             middle("ünïcödé-nämé-thät-ïs-löng.md", 12).chars().count(),
             12
         );
+    }
+
+    /// The editor takes exact, small UTF-8 text with one kind of line ending, and says which.
+    #[test]
+    fn a_file_loads_to_edit_only_when_a_save_can_put_it_back() {
+        assert_eq!(endings("a\nb\n".into()), Ok(("a\nb\n".into(), false)));
+        assert_eq!(endings("a\r\nb\r\n".into()), Ok(("a\nb\n".into(), true)));
+        assert_eq!(endings("no end".into()), Ok(("no end".into(), false)));
+        for mixed in ["a\r\nb\n", "a\rb", "a\r\rb\n"] {
+            assert!(endings(mixed.into()).is_err(), "{mixed:?}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("larch-file-edit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p.to_str().unwrap().to_owned()
+        };
+        let p = at("dos.txt", "é\r\nb\r\n".as_bytes());
+        assert_eq!(load_edit(&p), Ok(("é\nb\n".into(), true)));
+        // Bytes a lossy read would change, a NUL and a file past the limit are all refused.
+        assert!(load_edit(&at("latin1.txt", b"caf\xe9\n")).is_err());
+        assert!(load_edit(&at("nul.txt", b"a\0b")).is_err());
+        assert!(load_edit(&at("big.txt", &vec![b'a'; MAX_EDIT as usize + 1])).is_err());
+        assert!(load_edit(&at("fits.txt", &vec![b'a'; MAX_EDIT as usize])).is_ok());
+        assert!(load_edit(dir.join("none.txt").to_str().unwrap()).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An edit that is not saved, or still being saved, keeps the panel on its file and the
+    /// app on its chat: another chat, Home, a new chat, another page, another file and closing
+    /// the panel all leave everything as it was, and all work again once the edit has ended.
+    #[gpui::test]
+    fn an_unsaved_edit_keeps_its_file_and_its_chat(cx: &mut gpui::TestAppContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        let path = "/w/notes.txt";
+        app.update_in(cx, |s, w, cx| {
+            s.open_chat("moe".into(), cx);
+            assert_eq!((s.page, s.open.as_deref()), (Page::Chat, Some("moe")));
+            s.composer.update(cx, |i, cx| i.set_text("half typed", cx));
+            s.open_file(path.into(), cx);
+            let th = editor_theme(&Theme::light(s.prefs.light));
+            let editor = cx.new(|cx| TextInput::new(cx, "", true, 1, th));
+            editor.update(cx, |i, cx| i.set_text("typed, not saved", cx));
+            s.file.editor = Some(editor);
+            s.file.edit = Some(Edit {
+                id: 7,
+                path: path.into(),
+                crlf: false,
+                was: "as loaded".into(),
+                saving: false,
+                conflict: false,
+            });
+            let _ = w;
+        });
+        type Move = fn(&mut Ecl, &mut Window, &mut Context<Ecl>);
+        let moves: [(&str, Move); 7] = [
+            ("another chat", |s, _, cx| s.open_chat("report".into(), cx)),
+            ("Home", |s, _, cx| s.go(Page::Home, cx)),
+            ("Settings", |s, _, cx| s.go(Page::Settings, cx)),
+            ("a new chat", |s, w, cx| s.new_chat(w, cx)),
+            ("another file", |s, _, cx| {
+                s.open_file("/w/other.txt".into(), cx)
+            }),
+            ("closing the panel", |s, _, cx| s.close_file(cx)),
+            ("the tour", |s, _, cx| crate::tour::start(s, cx)),
+        ];
+        let held = |s: &Ecl, cx: &App| {
+            (
+                (s.page, s.open.clone(), s.file.want.clone()),
+                s.file.edit.as_ref().map(|e| (e.id, e.was.clone())),
+                s.file.editor.as_ref().map(|i| i.read(cx).text.clone()),
+                s.composer.read(cx).text.clone(),
+                s.tour.is_some(),
+            )
+        };
+        let before = app.update_in(cx, |s, _, cx| held(s, cx));
+        assert_eq!(
+            before.0,
+            (Page::Chat, Some("moe".into()), Some(path.into()))
+        );
+        assert_eq!(before.2.as_deref(), Some("typed, not saved"));
+        for saving in [false, true] {
+            for (name, go) in moves {
+                app.update_in(cx, |s, w, cx| {
+                    s.file.edit.as_mut().unwrap().saving = saving;
+                    s.toast = None;
+                    go(s, w, cx);
+                    s.file.edit.as_mut().unwrap().saving = false;
+                    assert_eq!(held(s, cx), before, "{name}, saving: {saving}");
+                    assert!(s.toast.is_some(), "{name} says why");
+                });
+            }
+        }
+        // A clean edit under a save is held too, and nothing asks to drop it meanwhile.
+        app.update_in(cx, |s, w, cx| {
+            let editor = s.file.editor.clone().unwrap();
+            editor.update(cx, |i, cx| i.set_text("as loaded", cx));
+            assert!(!s.file_dirty(cx) && !s.file_held(cx));
+            s.file.edit.as_mut().unwrap().saving = true;
+            assert!(s.file_held(cx));
+            s.discard_file(w, cx);
+            s.reload_file(w, cx);
+            s.go(Page::Home, cx);
+            assert_eq!(s.file.edit.as_ref().map(|e| e.id), Some(7));
+            assert_eq!(s.page, Page::Chat);
+            // The save over, the edit ends and the chat can be left.
+            s.file.edit.as_mut().unwrap().saving = false;
+            s.discard_file(w, cx);
+            assert!(s.file.edit.is_none());
+            s.open_chat("report".into(), cx);
+            assert_eq!((s.page, s.open.as_deref()), (Page::Chat, Some("report")));
+            assert!(s.file.want.is_none());
+            // What was typed for the chat left waits there.
+            assert_eq!(s.composer.read(cx).text, "");
+            s.open_chat("moe".into(), cx);
+            assert_eq!(s.composer.read(cx).text, "half typed");
+        });
+    }
+
+    /// Reload takes the file's new text only once it has loaded: a file since deleted, or no
+    /// longer text, leaves the edit as it was, its changes still unsaved and the choice still
+    /// asked.
+    #[test]
+    fn a_reload_that_fails_keeps_the_edit() {
+        let dir = std::env::temp_dir().join(format!("larch-file-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("notes.txt");
+        let path = p.to_str().unwrap().to_owned();
+        let kept = |e: &Edit| (e.was.clone(), e.crlf, e.conflict);
+        let mut edit = Edit {
+            id: 1,
+            path: path.clone(),
+            crlf: true,
+            was: "as loaded\n".into(),
+            saving: false,
+            conflict: true,
+        };
+        // What a save compares the file with: the bytes it was loaded from.
+        assert_eq!(edit.on_disk(&edit.was), "as loaded\r\n");
+
+        std::fs::write(&p, b"caf\xe9\n").unwrap();
+        assert!(edit.reload(load_edit(&path)).is_err());
+        assert_eq!(kept(&edit), ("as loaded\n".into(), true, true));
+        std::fs::remove_file(&p).unwrap();
+        assert!(edit.reload(load_edit(&path)).is_err());
+        assert_eq!(kept(&edit), ("as loaded\n".into(), true, true));
+
+        std::fs::write(&p, "theirs\n").unwrap();
+        assert_eq!(edit.reload(load_edit(&path)), Ok("theirs\n".into()));
+        assert_eq!(kept(&edit), ("theirs\n".into(), false, false));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Only the newest read, for the file and chat now open, is taken when it ends.
