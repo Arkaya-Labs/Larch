@@ -639,3 +639,21 @@ fn a_source_found_empty_is_read_again_by_another_reader() {
     store.read_by(Some("weak".into()));
     assert!(store.stale(&seen).is_empty());
 }
+
+/// An empty record from before records named their reader is read once more by a named reader,
+/// then skipped by that reader as any other.
+#[test]
+fn an_empty_record_with_no_reader_is_read_once_more() {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Store::open(data.path()).unwrap();
+    let nothing = |stale: &[(Origin, String)]| vec![Ok(Read::default()); stale.len()];
+    let seen = [seen("a", "A1")];
+    assert_eq!(store.refresh(&seen, at(9), nothing).unwrap().read, 1);
+    assert_eq!(store.sources()[0].reader, None);
+    assert!(store.stale(&seen).is_empty(), "no reader named");
+    store.read_by(Some("m".into()));
+    assert_eq!(store.stale(&seen).len(), 1);
+    assert_eq!(store.refresh(&seen, at(10), nothing).unwrap().read, 1);
+    assert_eq!(store.sources()[0].reader.as_deref(), Some("m"));
+    assert!(store.stale(&seen).is_empty(), "read by it now");
+}

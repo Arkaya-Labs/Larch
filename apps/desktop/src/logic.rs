@@ -654,6 +654,17 @@ pub fn paper_message(text: &str) -> Option<(String, Vec<String>)> {
     (1..=8).contains(&files.len()).then_some((question, files))
 }
 
+re!(
+    TASK_MSG,
+    r#"^Use (?:(?:research|web_answer) with|ask_docs with folder "(?:[^"\\]|\\.)*" and) question ("(?:[^"\\]|\\.)*")\. (?:Keep source quotes|Cite the exact file)"#
+);
+
+/// A saved Web, Research or documents request as the user typed it: `prompt` wraps the question
+/// in words for the model, which the live chat never shows.
+pub fn task_message(text: &str) -> Option<String> {
+    serde_json::from_str(&TASK_MSG.captures(text)?[1]).ok()
+}
+
 /// What "+ Attach" does with the picked `paths`: the images, which join the next message, and the
 /// paths of every other file or folder, a PDF, Markdown or text file too, which are attached to
 /// the chat: Folio reads its documents, ask_docs and the file tools the rest. A paper kept aside
@@ -2444,6 +2455,18 @@ mod tests {
                 (" is".into(), Span::Plain)
             ]
         );
+    }
+
+    /// A saved task request reads as the question typed, whatever it holds; other text is left.
+    #[test]
+    fn a_saved_task_request_is_its_question() {
+        let q = "What changed in \"v2\"? Compare a\\b.";
+        for task in [Task::Web, Task::Research, Task::Docs] {
+            let sent = prompt(task, q, "/home/me/my \"notes\"").unwrap();
+            assert_eq!(task_message(&sent).as_deref(), Some(q), "{sent}");
+        }
+        assert_eq!(task_message("Use web_answer with question, please"), None);
+        assert_eq!(task_message("What is 2+2?"), None);
     }
 
     /// `$…$` is math, but prices are not: `$5 and $10`, `$20/$30`.

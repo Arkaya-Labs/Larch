@@ -135,42 +135,62 @@ pub(crate) fn short(user: &str) -> bool {
     !user.contains('\n') && !user.contains("```") && user.split_whitespace().count() <= SHORT_WORDS
 }
 
-/// What asks for a linked page to be read, as `said` reads words: a request to sum it up or
-/// explain it, or a question about what it says or whether it is up.
-const READS_PAGE: [&str; 24] = [
+/// What asks for a linked page to be read, as `said` reads the words around the link: a request
+/// to sum it up or explain it, or a question about what it says or whether it is up. Phrases,
+/// not lone nouns: "the summary line" and "a review" ask nothing of a page.
+const READS_PAGE: [&str; 29] = [
     "summarize",
     "summarise",
-    "summary",
+    "summary of",
     "tldr",
     "tl dr",
-    "read",
-    "explain",
-    "review",
+    "read this",
+    "read the",
+    "read it",
+    "explain this",
+    "explain the",
+    "review this",
+    "review the",
     "what does",
     "what is on",
     "what s on",
     "what is in",
     "what s in",
+    "what is this",
+    "what s this",
     "this page",
     "the page",
     "this article",
     "the article",
     "this site",
-    "say",
-    "says",
-    "about",
+    "about this",
     "key points",
     "main points",
-    "down",
+    "is down",
+    "is up",
 ];
+
+/// One of these beside a link and at most two other words asks for the page too: "read
+/// https://example.com", "explain www.example.com please".
+const READS_LINK: [&str; 5] = ["read", "open", "explain", "review", "summary"];
 
 /// Whether `user`, which holds a link, asks for its page to be read: the link alone, or at most
 /// `SHORT_WORDS` words (on any number of lines, none of them a code block) with one of
-/// `READS_PAGE`. "Add a Markdown link to https://example.com" only mentions its link, and so
-/// does a long request that ends with one.
+/// `READS_PAGE` outside its links: "Put https://example.com/about in the footer" asks nothing
+/// about the page, whatever its address spells. "Add a Markdown link to https://example.com"
+/// only mentions its link, and so does a long request that ends with one.
 fn reads_page(user: &str) -> bool {
     let words = user.split_whitespace().count();
-    words == 1 || (words <= SHORT_WORDS && !user.contains("```") && said(user, &READS_PAGE))
+    let link = |w: &&str| {
+        let w = w.to_lowercase();
+        ["http://", "https://", "www."]
+            .iter()
+            .any(|s| w.starts_with(s))
+    };
+    let rest: Vec<&str> = self::words(user).filter(|w| !link(w)).collect();
+    let text = rest.join(" ");
+    let asks = said(&text, &READS_PAGE) || (rest.len() <= 3 && said(&text, &READS_LINK));
+    words == 1 || (words <= SHORT_WORDS && !user.contains("```") && asks)
 }
 
 /// Whether `user`, a chat's first message, asks the web for the latest of something: a short
@@ -1013,6 +1033,13 @@ mod tests {
                 false,
                 None,
             ),
+            // Nor one whose only word for a page is in the link itself.
+            ("Put https://example.com/about in the footer.", false, None),
+            (
+                "Link to https://example.com/read/this-page from the summary line.",
+                false,
+                None,
+            ),
             // A request for the page is, with the link on its own line or alone.
             (
                 "Summarize this page:\nhttps://example.com/a",
@@ -1021,6 +1048,11 @@ mod tests {
             ),
             (
                 "https://example.com/a",
+                false,
+                Some(Force::Tool("read_papers")),
+            ),
+            (
+                "read https://example.com/a",
                 false,
                 Some(Force::Tool("read_papers")),
             ),

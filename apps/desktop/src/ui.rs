@@ -3752,6 +3752,10 @@ pub fn pick_file(files: &[HfFile], have: Option<u64>) -> Option<&HfFile> {
         .copied()
 }
 
+/// How a saved result starts when the user declined its call (larch-agent's `run`, in either
+/// of its two wordings), in lower case.
+const DECLINED: &str = "the user declined this call";
+
 /// A saved chat as the window shows it; tool results fold into steps.
 pub fn saved_items(msgs: &[Message]) -> Vec<Item> {
     let mut out: Vec<Item> = Vec::new();
@@ -3764,8 +3768,10 @@ pub fn saved_items(msgs: &[Message]) -> Vec<Item> {
         match m.role {
             Role::System => {}
             Role::User => {
-                let (text, files) =
-                    logic::paper_message(&m.content).unwrap_or((m.content.clone(), Vec::new()));
+                let (text, files) = logic::paper_message(&m.content).unwrap_or_else(|| {
+                    let typed = logic::task_message(&m.content);
+                    (typed.unwrap_or_else(|| m.content.clone()), Vec::new())
+                });
                 let images = m.images.iter().cloned().map(Pic::Saved).collect();
                 out.push(Item::User {
                     text,
@@ -3782,12 +3788,35 @@ pub fn saved_items(msgs: &[Message]) -> Vec<Item> {
                     .flatten();
                 // With its call kept, the step reads as the live one did: "Read notes.md" and
                 // the count beside it. Without, the result's own line is all there is.
-                let (now, done, sum) = match m.tool.as_deref().zip(m.tool_args.as_ref()) {
-                    Some((name, args)) => {
-                        let (now, done) = logic::describe(name, args);
-                        (now, done, logic::tidy_sum(name, &line))
+                let called = (m.tool.as_deref().zip(m.tool_args.as_ref()))
+                    .map(|(name, args)| (name, logic::describe(name, args)));
+                // What came of the call, as far as its saved result says: declined and a failed
+                // search are told by their words. Success is claimed only where the result
+                // shows it (write_file's own line, or more than the one line an error is);
+                // a result that settles nothing keeps its own line and no "Wrote" or "Read".
+                use larch_agent::skills::web_answer::{FETCH_FAILED, SEARCH_FAILED};
+                let declined = m.content.to_lowercase().starts_with(DECLINED);
+                let failed = [SEARCH_FAILED, FETCH_FAILED]
+                    .iter()
+                    .any(|f| m.content.starts_with(f));
+                let worked = match m.tool.as_deref() {
+                    Some("write_file") => wrote.is_some(),
+                    _ => m.content.trim_end().contains('\n'),
+                };
+                let (st, now, done, sum) = match called {
+                    _ if declined => {
+                        let said = called.map_or(line.clone(), |(_, (now, _))| now);
+                        (StepState::No, said.clone(), said, "you said not now".into())
                     }
-                    None => (line.clone(), line, String::new()),
+                    // Why it failed, not how many lines the reason took.
+                    Some((_, (now, _))) if failed => {
+                        let why = m.content.lines().next().unwrap_or_default();
+                        (StepState::Fail, now.clone(), now, logic::clip(why, 80))
+                    }
+                    Some((name, (now, done))) if worked => {
+                        (StepState::Ok, now, done, logic::tidy_sum(name, &line))
+                    }
+                    _ => (StepState::Ok, line.clone(), line, String::new()),
                 };
                 let step = Step {
                     name: if wrote.is_some() {
@@ -3800,7 +3829,7 @@ pub fn saved_items(msgs: &[Message]) -> Vec<Item> {
                     now,
                     done,
                     sum,
-                    st: StepState::Ok,
+                    st,
                     count: 1,
                 };
                 match out.last_mut() {
@@ -4008,7 +4037,15 @@ pub fn markdown(th: &Theme, sel: &Selection, item: usize, text: &str) -> Div {
                                         div().flex_basis(px(0.)).min_w_0().px(u(10.)).py(u(6.));
                                     cell.style().flex_grow = Some(weight[c]);
                                     let text = cells.get(c).map_or("", String::as_str);
-                                    let (t, mut runs, links, maths) = rich(&th, text);
+                                    // A centred or right-aligned cell keeps its math as text:
+                                    // gpui places a line's characters from the cell's left
+                                    // edge whatever its alignment, so a formula drawn there
+                                    // would land on the words, not on the room held for it.
+                                    let left = !matches!(
+                                        align.get(c),
+                                        Some(logic::Align::Right | logic::Align::Center)
+                                    );
+                                    let (t, mut runs, links, maths) = rich(&th, text, left);
                                     if top {
                                         (runs.iter_mut())
                                             .for_each(|run| run.font.weight = FontWeight::SEMIBOLD);
@@ -4145,7 +4182,7 @@ fn page_runs(th: &Theme, page: &str, hit: Option<std::ops::Range<usize>>) -> Vec
 
 /// A line of reply text, selectable, its links opening on a click.
 fn line(th: &Theme, sel: &Selection, key: select::Key, src: &str, bg: Hsla) -> Div {
-    let (t, runs, links, maths) = rich(th, src);
+    let (t, runs, links, maths) = rich(th, src, true);
     let el = sel.linked(key, t, runs, bg, links);
     with_math(el, sel, key, maths)
 }
@@ -4237,7 +4274,11 @@ fn with_math(el: Div, sel: &Selection, key: select::Key, maths: Vec<InlineMath>)
 /// One line of reply text, the runs of its bold, italic, code, struck, link and math spans, its
 /// links (byte ranges and addresses) and the formulas drawn over it (`with_math`), whose own
 /// text is laid out unseen.
-pub fn rich(th: &Theme, line: &str) -> (String, Vec<TextRun>, Vec<select::Link>, Vec<InlineMath>) {
+pub fn rich(
+    th: &Theme,
+    line: &str,
+    draw_math: bool,
+) -> (String, Vec<TextRun>, Vec<select::Link>, Vec<InlineMath>) {
     let mut text = String::new();
     let mut runs = Vec::new();
     let mut links = Vec::new();
@@ -4264,16 +4305,17 @@ pub fn rich(th: &Theme, line: &str) -> (String, Vec<TextRun>, Vec<select::Link>,
             Span::Math(tex) => {
                 // Drawn where Unicode loses the formula's shape and it fits a row: dots hold
                 // its room in the line, unseen, and the formula is painted over them.
-                let drawn = (math::lossy(tex, &s).then(|| math::inline(tex, th.ink.into())))
-                    .flatten()
-                    .map(|f| {
-                        (
-                            f.width / math::INLINE_EM * MATH_EM,
-                            f.height / math::INLINE_EM * MATH_EM,
-                            f,
-                        )
-                    })
-                    .filter(|(w, h, _)| *w <= MATH_MAX.0 && *h <= MATH_MAX.1);
+                let drawn = ((draw_math && math::lossy(tex, &s))
+                    .then(|| math::inline(tex, th.ink.into())))
+                .flatten()
+                .map(|f| {
+                    (
+                        f.width / math::INLINE_EM * MATH_EM,
+                        f.height / math::INLINE_EM * MATH_EM,
+                        f,
+                    )
+                })
+                .filter(|(w, h, _)| *w <= MATH_MAX.0 && *h <= MATH_MAX.1);
                 if let Some((w, _, formula)) = drawn {
                     let held = (w / HOLD_EM.get()).ceil().max(1.) as usize;
                     text.truncate(start);
@@ -7569,7 +7611,14 @@ fn step_row(th: &Theme, sel: &Selection, (i, n): (usize, usize), s: &Step) -> Di
         StepState::Fail => icon("x", 12., c).into_any_element(),
         StepState::No | StepState::Stop => div().child("–").into_any_element(),
     };
-    let text = if matches!(s.st, StepState::Run | StepState::Wait | StepState::Fail) {
+    // A declined call did nothing either: "Writing notes.md", not "Wrote notes.md".
+    let unfinished = [
+        StepState::Run,
+        StepState::Wait,
+        StepState::Fail,
+        StepState::No,
+    ];
+    let text = if unfinished.contains(&s.st) {
         &s.now
     } else {
         &s.done
@@ -8530,6 +8579,56 @@ mod tests {
             ]
         );
         assert_eq!(crate::files::written_in(steps), ["/home/me/notes.md"]);
+        // A declined write, a failed search and a one-line result that may be an error claim
+        // no success: no "Wrote", no "Found", no "Read".
+        let asked = serde_json::json!({ "question": "rust" });
+        let path = serde_json::json!({ "path": "notes.md" });
+        let items = saved_items(&[
+            result("write_file", path.clone(), "the user declined this call"),
+            result("web_answer", asked, "The web search failed: offline"),
+            result("read_file", path, "notes.md: no such file"),
+        ]);
+        let Item::Steps(steps) = &items[0] else {
+            panic!("not steps")
+        };
+        let shown: Vec<(StepState, &str, &str)> = (steps.iter())
+            .map(|s| (s.st, s.done.as_str(), s.sum.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (StepState::No, "Writing notes.md", "you said not now"),
+                (
+                    StepState::Fail,
+                    "Finding an answer with sources",
+                    "The web search failed: offline"
+                ),
+                (StepState::Ok, "notes.md: no such file", ""),
+            ]
+        );
+        assert!(crate::files::written_in(steps).is_empty());
+    }
+
+    /// A formula Unicode cannot say is drawn over dots that hold its room, but not in a cell
+    /// that is not left-aligned (`draw_math` off): there it stays as text, so nothing is painted
+    /// where gpui's left-edge positions would put it, over the cell's words.
+    #[test]
+    fn inline_math_is_drawn_only_where_its_place_is_known() {
+        let th = Theme::dark(crate::prefs::Prefs::default().dark);
+        let cell = r"Total $\frac{a}{b}$";
+        let (text, runs, _, maths) = rich(&th, cell, true);
+        assert_eq!(maths.len(), 1);
+        assert!(
+            text.starts_with("Total .") && !text.contains("a/b"),
+            "{text}"
+        );
+        assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), text.len());
+        let (text, runs, _, maths) = rich(&th, cell, false);
+        assert!(maths.is_empty());
+        assert_eq!(text, "Total a/b");
+        assert!(runs.iter().all(|r| r.color != gpui::transparent_black()));
+        // Math Unicode says exactly is text either way.
+        assert!(rich(&th, "$x^2$", true).3.is_empty());
     }
 
     /// A saved message's images come back by reference, in order, for `chat_image` to read; a

@@ -2454,6 +2454,10 @@ impl App {
     /// Sets `name` to `value` (as TOML) in config.toml, or removes its line with None. The file
     /// is written readable by the user alone, as it may hold a search key.
     fn set_config(&self, name: &str, value: Option<&str>) -> Result<(), String> {
+        // One edit at a time, from its read to its rename: two that read the same text would
+        // each write it back without the other's line (a key just removed would return), and
+        // they share the temporary file.
+        let _one = CONFIG_EDIT.lock().unwrap_or_else(PoisonError::into_inner);
         let path = config::path(&self.inner.data);
         let old = match fs::read_to_string(&path) {
             Ok(text) => text,
@@ -4265,9 +4269,19 @@ fn write_synced(path: &Path, temp: &Path, bytes: &[u8]) -> Result<(), String> {
 /// The web search providers a key can be saved for, as config.toml names them (`<name>_key`).
 pub const SEARCH_PROVIDERS: [&str; 4] = ["brave", "serper", "tavily", "exa"];
 
+/// Held while config.toml is read, edited and replaced (`App::set_config`).
+static CONFIG_EDIT: Mutex<()> = Mutex::new(());
+
 /// config.toml's text with `name` set to `value`: its line replaced where there is one, else
-/// added; with None its line is gone. Every other line stays as written.
+/// added; with None its line is gone. Every other line stays as written, and so does a
+/// byte-order mark at the start, which the loader reads past: left on the first line it hid
+/// that line's name, so a key there was neither replaced nor removed.
 fn with_setting(text: &str, name: &str, value: Option<&str>) -> String {
+    const BOM: char = '\u{feff}';
+    let (mark, text) = match text.strip_prefix(BOM) {
+        Some(rest) => (BOM.to_string(), rest),
+        None => (String::new(), text),
+    };
     let line = value.map(|v| format!("{name} = {v}"));
     let mut found = false;
     let mut out: Vec<&str> = text
@@ -4284,8 +4298,8 @@ fn with_setting(text: &str, name: &str, value: Option<&str>) -> String {
         out.push(line);
     }
     match out.is_empty() {
-        true => String::new(),
-        false => out.join("\n") + "\n",
+        true => mark,
+        false => mark + &out.join("\n") + "\n",
     }
 }
 
@@ -5444,6 +5458,16 @@ mod tests {
             "# mine\nthinking = \"off\"\nweb_pages = 3\n"
         );
         assert_eq!(with_setting("", "brave_key", None), "");
+        // A byte-order mark stays where it is, and the line after it is found.
+        let marked = "\u{feff}serper_key = \"old\"\nweb_pages = 3\n";
+        assert_eq!(
+            with_setting(marked, "serper_key", Some("\"new\"")),
+            "\u{feff}serper_key = \"new\"\nweb_pages = 3\n"
+        );
+        assert_eq!(
+            with_setting(marked, "serper_key", None),
+            "\u{feff}web_pages = 3\n"
+        );
     }
 
     /// A search key is saved in config.toml for the agent's search to read, shown by its
@@ -5475,6 +5499,21 @@ mod tests {
             assert!(app.set_search_key("serper", Some(bad)).is_err(), "{bad:?}");
         }
         assert!(app.set_search_key("bing", Some("k")).is_err());
+        // Edits that overlap each keep the other's line.
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let app = &app;
+                s.spawn(move || match i % 2 {
+                    0 => app.set_search_key("brave", Some("k")).unwrap(),
+                    _ => app.set_docs_keep_ready(true).unwrap(),
+                });
+            }
+        });
+        let text = fs::read_to_string(&path).unwrap();
+        for line in ["serper_key", "brave_key", "docs_keep_ready = true"] {
+            assert!(text.contains(line), "{line} in {text:?}");
+        }
+        app.set_search_key("brave", None).unwrap();
         app.set_search_key("serper", None).unwrap();
         assert_eq!(app.app_state().search_key, None);
         drop(app);

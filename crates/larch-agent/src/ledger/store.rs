@@ -197,7 +197,7 @@ impl Store {
     }
 
     /// Names what reads the sources from here on (the loaded model). Records it reads carry the
-    /// name, and a source another reader found nothing in (no entry, nothing dropped) is `stale`:
+    /// name, and a source it did not read itself that gave nothing (no entry, nothing dropped) is `stale`:
     /// a weaker model's empty answer does not stand once a different one is loaded.
     pub fn read_by(&mut self, reader: Option<String>) {
         self.reader = reader;
@@ -240,10 +240,12 @@ impl Store {
             .collect()
     }
 
-    /// Whether `r` holds nothing at all and was read by a reader other than the one in use.
+    /// Whether `r` holds nothing at all and was not read by the reader in use: by another, or by
+    /// one not recorded (a store from before records named their reader), which is then read
+    /// once more and carries the reader's name from there on.
     fn empty_from_another(&self, r: &SourceRecord) -> bool {
         let empty = r.entries == 0 && r.dropped.is_empty();
-        empty && self.reader.is_some() && r.reader.is_some() && r.reader != self.reader
+        empty && self.reader.is_some() && r.reader != self.reader
     }
 
     /// Brings the store to the sources in `seen`, as one write of both files: `read` gets every

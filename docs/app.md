@@ -31,7 +31,7 @@ Type in the box at the bottom. The buttons under it add context to the next mess
 |---|---|
 | **+ Attach** | Add files or a folder. See [Documents](documents.md) |
 | **Research** | Search the web, read several sources and write a report with citations |
-| **Code** | Work in a code repository, with the sandbox from [The agent](agent.md#code-mode-and-the-sandbox) |
+| **Code** | Pick a folder to work in. With code mode on and a Git repository picked, the request runs as a code change in the sandbox from [The agent](agent.md#code-mode-and-the-sandbox) and ends with a change to review. Otherwise (code mode is off by default) it is an ordinary chat turn in that folder: the agent reads the files and asks before each write |
 | **Web** | Let the model search the web for this message |
 | **Folder** | Give the chat a folder to read and write |
 
