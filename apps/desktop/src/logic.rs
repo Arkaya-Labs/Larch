@@ -1483,8 +1483,8 @@ pub enum Span {
     Strike,
     /// A link's words, and where it goes.
     Link(String),
-    /// Inline math, as Unicode (`math::unicode`).
-    Math,
+    /// Inline math, as Unicode (`math::unicode`), and its TeX source.
+    Math(String),
 }
 
 re!(
@@ -1534,7 +1534,8 @@ pub fn spans(s: &str) -> Vec<(String, Span)> {
             if price || tex.len() > 300 {
                 push(whole.as_str(), Span::Plain);
             } else {
-                push(&crate::math::unicode(tex.as_str()), Span::Math);
+                let tex = tex.as_str();
+                push(&crate::math::unicode(tex), Span::Math(tex.to_owned()));
             }
         } else {
             // `\$`: a dollar sign.
@@ -2450,7 +2451,7 @@ mod tests {
     fn inline_math_and_dollars() {
         let math = |s: &str| -> Vec<String> {
             (spans(s).into_iter())
-                .filter(|(_, k)| *k == Span::Math)
+                .filter(|(_, k)| matches!(k, Span::Math(_)))
                 .map(|(t, _)| t)
                 .collect()
         };
@@ -2464,7 +2465,10 @@ mod tests {
         // The character after a closing `$` is not used up.
         assert_eq!(
             spans("$x$**b**"),
-            [("x".into(), Span::Math), ("b".into(), Span::Bold)]
+            [
+                ("x".into(), Span::Math("x".into())),
+                ("b".into(), Span::Bold)
+            ]
         );
         // Long inline math stays as written.
         let long = format!("${}$", "x+".repeat(200) + "x");

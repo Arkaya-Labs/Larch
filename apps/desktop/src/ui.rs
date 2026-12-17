@@ -4004,13 +4004,14 @@ pub fn markdown(th: &Theme, sel: &Selection, item: usize, text: &str) -> Div {
                                         div().flex_basis(px(0.)).min_w_0().px(u(10.)).py(u(6.));
                                     cell.style().flex_grow = Some(weight[c]);
                                     let text = cells.get(c).map_or("", String::as_str);
-                                    let (t, mut runs, links) = rich(&th, text);
+                                    let (t, mut runs, links, maths) = rich(&th, text);
                                     if top {
                                         (runs.iter_mut())
                                             .for_each(|run| run.font.weight = FontWeight::SEMIBOLD);
                                     }
-                                    let el =
-                                        sel.linked((item, i, r * cols + c), t, runs, bg, links);
+                                    let key = (item, i, r * cols + c);
+                                    let el = sel.linked(key, t, runs, bg, links);
+                                    let el = with_math(el, sel, key, maths);
                                     match align.get(c) {
                                         Some(logic::Align::Right) => cell.text_right(),
                                         Some(logic::Align::Center) => cell.text_center(),
@@ -4140,16 +4141,103 @@ fn page_runs(th: &Theme, page: &str, hit: Option<std::ops::Range<usize>>) -> Vec
 
 /// A line of reply text, selectable, its links opening on a click.
 fn line(th: &Theme, sel: &Selection, key: select::Key, src: &str, bg: Hsla) -> Div {
-    let (t, runs, links) = rich(th, src);
-    sel.linked(key, t, runs, bg, links)
+    let (t, runs, links, maths) = rich(th, src);
+    let el = sel.linked(key, t, runs, bg, links);
+    with_math(el, sel, key, maths)
 }
 
-/// One line of reply text, the runs of its bold, italic, code, struck, link and math spans, and
-/// its links (byte ranges and addresses).
-pub fn rich(th: &Theme, line: &str) -> (String, Vec<TextRun>, Vec<select::Link>) {
+/// An inline formula drawn over its place in a line: the bytes of the line's text that hold its
+/// room (`HOLD`s, laid out unseen) and what a copy takes for them (its Unicode form).
+pub struct InlineMath {
+    at: std::ops::Range<usize>,
+    formula: math::Formula,
+    copied: String,
+}
+
+/// The character that holds a drawn formula's room in its line. gpui wraps a line before any
+/// character but a word's, and this is one: the room is never split over two rows.
+const HOLD: char = '.';
+/// A drawn formula's em over its line's text size, KaTeX's own: its letters then match the
+/// words' in height.
+const MATH_EM: f32 = 1.15;
+/// The tallest and widest formula drawn in a line, in ems of the line's text: 2.2 is a little
+/// over a row (24 px rows of 15 px text), still clear of the letters in the rows beside it.
+/// Past either its Unicode form shows instead.
+const MATH_MAX: (f32, f32) = (20., 2.2);
+
+thread_local! {
+    /// `HOLD`'s advance in Figtree, in ems: a guess until a line with math is first painted,
+    /// which measures it and draws the window again.
+    static HOLD_EM: std::cell::Cell<f32> = const { std::cell::Cell::new(0.25) };
+}
+
+/// `el`, the line registered at `key`, with `maths` drawn over their places.
+fn with_math(el: Div, sel: &Selection, key: select::Key, maths: Vec<InlineMath>) -> Div {
+    let Some(layout) = sel.layout(key).filter(|_| !maths.is_empty()) else {
+        return el;
+    };
+    sel.stands_for(
+        key,
+        (maths.iter().map(|m| (m.at.clone(), m.copied.clone()))).collect(),
+    );
+    let over = gpui::canvas(
+        // The line is an earlier child, so its layout is prepainted by now.
+        move |_, window, cx| {
+            let line_height = layout.line_height();
+            let size = window.text_style().font_size.to_pixels(window.rem_size());
+            let figtree = window.text_system().resolve_font(&font("Figtree"));
+            if let Ok(hold) = window.text_system().advance(figtree, size, HOLD) {
+                let em = hold.width / size;
+                if (em - HOLD_EM.get()).abs() > 0.005 {
+                    HOLD_EM.set(em);
+                    window.refresh();
+                }
+            }
+            let scale = size / px(math::INLINE_EM) * MATH_EM;
+            let mut drawn = Vec::new();
+            for m in maths {
+                let (Some(start), Some(line)) = (
+                    layout.position_for_index(m.at.start),
+                    layout.line_layout_for_index(m.at.start),
+                ) else {
+                    continue;
+                };
+                // Centred in the room held, when what follows is on the same row.
+                let room = (layout.position_for_index(m.at.end))
+                    .filter(|end| end.y == start.y)
+                    .map(|end| end.x - start.x);
+                let (w, h) = (px(m.formula.width) * scale, px(m.formula.height) * scale);
+                let (asc, desc) = (line.unwrapped_layout.ascent, line.unwrapped_layout.descent);
+                let baseline = start.y + (line_height - asc - desc) / 2. + asc;
+                let x = start.x + room.map_or(px(0.), |r| ((r - w) / 2.).max(px(0.)));
+                let y = baseline - px(m.formula.ascent) * scale;
+                let mut el = img(m.formula.image).w(w).h(h).into_any_element();
+                el.prepaint_as_root(point(x, y), gpui::size(w, h).into(), window, cx);
+                drawn.push(el);
+            }
+            drawn
+        },
+        |_, drawn, window, cx| {
+            for mut el in drawn {
+                el.paint(window, cx);
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full();
+    div().relative().child(el).child(over)
+}
+
+/// One line of reply text, the runs of its bold, italic, code, struck, link and math spans, its
+/// links (byte ranges and addresses) and the formulas drawn over it (`with_math`), whose own
+/// text is laid out unseen.
+pub fn rich(th: &Theme, line: &str) -> (String, Vec<TextRun>, Vec<select::Link>, Vec<InlineMath>) {
     let mut text = String::new();
     let mut runs = Vec::new();
     let mut links = Vec::new();
+    let mut maths = Vec::new();
     let run = |len: usize, f: gpui::Font, color: Rgba, k: &Span| TextRun {
         len,
         font: f,
@@ -4169,7 +4257,36 @@ pub fn rich(th: &Theme, line: &str) -> (String, Vec<TextRun>, Vec<select::Link>)
         let start = text.len();
         text.push_str(&s);
         match &k {
-            Span::Math => {
+            Span::Math(tex) => {
+                // Drawn where Unicode loses the formula's shape and it fits a row: dots hold
+                // its room in the line, unseen, and the formula is painted over them.
+                let drawn = (math::lossy(tex, &s).then(|| math::inline(tex, th.ink.into())))
+                    .flatten()
+                    .map(|f| {
+                        (
+                            f.width / math::INLINE_EM * MATH_EM,
+                            f.height / math::INLINE_EM * MATH_EM,
+                            f,
+                        )
+                    })
+                    .filter(|(w, h, _)| *w <= MATH_MAX.0 && *h <= MATH_MAX.1);
+                if let Some((w, _, formula)) = drawn {
+                    let held = (w / HOLD_EM.get()).ceil().max(1.) as usize;
+                    text.truncate(start);
+                    text.extend(std::iter::repeat_n(HOLD, held));
+                    maths.push(InlineMath {
+                        at: start..text.len(),
+                        formula,
+                        copied: s.clone(),
+                    });
+                    runs.push(run(
+                        held,
+                        font("Figtree"),
+                        gpui::transparent_black().into(),
+                        &k,
+                    ));
+                    continue;
+                }
                 // TeX sets variables in italics and a function's name (`sin`) upright.
                 let mut at = 0;
                 for (word, italic) in math_words(&s) {
@@ -4208,7 +4325,7 @@ pub fn rich(th: &Theme, line: &str) -> (String, Vec<TextRun>, Vec<select::Link>)
         };
         runs.push(run(s.len(), f, color, &k));
     }
-    (text, runs, links)
+    (text, runs, links, maths)
 }
 
 /// Inline math cut where italics start or stop: letters are italic, except a function's name

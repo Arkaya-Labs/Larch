@@ -1,9 +1,9 @@
 //! LaTeX math in replies. A display formula (`$$…$$`, `\[…\]`, a ```` ```math ```` fence) is laid
 //! out by RaTeX, a Rust port of KaTeX, into an SVG of glyph outlines that gpui draws as an image.
 //! Inline math (`$…$`, `\(…\)`) stays in its line as Unicode (`x²`, `α/β`, `√(n+1)`), so it wraps
-//! and selects with the words around it.
-// ponytail: inline math as text, not laid out. Draw it with RaTeX too once a line can hold an image
-// between its words; until then a big inline fraction reads as `(a+b)/(c+d)`.
+//! and selects with the words around it. Where Unicode cannot say it (`e^{i\pi}`, a fraction: see
+//! `lossy`), the formula is drawn over those words' place in the line (`inline`), which still
+//! hold the text a copy takes.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -17,7 +17,12 @@ pub struct Formula {
     pub image: Arc<Image>,
     pub width: f32,
     pub height: f32,
+    /// From the image's top down to the formula's baseline.
+    pub ascent: f32,
 }
+
+/// The em, in design pixels, an inline formula is drawn at; it is scaled to its line's text.
+pub const INLINE_EM: f32 = 16.;
 
 /// The SVG is drawn this many times larger than it shows, so it stays sharp on a Retina screen:
 /// gpui rasterizes an SVG image at its own size.
@@ -26,7 +31,7 @@ const SHARP: f64 = 2.;
 /// Formulas drawn so far, by source, color and size: the chat renders every item each frame, and
 /// a formula is laid out once. Only formulas that drew are kept: one that fails is cheap to fail
 /// again (RaTeX stops early), and keeping failures would fill the cache.
-type Cache = HashMap<(String, u32, u32), Formula>;
+type Cache = HashMap<(String, u32, u32, bool), Formula>;
 
 /// The largest formula drawn, in design pixels; past it the reply shows the source. gpui keeps
 /// every image's raster for the life of the app and its GPU atlas holds at most 16384 px a side,
@@ -45,12 +50,32 @@ thread_local! {
 /// `tex` as a display formula in `color`, its em `size` px; None when RaTeX cannot parse it (a
 /// formula cut off mid-stream, or a command it does not know), and the reply shows the source.
 pub fn display(tex: &str, color: Hsla, size: f32) -> Option<Formula> {
+    cached(tex, color, size, false)
+}
+
+/// `tex` as an inline formula in `color` (TeX's text style: small fractions, limits beside their
+/// operator), its em `INLINE_EM` px; None as for `display`.
+pub fn inline(tex: &str, color: Hsla) -> Option<Formula> {
+    cached(tex, color, INLINE_EM, true)
+}
+
+/// Whether inline `tex` loses its shape as `unicode` text: a script Unicode has no characters for
+/// (`e^(iπ)`), a fraction, a binomial or a root.
+pub fn lossy(tex: &str, unicode: &str) -> bool {
+    unicode.contains("^(")
+        || unicode.contains("_(")
+        || ["frac{", "binom{", "\\sqrt"]
+            .iter()
+            .any(|c| tex.contains(c))
+}
+
+fn cached(tex: &str, color: Hsla, size: f32, inline: bool) -> Option<Formula> {
     let rgba = Rgba::from(color);
-    let key = (tex.to_owned(), rgba_u32(rgba), size.to_bits());
+    let key = (tex.to_owned(), rgba_u32(rgba), size.to_bits(), inline);
     if let Some(f) = DRAWN.with(|d| d.borrow().get(&key).cloned()) {
         return Some(f);
     }
-    let f = draw(tex, rgba, size)?;
+    let f = draw(tex, rgba, size, inline)?;
     DRAWN.with(|d| {
         let mut d = d.borrow_mut();
         // Hundreds of distinct formulas: start over rather than grow.
@@ -67,7 +92,7 @@ fn rgba_u32(c: Rgba) -> u32 {
     b(c.r) << 24 | b(c.g) << 16 | b(c.b) << 8 | b(c.a)
 }
 
-fn draw(tex: &str, c: Rgba, size: f32) -> Option<Formula> {
+fn draw(tex: &str, c: Rgba, size: f32, inline: bool) -> Option<Formula> {
     use ratex_layout::{LayoutOptions, layout, to_display_list, validate_layout};
     use ratex_svg::{SvgOptions, render_to_svg};
     use ratex_types::{color::Color, math_style::MathStyle};
@@ -77,7 +102,11 @@ fn draw(tex: &str, c: Rgba, size: f32) -> Option<Formula> {
     }
     let ast = ratex_parser::parser::parse(tex).ok()?;
     let opts = LayoutOptions::default()
-        .with_style(MathStyle::Display)
+        .with_style(if inline {
+            MathStyle::Text
+        } else {
+            MathStyle::Display
+        })
         .with_color(Color::new(c.r, c.g, c.b, c.a));
     let lbox = layout(&ast, &opts);
     validate_layout(&lbox).ok()?;
@@ -105,6 +134,8 @@ fn draw(tex: &str, c: Rgba, size: f32) -> Option<Formula> {
         image: Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes())),
         width: w as f32,
         height: h as f32,
+        // The padding above, then the formula's height over its baseline.
+        ascent: (list.height * f64::from(size) + 2.) as f32,
     })
 }
 
@@ -688,6 +719,26 @@ mod tests {
         assert_eq!(unicode(r"\$5"), "$5");
         // Something unknown keeps its source.
         assert_eq!(unicode(r"\foo x"), r"\foo x");
+    }
+
+    /// Inline math is drawn only where its Unicode form loses its shape, smaller than the
+    /// display formula, its baseline inside the image.
+    #[test]
+    fn inline_math_is_drawn_where_unicode_cannot_say_it() {
+        let shows = |tex: &str| lossy(tex, &unicode(tex));
+        assert!(shows(r"e^{i\pi} + 1 = 0") && shows(r"\frac{a+b}{c}") && shows(r"\sqrt{x+1}"));
+        assert!(!shows("x^2") && !shows(r"\alpha + \beta") && !shows("a_1"));
+        let ink = gpui::black();
+        let small = inline(r"\frac{a}{b}", ink).expect("drawn");
+        let big = display(r"\frac{a}{b}", ink, INLINE_EM).expect("drawn");
+        assert!(
+            small.height < big.height,
+            "{} < {}",
+            small.height,
+            big.height
+        );
+        assert!(small.ascent > 0. && small.ascent < small.height);
+        assert!(inline(r"\frac{a", ink).is_none());
     }
 
     #[test]
