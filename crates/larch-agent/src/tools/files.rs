@@ -516,7 +516,9 @@ fn prepare_in(args: &Value, ctx: &ToolCtx, deep: bool) -> Result<Value, ToolErro
 
 fn write_file(args: &Value, ctx: &ToolCtx) -> Result<String, ToolError> {
     let (path, text) = (str_arg(args, "path")?, str_arg(args, "text")?);
-    write_at(path, &allowed_target(path, ctx)?, text)
+    // Held from before the check of the path, as `save_over` holds it.
+    let _one = writing();
+    write_held(path, &allowed_target(path, ctx)?, text)
 }
 
 /// `allowed_target` for code mode's write_file, which also makes the folders a new file goes in,
@@ -554,10 +556,12 @@ pub fn save_over(
     was: Option<&str>,
     text: &str,
 ) -> Result<bool, ToolError> {
+    // Held from before the checks: they open the file, which on Windows fails with "access is
+    // denied" while another write's rename is replacing it.
+    let _one = writing();
     let args = prepare_write(&json!({ "path": path }), ctx)?;
     let path = str_arg(&args, "path")?;
     let real = allowed_target(path, ctx)?;
-    let _one = writing();
     if was.is_some_and(|was| !holds(&real, was)) {
         return Ok(false);
     }
