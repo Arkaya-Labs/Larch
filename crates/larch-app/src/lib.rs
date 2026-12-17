@@ -1498,6 +1498,11 @@ impl App {
                     // A compaction's summary carries the turns it sums up.
                     (shown_name(&path, first), larch_agent::turns(&h) as u32)
                 }
+                // Held by another Larch (one still closing, as after a quick quit and reopen):
+                // nothing is wrong with it, so it keeps its name; opening it says who has it.
+                Err(e) if e.to_string().ends_with(larch::chat::IN_USE) => {
+                    (shown_name(&path, None), 0)
+                }
                 // Shown, not hidden: opening it gives the same error.
                 Err(e) => (format!("Unreadable: {e:#}"), 0),
             };
@@ -4115,31 +4120,45 @@ const FILE_TYPES: [&str; 39] = [
     "BF16", "", "", "", "TQ1_0", "TQ2_0", "MXFP4_MOE",
 ];
 
+/// File types that name one tensor type: a file made as one holds most of its bytes in it.
+const PLAIN_TYPES: [&str; 8] = ["F32", "F16", "BF16", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0"];
+
 /// The quant a file was made as (`general.file_type`, as its file name spells it), else the type
 /// holding the most tensor bytes: a Q2_K file keeps some tensors in Q3_K, so the bytes alone
-/// mislabel it.
+/// mislabel it. A file type that names one tensor type is believed only when most of the bytes
+/// are of it: an NVFP4 file whose header says Q8_0 (as one build of Inkling 2 Mini does) is
+/// labelled by its bytes.
 fn quant_label<'a>(g: &Gguf, tensors: impl IntoIterator<Item = &'a TensorInfo>) -> String {
-    g.get("general.file_type")
-        .and_then(Value::as_u64)
+    let main = main_type(tensors);
+    let by_bytes = || {
+        main.and_then(|t| gguf::dtype(t).ok())
+            .map_or_else(String::new, |d| format!("{d:?}"))
+    };
+    let named = (g.get("general.file_type").and_then(Value::as_u64))
         .and_then(|t| FILE_TYPES.get(t as usize))
-        .filter(|n| !n.is_empty())
-        .map_or_else(|| main_quant(tensors), |n| (*n).to_owned())
+        .filter(|n| !n.is_empty());
+    match named {
+        None => by_bytes(),
+        Some(n) => {
+            let held = main.and_then(|t| GGML_NAMES.get(t as usize)).copied();
+            match held.filter(|h| PLAIN_TYPES.contains(n) && h != n && !h.is_empty()) {
+                Some(held) => held.to_owned(),
+                None => (*n).to_owned(),
+            }
+        }
+    }
 }
 
-/// The type holding the most tensor bytes, or "" when that type is not one larch knows.
+/// The tensor type holding the most bytes.
 // ponytail: the engine's `Weights::quant` is private; the type holding the most bytes is
 // recomputed here until larch-engine exposes it.
-fn main_quant<'a>(tensors: impl IntoIterator<Item = &'a TensorInfo>) -> String {
+fn main_type<'a>(tensors: impl IntoIterator<Item = &'a TensorInfo>) -> Option<u32> {
     let mut by_type = BTreeMap::new();
     for t in tensors {
         let n: &mut u64 = by_type.entry(t.ggml_type).or_default();
         *n = n.saturating_add(t.bytes);
     }
-    by_type
-        .into_iter()
-        .max_by_key(|&(_, b)| b)
-        .and_then(|(t, _)| gguf::dtype(t).ok())
-        .map_or_else(String::new, |d| format!("{d:?}"))
+    by_type.into_iter().max_by_key(|&(_, b)| b).map(|(t, _)| t)
 }
 
 /// The name shown in the model picker and in messages about the model.
@@ -5276,6 +5295,12 @@ mod tests {
         let mut g = Gguf::parse(&larch_model::tiny::gguf(larch_model::Arch::Llama, 3)).unwrap();
         g.kv.insert("general.file_type".into(), Value::U32(10));
         assert_eq!(quant_label(&g, &g.tensors), "Q2_K");
+        // A header that says Q8_0 over tensors of another type is not believed.
+        g.kv.insert("general.file_type".into(), Value::U32(7));
+        g.tensors.iter_mut().for_each(|t| t.ggml_type = 40);
+        assert_eq!(quant_label(&g, &g.tensors), "NVFP4");
+        g.tensors.iter_mut().for_each(|t| t.ggml_type = 8);
+        assert_eq!(quant_label(&g, &g.tensors), "Q8_0");
         g.tensors[0].ggml_type = 10;
         assert!(!runnable(&g));
         g.tensors[1].ggml_type = 30;

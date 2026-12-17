@@ -6014,7 +6014,7 @@ impl Ecl {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
+                    .cut()
                     .text_size(u(size))
                     .child(c.title.clone())
                     .into_any_element()

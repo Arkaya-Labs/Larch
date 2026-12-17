@@ -544,14 +544,20 @@ fn help(th: &Theme, text: impl Into<gpui::SharedString>) -> Div {
         .child(text.into())
 }
 
-/// A column: the control, then its help.
+/// A column: the control, then its help. No wider than its row, so help text wraps and a
+/// fixed-width control (the disk bar) stays on the page in a narrow window.
 fn stack() -> Div {
-    div().flex_1().min_w_0().flex().flex_col().gap(u(8.))
+    (div().flex_1().min_w_0().max_w_full())
+        .flex()
+        .flex_col()
+        .gap(u(8.))
 }
 
-/// A wrapping row of controls.
+/// A wrapping row of controls, no wider than its row.
 fn line() -> Div {
-    div().flex().flex_wrap().items_center().gap(u(10.))
+    (div().max_w_full().flex().flex_wrap())
+        .items_center()
+        .gap(u(10.))
 }
 
 /// A status dot.
@@ -940,7 +946,7 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                 .collect();
             stack()
                 .gap(u(10.))
-                .child(bar(th, &fills, 10.).w(u(BAR_W)))
+                .child(bar(th, &fills, 10.).w(u(BAR_W)).max_w_full())
                 .child(help(
                     th,
                     format!("{} in the data folder and Larch's libraries", size(total)),
@@ -1118,14 +1124,16 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                 click(cx, |s, _| s.adv.reset_ask = false),
             ))
     } else {
-        line()
-            .child(button(
+        // The help under the button, not beside it: a row whose text wrapped beside a control
+        // kept one line's height, and the second line ran over the row's rule.
+        stack()
+            .child(line().child(button(
                 th,
                 "reset-ask",
                 "Reset…",
                 Btn::Ghost,
                 click(cx, |s, _| s.adv.reset_ask = true),
-            ))
+            )))
             .child(help(
                 th,
                 "Theme, spacing, text size, motion, the tree and notifications. Chats, memory and models are kept.",
@@ -1151,7 +1159,7 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
         .child(setrow(th, "Disk use", disk))
         .child(setrow(th, "Data folder", folder))
         .child(section(th, "Troubleshooting"))
-        .child(setrow(th, "Logs", logs))
+        .child(setrow(th, "Logs", stack().child(logs)))
         .child(setrow(th, "Diagnostics", diag))
         .child(setrow(th, "Reset window settings", reset))
         // Code mode is only ever on in a build made with it (larch-app's `code-mode` feature).

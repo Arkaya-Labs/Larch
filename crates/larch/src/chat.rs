@@ -391,6 +391,9 @@ impl Drop for Transcript {
     }
 }
 
+/// How the error ends when another process holds a transcript's lock: the file itself is whole.
+pub const IN_USE: &str = "is in use by another larch chat";
+
 impl Transcript {
     /// Creates a new transcript that starts from `history`, without overwriting an existing one.
     pub fn create(path: &Path, options: SessionOptions, history: Vec<ChatMessage>) -> Result<Self> {
@@ -435,10 +438,7 @@ impl Transcript {
                 poisoned: false,
                 latest: None,
             }),
-            Err(TryLockError::WouldBlock) => bail!(
-                "transcript {} is in use by another larch chat",
-                path.display()
-            ),
+            Err(TryLockError::WouldBlock) => bail!("transcript {} {IN_USE}", path.display()),
             Err(TryLockError::Error(error)) => {
                 Err(error).with_context(|| format!("locking transcript {}", path.display()))
             }
@@ -446,6 +446,7 @@ impl Transcript {
     }
 
     /// Validates and replays every complete record, repairing only an incomplete trailing write.
+    /// Fails with a message that ends in `IN_USE` while another process holds the transcript.
     pub fn resume(path: &Path) -> Result<(Self, Snapshot)> {
         let (transcript, latest) = Self::recover(path, false)?;
         Ok((transcript, latest.context("empty transcript")?))

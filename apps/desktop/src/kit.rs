@@ -17,6 +17,20 @@ pub fn u(v: f32) -> Rems {
     rems(v / 14.)
 }
 
+/// One line of text, cut with "…" where it runs out of room.
+pub trait Cut: Styled + Sized {
+    /// gpui's own `truncate` never drew the "…" here: it also turns wrapping off, and a line
+    /// that does not wrap keeps the size it was first measured at, before its width is known.
+    /// A line that wraps, held to one row, is measured again at its width and cut there. For
+    /// text that takes the room left in its row (`flex_1`): one sized by its own words would
+    /// shrink to its longest word (a Dashboard payee read "Cit").
+    fn cut(self) -> Self {
+        self.overflow_hidden().text_ellipsis().line_clamp(1)
+    }
+}
+
+impl<T: Styled> Cut for T {}
+
 /// A label in the design's small caps.
 pub fn eyebrow(th: &Theme, t: impl Into<SharedString>) -> Div {
     eyebrow_box(th).child(t.into().to_uppercase())

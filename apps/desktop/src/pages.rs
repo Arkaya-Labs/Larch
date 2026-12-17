@@ -283,7 +283,7 @@ fn library(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                             mono(home_short(l))
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
+                                .cut()
                                 .text_size(u(13.5)),
                         )
                         .when(removable, |d| {
