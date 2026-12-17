@@ -78,10 +78,21 @@ first. The Tab key does not type a tab.
 To ask about part of a file, select lines in the panel and click **Add to next message**. The
 lines show above the message box as a chip naming the file and the line numbers; its **×** takes
 it off again. They are sent ahead of what you type, with the file's path, so the model sees exactly
-those lines: at most 8 parts a message, each up to 16,000 bytes. On a picture or a drawing, drag a
-box and click **Add region to next message**: that part joins the message as an image of its own,
-with the same **×** and the same limits as any image you add (8 a message), and it needs a model
-that can see images. A click on the picture clears the box.
+those lines: you can add up to 8 parts to a message, each up to 16,000 bytes. The part is the text
+as the panel shows it, blank lines and spaces included: for a text file that is the file's own
+characters, and for a laid-out Markdown page or a document it is the words as laid out, not the
+source. If a message is refused, its parts come back to the chat it was written in, ahead of any you
+picked meanwhile.
+
+In the chat, a sent part shows as a chip on your message. Click it to read or copy the text as it
+was sent, which the file may no longer hold; **Open current file** there opens the file as it is
+now. Only a part added this way becomes a chip: text you type or paste is always shown as your
+text, whatever it looks like.
+
+On a picture or a drawing, drag a box and click **Add region to next message**: that part joins the
+message as an image of its own, with the same **×** and the same limits as any image you add (8 a
+message), and it needs a model that can see images. The box clears once its part is with the
+message, and stays if it was refused. A click on the picture clears it too.
 
 When GPU memory is short, an idle chat's working memory (its KV cache) moves to unnamed files in the
 `spill` folder of the app's data folder, so its next message does not read the whole chat again.

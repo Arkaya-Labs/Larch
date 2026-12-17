@@ -521,7 +521,18 @@ pub fn editor_theme(th: &Theme) -> Theme {
 pub const MAX_QUOTES: usize = 8;
 pub const MAX_QUOTE: usize = 16_000;
 
+/// What opens a quote in a message's text, with the version of its form. Typed text that begins
+/// with it is marked as the user's own before it is sent (`own_text`), so only what `Quote::sent`
+/// wrote reads back as a quote.
+const QUOTE: &str = "[larch-quote 1] ";
+
 /// A part of a file the user picked in the panel to go with their next message.
+///
+/// `text` is the part as the panel showed it, which is what the user picked: of a text file, the
+/// file's own characters, with each line's ending as one LF, the file's last line ending left
+/// out, and bytes that are not UTF-8 shown as U+FFFD; of a laid-out Markdown page or a
+/// document, the words as laid out, not the source. Within that it is exact: blank lines and
+/// spaces at either end are kept.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Quote {
     pub path: String,
@@ -541,59 +552,61 @@ impl Quote {
         }
     }
 
-    /// The quote as the message carries it, ahead of what the user typed: a line naming the file
-    /// and the lines, then the text in a fence longer than any run of backticks in it.
+    /// The quote as the message carries it, ahead of what the user typed: `QUOTE`, then on the
+    /// same line a JSON object with the file's full path, the lines and the text's length in
+    /// bytes, then the text in a fence longer than any run of backticks in it. The path is a JSON
+    /// string, so no name (one with a newline, or that ends like a line number) reads as
+    /// anything else; the length, not the fence, says where the text ends.
     pub fn sent(&self) -> String {
         let longest = (self.text.split(|c| c != '`').map(str::len).max()).unwrap_or(0);
         let fence = "`".repeat(longest.max(2) + 1);
+        // Written out, so the order of its parts is this one whatever serde_json is built with.
+        let path = serde_json::Value::from(self.path.as_str());
         let lines = match self.lines {
-            Some((a, b)) if a == b => format!(", line {a}"),
-            Some((a, b)) => format!(", lines {a}-{b}"),
-            None => String::new(),
+            Some((a, b)) => format!("[{a},{b}]"),
+            None => "null".into(),
         };
         format!(
-            "From {}{lines}:\n{fence}\n{}\n{fence}\n\n",
-            self.path, self.text
+            "{QUOTE}{{\"path\":{path},\"lines\":{lines},\"bytes\":{}}}\n{fence}\n{}\n{fence}\n\n",
+            self.text.len(),
+            self.text
         )
     }
 
-    /// The quote at the start of `text`, as `sent` wrote it, and what follows it.
+    /// The quote at the start of `text`, exactly as `sent` wrote it, and what follows it. Anything
+    /// else is not a quote: a path that is not full, a length past `MAX_QUOTE` or past the text,
+    /// lines that are not a range, or a fence that does not close right after the text.
     fn leading(text: &str) -> Option<(Quote, &str)> {
-        let (head, rest) = text.strip_prefix("From ")?.split_once(":\n")?;
+        let (head, rest) = text.strip_prefix(QUOTE)?.split_once('\n')?;
+        let head: serde_json::Value = serde_json::from_str(head).ok()?;
+        let path = head.get("path")?.as_str()?;
+        let bytes = usize::try_from(head.get("bytes")?.as_u64()?).ok()?;
+        let lines = match head.get("lines")? {
+            serde_json::Value::Null => None,
+            pair => {
+                let n = |i| usize::try_from(pair.get(i)?.as_u64()?).ok();
+                let (a, b) = (n(0)?, n(1)?);
+                if pair.as_array()?.len() != 2 || a == 0 || b < a {
+                    return None;
+                }
+                Some((a, b))
+            }
+        };
         let (fence, rest) = rest.split_once('\n')?;
-        if head.contains('\n') || fence.len() < 3 || fence.bytes().any(|b| b != b'`') {
+        if !Path::new(path).is_absolute()
+            || bytes > MAX_QUOTE
+            || fence.len() < 3
+            || fence.bytes().any(|b| b != b'`')
+        {
             return None;
         }
-        // The closing fence is the first line that is the fence alone.
-        let close = format!("\n{fence}");
-        let (mut from, body) = (0, format!("\n{rest}"));
-        let end = loop {
-            let i = body[from..].find(&close)? + from;
-            let after = &body[i + close.len()..];
-            if after.is_empty() || after.starts_with('\n') {
-                break i;
-            }
-            from = i + 1;
-        };
-        // `body` is `rest` behind one newline, so `end` in it is `end - 1` in `rest`; an empty
-        // quote closes on that added newline.
-        let quoted = &rest[..end.saturating_sub(1)];
-        let after = &rest[(end + close.len() - 1).min(rest.len())..];
-        let after = (after.strip_prefix("\n\n"))
-            .or(after.strip_prefix('\n'))
-            .unwrap_or(after);
-        let number = |n: &str| n.parse::<usize>().ok().filter(|n| *n > 0);
-        let (path, lines) = if let Some((p, l)) = head.rsplit_once(", lines ")
-            && let Some((a, b)) = l.split_once('-')
-            && let (Some(a), Some(b)) = (number(a), number(b))
-        {
-            (p, Some((a, b)))
-        } else if let Some((p, l)) = head.rsplit_once(", line ")
-            && let Some(a) = number(l)
-        {
-            (p, Some((a, a)))
-        } else {
-            (head, None)
+        let quoted = rest.get(..bytes)?;
+        let after = rest[bytes..].strip_prefix('\n')?.strip_prefix(fence)?;
+        // A blank line parts the quote from what follows; a message saved with its end trimmed
+        // may end at the fence.
+        let after = match after {
+            "" | "\n" => "",
+            more => more.strip_prefix("\n\n")?,
         };
         let quote = Quote {
             path: path.to_owned(),
@@ -602,6 +615,21 @@ impl Quote {
         };
         Some((quote, after))
     }
+
+    /// What picking from line `a.0`, byte `a.1`, to line `b.0`, byte `b.1`, of a text file's
+    /// `lines` takes: the lines it names, counted from 1, and their text, exact. A selection
+    /// that stops at a line's start takes neither that line nor the line ending before it.
+    pub fn of_lines(
+        lines: &[SharedString],
+        a: (usize, usize),
+        b: (usize, usize),
+    ) -> ((usize, usize), String) {
+        let b = match b {
+            (n, 0) if n > a.0 => (n - 1, lines.get(n - 1).map_or(0, |l| l.len())),
+            b => b,
+        };
+        ((a.0 + 1, b.0 + 1), picked(lines, a, b))
+    }
 }
 
 /// What a message's quotes add ahead of its text.
@@ -609,14 +637,112 @@ pub fn quotes_text(quotes: &[Quote]) -> String {
     quotes.iter().map(Quote::sent).collect()
 }
 
-/// A message as it was sent, split into the quotes it leads with and what the user typed.
+/// What the user typed, as a message carries it: text that itself begins as a quote does (pasted
+/// from a chat, say) gets a backslash in front, so it reads back as their text and never as a
+/// part of a file. `split_quotes` takes the backslash off again.
+pub fn own_text(typed: &str) -> std::borrow::Cow<'_, str> {
+    if typed.trim_start_matches('\\').starts_with(QUOTE) {
+        format!("\\{typed}").into()
+    } else {
+        typed.into()
+    }
+}
+
+/// A message as it was sent, split into the quotes it leads with and what the user typed
+/// (`own_text` undone). A message from before quotes, or with none, is all the user's text.
 pub fn split_quotes(mut text: &str) -> (Vec<Quote>, &str) {
     let mut quotes = Vec::new();
     while let Some((q, rest)) = Quote::leading(text) {
         quotes.push(q);
         text = rest;
     }
+    if text.trim_start_matches('\\').starts_with(QUOTE) {
+        text = text.strip_prefix('\\').unwrap_or(text);
+    }
     (quotes, text)
+}
+
+/// `added` after `quotes`, each once, in the order they were picked. Nothing is dropped:
+/// `MAX_QUOTES` limits what the user adds to one draft (`add_quote`), not what a refused send
+/// gives back to it.
+pub fn merge_quotes(mut quotes: Vec<Quote>, added: Vec<Quote>) -> Vec<Quote> {
+    for q in added {
+        if !quotes.contains(&q) {
+            quotes.push(q);
+        }
+    }
+    quotes
+}
+
+/// A sent quote's own text, under its chip in the message: what the message carried, to read or
+/// copy, apart from opening the file as it is now, which may no longer hold it.
+pub fn quoted(th: &Theme, i: usize, q: &Quote, cx: &mut Context<Ecl>) -> Stateful<Div> {
+    let (text, path) = (q.text.clone(), q.path.clone());
+    let link = |id: &'static str, label: &'static str| {
+        div()
+            .id((id, i))
+            .flex_none()
+            .cursor_pointer()
+            .text_size(u(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(th.accent)
+            .child(label)
+    };
+    div()
+        .id(("quoted", i))
+        .w_full()
+        .max_w(u(620.))
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .rounded(u(12.))
+        .border_1()
+        .border_color(th.line)
+        .bg(th.card)
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(u(14.))
+                .px(u(12.))
+                .py(u(7.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(u(12.))
+                        .text_color(th.ink2)
+                        .child(format!("As sent · {}", q.label())),
+                )
+                .child(
+                    link("quoted-copy", "Copy").on_click(cx.listener(move |s, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                        s.say("Copied");
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    link("quoted-file", "Open current file")
+                        .on_click(cx.listener(move |s, _, _, cx| s.open_file(path.clone(), cx))),
+                ),
+        )
+        .child(
+            div()
+                .id(("quoted-text", i))
+                .max_h(u(220.))
+                .overflow_y_scroll()
+                .overflow_x_hidden()
+                .px(u(12.))
+                .py(u(9.))
+                .bg(th.code_bg)
+                .text_color(th.code_ink)
+                .font_family("JetBrains Mono")
+                .text_size(u(12.))
+                .line_height(u(18.))
+                .child(q.text.clone()),
+        )
 }
 
 /// Left, top, width and height.
@@ -1025,16 +1151,13 @@ impl Ecl {
         let ((a, i), (b, j)) = self.sel.span(select::FILE)?;
         let (lines, text) = match &shown.body {
             Body::Text { lines, .. } => {
-                // A selection that stops at a line's start does not take that line.
-                let last = if j == 0 && b.2 > a.2 { b.2 - 1 } else { b.2 };
+                let (range, text) = Quote::of_lines(lines, (a.2, i), (b.2, j));
                 // A document's text has no lines of its own to name.
-                let range = (!shown.extracted).then_some((a.2 + 1, last + 1));
-                (range, picked(lines, (a.2, i), (b.2, j)))
+                ((!shown.extracted).then_some(range), text)
             }
             Body::Markdown(_) => (None, self.sel.copied()?),
             Body::Image(_) | Body::No(_) => return None,
         };
-        let text = text.trim_end_matches('\n').to_owned();
         (!text.trim().is_empty()).then(|| Quote {
             path: shown.path.clone(),
             lines,
@@ -1169,12 +1292,19 @@ impl Ecl {
         let Body::Image(image) = &shown.body else {
             return;
         };
-        let image = image.clone();
-        // A model that cannot see images refuses with a toast; the box stays for another try.
-        if self.st.vision {
-            self.file.boxed = None;
-        }
-        self.add_image(move || crop(&image.bytes, at), cx);
+        let (image, boxed, reads) = (image.clone(), self.file.boxed, self.file.reads);
+        // The box goes once its part is with the message. A refusal (a model that cannot see
+        // images, too many images, a picture that does not decode) leaves it for another try,
+        // and a box drawn since, or on a file read again since, is not this one.
+        self.add_image_then(
+            move || crop(&image.bytes, at),
+            move |s| {
+                if s.file.boxed == boxed && s.file.reads == reads {
+                    s.file.boxed = None;
+                }
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -1955,40 +2085,148 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A quote reads back from the message that carried it, whatever its text holds.
+    /// A quote reads back from the message that carried it, whatever its text and its file's
+    /// name hold, and nothing else in a message reads as one.
     #[test]
     fn a_quote_goes_out_ahead_of_the_message_and_reads_back_from_it() {
-        let quote = |lines, text: &str| Quote {
-            path: "/home/me/Receipts/totals.py".into(),
+        let at = |path: &str, lines, text: &str| Quote {
+            path: path.into(),
             lines,
             text: text.into(),
         };
+        let quote = |lines, text: &str| at("/home/me/Receipts/totals.py", lines, text);
         let one = quote(Some((13, 20)), "def totals(rows):\n    return rows");
         assert_eq!(
             one.sent(),
-            "From /home/me/Receipts/totals.py, lines 13-20:\n```\ndef totals(rows):\n    return rows\n```\n\n"
+            "[larch-quote 1] {\"path\":\"/home/me/Receipts/totals.py\",\"lines\":[13,20],\"bytes\":33}\n```\ndef totals(rows):\n    return rows\n```\n\n"
         );
         assert_eq!(one.label(), "totals.py · lines 13–20");
         assert_eq!(quote(Some((4, 4)), "x").label(), "totals.py · line 4");
-        // Backticks, a fence of its own, blank lines and no text at all survive the trip.
+        // Backticks, a fence of its own, blank lines at either end, text that is not ASCII, text
+        // that is itself a quote, and names with a newline, a quote mark or the look of a line
+        // number all survive the trip, exact.
         let all = [
-            one,
+            one.clone(),
             quote(Some((4, 4)), "a `b` c"),
             quote(None, "```rust\nlet x = 1;\n```\n\n````\nmore"),
-            quote(Some((1, 2)), "\n"),
-            quote(None, ""),
+            quote(Some((1, 3)), "\n\n  é — 日本語\n\n"),
+            quote(None, &one.sent()),
+            at("/w/odd\nname \"q\", line 4", Some((2, 2)), "x"),
+            at("/w/notes, lines 3-9", None, "y"),
+            at("/w/日本.txt:\n```", Some((7, 9)), "z"),
         ];
-        for typed in ["Why is this slow?", "", "From here on:\nnothing"] {
-            let sent = quotes_text(&all) + typed;
+        for typed in [
+            "Why is this slow?",
+            "",
+            "From /w/a.py, lines 1-2:\n```\nx\n```\n\nand then",
+        ] {
+            let sent = quotes_text(&all) + &own_text(typed);
             assert_eq!(split_quotes(&sent), (all.to_vec(), typed), "{typed:?}");
         }
         // A message saved with its end trimmed still shows its quote.
         let trimmed = quotes_text(&all[..1]);
         assert_eq!(split_quotes(trimmed.trim_end()), (all[..1].to_vec(), ""));
-        // What only looks like a quote is the user's own text.
-        for own in ["From the top:\nno fence", "From a:\n``\nx\n``\n\n", "plain"] {
-            assert_eq!(split_quotes(own), (vec![], own));
+
+        // What the user typed or pasted is their text, with or without quotes ahead of it: a
+        // whole quote copied from a chat, with backslashes of their own in front, and messages
+        // saved before quotes were sent this way.
+        let pasted = one.sent() + "see above";
+        for typed in [
+            pasted.clone(),
+            format!("\\{pasted}"),
+            format!("\\\\{pasted}"),
+            "\\ not a quote".into(),
+            "From /home/me/a.py, lines 1-2:\n```\nx\n```\n\nwhy?".into(),
+            "From notes.md:\n```\nx\n```".into(),
+        ] {
+            let own = own_text(&typed);
+            assert_eq!(split_quotes(&own), (vec![], typed.as_str()));
+            let sent = quotes_text(&all[..2]) + &own;
+            assert_eq!(split_quotes(&sent), (all[..2].to_vec(), typed.as_str()));
         }
+
+        // Only the exact form is a quote. Each of these is shown whole, as text.
+        let head = |h: &str| format!("[larch-quote 1] {h}\n```\nabc\n```\n\n");
+        let good = head(r#"{"bytes":3,"lines":[1,2],"path":"/w/a.py"}"#);
+        assert_eq!(split_quotes(&good).0, [at("/w/a.py", Some((1, 2)), "abc")]);
+        let long = "a".repeat(MAX_QUOTE + 1);
+        for bad in [
+            // No full path, so nothing a click could open.
+            head(r#"{"bytes":3,"lines":[1,2],"path":"a.py"}"#),
+            head(r#"{"bytes":3,"lines":[1,2],"path":"../../etc/passwd"}"#),
+            head(r#"{"bytes":3,"lines":[1,2],"path":""}"#),
+            head(r#"{"bytes":3,"lines":[1,2]}"#),
+            // A length that is not the text's, or lines that are not a range.
+            head(r#"{"bytes":2,"lines":[1,2],"path":"/w/a.py"}"#),
+            head(r#"{"bytes":4,"lines":[1,2],"path":"/w/a.py"}"#),
+            head(r#"{"bytes":999,"lines":[1,2],"path":"/w/a.py"}"#),
+            head(r#"{"bytes":-3,"lines":[1,2],"path":"/w/a.py"}"#),
+            head(r#"{"bytes":3,"lines":[0,2],"path":"/w/a.py"}"#),
+            head(r#"{"bytes":3,"lines":[2,1],"path":"/w/a.py"}"#),
+            head(r#"{"bytes":3,"lines":[1,2,3],"path":"/w/a.py"}"#),
+            head(r#"{"bytes":3,"lines":"1-2","path":"/w/a.py"}"#),
+            head(r#"{"bytes":3,"path":"/w/a.py"}"#),
+            head("not json"),
+            // Another version, no fence, a fence that does not close, text run on after it.
+            good.replacen("quote 1", "quote 2", 1),
+            good.replacen("```\nabc", "abc", 1),
+            good.replacen("abc\n```", "abc\n``", 1),
+            good.trim_end().to_owned() + "more",
+            good.trim_end().to_owned() + "\nmore",
+            // More than one quote may hold.
+            format!(
+                "[larch-quote 1] {{\"bytes\":{},\"lines\":null,\"path\":\"/w/a.py\"}}\n```\n{long}\n```\n\n",
+                long.len()
+            ),
+            // A length that ends inside a character.
+            "[larch-quote 1] {\"bytes\":1,\"lines\":null,\"path\":\"/w/a.py\"}\n```\né\n```\n\n"
+                .into(),
+        ] {
+            assert_eq!(split_quotes(&bad), (vec![], bad.as_str()));
+        }
+    }
+
+    /// A pick from a text file is its characters, exact: blank lines and spaces at its ends
+    /// stay, and its lines are the ones it names.
+    #[test]
+    fn a_pick_from_a_file_is_its_text_exact() {
+        let (lines, _) = lines_of("ab\r\n\r\n  é — 日本語  \n\nlast\n");
+        assert_eq!(lines.len(), 5);
+        let of = |a, b| Quote::of_lines(&lines, a, b);
+        assert_eq!(of((0, 0), (4, 4)).1, "ab\n\n  é — 日本語  \n\nlast");
+        // Blank lines at either end are part of the pick, and counted.
+        assert_eq!(of((1, 0), (3, 0)), ((2, 3), "\n  é — 日本語  ".into()));
+        assert_eq!(of((1, 0), (4, 0)), ((2, 4), "\n  é — 日本語  \n".into()));
+        // Stopping at a line's start takes neither that line nor the ending before it.
+        assert_eq!(of((0, 0), (1, 0)), ((1, 1), "ab".into()));
+        assert_eq!(of((2, 2), (2, 5)), ((3, 3), "é ".into()));
+        // An end inside a character falls back to its start, never splitting it.
+        assert_eq!(of((2, 2), (2, 3)).1, "");
+        let q = Quote {
+            path: "/w/a.txt".into(),
+            lines: Some((2, 4)),
+            text: of((1, 0), (4, 0)).1,
+        };
+        assert_eq!(split_quotes(&q.sent()), (vec![q.clone()], ""));
+    }
+
+    /// A refused send's parts of files come back ahead of those picked since, each once, and
+    /// none is dropped for the limit on adding them.
+    #[test]
+    fn quotes_given_back_join_those_picked_since() {
+        let q = |n: usize| Quote {
+            path: format!("/w/{n}.py"),
+            lines: Some((n + 1, n + 1)),
+            text: "x".into(),
+        };
+        let sent: Vec<Quote> = (0..MAX_QUOTES).map(q).collect();
+        let since: Vec<Quote> = (MAX_QUOTES - 2..MAX_QUOTES + 3).map(q).collect();
+        let both = merge_quotes(sent.clone(), since);
+        assert_eq!(both, (0..MAX_QUOTES + 3).map(q).collect::<Vec<_>>());
+        assert_eq!(merge_quotes(sent.clone(), vec![]), sent);
+        assert_eq!(merge_quotes(vec![], sent.clone()), sent);
+        // All of them still read back from the message that carries them.
+        assert_eq!(split_quotes(&quotes_text(&both)).0, both);
     }
 
     /// A box on a picture becomes the pixels under it, and the cut is those pixels.

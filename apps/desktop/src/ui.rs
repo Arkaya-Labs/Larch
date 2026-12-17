@@ -790,6 +790,9 @@ pub struct Ecl {
     pub file: crate::files::Panel,
     /// The parts of files picked in the panel that go with the next message.
     pub quotes: Vec<crate::files::Quote>,
+    /// The sent quote whose own text shows under its chip: the message's place in the open
+    /// chat, and the quote's in the message.
+    pub quote_open: Option<(usize, usize)>,
     pub editing: Option<(String, String)>,
     pub hf: Hf,
     pub dls: BTreeMap<String, Dl>,
@@ -1117,6 +1120,7 @@ impl Ecl {
             docview: None,
             file: Default::default(),
             quotes: Vec::new(),
+            quote_open: None,
             editing: None,
             hf: Hf::default(),
             dls: BTreeMap::new(),
@@ -2120,6 +2124,17 @@ impl Ecl {
         read: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
+        self.add_image_then(read, |_| {}, cx);
+    }
+
+    /// `add_image`, running `taken` once the image is a chip of the draft it was added to, and
+    /// not when it was refused or that draft has gone.
+    pub fn add_image_then(
+        &mut self,
+        read: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+        taken: impl FnOnce(&mut Self) + 'static,
+        cx: &mut Context<Self>,
+    ) {
         let waiting = self.chips.iter().filter(|c| !c.sending).count();
         let (vision, why) = (self.st.vision, self.st.vision_error.clone());
         if let Some(no) = images::refusal(waiting, 0, vision, why.as_deref()) {
@@ -2153,11 +2168,12 @@ impl Ecl {
                 if s.draft != draft {
                     return;
                 }
+                // The same picture again is with the message already.
                 if s.chips
                     .iter()
                     .any(|c| c.reference == info.reference && !c.sending)
                 {
-                    return;
+                    return taken(s);
                 }
                 let waiting = s.chips.iter().filter(|c| !c.sending).count();
                 if let Some(no) = images::refusal(waiting, 0, true, None) {
@@ -2170,6 +2186,7 @@ impl Ecl {
                     tokens: info.tokens,
                     sending: false,
                 });
+                taken(s);
             },
         );
     }
@@ -2249,7 +2266,7 @@ impl Ecl {
                 Ok(p) => p,
                 Err(e) => {
                     self.say(e);
-                    self.redraft(draft, cx);
+                    self.redraft(self.open.clone(), draft, cx);
                     cx.notify();
                     return;
                 }
@@ -2258,7 +2275,7 @@ impl Ecl {
         };
         // The parts of files picked in the panel lead the message, sent and shown.
         let lead = crate::files::quotes_text(&draft.quotes);
-        let text = format!("{lead}{text}");
+        let text = format!("{lead}{}", crate::files::own_text(&text));
         self.composer.update(cx, |i, cx| {
             i.take(cx);
         });
@@ -2319,7 +2336,7 @@ impl Ecl {
             if self.core.is_none() {
                 self.images_unsent(&refs);
                 self.say("This is the demo, so nothing runs. Start Larch without --demo to use your models.");
-                self.redraft(draft, cx);
+                self.redraft(None, draft, cx);
                 cx.notify();
                 return;
             }
@@ -2377,7 +2394,7 @@ impl Ecl {
                 move |s, e, cx| {
                     s.say(e);
                     s.images_unsent(&chat_refs);
-                    s.redraft(draft, cx);
+                    s.redraft(None, draft, cx);
                 },
             );
         }
@@ -2407,7 +2424,7 @@ impl Ecl {
             t.items.push(Item::Error(e));
         }
         self.images_unsent(refs);
-        self.redraft(draft, cx);
+        self.redraft(Some(id.to_owned()), draft, cx);
     }
 
     /// A new chat's first message was refused, so the chat holds nothing: it is removed rather
@@ -2426,19 +2443,10 @@ impl Ecl {
             self.go(Page::Home, cx);
         }
         self.images_unsent(refs);
-        if self.open.as_deref() == Some(id.as_str()) {
-            // An unsaved edit beside the chat kept its page (`set_open`), and that page has no
-            // composer now: the draft waits in Home's.
-            let (now, images) = match self.drafts.remove(&None) {
-                Some(h) => (h.draft, h.images),
-                None => Default::default(),
-            };
-            let draft = draft.back_into(now);
-            self.drafts.insert(None, Held { draft, images });
-        } else {
-            self.say(e);
-            self.redraft(draft, cx);
-        }
+        self.say(e);
+        // Home's composer, also when an unsaved edit beside the chat kept its page (`set_open`),
+        // which has no composer now.
+        self.redraft(None, draft, cx);
         self.delete_chat(id, cx);
     }
 
@@ -2472,6 +2480,7 @@ impl Ecl {
             images,
         };
         let from = std::mem::replace(&mut self.open, to);
+        self.quote_open = None;
         // The file beside the chat was that chat's.
         self.close_file(cx);
         if left.draft != Draft::default() || !left.images.is_empty() {
@@ -2491,8 +2500,19 @@ impl Ecl {
         true
     }
 
-    /// Puts a refused send's draft back in the composer (`Draft::back_into`).
-    fn redraft(&mut self, d: Draft, cx: &mut Context<Self>) {
+    /// Puts a refused send's draft back where it was written (`Draft::back_into`): the composer
+    /// when `place` (a chat, or None for Home) is still open, and otherwise that place's waiting
+    /// draft, so a message refused after the user moved on does not land in another chat.
+    fn redraft(&mut self, place: Option<String>, d: Draft, cx: &mut Context<Self>) {
+        if self.open != place {
+            let (now, images) = match self.drafts.remove(&place) {
+                Some(h) => (h.draft, h.images),
+                None => Default::default(),
+            };
+            let draft = d.back_into(now);
+            self.drafts.insert(place, Held { draft, images });
+            return;
+        }
         let now = Draft {
             typed: self.composer.read(cx).text.clone(),
             chip: self.chip.take(),
@@ -3589,11 +3609,14 @@ struct Draft {
 
 impl Draft {
     /// The composer once refused draft `self` comes back to it as `now`: each part returns unless
-    /// something new was put there since, and none does under newly typed text.
+    /// something new was put there since, and none does under newly typed text. The parts of
+    /// files always return, ahead of any picked since: they are chips one click removes, and a
+    /// pick is not something to type again.
     fn back_into(self, now: Draft) -> Draft {
+        let quotes = crate::files::merge_quotes(self.quotes, now.quotes);
         // A send the prompt refused never took the text, so the composer still holds it.
         if !now.typed.is_empty() && now.typed.trim() != self.typed {
-            return now;
+            return Draft { quotes, ..now };
         }
         Draft {
             typed: self.typed,
@@ -3604,11 +3627,7 @@ impl Draft {
                 now.attach
             },
             repo: now.repo.or(self.repo),
-            quotes: if now.quotes.is_empty() {
-                self.quotes
-            } else {
-                now.quotes
-            },
+            quotes,
         }
     }
 }
@@ -6237,8 +6256,13 @@ impl Ecl {
                     images,
                 } => {
                     // The parts of files the message leads with show as chips, not as its text.
+                    // A chip shows what the message carried, which the file may no longer hold.
                     let (quotes, typed) = crate::files::split_quotes(text);
                     let text = &typed.to_owned();
+                    let open = (self.quote_open)
+                        .and_then(|(at, n)| (at == i).then_some(n))
+                        .filter(|n| *n < quotes.len());
+                    let sent = open.map(|n| crate::files::quoted(&th2, i, &quotes[n], cx));
                     div()
                         .flex()
                         .flex_col()
@@ -6260,7 +6284,10 @@ impl Ecl {
                                             .cursor_pointer()
                                             .hover(move |s| s.border_color(th2.accent))
                                             .on_click(cx.listener(move |s, _, _, cx| {
-                                                s.open_file(q.path.clone(), cx)
+                                                let this = Some((i, n));
+                                                s.quote_open =
+                                                    this.filter(|_| s.quote_open != this);
+                                                cx.notify();
                                             }))
                                             .max_w_full()
                                             .truncate()
@@ -6269,11 +6296,16 @@ impl Ecl {
                                             .px(u(12.))
                                             .py(u(5.))
                                             .border_1()
-                                            .border_color(th2.line)
+                                            .border_color(if open == Some(n) {
+                                                th2.accent
+                                            } else {
+                                                th2.line
+                                            })
                                             .bg(th2.card)
                                     })),
                             )
                         })
+                        .children(sent)
                         .when(!text.is_empty(), |d| {
                             d.child(
                                 div()
@@ -8213,12 +8245,69 @@ mod tests {
             typed: "something else".into(),
             ..Draft::default()
         };
-        assert_eq!(sent.clone().back_into(newer.clone()), newer);
+        // Newly typed text keeps the composer, but the parts of files still come back.
+        let kept = Draft {
+            quotes: sent.quotes.clone(),
+            ..newer.clone()
+        };
+        assert_eq!(sent.clone().back_into(newer), kept);
+        // A part picked while the send was pending joins those given back, each once.
+        let picked = crate::files::Quote {
+            path: "/notes/b.py".into(),
+            lines: None,
+            text: "y".into(),
+        };
+        for typed in ["", "something else"] {
+            let since = Draft {
+                typed: typed.into(),
+                quotes: vec![picked.clone(), sent.quotes[0].clone()],
+                ..Draft::default()
+            };
+            assert_eq!(
+                sent.clone().back_into(since).quotes,
+                [sent.quotes[0].clone(), picked.clone()]
+            );
+        }
         let attached = Draft {
             attach: vec!["/b.pdf".into()],
             ..Draft::default()
         };
         assert_eq!(sent.clone().back_into(attached).attach, ["/b.pdf"]);
+    }
+
+    /// A message refused after the user moved to another chat goes back to the chat it was
+    /// written in, text and parts of files, and waits there; the chat now open keeps its own.
+    #[gpui::test]
+    fn a_refused_send_returns_to_the_chat_it_was_written_in(cx: &mut gpui::TestAppContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        let quote = |n: usize| crate::files::Quote {
+            path: format!("/w/{n}.py"),
+            lines: Some((n, n)),
+            text: "x".into(),
+        };
+        app.update_in(cx, |s, _, cx| {
+            s.open_chat("moe".into(), cx);
+            let sent = Draft {
+                typed: "for moe".into(),
+                quotes: vec![quote(1)],
+                ..Draft::default()
+            };
+            // While the send is pending the user picks another part there, then moves on.
+            s.quotes = vec![quote(2)];
+            s.open_chat("report".into(), cx);
+            s.composer.update(cx, |i, cx| i.set_text("for report", cx));
+            s.quotes = vec![quote(3)];
+            s.send_failed("moe", sent, &[], "refused".into(), cx);
+            assert_eq!(s.composer.read(cx).text, "for report");
+            assert_eq!(s.quotes, [quote(3)]);
+            s.open_chat("moe".into(), cx);
+            assert_eq!(s.composer.read(cx).text, "for moe");
+            assert_eq!(s.quotes, [quote(1), quote(2)]);
+            s.open_chat("report".into(), cx);
+            assert_eq!(s.composer.read(cx).text, "for report");
+            assert_eq!(s.quotes, [quote(3)]);
+        });
     }
 
     /// Saved tool results fold into one run of steps; a paper request shows as its question.
