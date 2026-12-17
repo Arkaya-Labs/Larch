@@ -169,6 +169,8 @@ impl Server {
                 }
                 drop(reader);
                 let path = req.split_whitespace().nth(1).unwrap_or("").to_owned();
+                // Logged before the files are read: a test holding them sees the request waiting.
+                r.lock().unwrap().push(req.clone());
                 let body = f.lock().unwrap().get(&path).cloned();
                 let start = req
                     .lines()
@@ -190,7 +192,6 @@ impl Server {
                     .to_ascii_lowercase()
                     .contains(&format!("if-none-match: \"{etag}\""))
                     && path.ends_with("stable.json");
-                r.lock().unwrap().push(req);
                 if unchanged {
                     write!(
                         stream,
