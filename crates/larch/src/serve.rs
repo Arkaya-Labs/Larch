@@ -217,6 +217,7 @@ fn load_for_context<T>(
         ensure!(!fit_context, "--fit-context requires --set max_context=N");
         return Ok(start(load)?);
     };
+    let requested = context;
     loop {
         match start(load.clone()) {
             Ok(model) => return Ok(model),
@@ -224,21 +225,38 @@ fn load_for_context<T>(
                 if !fit_context || context <= SERVE_CONTEXT {
                     return Err(e).with_context(|| {
                         format!(
-                            "Cannot fit a {context}-token context: lower --set max_context, \
-                             omit it for Auto, or try --seats 1 (use --fit-context to retry smaller windows)"
+                            "Cannot fit a {context}-token context (requested {requested}). \
+                             Lower --set max_context, omit it for Auto, or try --seats 1. \
+                             Use --fit-context to retry smaller windows (down to {SERVE_CONTEXT} tokens)"
                         )
                     });
                 }
                 let smaller = (context / 2).max(SERVE_CONTEXT);
                 writeln!(
                     err,
-                    "larch: {context}-token context does not fit; retrying {smaller} tokens"
+                    "larch: WARNING: {context}-token context does not fit ({e}); retrying {smaller} tokens"
                 )?;
                 context = smaller;
                 load.knob_overrides[index].1 = f64::from(context);
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Cannot load at {context} context tokens (requested {requested})")
+                });
+            }
         }
+    }
+}
+
+/// Show the effective window before Ready, including when the model's own limit clamps it.
+fn report_context(err: &mut impl Write, requested: Option<u32>, actual: u32) -> io::Result<()> {
+    match requested {
+        Some(n) if n != actual => writeln!(
+            err,
+            "larch: WARNING: context fallback: requested {n} tokens; serving {actual} tokens instead (model or memory limit)"
+        ),
+        Some(n) => writeln!(err, "larch: requested {n} context tokens; serving {actual}"),
+        None => writeln!(err, "larch: automatic context: serving {actual} tokens"),
     }
 }
 
@@ -388,18 +406,12 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
         })
         .collect();
     ensure!(rejected.is_empty(), "{}", rejected.join("; "));
-    if let Some((_, requested)) = manual {
-        let actual = larch.deployment().ctx_max;
-        if actual != requested {
-            writeln!(err, "larch: requested {requested} context tokens; serving {actual}")?;
-        }
-    }
-    writeln!(err, "{}", crate::supervise::READY_LINE)?;
+    let actual = larch.deployment().ctx_max;
+    report_context(err, manual.map(|(_, requested)| requested), actual)?;
     writeln!(
         err,
-        "serving {name} on http://{}/v1 with a {}-token context (--set max_context changes it)",
-        listener.local_addr()?,
-        larch.deployment().ctx_max
+        "serving {name} on http://{}/v1 with a {actual}-token context (--set max_context changes it)",
+        listener.local_addr()?
     )?;
     let server = Server {
         xml,
@@ -407,6 +419,9 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
         thinking: opts.thinking.as_deref().map(|t| t == "on"),
         ..Server::new(larch, name, key, opts.tool_format.as_deref())
     };
+    // Launch redirects stderr to a log after Ready. Keep all startup notices above this marker.
+    writeln!(err, "{}", crate::supervise::READY_LINE)?;
+    err.flush()?;
     serve(&server, listener);
     Ok(())
 }
@@ -3136,9 +3151,15 @@ mod tests {
             if fallback {
                 assert_eq!(got.unwrap(), 65_536);
                 assert_eq!(seen, [262_144, 131_072, 65_536]);
-                assert!(String::from_utf8(log).unwrap().contains("retrying 65536"));
+                let log = String::from_utf8(log).unwrap();
+                assert!(log.contains("WARNING: 262144-token context does not fit"));
+                assert!(log.contains("needs 2 bytes, 1 available"));
+                assert!(log.contains("retrying 65536"));
             } else {
-                assert!(got.unwrap_err().to_string().contains("262144-token"));
+                let error = format!("{:#}", got.unwrap_err());
+                assert!(error.contains("262144-token"));
+                assert!(error.contains("needs 2 bytes, 1 available"));
+                assert!(log.is_empty());
                 assert_eq!(seen, [262_144]);
             }
         }
@@ -3153,7 +3174,9 @@ mod tests {
             },
             &mut Vec::new(),
         );
-        assert!(got.is_err());
+        let error = format!("{:#}", got.unwrap_err());
+        assert!(error.contains("I/O error reading the model"));
+        assert!(error.contains("262144 context tokens"));
         assert_eq!(attempts, 1);
         let mut seen = Vec::new();
         let got = load_for_context(
@@ -3166,10 +3189,29 @@ mod tests {
             },
             &mut Vec::new(),
         );
-        assert!(got.is_err());
+        let error = format!("{:#}", got.unwrap_err());
+        assert!(error.contains("32768-token context (requested 262144)"));
+        assert!(error.contains("needs 2 bytes, 1 available"));
         assert_eq!(seen, [262_144, 131_072, 65_536, 32_768]);
         load.knob_overrides.insert(0, (knob_id::MAX_CONTEXT, 511.0));
         assert!(manual_context(&load).is_err());
+    }
+
+    #[test]
+    fn startup_reports_the_effective_window() {
+        use super::report_context;
+        let mut log = Vec::new();
+        report_context(&mut log, Some(262_144), 65_536).unwrap();
+        assert_eq!(
+            String::from_utf8(log).unwrap(),
+            "larch: WARNING: context fallback: requested 262144 tokens; serving 65536 tokens instead (model or memory limit)\n"
+        );
+        let mut log = Vec::new();
+        report_context(&mut log, Some(65_536), 65_536).unwrap();
+        assert_eq!(String::from_utf8(log).unwrap(), "larch: requested 65536 context tokens; serving 65536\n");
+        let mut log = Vec::new();
+        report_context(&mut log, None, 65_536).unwrap();
+        assert_eq!(String::from_utf8(log).unwrap(), "larch: automatic context: serving 65536 tokens\n");
     }
 
     use std::{
