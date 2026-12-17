@@ -1,0 +1,115 @@
+{
+ "summary": {
+  "url": "http://127.0.0.1:8080",
+  "model": "qwen4-35b-a3b",
+  "workload": "<scratch>/larch-bench/bench/prompts/w2-chats.jsonl",
+  "concurrency": 1,
+  "conversations": 1,
+  "requests": 8,
+  "failures": 0,
+  "gen_tokens": 1018,
+  "wall_s": 39.97651512500306,
+  "agg_tok_s": 25.464951029793447,
+  "ttft_p50_s": 0.6734977090090979,
+  "tpot_p50_ms": 19.5318129020355,
+  "usage_reported": true
+ },
+ "requests": [
+  {
+   "client": 0,
+   "conv": "w2-c0",
+   "turn": 2,
+   "prompt_tokens": 132,
+   "gen_tokens": 325,
+   "usage": true,
+   "t_submit": 72603.3874805,
+   "t_first": 72623.904712791,
+   "t_done": 72627.61642425,
+   "error": null
+  },
+  {
+   "client": 0,
+   "conv": "w2-c0",
+   "turn": 4,
+   "prompt_tokens": 696,
+   "gen_tokens": 132,
+   "usage": true,
+   "t_submit": 72627.616631041,
+   "t_first": 72628.335877958,
+   "t_done": 72629.465899125,
+   "error": null
+  },
+  {
+   "client": 0,
+   "conv": "w2-c0",
+   "turn": 6,
+   "prompt_tokens": 886,
+   "gen_tokens": 52,
+   "usage": true,
+   "t_submit": 72629.46601275,
+   "t_first": 72629.95707925,
+   "t_done": 72630.953201708,
+   "error": null
+  },
+  {
+   "client": 0,
+   "conv": "w2-c0",
+   "turn": 8,
+   "prompt_tokens": 1260,
+   "gen_tokens": 76,
+   "usage": true,
+   "t_submit": 72630.953264625,
+   "t_first": 72631.47200425,
+   "t_done": 72633.025769041,
+   "error": null
+  },
+  {
+   "client": 0,
+   "conv": "w2-c0",
+   "turn": 10,
+   "prompt_tokens": 1806,
+   "gen_tokens": 174,
+   "usage": true,
+   "t_submit": 72633.025983416,
+   "t_first": 72633.699481125,
+   "t_done": 72636.550691583,
+   "error": null
+  },
+  {
+   "client": 0,
+   "conv": "w2-c0",
+   "turn": 12,
+   "prompt_tokens": 2126,
+   "gen_tokens": 65,
+   "usage": true,
+   "t_submit": 72636.550772375,
+   "t_first": 72637.196801916,
+   "t_done": 72638.523261958,
+   "error": null
+  },
+  {
+   "client": 0,
+   "conv": "w2-c0",
+   "turn": 14,
+   "prompt_tokens": 2652,
+   "gen_tokens": 69,
+   "usage": true,
+   "t_submit": 72638.523486666,
+   "t_first": 72639.158271583,
+   "t_done": 72640.659367916,
+   "error": null
+  },
+  {
+   "client": 0,
+   "conv": "w2-c0",
+   "turn": 16,
+   "prompt_tokens": 3353,
+   "gen_tokens": 125,
+   "usage": true,
+   "t_submit": 72640.659516291,
+   "t_first": 72641.623777791,
+   "t_done": 72643.363995625,
+   "error": null
+  }
+ ]
+}
