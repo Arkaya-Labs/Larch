@@ -256,7 +256,9 @@ fn start(
     // The sender goes with the thread, at the server's last stderr byte: it exited unready.
     if !matches!(ready.recv(), Ok(Event::Ready(_))) {
         let status = server.wait()?;
-        bail!("larch serve exited before it was ready ({status})");
+        bail!(
+            "larch serve exited before it was ready ({status}); agent not started. See the server error above"
+        );
     }
     writeln!(err, "larch: the server's log is {}", log_path.display())?;
     Ok((guard, server))

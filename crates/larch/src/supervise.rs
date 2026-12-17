@@ -17,6 +17,9 @@ use serde_json::json;
 
 /// Exit code of an engine fault (architecture 9.11): restart at once.
 const FAULT_EXIT: i32 = 3;
+/// Terminal startup refusal: a serving configuration failed to load, so restarting it unchanged
+/// would just repeat the failure. Only an exit before Ready is treated as a startup refusal.
+pub const STARTUP_EXIT: i32 = 78;
 /// A child stderr line that marks its first Ready; the log's `ready_ms` runs from spawn to it and its
 /// `recovery_ms` ends at it.
 // ponytail: a stderr line stands in for the ring's Ready HealthEvent. ceiling: chat and bench must
@@ -243,8 +246,9 @@ pub fn exit_with_supervisor() -> Result<()> {
     Ok(())
 }
 
-/// Runs `command` until it exits 0, restarting it each time it dies. Errors if the command cannot be
-/// started or `log` cannot be written, after the guard has cleaned up as at the end of any run.
+/// Runs `command` until it exits 0, restarting it each time it dies, except for a terminal startup
+/// refusal ([`STARTUP_EXIT`] before Ready). Errors if the command cannot be started, refuses startup
+/// or `log` cannot be written, after the guard has cleaned up as at the end of any run.
 ///
 /// `log` gets two kinds of JSON line, paired by `restart`, n for the nth restart. A death line for
 /// each run that dies and is restarted, written once the run is cleaned up, before the backoff
@@ -336,6 +340,12 @@ pub fn run(command: &[OsString], log: &mut impl Write) -> Result<()> {
             return Ok(());
         }
         let code = status.code();
+        if code == Some(STARTUP_EXIT) && ready_ms.is_none() {
+            anyhow::bail!(
+                "server startup failed ({status}); not restarting: {}",
+                stderr_tail.as_deref().unwrap_or("see the server's stderr above")
+            );
+        }
         let delay = next_delay(
             &mut failures,
             code,

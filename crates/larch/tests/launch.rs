@@ -107,7 +107,15 @@ fn serve_finds_an_ollama_model_by_its_tag() {
         stderr.contains(&format!("larch: qwen3.5:9b is {}", blob.display())),
         "{stderr}"
     );
-    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(larch::supervise::STARTUP_EXIT));
+    assert!(
+        stderr.contains("ERROR: server failed to start; server stopped:"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.lines().any(|line| line == larch::supervise::READY_LINE),
+        "{stderr}"
+    );
     let out = larch(
         &home,
         &["serve", "-m", "nothing:1b", "--cpu", "--port", "0"],
@@ -151,6 +159,9 @@ fn launch_without_a_server_or_a_model_says_what_to_pass() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(stderr.contains("model not found"), "{stderr}");
+    assert!(stderr.contains("ERROR: server failed to start; server stopped:"), "{stderr}");
+    assert!(stderr.contains("agent not started"), "{stderr}");
+    assert!(!stderr.lines().any(|line| line == larch::supervise::READY_LINE), "{stderr}");
     fs::remove_dir_all(&home).unwrap();
 }
 

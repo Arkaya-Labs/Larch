@@ -359,6 +359,20 @@ fn a_run_that_dies_before_ready_has_no_ready_line() {
     assert_eq!(restarts(&readies), [2], "{readies:?}");
 }
 
+/// A deterministic startup refusal stops the supervisor, instead of relaunching unchanged.
+#[test]
+fn a_terminal_startup_refusal_is_not_restarted() {
+    let dir = temp("startup-refusal");
+    let mut log = Vec::new();
+    let code = format!("{}q,0", larch::supervise::STARTUP_EXIT);
+    let error = run(&fake("seq", &dir, &[&code, "10"]), &mut log).unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("not restarting"), "{error}");
+    assert!(error.contains("shutdown of run 0"), "{error}");
+    assert_eq!(fs::read_to_string(dir.join("runs")).unwrap().lines().count(), 1);
+    assert!(log.is_empty(), "{log:?}");
+}
+
 /// A restart that cannot be started still leaves the line about the run that died.
 #[test]
 fn a_failed_restart_still_logs_the_run_that_died() {
