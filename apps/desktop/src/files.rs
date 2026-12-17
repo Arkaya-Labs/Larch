@@ -1091,8 +1091,12 @@ impl Ecl {
     /// Leaves the editor. Changes that are not saved are dropped only after the user says so.
     pub fn discard_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The file may have changed under the edit (a reload, a refused save): show it as it is.
+        // Read whatever its size and time say: a change of the same length within the clock's
+        // tick keeps both.
         self.ask_unsaved("Discard", window, cx, |s, _, cx| {
-            s.refresh_file(cx);
+            if let Some(path) = s.file.want.clone() {
+                s.read_file(path, false, cx);
+            }
             cx.notify()
         });
     }
@@ -2278,13 +2282,18 @@ mod tests {
         let path = file.to_str().unwrap().to_owned();
         app.update_in(cx, |s, _, cx| s.open_file(path.clone(), cx));
         cx.run_until_parked();
-        std::fs::write(&file, "ours\ntheirs\n").unwrap();
+        // A change of the same length that keeps the file's time: its size and time do not show it.
+        let time = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::fs::write(&file, "hers\n").unwrap();
+        let handle = std::fs::File::options().write(true).open(&file).unwrap();
+        handle.set_modified(time).unwrap();
+        drop(handle);
         app.update_in(cx, |s, w, cx| {
             s.file.edit = Some(Edit {
                 id: 1,
                 path: path.clone(),
                 crlf: false,
-                was: "ours\ntheirs\n".into(),
+                was: "hers\n".into(),
                 saving: false,
                 conflict: false,
             });
@@ -2293,7 +2302,7 @@ mod tests {
         cx.run_until_parked();
         app.update_in(cx, |s, _, _| {
             let shown = s.file.shown.as_ref().and_then(Shown::text);
-            assert_eq!(shown.as_deref(), Some("ours\ntheirs"));
+            assert_eq!(shown.as_deref(), Some("hers"));
         });
         std::fs::remove_file(&file).unwrap();
     }

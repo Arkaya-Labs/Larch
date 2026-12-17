@@ -135,6 +135,44 @@ pub(crate) fn short(user: &str) -> bool {
     !user.contains('\n') && !user.contains("```") && user.split_whitespace().count() <= SHORT_WORDS
 }
 
+/// What asks for a linked page to be read, as `said` reads words: a request to sum it up or
+/// explain it, or a question about what it says or whether it is up.
+const READS_PAGE: [&str; 24] = [
+    "summarize",
+    "summarise",
+    "summary",
+    "tldr",
+    "tl dr",
+    "read",
+    "explain",
+    "review",
+    "what does",
+    "what is on",
+    "what s on",
+    "what is in",
+    "what s in",
+    "this page",
+    "the page",
+    "this article",
+    "the article",
+    "this site",
+    "say",
+    "says",
+    "about",
+    "key points",
+    "main points",
+    "down",
+];
+
+/// Whether `user`, which holds a link, asks for its page to be read: the link alone, or at most
+/// `SHORT_WORDS` words (on any number of lines, none of them a code block) with one of
+/// `READS_PAGE`. "Add a Markdown link to https://example.com" only mentions its link, and so
+/// does a long request that ends with one.
+fn reads_page(user: &str) -> bool {
+    let words = user.split_whitespace().count();
+    words == 1 || (words <= SHORT_WORDS && !user.contains("```") && said(user, &READS_PAGE))
+}
+
 /// Whether `user`, a chat's first message, asks the web for the latest of something: a short
 /// question about the latest (`web_answer::asks_latest`) that names no path, none of the user's
 /// own things or the chat (`OWN`), and not the clock (`CLOCK`). "My current notes" stays the
@@ -376,8 +414,9 @@ pub(crate) fn user_paths(user: &str) -> Vec<&str> {
 /// message is pasted text or a how-to question, and so does a question about the user's files
 /// (`about_files`) in a chat with nothing attached (`NO_FOLDER`); a web search (not "why did you search"), or a
 /// dispute of a fact that changes, web_answer; a sentence that asks to "remember that",
-/// remember; a PDF path, or a URL of a host on the web in a `short` message (a longer one
-/// that only mentions a link leaves reading it to the model), read_papers, which opens the link
+/// remember; a PDF path, or a URL of a host on the web in a message that asks for its page
+/// (`reads_page`: one that only mentions a link leaves reading it to the model), read_papers,
+/// which opens the link
 /// (web_answer would search instead); another path in the allowed folders, any call that reads;
 /// a chat's `first` message that asks the web for the latest (`latest_on_web`), web_answer;
 /// "the paper", or the name of a paper read before (`papers`, the files' stems), read_papers;
@@ -427,7 +466,8 @@ pub(crate) fn force(user: &str, ctx: &ToolCtx, papers: &[String], first: bool) -
         Some(Force::Tool("web_answer"))
     } else if asks_to_remember(user) {
         Some(Force::Tool("remember"))
-    } else if (url && short(user)) || inside.iter().any(|p| p.to_lowercase().ends_with(".pdf")) {
+    } else if (url && reads_page(user)) || inside.iter().any(|p| p.to_lowercase().ends_with(".pdf"))
+    {
         Some(Force::Tool("read_papers"))
     } else if !inside.is_empty() {
         Some(Force::Any)
@@ -966,6 +1006,23 @@ mod tests {
                  an egg with one bold word each, (5) a link to https://example.com.",
                 false,
                 None,
+            ),
+            // Nor is a short one that only puts a link somewhere.
+            (
+                "Add a Markdown link to https://example.com labeled Example.",
+                false,
+                None,
+            ),
+            // A request for the page is, with the link on its own line or alone.
+            (
+                "Summarize this page:\nhttps://example.com/a",
+                false,
+                Some(Force::Tool("read_papers")),
+            ),
+            (
+                "https://example.com/a",
+                false,
+                Some(Force::Tool("read_papers")),
             ),
             (
                 "what does this page say: https://example.com/a",

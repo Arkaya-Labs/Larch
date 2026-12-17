@@ -252,6 +252,12 @@ fn library(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                 .cloned()
                 .filter(|_| s.st.hf_cache.is_none())
         });
+    // The cache downloads go to has a card before its first model, so "Downloads land here"
+    // is always on one.
+    let cache = s.st.hf_cache.clone().filter(|_| target.is_none());
+    if let Some(c) = cache.clone().filter(|c| !libs.contains(c)) {
+        libs.push(c);
+    }
     let lib_cards = libs
         .iter()
         .enumerate()
@@ -319,8 +325,7 @@ fn library(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                         ),
                 )
                 .child(div().text_size(u(13.)).text_color(th.ink3).child(
-                    if target.as_ref() == Some(l) || (target.is_none() && source == "Hugging Face")
-                    {
+                    if target.as_ref() == Some(l) || cache.as_ref() == Some(l) {
                         "Downloads land here.".to_owned()
                     } else if i == 0 {
                         "Larch's own folder.".to_owned()
