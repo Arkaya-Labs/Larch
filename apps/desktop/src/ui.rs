@@ -783,6 +783,8 @@ pub struct Ecl {
     pub mem_on: bool,
     /// The page view a cite opened, over the chat.
     pub docview: Option<DocView>,
+    /// The file open beside the chat (files.rs).
+    pub file: crate::files::Panel,
     pub editing: Option<(String, String)>,
     pub hf: Hf,
     pub dls: BTreeMap<String, Dl>,
@@ -982,6 +984,12 @@ impl Ecl {
                 );
                 cx.notify();
             }),
+            // Another program may have saved the file open beside the chat meanwhile.
+            cx.observe_window_activation(window, |s, w, cx| {
+                if w.is_window_active() {
+                    s.refresh_file(cx);
+                }
+            }),
         ];
         let install = (installed && !demo)
             .then(|| larch_fetch::install_root().ok())
@@ -1089,6 +1097,7 @@ impl Ecl {
             facts: Vec::new(),
             mem_on: true,
             docview: None,
+            file: Default::default(),
             editing: None,
             hf: Hf::default(),
             dls: BTreeMap::new(),
@@ -1791,6 +1800,8 @@ impl Ecl {
             _ => {}
         }
         let mut ask_now = None;
+        // A write in the open chat reads the file beside it again.
+        let (mut refresh, opened) = (false, self.open.as_ref() == Some(&id));
         let t = self
             .threads
             .entry(id.clone())
@@ -1860,7 +1871,10 @@ impl Ecl {
                     count: 1,
                 });
             }
-            ChatEvent::ToolResult { name, summary } => t.tool_result(name, summary),
+            ChatEvent::ToolResult { name, summary } => {
+                refresh = name == "write_file";
+                t.tool_result(name, summary)
+            }
             ChatEvent::Confirm { name, args } => {
                 if let Some(s) =
                     (t.last_steps().and_then(|s| s.last_mut())).filter(|s| s.st == StepState::Run)
@@ -1939,6 +1953,9 @@ impl Ecl {
         }
         if let Some((q, _)) = ask_now {
             self.needs_you(&q);
+        }
+        if refresh && opened {
+            self.refresh_file(cx);
         }
     }
 
@@ -2401,6 +2418,8 @@ impl Ecl {
             images,
         };
         let from = std::mem::replace(&mut self.open, to);
+        // The file beside the chat was that chat's.
+        self.close_file();
         if left.draft != Draft::default() || !left.images.is_empty() {
             self.drafts.insert(from, left);
         }
@@ -3669,9 +3688,19 @@ pub fn saved_items(msgs: &[Message]) -> Vec<Item> {
             }
             Role::Tool => {
                 let line = logic::saved_step(&m.content);
+                // A write keeps its file, so a saved chat offers it as the live one did.
+                // Only a result of write_file itself: another tool can return the same words.
+                let wrote = (m.tool.as_deref() == Some("write_file"))
+                    .then(|| crate::files::saved_write(&m.content))
+                    .flatten();
                 let step = Step {
-                    name: "tool".into(),
-                    args: Value::Null,
+                    name: if wrote.is_some() {
+                        "write_file"
+                    } else {
+                        "tool"
+                    }
+                    .into(),
+                    args: wrote.map_or(Value::Null, |p| serde_json::json!({ "path": p })),
                     now: line.clone(),
                     done: line,
                     sum: String::new(),
@@ -6168,8 +6197,15 @@ impl Ecl {
                                 .flex_wrap()
                                 .justify_end()
                                 .gap(u(8.))
-                                .children(files.iter().map(|f| {
+                                .children(files.iter().enumerate().map(|(n, f)| {
+                                    let to = f.clone();
                                     tag(&th2, logic::base_name(f).to_owned())
+                                        .id(gpui::ElementId::Name(format!("sent-{i}-{n}").into()))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.border_color(th2.accent))
+                                        .on_click(cx.listener(move |s, _, _, cx| {
+                                            s.open_file(to.clone(), cx)
+                                        }))
                                         .max_w_full()
                                         .truncate()
                                         .font_family("Figtree")
@@ -6215,6 +6251,11 @@ impl Ecl {
                                         ),
                                     ))
                                 }),
+                        )
+                        // What these steps wrote, to open beside the chat.
+                        .children(
+                            (crate::files::written_in(steps).into_iter().enumerate())
+                                .map(|(n, p)| self.file_card(th, format!("wrote-{i}-{n}"), p, cx)),
                         )
                 }
                 Item::Text { text, cut } => {
@@ -6408,6 +6449,7 @@ impl Ecl {
             .filter(|a| !matches!(a, Ask::Packet))
             .map(|a| self.ask_card(th, &id, t, &a, cx));
         div()
+            .relative()
             .flex()
             .size_full()
             .min_h_0()
@@ -6500,12 +6542,17 @@ impl Ecl {
             .when(self.shows_side_panel(), |d| {
                 d.child(self.side_panel(th, t, cx))
             })
+            // A file opened from the chat takes the panel's place, or lies over a narrow chat.
+            .children(self.file_panel(th, cx))
     }
 
     /// Whether a chat shows the Advanced side panel: Advanced is on, the panel is not hidden
     /// (`prefs.side_panel`) and the window has room for it.
     fn shows_side_panel(&self) -> bool {
-        self.prefs.advanced && self.prefs.side_panel && self.room >= SIDE_PANEL_ROOM
+        self.prefs.advanced
+            && self.prefs.side_panel
+            && self.room >= SIDE_PANEL_ROOM
+            && self.file.want.is_none()
     }
 
     /// Shows or hides the Advanced side panel, as its button, Settings and M-Alt-B do.
@@ -6526,7 +6573,7 @@ impl Ecl {
         top: f32,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        if !self.prefs.advanced || self.room < SIDE_PANEL_ROOM {
+        if !self.prefs.advanced || self.room < SIDE_PANEL_ROOM || self.file.want.is_some() {
             return None;
         }
         let th2 = *th;
@@ -7037,6 +7084,21 @@ impl Ecl {
         let sel = &self.sel;
         let side = |t: String| sel.label(select::SIDE, t);
         let head = |t: &str| eyebrow_box(&th2).child(side(t.to_uppercase()));
+        // A file opens beside the chat, in this panel's place.
+        let wrote: Vec<_> = (crate::files::chat_files(&t.items, &[]).into_iter()).collect();
+        let file_row = |path: String| {
+            div()
+                .id(gpui::ElementId::Name(format!("file-{path}").into()))
+                .py(u(7.))
+                .border_b_1()
+                .border_color(th2.line)
+                .text_size(u(13.))
+                .truncate()
+                .cursor_pointer()
+                .hover(move |s| s.text_color(th2.accent))
+                .child(crate::files::middle(logic::base_name(&path), 34))
+                .on_click(cx.listener(move |s, _, _, cx| s.open_file(path.clone(), cx)))
+        };
         let panel = div()
             .id("side")
             .w(u(300.))
@@ -7117,14 +7179,11 @@ impl Ecl {
                                     }),
                             )
                     }))
-                    .children(t.files.iter().map(|f| {
-                        div()
-                            .py(u(7.))
-                            .border_b_1()
-                            .border_color(th2.line)
-                            .text_size(u(13.))
-                            .child(side(logic::base_name(f).to_owned()))
-                    }))
+                    .children(t.files.iter().map(|f| file_row(f.clone())))
+            })
+            .when(!wrote.is_empty(), |d| {
+                d.child(head("Larch wrote").mt(u(10.)))
+                    .children(wrote.into_iter().map(|f| file_row(f.path)))
             })
             .when(!a.papers.is_empty(), |d| {
                 d.child(head("Papers read").mt(u(10.)))
@@ -7528,7 +7587,7 @@ impl Render for Ecl {
             .on_action(cx.listener(|s, _: &GoTools, _, cx| s.go(Page::Mcp, cx)))
             // A field's own Copy runs while it has the keys; this one, the chat's selection.
             .on_action(cx.listener(|s, _: &crate::input::Copy, _, cx| {
-                if let Some(t) = s.sel.copied() {
+                if let Some(t) = s.file_copied().or_else(|| s.sel.copied()) {
                     cx.write_to_clipboard(ClipboardItem::new_string(t))
                 }
             }))
@@ -8036,6 +8095,7 @@ mod tests {
             content: c.into(),
             truncated: false,
             images: Vec::new(),
+            tool: None,
         };
         // As the paper chips of an older version asked.
         let req = r#"Use read_papers with files ["/a.pdf"] and focus "Compare". Keep each paper separate and show any reading limits or errors."#;
@@ -8057,6 +8117,30 @@ mod tests {
         assert_eq!(items.len(), 3);
     }
 
+    /// A saved chat offers a file only from write_file's own result: the same words from another
+    /// tool, or from a result whose tool is not known, are a plain step.
+    #[test]
+    fn only_write_files_own_result_offers_its_file() {
+        let result = |tool: Option<&str>| Message {
+            role: Role::Tool,
+            content: "wrote 12 bytes to /home/me/notes.md".into(),
+            truncated: false,
+            images: Vec::new(),
+            tool: tool.map(str::to_owned),
+        };
+        let items = saved_items(&[
+            result(Some("write_file")),
+            result(Some("bash")),
+            result(None),
+        ]);
+        let Item::Steps(steps) = &items[0] else {
+            panic!("not steps")
+        };
+        assert_eq!(crate::files::written_in(steps), ["/home/me/notes.md"]);
+        let names: Vec<&str> = steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["write_file", "tool", "tool"]);
+    }
+
     /// A saved message's images come back by reference, in order, for `chat_image` to read; a
     /// message of images alone has no words.
     #[test]
@@ -8067,6 +8151,7 @@ mod tests {
             content: String::new(),
             truncated: false,
             images: vec![a.clone(), b.clone()],
+            tool: None,
         }]);
         let Item::User { text, images, .. } = &items[0] else {
             panic!("not a user message")

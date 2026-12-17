@@ -3441,6 +3441,7 @@ dependencies = [
  "ratex-svg",
  "ratex-types",
  "regex",
+ "resvg",
  "serde",
  "serde_json",
  "toml 0.8.23",

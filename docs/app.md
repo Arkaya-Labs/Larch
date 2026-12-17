@@ -38,6 +38,26 @@ Type in the box at the bottom. The buttons under it add context to the next mess
 When the agent wants to write a file or run a command, the chat pauses and the request appears in
 **Needs you** on Home and in the chat.
 
+### Files beside the chat
+
+A file Larch wrote shows as a card under the steps that wrote it. Click the card, or the name of a
+file you attached, to open it in a panel beside the chat; in a narrow window the panel lies over the
+chat. The panel is read only for now.
+
+| File | How it shows |
+|---|---|
+| Code and other text | Numbered lines. Drag to select, `Ctrl C` to copy; **Copy** takes all that is shown |
+| Markdown under 64 KB | Laid out as a reply is |
+| PNG, JPEG, WebP, GIF, BMP, TIFF, SVG | The picture, fitted to the panel. A GIF shows its first frame |
+| A PDF or another document you attached | The text Larch read from it |
+
+Nothing is read until you open a file, and the model reads nothing because you opened one. A text
+file shows its first 2 MB. **Copy** takes the text as shown, not the file's bytes: lines are joined
+with a line feed, without a final one, and bytes that are not UTF-8 are copied as the mark shown
+for them. Only an ordinary file is opened, never a pipe or a device. There are no syntax colours yet. An open file is read again when Larch
+writes to it and when the window comes back to the front. A drawing's own words use your system's
+fonts, and pictures inside an SVG do not show.
+
 When GPU memory is short, an idle chat's working memory (its KV cache) moves to unnamed files in the
 `spill` folder of the app's data folder, so its next message does not read the whole chat again.
 The files are not encrypted, and they are deleted when the chat comes back or the app closes. Set

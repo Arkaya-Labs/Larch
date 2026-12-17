@@ -32,6 +32,8 @@ pub const PAGE: usize = PLACES + 3;
 pub const POP: usize = PLACES + 4;
 /// The screen over everything when the engine stopped or never started.
 pub const ALERT: usize = PLACES + 5;
+/// The file open beside the chat (files.rs): a line's key ends in its index in the file.
+pub const FILE: usize = PLACES + 6;
 
 /// A link in a piece of text: its bytes and where it goes.
 pub type Link = (Range<usize>, String);
@@ -82,6 +84,15 @@ impl Selection {
     pub fn holds(&self, place: usize) -> bool {
         (self.anchor.zip(self.head))
             .is_some_and(|(a, h)| (self::place(a.0), self::place(h.0)) == (place, place) && a != h)
+    }
+
+    /// The two ends of a selection in `place`, the earlier first: each a piece's key and the byte
+    /// in it. For text whose pieces are not all rendered (a file's lines), which `copied` cannot
+    /// read whole.
+    pub fn span(&self, place: usize) -> Option<((Key, usize), (Key, usize))> {
+        let (a, h) = (self.anchor?, self.head?);
+        self.holds(place)
+            .then_some(if a <= h { (a, h) } else { (h, a) })
     }
 
     /// `text` in `runs`, registered at `key`, its selected part on `bg`.
