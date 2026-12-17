@@ -3,7 +3,7 @@ strata-inkling --export-tokenizer), then:
   crosscheck2.py strata ENGINE MODEL TOKENIZER OUT.json   -> Strata's greedy ids over its --serve protocol
   crosscheck2.py larch URL TOKENIZER STRATA.json OUT.json  -> larch serve's text for the same ids, compared
 """
-import json, re, subprocess, sys, urllib.request
+import json, re, subprocess, sys, threading, urllib.request
 
 PROMPTS = [
     "The history of the printing press began in the fifteenth century, when",
@@ -57,8 +57,14 @@ if sys.argv[1] == "strata":
     encode, decode = tokenizer(tok)
     p = subprocess.Popen([engine, "--serve", "--native", model, "--draft", "off", "--max-context", "4096"],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
-    while not p.stdout.readline().startswith("READY"):
-        pass
+    # An engine that never gets ready is stopped after ten minutes, which ends the read below.
+    slow = threading.Timer(600, p.kill)
+    slow.start()
+    while not (l := p.stdout.readline()).startswith("READY"):
+        if not l or l.startswith("ERR"):
+            slow.cancel(); p.kill()
+            raise SystemExit(f"engine did not get ready (exit {p.wait()}): {l!r}")
+    slow.cancel()
     rows = []
     for text in PROMPTS:
         ids = encode(text)
@@ -69,7 +75,8 @@ if sys.argv[1] == "strata":
             if l.startswith("T "):
                 toks.append(int(l.split()[1]))
             elif l.startswith("ERR") or not l:
-                raise SystemExit(l)
+                p.kill(); p.wait()
+                raise SystemExit(f"engine stopped mid-answer: {l!r}")
         rows.append(dict(text=text, prompt_ids=ids, tokens=toks, strata=decode(toks)))
         print(repr(rows[-1]["strata"][:120]))
     p.stdin.write("QUIT\n"); p.stdin.flush(); p.wait(timeout=120)

@@ -79,8 +79,8 @@ tokens per second, Larch against each engine on the same machine and, except in 
 | Qwen 3.5 35B-A3B IQ4_XS · RTX 5070 Ti | llama.cpp | **148** vs 93 (+60 %) | **263** vs 164 (+61 %) | **276** vs 178 (+55 %) | – |
 | Qwen 3.5 35B-A3B Q3_K_M · RTX 5070 Ti | llama.cpp, tuned | **173** vs 130 (+32 %) | **332** vs 262 (+26 %) | **331** vs 308 (+7 %) | – |
 | Qwen 4 35B-A3B Q3_K_M · M5 Mac, 24 GB | Splash 1.8.0 | 44 vs 53 (−16 %) | 78 vs 90 (−13 %) | **105** vs 95 (+10 %) | **130** vs 110 (+18 %) |
-| Inkling 2 Mini UD-Q4_K_M · M5 Pro Mac, 24 GB | Strata 0.1.83 | **40** vs 34 (+16 %) | **80** vs 72 (+11 %) | neither fits | neither fits |
-| Qwen 4 35B-A3B · M5 Pro Mac, 24 GB, not the same file | Strata 0.1.83, its Compact pack | **72** vs 54 (+33 %) | **128** vs 48 (+165 %) | **140** vs 46 (+207 %) | **168** vs 57 (+193 %) |
+| Inkling 2 Mini UD-Q4_K_M · M5 Pro Mac, 24 GB | Strata 0.1.83 | **40** vs 34 (+16 %) | **80** vs 72 (+11 %) | neither reached | neither reached |
+| Qwen 4 35B-A3B · M5 Pro Mac, 24 GB, not the same file, provisional | Strata 0.1.83, its Compact pack | 72 vs 54 (longer answers, see below) | **128** vs 48 (+165 %) | **140** vs 46 (+207 %) | **168** vs 57 (+193 %) |
 
 Bold marks Larch's lead. "Even" is within run-to-run noise, and – is not measured. Qwen 3.5 35B-A3B is
 larger than the card: Larch reads the experts that don't fit in place from system memory, and llama.cpp
@@ -91,13 +91,18 @@ Splash's at 16 conversations, which is its best run. The Mac runs at 1, 4 and 8 
 apart, so the 8-chat lead is provisional. The Strata row compares engine against engine in llama.cpp's fixed
 pp512/tg128 shape (decode tokens per second), because Strata's server takes no token-id prompts for this
 model. Drafting is off on both: Larch has no drafter for Inkling yet, and Strata's default drafts with
-DFlash 2. Strata fits 4 sequences only with FP8 K/V (Larch's is f16). Neither engine fits 8 sequences of this
-16.6 GB file in a 24 GB Mac's GPU budget: each of Larch's Inkling sequences holds a state slot of about 194 MB.
+DFlash 2. Strata fits 4 sequences only with FP8 K/V (Larch's is f16). Neither engine reached 8 sequences of this
+16.6 GB file on a 24 GB Mac with the settings tried: each of Larch's Inkling sequences holds a state slot of about 194 MB.
 The last row is not one file: neither engine loads the other's Qwen 4. Larch runs the Q3_K_M GGUF (29.7 GB) and
 Strata its own Compact pack, both drafting with the model's MTP layer, through each server's chat API (W2, thinking
 off, answers ending at the model's end of turn, as Strata's chat API has no `ignore_eos`). Strata's cells are its
 better of one request at a time (its Mac default) and 8 batch slots, with the smaller context and the memory
-reserve its own log asked for; the 8- and 16-chat cells are one run each.
+reserve its own log asked for; the 8- and 16-chat cells are one run each. This row is throughput as seen through
+each server's chat API, not engine speed on equal work: the files differ and their quality was not compared, and
+the answers differ in length. At 1 chat Strata's answers were shorter (127 tokens a turn against 200 to 206) and it
+finished the same 8 turns sooner, in 19 s against 22 to 24 s, so that cell is not a lead. At 4 to 16 chats the
+answers were close in length and Larch finished the same turns in 2.2 to 2.8 times less time. The runs were not
+interleaved, so the whole row is provisional.
 
 Where Larch is slower: its first token comes later than llama.cpp's, with p99 33 to 35 % later at 1 chat
 and 17 to 19 % later at 8 on Llama 3.1 8B. On Qwen 3.5 35B-A3B at IQ4_XS with 8 chats, its median first
@@ -105,7 +110,8 @@ token came after 3.5 s against llama.cpp's 0.36 s, because Larch queued requests
 once. On the Mac it streamed each chat slower than Splash at every load. In llama.cpp's fixed pp512/tg128
 benchmark it was 10 to 16 % slower at 8 and 16 sequences. Strata on its own SQ-15 pack for a 24 GB Mac, a
 smaller file Larch can't load, read prompts 33 to 56 % faster than Larch on the Inkling GGUF, streamed one
-chat 6 % faster and fitted 8 sequences. On Qwen 4, Strata answering one chat at a time streamed each answer faster
+chat 6 % faster and fitted 8 sequences. On Qwen 4 at 1 chat, Larch took 14 to 25 % longer than Strata on its Compact
+pack to finish the same turns. Strata answering one chat at a time also streamed each answer faster
 at 4 to 16 chats (13 to 15 ms a token against Larch's 22 to 78 ms), while its other chats waited 9 to 19 s for a
 first token.
 
