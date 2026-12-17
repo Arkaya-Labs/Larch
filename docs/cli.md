@@ -76,8 +76,9 @@ larch serve -m <dir>/m4.gguf
 | `--name <name>` | The model name `/v1/models` shows. The default is the file name without `.gguf` |
 | `--tool-format <f>` | `qwen3`, `llama3` or `mistral`, for a model whose GGUF names the wrong one (Mistral GGUFs say `llama`) |
 | `--tool-grammar` | Constrain tool calls to their schema, as the agent does |
-| `--seats <n>` | Chats answered at once. Fewer stream each chat faster while the others wait longer to start; more finish more in total. The default is the `max_batch_seqs` knob's, 16, or 8 with a DFlash drafter found beside the model (`LARCH_DRAFTER_BESIDE`); with 16 chats `--seats 4` streams each chat about 1.6 times faster for about 6% less in total; a Qwen 3.5/3.6 model answers at most 8 at once |
+| `--seats <n>` | Chats answered at once. Fewer stream each chat faster while the others wait longer to start; more finish more in total. The default is one for manually selected contexts above 32,768; otherwise the `max_batch_seqs` knob's, 16, or 8 with a DFlash drafter found beside the model (`LARCH_DRAFTER_BESIDE`); with 16 chats `--seats 4` streams each chat about 1.6 times faster for about 6% less in total; a Qwen 3.5/3.6 model answers at most 8 at once |
 | `--set <knob>=<value>` | Knob value at startup. You can repeat it |
+| `--fit-context` | With `--set max_context=N`, retry memory refusals at smaller contexts down to 32,768; the server reports its actual window |
 | `--device <n>`, `--cpu` | As for `chat` |
 
 Endpoints, request fields and authentication are in [HTTP API](api.md).
@@ -102,7 +103,11 @@ folder, so it does not draw over the agent's screen.
 Run it again in another terminal and the second agent uses the same server, which serves both agents
 together. A server that `larch launch` started still stops when the agent it started for exits. For a
 server that agents come and go on, run `larch serve -m <model>` in a terminal of its own and launch
-agents without `-m`.
+agents without `-m`. A new Claude Code or Codex server defaults to one active chat; use
+`--seats 4` or `--seats 8` when you need concurrent helpers. The KV pool is shared, not a full
+context allocation per seat. A long-context single-agent launch can use
+`larch launch claude -m model.gguf --context 262144`. It retries smaller windows on memory refusal
+and tells the agent the window that actually loaded.
 
 | Agent | What it gets |
 |---|---|
@@ -123,6 +128,8 @@ context gets Anthropic's `prompt is too long` message on every API, and the code
 |---|---|
 | `-m <model>` | The model to serve when no server is running, as `serve -m` takes it. With a server running, it must be the model that server serves |
 | `--port <n>` | The port of the server to use or start. The default is `8080` |
+| `--seats <n>` | Seats for a new server; Claude Code and Codex default to one |
+| `--context <n>` | Requested context for a new server; retry smaller windows on memory refusal. Stop the existing server or choose a different port before changing seats or context |
 | `-- <args>` | Passed to the agent |
 
 `LARCH_API_KEY`, when set, is sent to the server and handed to the agent. Anthropic doesn't endorse
