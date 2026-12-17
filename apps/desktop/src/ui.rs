@@ -3708,7 +3708,10 @@ pub fn saved_items(msgs: &[Message]) -> Vec<Item> {
             Role::Tool => {
                 let line = logic::saved_step(&m.content);
                 // A write keeps its file, so a saved chat offers it as the live one did.
-                let wrote = crate::files::saved_write(&m.content);
+                // Only a result of write_file itself: another tool can return the same words.
+                let wrote = (m.tool.as_deref() == Some("write_file"))
+                    .then(|| crate::files::saved_write(&m.content))
+                    .flatten();
                 let step = Step {
                     name: if wrote.is_some() {
                         "write_file"
@@ -8124,6 +8127,7 @@ mod tests {
             content: c.into(),
             truncated: false,
             images: Vec::new(),
+            tool: None,
         };
         // As the paper chips of an older version asked.
         let req = r#"Use read_papers with files ["/a.pdf"] and focus "Compare". Keep each paper separate and show any reading limits or errors."#;
@@ -8145,6 +8149,30 @@ mod tests {
         assert_eq!(items.len(), 3);
     }
 
+    /// A saved chat offers a file only from write_file's own result: the same words from another
+    /// tool, or from a result whose tool is not known, are a plain step.
+    #[test]
+    fn only_write_files_own_result_offers_its_file() {
+        let result = |tool: Option<&str>| Message {
+            role: Role::Tool,
+            content: "wrote 12 bytes to /home/me/notes.md".into(),
+            truncated: false,
+            images: Vec::new(),
+            tool: tool.map(str::to_owned),
+        };
+        let items = saved_items(&[
+            result(Some("write_file")),
+            result(Some("bash")),
+            result(None),
+        ]);
+        let Item::Steps(steps) = &items[0] else {
+            panic!("not steps")
+        };
+        assert_eq!(crate::files::written_in(steps), ["/home/me/notes.md"]);
+        let names: Vec<&str> = steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["write_file", "tool", "tool"]);
+    }
+
     /// A saved message's images come back by reference, in order, for `chat_image` to read; a
     /// message of images alone has no words.
     #[test]
@@ -8155,6 +8183,7 @@ mod tests {
             content: String::new(),
             truncated: false,
             images: vec![a.clone(), b.clone()],
+            tool: None,
         }]);
         let Item::User { text, images, .. } = &items[0] else {
             panic!("not a user message")

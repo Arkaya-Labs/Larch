@@ -140,7 +140,10 @@ impl Shown {
             || now.and_then(|m| m.modified().ok()) != self.modified
     }
 
-    /// The whole text shown, for Copy; None for an image or a file not shown.
+    /// The text as the panel shows it, for Copy; None for an image or a file not shown. It is
+    /// what is shown and not the file's bytes: lines are joined with a line feed whatever ended
+    /// them, there is no final line end, bytes that are not UTF-8 read as `U+FFFD`, and a file
+    /// past `MAX_TEXT` gives its shown start. Joined when Copy is clicked, never per frame.
     fn text(&self) -> Option<String> {
         match &self.body {
             Body::Text { lines, .. } => Some(lines.join("\n")),
@@ -188,10 +191,11 @@ pub fn read(path: &str) -> Shown {
     shown.body = match meta {
         Err(e) => Body::No(format!("Cannot read this file: {e}")),
         Ok(m) if m.is_dir() => Body::No("This is a folder.".into()),
-        Ok(_) if is_svg(p) => svg(p, shown.bytes),
+        Ok(m) if !m.is_file() => Body::No(NOT_A_FILE.into()),
+        Ok(_) if is_svg(p) => svg(p),
         Ok(_) if images::image_path(p) => picture(p),
-        Ok(_) => match head(p) {
-            Err(e) => Body::No(format!("Cannot read this file: {e}")),
+        Ok(_) => match bounded(p, MAX_TEXT) {
+            Err(e) => Body::No(unread(e)),
             Ok((bytes, cut)) => {
                 shown.cut = cut;
                 text_body(p, bytes, cut)
@@ -201,15 +205,39 @@ pub fn read(path: &str) -> Shown {
     shown
 }
 
-/// The first `MAX_TEXT` bytes of the file, and whether it has more.
-fn head(p: &Path) -> std::io::Result<(Vec<u8>, bool)> {
+/// What the panel says of a pipe, a device or a socket, which it never opens to read.
+const NOT_A_FILE: &str = "This is not an ordinary file, so it is not opened.";
+
+/// The first `most` bytes of the regular file at `p`, and whether it has more. Never more than
+/// `most` + 1 bytes are read, however the file grows meanwhile, and only a regular file is read:
+/// a pipe or a device (or a link to one) would hold the reading thread for good. Checked before
+/// the open, which itself waits on a pipe, and again on the opened file, which may be another
+/// than the one checked.
+// ponytail: a file swapped for a pipe between the check and the open still blocks that one read;
+// closing that needs a non-blocking open (O_NONBLOCK), which std does not offer across platforms.
+pub fn bounded(p: &Path, most: usize) -> std::io::Result<(Vec<u8>, bool)> {
+    let special = || std::io::Error::new(std::io::ErrorKind::InvalidInput, NOT_A_FILE);
+    if !std::fs::metadata(p)?.is_file() {
+        return Err(special());
+    }
+    let file = std::fs::File::open(p)?;
+    if !file.metadata()?.is_file() {
+        return Err(special());
+    }
     let mut bytes = Vec::new();
-    std::fs::File::open(p)?
-        .take(MAX_TEXT as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    let cut = bytes.len() > MAX_TEXT;
-    bytes.truncate(MAX_TEXT);
+    file.take(most as u64 + 1).read_to_end(&mut bytes)?;
+    let cut = bytes.len() > most;
+    bytes.truncate(most);
     Ok((bytes, cut))
+}
+
+/// Why `p` could not be read, as the panel says it.
+fn unread(e: std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::InvalidInput && e.to_string() == NOT_A_FILE {
+        NOT_A_FILE.into()
+    } else {
+        format!("Cannot read this file: {e}")
+    }
 }
 
 /// What `text_body` says of a file that is not text; `Ecl::open_file` then asks the core for the
@@ -236,8 +264,12 @@ fn text_body(p: &Path, mut bytes: Vec<u8>, cut: bool) -> Body {
 }
 
 fn picture(p: &Path) -> Body {
-    let read = images::read_file(p)
-        .and_then(images::readable)
+    let read = bounded(p, images::MAX_BYTES)
+        .map_err(unread)
+        .and_then(|(bytes, cut)| match cut {
+            true => Err("That image is larger than 32 MB.".into()),
+            false => images::readable(bytes),
+        })
         .and_then(|(bytes, format)| {
             if bytes.len() > images::MAX_BYTES {
                 return Err("That image is larger than 32 MB.".into());
@@ -254,13 +286,13 @@ fn picture(p: &Path) -> Body {
 const SVG_SIDE: f32 = 1600.;
 
 /// An SVG drawn as a picture. Larger than `MAX_TEXT` it is not read.
-fn svg(p: &Path, bytes: u64) -> Body {
-    if bytes > MAX_TEXT as u64 {
-        return Body::No("This drawing is larger than 2 MB, so it is not shown here.".into());
-    }
-    let drawn = std::fs::read(p)
-        .map_err(|e| format!("Cannot read this file: {e}"))
-        .and_then(|b| draw_svg(&b).map_err(|e| format!("This drawing cannot be shown: {e}")));
+fn svg(p: &Path) -> Body {
+    let drawn = bounded(p, MAX_TEXT).map_err(unread).and_then(|(b, cut)| {
+        if cut {
+            return Err("This drawing is larger than 2 MB, so it is not shown here.".into());
+        }
+        draw_svg(&b).map_err(|e| format!("This drawing cannot be shown: {e}"))
+    });
     match drawn {
         Ok(png) => Body::Image(Arc::new(gpui::Image::from_bytes(
             gpui::ImageFormat::Png,
@@ -445,8 +477,9 @@ pub fn load_edit(path: &str) -> Result<(String, bool, Option<Stamp>), String> {
             Some(_) => "This file is too large to edit here.".into(),
         });
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("Cannot read {path}: {e}"))?;
-    if bytes.len() as u64 > MAX_EDIT {
+    // Bounded, and of a regular file only, as every read here is.
+    let (bytes, cut) = bounded(Path::new(path), MAX_EDIT as usize).map_err(unread)?;
+    if cut {
         return Err("This file is too large to edit here.".into());
     }
     let text = (String::from_utf8(bytes).ok().filter(|t| !t.contains('\0')))
@@ -478,6 +511,18 @@ pub struct Panel {
     /// The field the edit is typed in, made the first time a file is edited.
     pub editor: Option<Entity<TextInput>>,
     _enter: Option<Subscription>,
+    /// The number of the newest read begun; only that read's result is taken (`takes`).
+    reads: u64,
+}
+
+impl Panel {
+    /// Whether read number `read`, begun for `path` beside `chat`, is still the one wanted when it
+    /// ends: the newest begun, for the file the panel is on, in the chat that is open now. An
+    /// older read ending late would put back what a newer one replaced, and one begun in another
+    /// chat would show that chat's text of the document.
+    fn takes(&self, read: u64, path: &str, chat: &Option<String>, open: &Option<String>) -> bool {
+        read == self.reads && self.want.as_deref() == Some(path) && chat == open
+    }
 }
 
 impl Ecl {
@@ -507,7 +552,11 @@ impl Ecl {
         if self.sel.holds(select::FILE) {
             self.sel.clear();
         }
-        self.file = Panel::default();
+        // The count goes on, so a read begun before the close is not taken after it.
+        self.file = Panel {
+            reads: self.file.reads + 1,
+            ..Panel::default()
+        };
     }
 
     /// Reads the open file again if it changed on disk: a write_file ended, or the window came
@@ -521,6 +570,8 @@ impl Ecl {
     fn read_file(&mut self, path: String, if_stale: bool, cx: &mut Context<Self>) {
         let was = (self.file.shown.clone()).filter(|s| if_stale && s.path == path);
         let (core, chat) = (self.core.clone(), self.open.clone());
+        self.file.reads += 1;
+        let (number, of, beside) = (self.file.reads, path.clone(), chat.clone());
         let task = cx.background_spawn(async move {
             if was.is_some_and(|s| !s.stale()) {
                 return None;
@@ -544,8 +595,12 @@ impl Ecl {
         cx.spawn(async move |this, cx| {
             let Some(shown) = task.await else { return };
             this.update(cx, |s, cx| {
-                // Another file, or none, may have been opened while this one was read.
-                if s.file.want.as_deref() == Some(&shown.path) {
+                // Another file, chat or read may have come while this one was read.
+                if s.file.takes(number, &of, &beside, &s.open) {
+                    // A selection was in the lines this replaces.
+                    if s.sel.holds(select::FILE) {
+                        s.sel.clear();
+                    }
                     s.file.shown = Some(shown);
                     cx.notify();
                 }
@@ -836,7 +891,8 @@ impl Ecl {
         let th2 = *th;
         let edit = self.file.edit.as_ref().zip(self.file.editor.as_ref());
         let dirty = self.file_dirty(cx);
-        let copy = shown.and_then(Shown::text).filter(|_| edit.is_none());
+        let copy = edit.is_none()
+            && shown.is_some_and(|s| matches!(s.body, Body::Text { .. } | Body::Markdown(_)));
         let reveal = path.clone();
         let pill = |id: &'static str, label: &'static str| {
             div()
@@ -874,10 +930,19 @@ impl Ecl {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(middle(logic::base_name(&path), 18)),
             )
-            .when_some(copy, |d, text| {
-                d.child(quiet("file-copy", "Copy").on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
-                }))
+            .when(copy, |d| {
+                // The text is joined on the click, not on every frame.
+                d.child(
+                    quiet("file-copy", "Copy").on_click(cx.listener(|s, _, _, cx| {
+                        let shown = s.file.shown.as_ref();
+                        let text = shown
+                            .filter(|f| Some(&f.path) == s.file.want.as_ref())
+                            .and_then(Shown::text);
+                        if let Some(text) = text {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text))
+                        }
+                    })),
+                )
             })
             .when(edit.is_none() && self.file_editable(), |d| {
                 d.child(
@@ -1364,6 +1429,85 @@ mod tests {
         assert!(load_edit(&at("big.txt", &vec![b'a'; MAX_EDIT as usize + 1])).is_err());
         assert!(load_edit(&at("fits.txt", &vec![b'a'; MAX_EDIT as usize])).is_ok());
         assert!(load_edit(dir.join("none.txt").to_str().unwrap()).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Only the newest read, for the file and chat now open, is taken when it ends.
+    #[test]
+    fn a_read_that_ends_late_is_not_taken() {
+        let (a, chat) = ("/w/a.py", Some("one".to_owned()));
+        let mut panel = Panel {
+            want: Some(a.into()),
+            reads: 2,
+            ..Panel::default()
+        };
+        assert!(panel.takes(2, a, &chat, &chat));
+        // An older read of the same file ending after a newer one began.
+        assert!(!panel.takes(1, a, &chat, &chat));
+        // The same path beside another chat, whose text of the document differs.
+        assert!(!panel.takes(2, a, &chat, &Some("two".into())));
+        assert!(!panel.takes(2, a, &chat, &None));
+        // Another file opened meanwhile, or none.
+        panel.want = Some("/w/b.py".into());
+        assert!(!panel.takes(2, a, &chat, &chat));
+        panel.want = None;
+        assert!(!panel.takes(2, a, &chat, &chat));
+    }
+
+    /// A read stops at its limit however large the file, and never opens what is not a file.
+    #[test]
+    fn only_a_regular_file_is_read_and_only_to_the_limit() {
+        let dir = std::env::temp_dir().join(format!("larch-file-bounded-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("grows.svg");
+        std::fs::write(&file, vec![b'a'; 10]).unwrap();
+        assert_eq!(bounded(&file, 10).unwrap(), (vec![b'a'; 10], false));
+        // Grown past the limit since its size was looked at: cut, not read whole.
+        std::fs::write(&file, vec![b'a'; 4096]).unwrap();
+        assert_eq!(bounded(&file, 10).unwrap(), (vec![b'a'; 10], true));
+        assert!(bounded(&dir, 10).is_err());
+        assert!(bounded(&dir.join("none"), 10).is_err());
+        #[cfg(unix)]
+        {
+            // A pipe with no writer would hold an open for good; a link to it is no better.
+            let pipe = dir.join("pipe");
+            let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+            assert!(made.is_ok_and(|s| s.success()), "mkfifo");
+            let link = dir.join("link.svg");
+            std::os::unix::fs::symlink(&pipe, &link).unwrap();
+            for p in [&pipe, &link] {
+                assert_eq!(bounded(p, 10).unwrap_err().to_string(), NOT_A_FILE);
+                let shown = read(p.to_str().unwrap());
+                assert!(matches!(&shown.body, Body::No(why) if why == NOT_A_FILE));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Copy gives the text as shown, which is not always the file's bytes.
+    #[test]
+    fn copy_takes_the_text_as_it_is_shown() {
+        let dir = std::env::temp_dir().join(format!("larch-file-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let copied = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            read(p.to_str().unwrap()).text()
+        };
+        // Line ends become line feeds and the last one goes; a blank last line stays.
+        assert_eq!(copied("dos.txt", b"a\r\nb\r\n").as_deref(), Some("a\nb"));
+        assert_eq!(copied("unix.txt", b"a\nb\n\n").as_deref(), Some("a\nb\n"));
+        assert_eq!(copied("bare.txt", b"a\nb").as_deref(), Some("a\nb"));
+        // Bytes that are not UTF-8 are copied as the mark they are shown as.
+        assert_eq!(
+            copied("latin1.txt", b"caf\xe9\n").as_deref(),
+            Some("caf\u{fffd}")
+        );
+        // A file past the limit gives what is shown of it: whole lines of its start.
+        let long = "line\n".repeat(MAX_TEXT / 5 + 10);
+        let cut = copied("long.txt", long.as_bytes()).unwrap();
+        assert!(cut.len() < MAX_TEXT && cut.ends_with("line") && long.starts_with(&cut));
+        assert_eq!(copied("picture.png", b"\x89PNG\r\n\x1a\n"), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
