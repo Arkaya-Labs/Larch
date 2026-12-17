@@ -91,7 +91,7 @@ pub const STOPS: &[Stop] = &[
     },
     Stop {
         page: Page::Home,
-        spots: &[Spot::NewChat, Spot::Composer],
+        spots: &[Spot::Composer, Spot::NewChat],
         title: "Ask anything",
         body: "Use + Attach to add files or a whole folder. The chips under the box, like \
                Research, set how Larch works on your request.",
@@ -323,7 +323,7 @@ fn anchor(s: &Ecl, stop: &Stop, cx: &App) -> Option<Spot> {
 /// otherwise to the right.
 fn place(spot: Spot) -> Place {
     match spot {
-        Spot::Recommended => Place::Below,
+        Spot::Recommended | Spot::Composer => Place::Below,
         Spot::Nav(Page::Settings) => Place::RightUp,
         _ => Place::Right,
     }

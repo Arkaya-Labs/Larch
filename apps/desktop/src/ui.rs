@@ -1609,15 +1609,6 @@ impl Ecl {
                 {
                     self.samples.pop_front();
                 }
-                if sm.tok_s > 0.
-                    && let Some(m) = self.st.model.clone()
-                {
-                    let best = self.prefs.tok_s.entry(m).or_default();
-                    if (*best - sm.tok_s).abs() > 0.5 && sm.running > 0 {
-                        *best = sm.tok_s;
-                        self.tok_s_dirty = true;
-                    }
-                }
                 self.last = Some(sm);
             }
             Event::Config(c) => {
@@ -1851,10 +1842,24 @@ impl Ecl {
                 t.progress = None;
                 t.stop_open();
                 t.docs.ended();
-                if finish == "cancelled"
-                    && let Some(Item::Text { cut, .. }) = t.items.last_mut()
+                if finish == "cancelled" {
+                    match t.items.last_mut() {
+                        Some(Item::Text { cut, .. }) => *cut = true,
+                        // Stopped before any answer text (still reasoning, or mid-step): an
+                        // empty answer carries the mark, so the turn does not just end.
+                        _ => t.items.push(Item::Text {
+                            text: String::new(),
+                            cut: true,
+                        }),
+                    }
+                }
+                // A reply's own rate is the model's speed here. The engine's samples are not:
+                // the last one of a reply, as it tails off, read 8 tok/s for a 56 tok/s model.
+                if tok_s > 0.
+                    && let Some(m) = self.st.model.clone()
                 {
-                    *cut = true;
+                    self.prefs.tok_s.insert(m, tok_s);
+                    self.tok_s_dirty = true;
                 }
                 if tok_s > 0. {
                     t.stats = Some(Stats {
@@ -3771,6 +3776,15 @@ pub fn saved_items(msgs: &[Message]) -> Vec<Item> {
                 let wrote = (m.tool.as_deref() == Some("write_file"))
                     .then(|| crate::files::saved_write(&m.content))
                     .flatten();
+                // With its call kept, the step reads as the live one did: "Read notes.md" and
+                // the count beside it. Without, the result's own line is all there is.
+                let (now, done, sum) = match m.tool.as_deref().zip(m.tool_args.as_ref()) {
+                    Some((name, args)) => {
+                        let (now, done) = logic::describe(name, args);
+                        (now, done, logic::tidy_sum(name, &line))
+                    }
+                    None => (line.clone(), line, String::new()),
+                };
                 let step = Step {
                     name: if wrote.is_some() {
                         "write_file"
@@ -3779,9 +3793,9 @@ pub fn saved_items(msgs: &[Message]) -> Vec<Item> {
                     }
                     .into(),
                     args: wrote.map_or(Value::Null, |p| serde_json::json!({ "path": p })),
-                    now: line.clone(),
-                    done: line,
-                    sum: String::new(),
+                    now,
+                    done,
+                    sum,
                     st: StepState::Ok,
                     count: 1,
                 };
@@ -5771,10 +5785,14 @@ impl Ecl {
                             th.accent,
                             format!("Weights {:.1}", weights as f64 / logic::GIB),
                         ))
-                        .child(legend(
-                            th.sun,
-                            format!("Chats {:.1}", chats as f64 / logic::GIB),
-                        ))
+                        // No "Chats 0.0" for a model that leaves the chats no share of the
+                        // measure (`logic::memory_split`).
+                        .when(chats > 0, |d| {
+                            d.child(legend(
+                                th.sun,
+                                format!("Chats {:.1}", chats as f64 / logic::GIB),
+                            ))
+                        })
                         .child(legend(
                             th.sunk,
                             format!("Free {:.1}", t.saturating_sub(used) as f64 / logic::GIB),
@@ -8314,6 +8332,7 @@ mod tests {
             truncated: false,
             images: Vec::new(),
             tool: None,
+            tool_args: None,
         };
         // As the paper chips of an older version asked.
         let req = r#"Use read_papers with files ["/a.pdf"] and focus "Compare". Keep each paper separate and show any reading limits or errors."#;
@@ -8345,6 +8364,7 @@ mod tests {
             truncated: false,
             images: Vec::new(),
             tool: tool.map(str::to_owned),
+            tool_args: None,
         };
         let items = saved_items(&[
             result(Some("write_file")),
@@ -8359,6 +8379,38 @@ mod tests {
         assert_eq!(names, ["write_file", "tool", "tool"]);
     }
 
+    /// A saved step whose call was kept reads as the live one did.
+    #[test]
+    fn a_saved_step_with_its_call_reads_as_the_live_one() {
+        let result = |tool: &str, args: Value, content: &str| Message {
+            role: Role::Tool,
+            content: content.into(),
+            truncated: false,
+            images: Vec::new(),
+            tool: Some(tool.into()),
+            tool_args: Some(args),
+        };
+        let path = serde_json::json!({ "path": "notes.md" });
+        let items = saved_items(&[
+            result("read_file", path.clone(), "a\nb\nc\n"),
+            result("write_file", path, "wrote 181 bytes to /home/me/notes.md"),
+        ]);
+        let Item::Steps(steps) = &items[0] else {
+            panic!("not steps")
+        };
+        let lines: Vec<(&str, &str)> = (steps.iter())
+            .map(|s| (s.done.as_str(), s.sum.as_str()))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ("Read notes.md", "3 lines"),
+                ("Wrote notes.md", "181 bytes")
+            ]
+        );
+        assert_eq!(crate::files::written_in(steps), ["/home/me/notes.md"]);
+    }
+
     /// A saved message's images come back by reference, in order, for `chat_image` to read; a
     /// message of images alone has no words.
     #[test]
@@ -8370,6 +8422,7 @@ mod tests {
             truncated: false,
             images: vec![a.clone(), b.clone()],
             tool: None,
+            tool_args: None,
         }]);
         let Item::User { text, images, .. } = &items[0] else {
             panic!("not a user message")

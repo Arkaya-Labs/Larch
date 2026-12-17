@@ -244,7 +244,8 @@ fn title(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
         .when(on, |d| d.child(ring(th, 9.)))
         .into_any_element()
     };
-    let made = m.view().map(|v| v.as_of.clone());
+    // No date before a document was read for the month: nothing was made yet.
+    let made = (m.view().filter(|v| v.read > 0)).map(|v| v.as_of.clone());
     div()
         .flex()
         .flex_wrap()

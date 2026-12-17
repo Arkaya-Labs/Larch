@@ -612,3 +612,30 @@ fn the_summary_adds_what_the_sources_say() {
     assert_eq!(food.amounts[0].minor, sum);
     assert_eq!(food.entries.len(), 6);
 }
+
+/// A source one model found nothing in is read again once another model reads, and by no one
+/// else: not the same model, and not a refresh that names no reader.
+#[test]
+fn a_source_found_empty_is_read_again_by_another_reader() {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Store::open(data.path()).unwrap();
+    let nothing = |stale: &[(Origin, String)]| vec![Ok(Read::default()); stale.len()];
+    let seen = [seen("a", "A1")];
+    store.read_by(Some("weak".into()));
+    assert_eq!(store.refresh(&seen, at(9), nothing).unwrap().read, 1);
+    assert!(store.stale(&seen).is_empty(), "the same reader");
+    // The record keeps its reader across a reopen.
+    let mut store = Store::open(data.path()).unwrap();
+    assert!(store.stale(&seen).is_empty(), "no reader named");
+    store.read_by(Some("strong".into()));
+    assert_eq!(store.stale(&seen).len(), 1);
+    let asked = RefCell::default();
+    assert_eq!(
+        store.refresh(&seen, at(10), reader(&asked)).unwrap().read,
+        1
+    );
+    assert_eq!(store.entries().len(), 2);
+    // What gave entries stands, whoever reads next.
+    store.read_by(Some("weak".into()));
+    assert!(store.stale(&seen).is_empty());
+}

@@ -775,7 +775,15 @@ fn listen(
         std::fs::remove_file(&socket_path).map_err(|e| e.to_string())?;
     }
     let listener =
-        std::os::unix::net::UnixListener::bind(&socket_path).map_err(|e| e.to_string())?;
+        std::os::unix::net::UnixListener::bind(&socket_path).map_err(|e| match e.kind() {
+            // The OS caps a socket's path (about 100 bytes) and words it as "shorter than SUN_LEN".
+            std::io::ErrorKind::InvalidInput => format!(
+                "the data folder's path is too long for the task service ({}); \
+             use a home folder with a shorter path",
+                socket_path.display()
+            ),
+            _ => e.to_string(),
+        })?;
     Ok((listener, socket_path))
 }
 

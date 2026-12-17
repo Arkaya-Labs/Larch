@@ -1010,18 +1010,19 @@ fn discover(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
             cx,
         ))
     });
-    filters = filters
-        .child(filter_pill(
-            "f-runs",
-            "Runs in Larch".into(),
-            s.hf.runs,
-            Box::new(|s| s.hf.runs = !s.hf.runs),
-            cx,
-        ))
-        .child(eyebrow(th, "Use").text_color(th.ink3).ml(u(14.)).mr(u(4.)));
+    filters = filters.child(filter_pill(
+        "f-runs",
+        "Runs in Larch".into(),
+        s.hf.runs,
+        Box::new(|s| s.hf.runs = !s.hf.runs),
+        cx,
+    ));
+    // Each label stays on one row with its own chips, so a wrap never strands "Medium" alone.
+    let group = || div().flex().flex_none().items_center().gap(u(8.));
+    let mut uses = group().child(eyebrow(th, "Use").text_color(th.ink3).ml(u(14.)).mr(u(4.)));
     for u_ in USES {
         let on = s.hf.use_ == Some(u_);
-        filters = filters.child(pill(
+        uses = uses.child(pill(
             th,
             format!("f-use-{u_}"),
             u_,
@@ -1035,7 +1036,7 @@ fn discover(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
             }),
         ));
     }
-    filters = filters
+    let mut sizes = group()
         .child(eyebrow(th, "Size").text_color(th.ink3).ml(u(14.)).mr(u(4.)))
         .child(pill(
             th,
@@ -1045,7 +1046,7 @@ fn discover(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
             click(cx, |s, _| s.hf.size = None),
         ));
     for z in SIZES {
-        filters = filters.child(pill(
+        sizes = sizes.child(pill(
             th,
             format!("f-size-{z}"),
             z,
@@ -1055,6 +1056,7 @@ fn discover(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
             }),
         ));
     }
+    let filters = filters.child(uses).child(sizes);
     // Below this page width the columns wrap under each row's name, so they go unlabelled.
     let wide = s.room >= DISCOVER_ROW;
     let head = div()
@@ -2660,14 +2662,18 @@ pub fn engine(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
                             .child(div().size(u(9.)).rounded(u(2.)).bg(th2.accent))
                             .child(format!("Weights {}", logic::gb(w))),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(u(6.))
-                            .child(div().size(u(9.)).rounded(u(2.)).bg(th2.sun))
-                            .child(format!("Chat memory {}", logic::gb(kvb))),
-                    ),
+                    // A model larger than the GPU leaves the chats no share of the measure
+                    // (`memory_split`): no "0.0 GB" beside the row below, which has the figure.
+                    .when(kvb > 0, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(u(6.))
+                                .child(div().size(u(9.)).rounded(u(2.)).bg(th2.sun))
+                                .child(format!("Chat memory {}", logic::gb(kvb))),
+                        )
+                    }),
             )
         })
         .child(
@@ -3236,7 +3242,7 @@ fn theme_card(
                         .flex()
                         .flex_col()
                         .gap(u(8.))
-                        .child(serif("Good evening.", 13.).text_color(p.ink).truncate())
+                        .child(serif("Hello.", 13.).text_color(p.ink).truncate())
                         .child(
                             div()
                                 .flex()

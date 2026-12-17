@@ -3745,11 +3745,16 @@ fn messages(history: Vec<ChatMessage>) -> Vec<Message> {
                         .find(|c| !c.id.is_empty() && c.id == m.tool_call_id)
                         .or_else(|| calls.get(answered).filter(|c| c.id.is_empty()));
                     answered += 1;
-                    by_id.map(|c| c.name.clone())
+                    by_id.map(|c| (c.name.clone(), c.arguments.clone()))
                 }
                 _ => None,
             };
-            Message { tool, ..message(m) }
+            let (tool, tool_args) = tool.unzip();
+            Message {
+                tool,
+                tool_args,
+                ..message(m)
+            }
         })
         .collect()
 }
@@ -3768,6 +3773,7 @@ fn message(m: ChatMessage) -> Message {
         truncated: m.truncated,
         images: m.images,
         tool: None,
+        tool_args: None,
     }
 }
 

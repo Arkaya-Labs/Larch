@@ -270,6 +270,10 @@ pub struct Message {
     /// any other message, and for a result whose call the chat did not keep.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
+    /// That call's arguments, with `tool`: a saved chat's step then reads as the live one did
+    /// ("Read notes.md"), not as its result alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_args: Option<serde_json::Value>,
 }
 
 /// An image `image_add` took for the next message: its reference (the sha256 of its bytes, what

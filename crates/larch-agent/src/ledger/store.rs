@@ -63,6 +63,10 @@ pub struct SourceRecord {
     /// `sha256`'s text, and the next refresh reads it again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<String>,
+    /// What read it (`Store::read_by`: the model's name), when that was told: a source that gave
+    /// nothing is read again once another reader is in use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader: Option<String>,
 }
 
 /// A source as a refresh finds it.
@@ -170,6 +174,8 @@ pub struct Store {
     torn: Vec<Origin>,
     /// Each source's place in `sources`: a refresh asks `stale` once a document.
     at: HashMap<Origin, usize>,
+    /// What reads the sources now (`read_by`).
+    reader: Option<String>,
 }
 
 impl Store {
@@ -186,7 +192,15 @@ impl Store {
             at: places(&sources),
             sources,
             torn,
+            reader: None,
         })
+    }
+
+    /// Names what reads the sources from here on (the loaded model). Records it reads carry the
+    /// name, and a source another reader found nothing in (no entry, nothing dropped) is `stale`:
+    /// a weaker model's empty answer does not stand once a different one is loaded.
+    pub fn read_by(&mut self, reader: Option<String>) {
+        self.reader = reader;
     }
 
     /// The entries, of every source but those `torn` names.
@@ -207,7 +221,8 @@ impl Store {
     }
 
     /// The sources of `seen` that a refresh reads, with the SHA-256 of their text: those with a
-    /// text not read yet, changed, last read with an error or a failure, or `torn`.
+    /// text not read yet, changed, last read with an error or a failure, `torn`, or found empty
+    /// by another reader (`read_by`).
     pub fn stale(&self, seen: &[Seen]) -> Vec<(Origin, String)> {
         (seen.iter())
             .filter_map(|s| {
@@ -218,10 +233,17 @@ impl Store {
                         && r.error.is_none()
                         && r.failed.is_none()
                         && !self.torn.contains(&s.origin)
+                        && !self.empty_from_another(r)
                 });
                 (!fresh).then(|| (s.origin.clone(), sha256.clone()))
             })
             .collect()
+    }
+
+    /// Whether `r` holds nothing at all and was read by a reader other than the one in use.
+    fn empty_from_another(&self, r: &SourceRecord) -> bool {
+        let empty = r.entries == 0 && r.dropped.is_empty();
+        empty && self.reader.is_some() && r.reader.is_some() && r.reader != self.reader
     }
 
     /// Brings the store to the sources in `seen`, as one write of both files: `read` gets every
@@ -271,7 +293,10 @@ impl Store {
         for e in &self.entries {
             own.entry(&e.source.origin).or_default().push(e);
         }
-        let mut next = Next::default();
+        let mut next = Next {
+            reader: self.reader.clone(),
+            ..Next::default()
+        };
         for record in &self.sources {
             let old = own.get(&record.origin).map_or(&[][..], Vec::as_slice);
             if !present.contains(&record.origin) {
@@ -297,6 +322,7 @@ impl Store {
             sources,
             entries,
             done,
+            ..
         } = next;
         if done.read + done.failed + done.removed == 0 {
             return Ok(done);
@@ -402,6 +428,8 @@ struct Next {
     entries: Vec<Entry>,
     /// What the refresh did.
     done: Refreshed,
+    /// What reads the sources (`Store::read_by`).
+    reader: Option<String>,
 }
 
 impl Next {
@@ -432,6 +460,7 @@ impl Next {
             dropped: read.dropped,
             error,
             failed: None,
+            reader: self.reader.clone(),
         });
         self.entries.extend(read.entries);
     }
