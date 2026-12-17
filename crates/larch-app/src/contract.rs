@@ -266,6 +266,10 @@ pub struct Message {
     /// A user message's images, by reference (`chat_image` reads one); none is omitted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
+    /// A tool message's tool: the name of the call it answers, as the chat recorded it. None for
+    /// any other message, and for a result whose call the chat did not keep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
 }
 
 /// An image `image_add` took for the next message: its reference (the sha256 of its bytes, what

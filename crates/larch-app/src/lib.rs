@@ -1635,7 +1635,7 @@ impl App {
                 images.into_iter().for_each(|i| p.send(i));
             }
         }
-        Ok(history.into_iter().map(message).collect())
+        Ok(messages(history))
     }
 
     /// Deletes the chat's transcript; refused while a reply is being written.
@@ -3720,6 +3720,32 @@ fn told(o: &Outcome) -> String {
     }
 }
 
+/// A chat's history as the app shows it, each tool result naming the tool that gave it.
+fn messages(history: Vec<ChatMessage>) -> Vec<Message> {
+    // The calls of the newest assistant message, and how many results have followed it.
+    let (mut calls, mut answered) = (Vec::new(), 0);
+    (history.into_iter())
+        .map(|m| {
+            let tool = match m.role {
+                larch::Role::Assistant => {
+                    (calls, answered) = (m.tool_calls.clone(), 0);
+                    None
+                }
+                larch::Role::Tool => {
+                    // By the call's ID where the template gives one, else by its place.
+                    let by_id = (calls.iter())
+                        .find(|c| !c.id.is_empty() && c.id == m.tool_call_id)
+                        .or_else(|| calls.get(answered).filter(|c| c.id.is_empty()));
+                    answered += 1;
+                    by_id.map(|c| c.name.clone())
+                }
+                _ => None,
+            };
+            Message { tool, ..message(m) }
+        })
+        .collect()
+}
+
 fn message(m: ChatMessage) -> Message {
     let (role, content) = match m.role {
         larch::Role::System => (Role::System, m.content),
@@ -3733,6 +3759,7 @@ fn message(m: ChatMessage) -> Message {
         content,
         truncated: m.truncated,
         images: m.images,
+        tool: None,
     }
 }
 
@@ -4315,6 +4342,59 @@ mod tests {
         assert_eq!((ctx, floor), (default, Some(default)));
         let (ctx, floor, default) = at(None, true);
         assert_eq!((ctx, floor), (default, None));
+    }
+
+    /// A tool result names the tool whose call it answers: by the call's ID, or by its place
+    /// where the template gives none; a result with no call kept names none.
+    #[test]
+    fn a_saved_tool_result_names_its_tool() {
+        let call = |name: &str, id: &str| -> larch::session::ToolCall {
+            serde_json::from_value(serde_json::json!({ "name": name, "arguments": {}, "id": id }))
+                .unwrap()
+        };
+        let m = |role, calls: Vec<larch::session::ToolCall>, id: &str| ChatMessage {
+            role,
+            content: "wrote 1 bytes to /a".into(),
+            tool_calls: calls,
+            tool_call_id: id.into(),
+            ..ChatMessage::default()
+        };
+        let (a, t, u) = (larch::Role::Assistant, larch::Role::Tool, larch::Role::User);
+        let tools: Vec<Option<String>> = messages(vec![
+            m(t, vec![], ""),
+            m(a, vec![call("read_file", "1"), call("write_file", "2")], ""),
+            m(t, vec![], "2"),
+            m(t, vec![], "1"),
+            m(t, vec![], "9"),
+            m(a, vec![call("bash", ""), call("write_file", "")], ""),
+            m(t, vec![], ""),
+            m(t, vec![], ""),
+            m(t, vec![], ""),
+            m(u, vec![], ""),
+            m(a, vec![], ""),
+            m(t, vec![], ""),
+        ])
+        .into_iter()
+        .map(|m| m.tool)
+        .collect();
+        let named = |n: &str| Some(n.to_owned());
+        assert_eq!(
+            tools,
+            [
+                None,
+                None,
+                named("write_file"),
+                named("read_file"),
+                None,
+                None,
+                named("bash"),
+                named("write_file"),
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
     }
 
     #[test]
