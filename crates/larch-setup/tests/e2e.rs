@@ -696,6 +696,31 @@ fn uninstall_uses_signed_offline_cache_even_when_install_floors_are_no_longer_me
     assert!(!f.root.join("receipt.json").exists());
 }
 
+/// A child process that is killed and reaped if its test leaves before taking its output: a
+/// failed assertion must not leave a setup running, holding the install lock and the test's files.
+struct Reaped(Option<std::process::Child>);
+
+impl Reaped {
+    fn child(&mut self) -> &mut std::process::Child {
+        self.0.as_mut().expect("output not taken")
+    }
+    /// Waits for the child to exit and gives what it wrote.
+    fn output(&mut self) -> Output {
+        let child = self.0.take().expect("output not taken");
+        child.wait_with_output().unwrap()
+    }
+}
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            // Already gone is fine; there is nothing more to do for a child that will not die.
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 #[test]
 fn a_second_setup_process_exits_busy_while_the_first_fetches() {
     let f = Fixture::new();
@@ -704,20 +729,29 @@ fn a_second_setup_process_exits_busy_while_the_first_fetches() {
     f.publish("1.2.4", &app, &setup);
     let server_files = f.server.files.lock().unwrap();
     let asked = f.server.requests.lock().unwrap().len();
-    let mut first = f
-        .command(&["update", "--yes"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    // Only the setup holding the lock fetches, so a request waiting on the held files means the
-    // first holds it. Seeing the lock busy is not enough: on Windows the first takes it, starts its
-    // run copy and lets it go for the copy to take, and a second setup can start in between.
-    // Freshly written binaries can take seconds to start on Windows (their first scan).
+    let update = || {
+        let child = f
+            .command(&["update", "--yes"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        Reaped(Some(child))
+    };
+    let mut first = update();
+    // Only the setup holding the lock fetches, so its request for the channel waiting on the held
+    // files means the first holds it. Seeing the lock busy is not enough: on Windows the first
+    // takes it, starts its run copy and lets it go for the copy to take, and a second setup can
+    // start in between. Freshly written binaries can take seconds to start on Windows (their
+    // first scan).
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while f.server.requests.lock().unwrap().len() == asked {
-        if first.try_wait().unwrap().is_some() {
-            let out = first.wait_with_output().unwrap();
+    let fetching = || {
+        let requests = f.server.requests.lock().unwrap();
+        (requests[asked..].iter()).any(|r| r.contains("/channels/stable.json"))
+    };
+    while !fetching() {
+        if first.child().try_wait().unwrap().is_some() {
+            let out = first.output();
             panic!(
                 "first setup exited: {}",
                 String::from_utf8_lossy(&out.stderr)
@@ -725,20 +759,31 @@ fn a_second_setup_process_exits_busy_while_the_first_fetches() {
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "first setup sent no request"
+            "first setup did not ask for the channel"
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let receipt = fs::read(f.root.join("receipt.json")).unwrap();
     let log = fs::read(f.root.join("setup.log")).unwrap();
-    let second = f.run(&["update", "--yes"]);
+    // A second setup that wrongly got the lock would fetch, and wait out its network timeout on
+    // the held files: it is given a minute, then stopped, so the failure is prompt and says why.
+    let mut second = update();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while second.child().try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "second setup did not exit busy: it is still running"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let second = second.output();
     assert!(!second.status.success());
     let err = String::from_utf8_lossy(&second.stderr);
     assert!(err.contains("Another larch-setup is running"), "{err}");
     assert_eq!(fs::read(f.root.join("receipt.json")).unwrap(), receipt);
     assert_eq!(fs::read(f.root.join("setup.log")).unwrap(), log);
     drop(server_files);
-    let out = first.wait_with_output().unwrap();
+    let out = first.output();
     assert!(
         out.status.success(),
         "{}",
