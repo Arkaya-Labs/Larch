@@ -215,8 +215,15 @@ fn launch_runs_claude_command_shim() {
     .unwrap();
     let port = models_once(65_536).to_string();
     let mut cmd = larch_command(&home, &["launch", "claude", "--port", &port], None);
-    // Only the test shim on PATH: a real claude.exe elsewhere must not satisfy this test.
-    cmd.env("PATH", &bin);
+    // The test shim first, and no folder with a real claude.exe, which would satisfy the test. The
+    // rest of PATH stays: a CUDA build of larch.exe loads its runtime DLLs from it, and without them
+    // it exits STATUS_DLL_NOT_FOUND (0xC0000135) before it runs.
+    let paths = std::env::var_os("PATH").unwrap_or_default();
+    let rest = std::env::split_paths(&paths).filter(|dir| !dir.join("claude.exe").is_file());
+    cmd.env(
+        "PATH",
+        std::env::join_paths(std::iter::once(bin).chain(rest)).unwrap(),
+    );
     let out = cmd.output().unwrap();
     assert_eq!(out.status.code(), Some(7), "{out:?}");
     assert_eq!(
