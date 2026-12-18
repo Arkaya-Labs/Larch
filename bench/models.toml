@@ -80,8 +80,9 @@ use = ["decider"]
 # row whose gpu_gb (the least GPU memory, in GB, it is recommended at; 0 for any GPU) the machine's GPU
 # memory reaches, largest first. m10 and m11: the agent bench on the RTX 3050 Laptop, 10-12 Nov 2026.
 # m12: the agent, web, research, task and long-document benches on an M5 capped to a 16 GB Mac's GPU
-# budget, 24 Nov 2026. m13: the M5's (24 GB) Folio check, 21 Nov 2026: a 32,768-token plan with every
-# expert on the GPU, 52 tok/s.
+# budget, 24 Nov 2026. m18 (Qwen 4 35B, from 18 Dec 2026, in m13's place): the 24 GB M5's speed and app
+# model since 12 Dec 2026; its 16.0 GiB trunk sits on the GPU and the experts it can't hold stream from the
+# SSD. m13 keeps its gpu_gb and catalog fields for a return.
 [m10]
 repo = "bartowski/Qwen_Qwen3.5-2B-GGUF"
 file = "Qwen_Qwen3.5-2B-Q4_K_M.gguf"
@@ -126,7 +127,7 @@ repo = "bartowski/Qwen_Qwen3.5-35B-A3B-GGUF"
 file = "Qwen_Qwen3.5-35B-A3B-Q3_K_M.gguf"
 sha256 = "eaef9194110fa86144b003e22f5058a3fb2810be0828c805ff0bec21601d2db8"
 size = 17117951808
-use = ["recommend", "catalog"]
+use = []
 gpu_gb = 18
 revision = "3d2a22d4eb631b9c8fd2be94599dc2fd84b4a595"
 min_mem_gb = 23
@@ -173,8 +174,13 @@ repo = "bartowski/Qwen4-35B-A3B-GGUF"
 file = "Qwen4-35B-A3B-Q3_K_M.gguf"
 sha256 = "e36621e05ecf7f35b40ed0b774fed9a0875f7862956842c3b3cb22fe2899b713"
 size = 29715747104
-use = []
+use = ["recommend", "catalog"]
+gpu_gb = 18
 revision = "beca70cfdea28322e3ed11e224848936fb0ccfc6"
+min_mem_gb = 23
+license_url = "https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/LICENSE"
+display = "Qwen 4 35B A3B"
+note = "Needs about 18 GB of GPU memory (a 24 GB Mac has 19); the experts that don't fit are read from the SSD."
 # q36: the speed model of the 24 GB Mac benches and the Splash comparisons (Qwen3.6 35B A3B at Q3_K_M: 30 GDN
 # and 10 attention layers). sha256 is the Hugging Face file's, checked against the bytes on the M5 on 12 Dec 2026.
 # Its drafter in those runs is not on the Hub: a DFlash2 checkpoint (no mask embedding) converted to 360,034,432

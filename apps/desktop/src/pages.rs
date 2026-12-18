@@ -3662,10 +3662,10 @@ mod catalog_tests {
         assert_eq!(names(Some(4_294_967_296)), by(&["m10", "m11"]));
         // A 16 GB Mac: macOS gives its GPU about two thirds of the memory.
         assert_eq!(names(Some(11_453_246_122)), by(&["m12", "m10", "m11"]));
-        // A 24 GB Mac: an M5 gives its GPU about 19 GB.
+        // A 24 GB Mac: an M5 gives its GPU about 19 GB. Qwen 4 35B, not Qwen3.5 35B.
         assert_eq!(
             names(Some(19_070_000_000)),
-            by(&["m13", "m12", "m10", "m11"])
+            by(&["m18", "m12", "m10", "m11"])
         );
     }
 }
