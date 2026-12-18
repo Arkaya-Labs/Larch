@@ -1353,9 +1353,7 @@ pub fn md_blocks(text: &str) -> Vec<Block> {
             continue;
         }
         if let Some(h) = HEADING.captures(t) {
-            // A heading is bold already and draws plain: "## 1. **Shop**" showed its asterisks.
-            let title = h[2].replace("**", "").replace("__", "");
-            out.push(Block::Heading(h[1].len(), title));
+            out.push(Block::Heading(h[1].len(), h[2].to_owned()));
             i += 1;
             continue;
         }
