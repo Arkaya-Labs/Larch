@@ -15,6 +15,8 @@ pub use ffi::*;
 
 #[cfg(windows)]
 pub mod appcontainer;
+#[cfg(target_os = "macos")]
+pub mod apple_gpu;
 pub mod nvml;
 #[cfg(windows)]
 pub mod pipe;
