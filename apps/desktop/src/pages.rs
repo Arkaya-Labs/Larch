@@ -1308,7 +1308,27 @@ fn discover(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                                 .flex()
                                 .gap(u(8.))
                                 .items_baseline()
-                                .children(r.file.map(|f| mono(f.quant.clone()).text_size(u(13.))))
+                                // The row opens the list of every quant in the repo; the
+                                // quant shows as a dropdown so people see they can pick another.
+                                .children(r.file.map(|f| {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(u(4.))
+                                        .px(u(8.))
+                                        .py(u(2.))
+                                        .rounded(u(6.))
+                                        .border_1()
+                                        .border_color(th2.line)
+                                        .when(open, |d| d.bg(th2.sunk))
+                                        .hover(move |d| d.bg(th2.sunk))
+                                        .child(mono(f.quant.clone()).text_size(u(13.)))
+                                        .child(icon("down", 12., th2.ink2).with_transformation(
+                                            gpui::Transformation::rotate(gpui::percentage(
+                                                if open { 0.5 } else { 0. },
+                                            )),
+                                        ))
+                                }))
                                 .children(r.file.map(|f| {
                                     div()
                                         .text_size(u(13.))
@@ -2302,6 +2322,12 @@ fn files_el(s: &Ecl, th: &Theme, repo: &str, cx: &mut Context<Ecl>) -> Div {
         .gap(u(4.))
         .pb(u(14.))
         .pl(u(16.))
+        .child(
+            div()
+                .text_size(u(12.))
+                .text_color(th.ink3)
+                .child("Pick a quant: smaller files need less memory; bigger ones stay closer to the original model."),
+        )
         .children(list.iter().map(|f| {
             let (rp, file) = (repo.to_owned(), f.file.clone());
             div()
@@ -3662,10 +3688,10 @@ mod catalog_tests {
         assert_eq!(names(Some(4_294_967_296)), by(&["m10", "m11"]));
         // A 16 GB Mac: macOS gives its GPU about two thirds of the memory.
         assert_eq!(names(Some(11_453_246_122)), by(&["m12", "m10", "m11"]));
-        // A 24 GB Mac: an M5 gives its GPU about 19 GB.
+        // A 24 GB Mac: an M5 gives its GPU about 19 GB. Qwen 4 35B, not Qwen3.5 35B.
         assert_eq!(
             names(Some(19_070_000_000)),
-            by(&["m13", "m12", "m10", "m11"])
+            by(&["m18", "m12", "m10", "m11"])
         );
     }
 }
