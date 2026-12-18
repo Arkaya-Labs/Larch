@@ -1818,7 +1818,14 @@ impl App {
             let (inner, id, stop) = (self.inner.clone(), chat_id.to_owned(), stop.clone());
             std::thread::Builder::new()
                 .name("larch-chat".into())
-                .spawn(move || inner.reply(id, stream, stop, before))
+                .spawn(move || {
+                    // The app's state is let go before the reply's last event: whoever sees that
+                    // event can drop the app and open the chat's transcript again at once.
+                    let emit = inner.emit.clone();
+                    let last = inner.reply(id, stream, stop, before);
+                    drop(inner);
+                    emit(last);
+                })
                 .map(drop)
                 .map_err(|e| e.to_string())
         });
@@ -3265,7 +3272,8 @@ impl Inner {
     }
 
     /// Streams one reply on its own thread, saves the turn, then sends its terminal event.
-    fn reply(&self, id: String, mut stream: Seated, stop: Arc<AtomicBool>, before: usize) {
+    /// Streams a reply and saves it; returns its last event for the caller to emit.
+    fn reply(&self, id: String, mut stream: Seated, stop: Arc<AtomicBool>, before: usize) -> Event {
         let mut end = None;
         // ponytail: a stop lands at the stream's next event (a token, or the end of the prefill);
         // TextStream's canceller is crate-private in larch. Stop mid-prefill once F4 exposes it.
@@ -3363,8 +3371,7 @@ impl Inner {
                 message: STOPPED.into(),
             };
         }
-        drop(st);
-        (self.emit)(Event::Chat { id, event });
+        Event::Chat { id, event }
     }
 }
 
