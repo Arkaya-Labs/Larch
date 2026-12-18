@@ -126,8 +126,9 @@ a number of tokens you type) and restart the app; **Auto** goes back to sizing i
 It is saved as `"max_context"` in `settings.json` in the app's data folder. The model caps it at
 its training window and retries smaller contexts on memory refusal. Advanced shows the actual
 loaded window; choose Auto and restart if the model still cannot load. The Connect apps Start
-command uses the saved request for its separate server with one seat and memory fallback. The
-Claude Code command uses `larch launch` to read the actual server window before starting the agent.
+command uses the saved request only above 32,768 tokens, with serve's long-window seat default and
+memory fallback. Smaller in-app presets and Auto leave the separate API server to size its context
+and seats automatically. The Claude Code command uses `larch launch` to read the actual server window before starting the agent.
 
 ### Faster on this computer
 

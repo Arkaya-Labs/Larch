@@ -28,7 +28,8 @@ plan. Explicit windows above 32,768 default to one seat (override with `--seats`
 `--set max_batch_seqs`). If a chosen window cannot fit, the strict server reports how to recover;
 add `--fit-context` to retry smaller windows down to 32,768 instead. The terminal prints each
 memory refusal with the required and available memory, the next attempted window, and a warning
-with the requested and actual context before `larch: ready`. If loading still fails, the server
+with the requested and actual context before `larch: ready`. Retries stop early if reducing the
+window does not reduce the required memory. If loading still fails, the server
 prints the error and exits nonzero (78); it does not report Ready or leave a listener running.
 For example:
 
