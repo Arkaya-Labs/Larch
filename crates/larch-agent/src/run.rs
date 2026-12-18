@@ -258,6 +258,11 @@ pub(crate) struct Run {
     /// ask_docs again and no other skill: a web search's figures beside the documents' were the
     /// failure that refusal guards against.
     only_docs: bool,
+    /// The refusal that went back was from only some parts of the documents: a second refusal,
+    /// from the retry, goes back once more, for the model's own help (`NOT_IN_MORE_PARTS`).
+    parts_back: bool,
+    /// The parts of the documents ask_docs read this turn, by file and line: a retry reads others.
+    pub(crate) docs_read: Arc<Mutex<Vec<(PathBuf, u32)>>>,
     /// Where the turn's answer came from.
     pub(crate) source: AnswerSource,
     /// The user asked for no tools: the steps show the tool list and may call none.
@@ -1515,12 +1520,24 @@ impl<'a> Turn<'a> {
                 self.record(terminal, metrics, dropped)?;
                 self.retry(Next::User(NO_TOOLS_RETRY.into()), &NO_TOOLS_CALL)
             }
-            // A turn on documents is an ordinary answer, streamed as it comes; its notes (a quote
-            // not on its cited page, a number the documents lack) follow it, and the answer
-            // itself is never rewritten.
+            // A turn on documents is an ordinary answer, streamed as it comes; a cut one says so
+            // under it, and the answer itself is never rewritten. Its quote and number checks go
+            // to the audit log, not under the answer (`folio::notes`).
             Checked::Answer if a.pinned.is_some() && a.run.phase == Phase::Chat => {
                 let docs = &a.pinned.as_ref().expect("pinned").0;
                 let notes = folio::notes(&step.text, docs, cut);
+                let checks = folio::check_notes(&step.text, docs);
+                if !checks.is_empty() {
+                    let event = AuditEvent {
+                        kind: EventKind::Step,
+                        step: Some("check".into()),
+                        detail: Some(serde_json::json!({ "checks": checks })),
+                        ..a.audit_event()
+                    };
+                    if let Err(e) = a.audit.append(event) {
+                        (self.events).push_back(AgentEvent::Notice(format!("audit log: {e}")));
+                    }
+                }
                 self.record(terminal, metrics.clone(), dropped)?;
                 self.show(&step.text[step.shown..]);
                 let notes = (!notes.is_empty()).then(|| format!("\n\n{}", notes.join("\n\n")));
@@ -1853,7 +1870,6 @@ impl<'a> Turn<'a> {
             let not_found = format!("{} {READ_AGAIN}", ask_docs::NOT_FOUND);
             content = content.replacen(ask_docs::NOT_FOUND, &not_found, 1);
         }
-        let fallback = refusal && !read && !mine && !partial && !again && !self.agent.run.fell_back;
         // ask_docs read only the parts that matched the question best: the rest of the documents
         // may answer it, so the model may ask again with the documents' own words, and must not
         // pass its own figures off as theirs (a tax guide's Roth limits, Mac, 24 Nov).
@@ -1861,13 +1877,25 @@ impl<'a> Turn<'a> {
             && ask_docs::split_head(&content)
                 .1
                 .contains(ask_docs::PARTS_READ);
+        // That retry refused too: the model answers, with general help where the question asks
+        // for it. Shown as the answer, the refusal gave "start a Roth IRA, can you help?" nothing
+        // but "The documents do not answer this question." (Mac, 14 Dec).
+        let parts_again = self.agent.run.parts_back && ask.call.name == ask_docs::TOOL;
+        let fallback = refusal
+            && !read
+            && !mine
+            && !partial
+            && !again
+            && (!self.agent.run.fell_back || parts_again);
         if (ask.call.name == read_papers::TOOL && focused && !read) || fallback {
             if !ask.streamed.is_empty() {
                 self.show("\n\n");
             }
             if fallback {
                 let a = &mut *self.agent;
-                (a.run.fell_back, a.run.no_skills, a.run.only_docs) = (true, !in_parts, in_parts);
+                let retry = in_parts && !parts_again;
+                (a.run.fell_back, a.run.no_skills, a.run.only_docs) = (true, !retry, retry);
+                a.run.parts_back = retry;
                 if web {
                     let cutoff = match a.knows_until {
                         Some(c) => format!(
@@ -1893,6 +1921,7 @@ impl<'a> Turn<'a> {
                 let line = match (web, failed) {
                     (true, true) => SEARCH_BROKE,
                     (true, false) => NOT_ON_WEB,
+                    (false, _) if parts_again => NOT_IN_MORE_PARTS,
                     (false, _) if in_parts => NOT_IN_PARTS,
                     (false, _) => NOT_IN_FILES,
                 };
@@ -1900,7 +1929,7 @@ impl<'a> Turn<'a> {
                 let (head, body) = ask_docs::split_head(&content);
                 let mut parts = body.split("\n\n");
                 let refusal = parts.next().unwrap_or_default().to_owned();
-                (self.events).extend(parts.map(|n| AgentEvent::Notice(n.into())));
+                (self.events).extend(parts.map(|n| AgentEvent::Notice(unitalic(n).into())));
                 content = match head {
                     Some(head) => format!("{head}\n\n{refusal}\n{line}"),
                     None => format!("{refusal}\n{line}"),
@@ -2079,6 +2108,7 @@ impl<'a> Turn<'a> {
             _ => Box::new(ask_docs::DocsTool {
                 engine: Some((a.larch.clone(), skill, workers)),
                 stop: Arc::clone(&stop),
+                read: Arc::clone(&a.run.docs_read),
             }),
         };
         let (ctx, audit, event) = (a.ctx.clone(), a.audit.clone(), a.audit_event());
@@ -3922,10 +3952,29 @@ const READ_AGAIN: &str =
 /// best matched the question (`ask_docs::PARTS_READ`).
 pub(crate) const NOT_IN_PARTS: &str = "[agent] ask_docs read only the parts of the documents that \
 best match the question, and they do not answer it; other parts may. You may call ask_docs once \
-more with other search words, the terms the documents themselves would use. Otherwise tell the \
-user the parts read do not say. Never give a number or rule from your own knowledge as what the \
-documents say: if you add what you know, say plainly that it is not from the documents and may \
-not match them.";
+more with other search words, the terms the documents themselves would use. Otherwise answer \
+now: say the parts read do not say, and if the user asks for help or general guidance, give it \
+from your own knowledge. Never give a number or rule from your own knowledge as what the \
+documents say: say plainly that what you add is not from the documents and may not match them.";
+
+/// Follows ask_docs's second refusal from only some parts (`NOT_IN_PARTS`'s retry): the model
+/// answers now, and a general question still gets its help.
+pub(crate) const NOT_IN_MORE_PARTS: &str = "[agent] ask_docs read other parts of the documents, \
+and they do not answer it either. Do not call ask_docs again: answer the user now. Say in one \
+line that the parts of the documents read do not say. Then, if the user asks for help or general \
+guidance (how to do something, the usual rules or steps), give it from your own knowledge, and \
+say plainly that it is general knowledge, not from the documents, and may not match them. Never \
+guess a fact about the user or their files.";
+
+/// A note under a skill's answer as the chat shows it on its own line, which renders no Markdown:
+/// without the underscores that make it italic under the answer ("_Read 7 of 319 parts..._").
+fn unitalic(note: &str) -> &str {
+    let note = note.trim();
+    match note.strip_prefix('_').and_then(|n| n.strip_suffix('_')) {
+        Some(inner) => inner,
+        None => note,
+    }
+}
 
 /// Follows ask_docs's refusal back to the model when the question has no possessive and names no file.
 pub(crate) const NOT_IN_FILES: &str = "[agent] The documents do not answer this. Never guess a fact about the \

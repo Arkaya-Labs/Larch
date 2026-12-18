@@ -165,9 +165,10 @@ jobs:
         run: cmake -S kernels -B build/cuda -G Ninja -DLARCH_BACKEND=CUDA -DCMAKE_BUILD_TYPE=RelWithDebInfo
       # Tests first: the workspace build unifies features (cuprum turns on larch-records/schema)
       # and relinks release\larch*, so the build after it leaves the -p binaries that ship.
-      # Not on a PR: ci.yml runs the same tests on the CPU reference there.
+      # Not on a PR: ci.yml runs the same tests on the CPU reference there. Not in a release either:
+      # the tag's commit already passed them on its PR and its dev push.
       - name: test on the CPU reference (no GPU on the runner)
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && !inputs.release
         run: cargo test --release --workspace
       # A release builds the canonical archives instead (last steps); release.yml's audit runs these
       # checks on them.
@@ -286,9 +287,10 @@ jobs:
           curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       # Tests first, as on Windows: the build after them leaves the -p binaries that ship.
-      # Not on a PR: ci.yml runs the same tests on the CPU reference there.
+      # Not on a PR: ci.yml runs the same tests on the CPU reference there. Not in a release either:
+      # the tag's commit already passed them on its PR and its dev push.
       - name: test on the CPU reference (no GPU on the runner)
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && !inputs.release
         run: cargo test --release --workspace
       # A release builds the canonical archives instead (below); release.yml's audit runs these
       # checks on them.

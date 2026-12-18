@@ -1138,6 +1138,12 @@ pub(crate) mod tests {
         let auto = g(Some("<|content_invoke_tool_json|>"), "x");
         assert_eq!(v.runtime.framed(&auto), "x");
         assert_eq!(thinker().runtime.framed(&g(None, "[a-z]+")), "[a-z]+");
+        // The app's chat-title pattern compiles framed: at a 32 MiB DFA limit it did not
+        // ("could not name this chat: invalid request 21").
+        let title = r"[\p{L}\p{N}][\p{L}\p{N}'&+#.-]{0,19}( [\p{L}\p{N}'&+#.-]{1,20}){0,4}";
+        let vocab: std::sync::Arc<[Vec<u8>]> = vec![b"a".to_vec()].into();
+        larch_engine::grammar::Compiled::new(&v.runtime.framed(&g(None, title)), vocab)
+            .expect("the framed title pattern compiles");
     }
 
     /// A budget cut inside Inkling 2's thinking message ends the message with `<|end_message|>`:

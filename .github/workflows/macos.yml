@@ -79,12 +79,16 @@ jobs:
       # On a PR: tests=false, as ci.yml's macOS job runs the same Rust tests. rust=false when the PR
       # changes only CUDA/HIP kernels, the kernel tests or the kernel CMake (no Rust or Metal code
       # the Mac runs). kernels=false when it changes neither kernels/ nor this workflow. A push to
-      # dev, a manual run or a release runs every step. --no-renames lists both paths of a moved file.
+      # dev or a manual run runs every step; a release skips the tests. --no-renames lists both paths of a moved file.
       - name: scope
         id: scope
         shell: bash
         run: |
           rust=true tests=true kernels=true
+          # A release builds and packages only: the tag's commit passed the tests on its PR and dev push.
+          if [ "${{ inputs.release }}" = true ]; then
+            tests=false kernels=false
+          fi
           if [ "${{ github.event_name }}" = pull_request ]; then
             tests=false
             changed=$(git diff --no-renames --name-only HEAD^1 HEAD)

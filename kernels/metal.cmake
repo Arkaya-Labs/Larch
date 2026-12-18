@@ -240,14 +240,27 @@ if(LARCH_BUILD_TESTS)
       "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:planes_moe>")
     set_tests_properties(metal_planes_moe_ops_${tag} PROPERTIES SKIP_RETURN_CODE 77)
   endforeach()
-  # ops on Splash's prefill tile (LARCH_METAL_PREFILL_TILE, off by default) under shader validation.
+  # The next two run the whole ops suite under shader validation from macOS 27 only. On macOS 26 (an M5 Pro on
+  # 26.5.1) validation hangs the GPU in vv_mmvq_id1 at 16,384 to 32,768 threadgroups, intermittently and with no
+  # validation error, and the hang stalled WindowServer and panicked the Mac. The same cases pass without
+  # validation there and pass with it on macOS 27. Below 27 the two run their variants against the reference
+  # without validation. shortcut: decided from the configuring Mac; drop it when macOS 26 support ends.
+  execute_process(COMMAND sw_vers -productVersion OUTPUT_VARIABLE macos_version OUTPUT_STRIP_TRAILING_WHITESPACE)
+  set(ops_validation "MTL_SHADER_VALIDATION=1")
+  if(macos_version VERSION_LESS 27)
+    set(ops_validation "")
+    message(STATUS "macOS ${macos_version}: ops_splash_prefill and ops_gdn_chunk run without shader validation, "
+      "which hangs the GPU before macOS 27")
+  endif()
+  # ops on Splash's prefill tile (LARCH_METAL_PREFILL_TILE, off by default), under shader validation from
+  # macOS 27.
   add_test(NAME ops_splash_prefill COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_PREFILL_TILE=1"
-    "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:ops>")
+    ${ops_validation} "$<TARGET_FILE:ops>")
   # ops on vv_gdn_chunk (LARCH_METAL_GDN_SCAN=0; Splash's scan runs by default) and the row-parallel conv
   # (LARCH_METAL_GDN_CONV_ROWS=1, off by default, with LARCH_METAL_GDN_CONV_BLOCKS=0, which would take precedence),
-  # under shader validation.
+  # under shader validation from macOS 27.
   add_test(NAME ops_gdn_chunk COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_GDN_SCAN=0" "LARCH_METAL_GDN_CONV_ROWS=1"
-    "LARCH_METAL_GDN_CONV_BLOCKS=0" "MTL_SHADER_VALIDATION=1" "$<TARGET_FILE:ops>")
+    "LARCH_METAL_GDN_CONV_BLOCKS=0" ${ops_validation} "$<TARGET_FILE:ops>")
   # ops on the earlier prompt-step GDN kernels, vv_gdn_conv and vv_gdn_scan128 (LARCH_METAL_GDN_CONV_BLOCKS=0,
   # LARCH_METAL_GDN_SCAN_V2=0; vv_gdn_conv_blocks and vv_gdn_scan2_128 run by default), against the reference.
   add_test(NAME ops_gdn_v1 COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_GDN_CONV_BLOCKS=0" "LARCH_METAL_GDN_SCAN_V2=0"

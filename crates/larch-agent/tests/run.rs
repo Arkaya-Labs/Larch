@@ -3982,9 +3982,11 @@ fn an_ask_docs_refusal_goes_back_to_the_model_which_answers_the_turn() {
         matches!(&got[3], AgentEvent::Notice(n) if n.contains("1 file was not read")),
         "{got:?}"
     );
+    // On a line of its own, which renders no Markdown: without the underscores (Mac, 14 Dec).
     let folder = folder_line(&fake);
+    let folder = folder.trim_start().trim_matches('_');
     assert!(
-        matches!(&got[4], AgentEvent::Notice(n) if *n == folder.trim_start()),
+        matches!(&got[4], AgentEvent::Notice(n) if n == folder),
         "{got:?}"
     );
     assert_eq!(text(&got), answer);
@@ -7000,7 +7002,7 @@ fn pinned_docs() -> Vec<larch_agent::folio::Doc> {
 }
 
 #[test]
-fn a_chat_on_documents_is_an_ordinary_turn_after_the_folio_block_with_notes_under_the_answer() {
+fn a_chat_on_documents_is_an_ordinary_turn_after_the_folio_block_with_checks_in_the_log() {
     use larch_agent::folio::{block, system};
     let fake = Fake::new(32768);
     let mut agent = fake.agent();
@@ -7011,21 +7013,22 @@ fn a_chat_on_documents_is_an_ordinary_turn_after_the_folio_block_with_notes_unde
     assert_eq!(agent.system_prompt(), system(&docs, &plain));
     assert!(agent.system_prompt().starts_with(&block(&docs)));
     assert!(agent.system_prompt().contains(&dated()));
-    // The answer is shown as the model wrote it, and a note follows it for the quote that is not
-    // on its page and the number the documents lack: nothing is rewritten.
+    // The answer is shown as the model wrote it, and nothing follows it: the checks on the quote
+    // that is not on its page and the number the documents lack go to the audit log, as under
+    // the answer they read as part of it (Qwen 4, Mac, 15 Dec). Nothing is rewritten.
     let said = "\"Rent is $1,500 a month.\" [p. 1] \"The lease ends 3 March 2027.\" [p. 1] The deposit is 9,999.";
     fake.say(said);
     let got = events(agent.turn("When does the lease end?").unwrap());
     assert_eq!(names(&got).last(), Some(&"done"), "{got:?}");
     let shown = text(&got);
-    assert!(shown.starts_with(said), "{shown}");
+    assert_eq!(shown, said);
+    let checks: Vec<Value> = (audit(&fake).into_iter())
+        .filter(|e| e["step"] == "check")
+        .collect();
+    let checks = serde_json::to_string(&checks).unwrap();
     assert!(
-        shown.contains("_Quote \"Rent is $1,500 a month.\": not found._"),
-        "{shown}"
-    );
-    assert!(
-        shown.contains("Numbers not found anywhere in the text: 1500, 9999."),
-        "{shown}"
+        checks.contains("Rent is $1,500 a month.") && checks.contains("1500, 9999"),
+        "{checks}"
     );
     assert!(
         !shown.contains("lease.md:") && !shown.contains("unchecked"),
@@ -7146,9 +7149,11 @@ fn after_a_refusal_from_some_parts_only_ask_docs_may_run() {
         "ask_docs",
         json!({ "question": question, "search": "annual limit" }),
     ));
-    for _ in 0..larch_agent::skills::ask_docs::DOCS_WORKERS {
+    // The retry reads the 5 parts with the question's words the first call left.
+    for _ in 0..5 {
         fake.say("[]");
     }
+    fake.say("The guide's parts read do not say.");
     let got = events(agent.turn(question).unwrap());
     let results: Vec<_> = (got.iter())
         .filter_map(|e| match e {
@@ -7163,6 +7168,8 @@ fn after_a_refusal_from_some_parts_only_ask_docs_may_run() {
 /// A refusal from the best-matching parts of a long document is no "the documents do not say":
 /// the model hears that only some parts were read, may ask again with the documents' own words,
 /// and is told not to pass its own figures off as theirs (a tax guide's Roth limits, 24 Nov).
+/// The retry reads parts the first call did not, and its refusal goes back too, so a question
+/// that asks for help still gets the model's general help, not the refusal alone (Mac, 14 Dec).
 #[test]
 fn an_ask_docs_refusal_from_some_parts_lets_the_model_ask_again() {
     let fake = Fake::new(32768);
@@ -7185,9 +7192,12 @@ fn an_ask_docs_refusal_from_some_parts_lets_the_model_ask_again() {
     }
     // Asked again, with other words: skills stay open after this refusal.
     fake.say(&call("ask_docs", search));
-    for _ in 0..larch_agent::skills::ask_docs::DOCS_WORKERS {
+    // The retry reads the 5 parts with the question's words the first call left.
+    for _ in 0..5 {
         fake.say("[]");
     }
+    let help = "The parts of the guide I read do not say. In general, a limit is set each year.";
+    fake.say(help);
     let got = events(agent.turn(question).unwrap());
     let calls = (got.iter())
         .filter(|e| matches!(e, AgentEvent::ToolCall { .. }))
@@ -7196,13 +7206,44 @@ fn an_ask_docs_refusal_from_some_parts_lets_the_model_ask_again() {
     let history = agent.history();
     let first = &history[3].content;
     assert!(first.contains(&format!("\n{NOT_IN_PARTS}")), "{first}");
+    let second = &history[5].content;
     assert!(
-        got.iter()
-            .any(|e| matches!(e, AgentEvent::Notice(n) if n.starts_with("_Read 7 of 24 parts"))),
-        "{got:?}"
+        second.contains("\n[agent] ask_docs read other parts"),
+        "{second}"
     );
-    // The second refusal is the answer, word for word: no model step after it.
-    let not_found = larch_agent::skills::ask_docs::NOT_FOUND;
-    assert!(text(&got).starts_with(not_found), "{got:?}");
+    // The notes show on lines of their own, which render no Markdown.
+    let notices: Vec<&str> = (got.iter())
+        .filter_map(|e| match e {
+            AgentEvent::Notice(n) => Some(n.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notices.contains(&"Read 7 of 24 parts, those that best match the question."),
+        "{notices:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .all(|n| !n.starts_with('_') && !n.ends_with('_')),
+        "{notices:?}"
+    );
+    // The retry read parts the first call had not.
+    let chosen: Vec<Vec<u64>> = (audit(&fake).iter())
+        .filter(|e| e["step"] == "rank")
+        .map(|e| {
+            (e["detail"]["chosen"].as_array().unwrap().iter())
+                .map(|c| c["line"].as_u64().unwrap())
+                .collect()
+        })
+        .collect();
+    assert_eq!(chosen.len(), 2, "{chosen:?}");
+    assert_eq!((chosen[0].len(), chosen[1].len()), (7, 5), "{chosen:?}");
+    assert!(
+        chosen[1].iter().all(|l| !chosen[0].contains(l)),
+        "{chosen:?}"
+    );
+    // The model's own answer, after the second refusal.
+    assert_eq!(text(&got), help, "{got:?}");
     assert_eq!(fake.unsaid(), 0);
 }
