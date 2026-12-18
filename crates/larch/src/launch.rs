@@ -44,10 +44,10 @@ pub struct Options {
     /// The port of the `larch serve` to use or start, on 127.0.0.1.
     #[arg(long, default_value_t = 8080)]
     pub port: u16,
-    /// Seats for a new server. Claude Code and Codex default to one; use up to 8 for helpers.
+    /// Seats for a new server. Long explicit contexts default to one; otherwise use serve's defaults.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
     pub seats: Option<u32>,
-    /// Requested context for a new server; retry smaller windows if it does not fit.
+    /// Requested context for a new server; above 32,768, retry smaller windows on memory refusal.
     #[arg(long, value_parser = clap::value_parser!(u32).range(512..=1048576))]
     pub context: Option<u32>,
     /// Arguments passed to the agent, after `--`.
@@ -92,8 +92,7 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
             opts.port
         ),
         (None, Some(model)) => {
-            let seats = launch_seats(&opts.agent, opts.seats);
-            started = Some(start(model, opts.port, seats, opts.context, err)?);
+            started = Some(start(model, opts.port, opts.seats, opts.context, err)?);
             served(opts.port, key.as_deref())?
                 .context("larch serve started but its /v1/models lists no model")?
         }
@@ -110,7 +109,25 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
     }
     let mut agent = agent_command(&opts.agent, &base, &name, context, key.as_deref());
     agent.args(&opts.args);
-    let mut agent = match agent.spawn() {
+    let spawned = agent.spawn();
+    // npm installs Windows command shims rather than native executables. Try the explicit .cmd
+    // name only if the native program was not found, and retain std's batch-file argument escaping.
+    #[cfg(windows)]
+    let spawned = match spawned {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut cmd = Command::new(format!("{}.cmd", opts.agent));
+            cmd.args(agent.get_args());
+            for (key, value) in agent.get_envs() {
+                match value {
+                    Some(value) => cmd.env(key, value),
+                    None => cmd.env_remove(key),
+                };
+            }
+            cmd.spawn()
+        }
+        result => result,
+    };
+    let mut agent = match spawned {
         Ok(agent) => agent,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             bail!(
@@ -181,12 +198,6 @@ fn served(port: u16, key: Option<&str>) -> Result<Option<(String, u32)>> {
         }
         None => bail!("port {port} is in use by something other than larch serve: pass --port"),
     }
-}
-
-/// An agent-owned server needs only one active chat unless its caller requests more. Shared
-/// servers are never reconfigured by launch; OpenCode retains the general serving default.
-fn launch_seats(agent: &str, asked: Option<u32>) -> Option<u32> {
-    asked.or_else(|| matches!(agent, "claude" | "codex").then_some(1))
 }
 
 fn server_command(
@@ -394,11 +405,20 @@ mod tests {
     }
 
     #[test]
-    fn coding_servers_default_to_one_seat_and_pass_explicit_overrides() {
-        assert_eq!(launch_seats("claude", None), Some(1));
-        assert_eq!(launch_seats("codex", None), Some(1));
-        assert_eq!(launch_seats("opencode", None), None);
-        assert_eq!(launch_seats("claude", Some(8)), Some(8));
+    fn server_commands_leave_default_seats_to_serve_and_pass_explicit_overrides() {
+        let command = |seats, context| {
+            server_command(
+                Path::new("larch"),
+                Path::new("model.gguf"),
+                8080,
+                seats,
+                context,
+            )
+        };
+        for context in [None, Some(8_192), Some(32_768), Some(262_144)] {
+            let cmd = command(None, context);
+            assert!(!cmd.get_args().any(|a| a == "--seats"));
+        }
         let cmd = server_command(
             Path::new("larch"),
             Path::new("model.gguf"),

@@ -3000,7 +3000,7 @@ pub fn connect(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
         _ => format!("{}\n\n# or over HTTP\n{}", x.mcp, x.mcp_http),
     });
     let what = [
-        "Starts a separate model API with the saved context and one seat. Change --seats for more simultaneous chats.",
+        "Starts a separate model API. Contexts above 32K use the saved request; smaller presets keep automatic sizing. Change --seats for concurrent chats.",
         "Sends one message from a terminal.",
         "Sends one message from PowerShell.",
         "Any app that speaks the OpenAI API.",

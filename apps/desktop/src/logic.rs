@@ -301,11 +301,16 @@ pub fn snippets(o: &SnippetOptions) -> Result<Snippets, String> {
     // The separate API server may have clamped or reduced the requested context. Launch
     // probes /v1/models instead of copying the desktop model's possibly different window.
     let claude = format!("larch launch claude --port {p}");
-    let context = o.context.map_or_else(String::new, |n| {
-        format!(" --set max_context={n} --fit-context")
-    });
+    // Small in-app presets are not suitable for coding clients' system prompts. Keep the
+    // server's automatic sizing unless the user deliberately requested a longer window.
+    let context = o
+        .context
+        .filter(|&n| n > 32_768)
+        .map_or_else(String::new, |n| {
+            format!(" --set max_context={n} --fit-context")
+        });
     Ok(Snippets {
-        start: format!("larch serve -m {} --host 127.0.0.1 --port {p} --name {} --seats 1{context}", quote(model), quote(id)),
+        start: format!("larch serve -m {} --host 127.0.0.1 --port {p} --name {}{context}", quote(model), quote(id)),
         curl: format!(
             "curl {} \\\n  -H 'Content-Type: application/json' \\\n  -d {}",
             shell(&format!("{base}/v1/chat/completions")),
@@ -1825,7 +1830,11 @@ mod tests {
         assert!(s.python.contains("base_url=\"http://127.0.0.1:8123/v1\""));
         assert!(s.anthropic.contains("base_url=\"http://127.0.0.1:8123\""));
         assert_eq!(s.claude, "larch launch claude --port 8123");
-        assert!(s.start.contains("--name 'local' --seats 1 --set max_context=262144 --fit-context"));
+        assert!(
+            s.start
+                .contains("--name 'local' --set max_context=262144 --fit-context")
+        );
+        assert!(!s.start.contains("--seats"));
         assert!(s.mcp_http.ends_with("--http 8124"));
         let mcp: Value = serde_json::from_str(&s.mcp).unwrap();
         assert_eq!(
@@ -1839,6 +1848,20 @@ mod tests {
             ])
         );
         assert!(!s.mcp.contains("--write"));
+    }
+
+    #[test]
+    fn connect_leaves_small_app_presets_to_the_server_auto_plan() {
+        for context in [None, Some(8_192), Some(16_384), Some(32_768)] {
+            let s = snippets(&SnippetOptions {
+                context,
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(!s.start.contains("max_context"), "{context:?}");
+            assert!(!s.start.contains("--seats"), "{context:?}");
+            assert!(!s.start.contains("--fit-context"), "{context:?}");
+        }
     }
 
     #[test]
@@ -2107,7 +2130,7 @@ mod tests {
                 .contains("'http://127.0.0.1:8080/v1/chat/completions'")
         );
         assert_eq!(s.claude, "larch launch claude --port 8080");
-        assert!(s.start.ends_with("--seats 1"));
+        assert!(!s.start.contains("--seats"));
         assert!(!s.start.contains("max_context"));
         assert!(s.mcp_http.contains("author''s model.gguf"));
     }
