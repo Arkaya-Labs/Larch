@@ -93,8 +93,17 @@ fn main() -> anyhow::Result<()> {
             larch::routes_check::run(&opts, &profile, &mut io::stdout().lock())
         }
         Cmd::Serve(opts) => {
-            let _install_lock = larch_fetch::hold_install_lock()?;
-            larch::serve::run(opts, &mut io::stderr())
+            // run returns an error only before serving. Drop the install lock, the model and
+            // the bound listener before reporting a terminal startup refusal.
+            let start = || -> anyhow::Result<()> {
+                let _install_lock = larch_fetch::hold_install_lock()?;
+                larch::serve::run(opts, &mut io::stderr())
+            };
+            if let Err(e) = start() {
+                eprintln!("{} {e:#}", larch::supervise::STARTUP_ERROR_PREFIX);
+                std::process::exit(larch::supervise::STARTUP_EXIT);
+            }
+            Ok(())
         }
         Cmd::Launch(opts) => std::process::exit(larch::launch::run(opts, &mut io::stderr())?),
         Cmd::Bench(opts) => {

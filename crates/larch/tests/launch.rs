@@ -35,7 +35,8 @@ fn larch_command(home: &Path, args: &[&str], path: Option<&Path>) -> Command {
         .env_remove("HF_HUB_CACHE")
         .env_remove("HUGGINGFACE_HUB_CACHE")
         .env_remove("LLAMA_CACHE")
-        .env_remove("LARCH_API_KEY");
+        .env_remove("LARCH_API_KEY")
+        .env_remove("CLAUDE_CODE_MAX_OUTPUT_TOKENS");
     if let Some(dir) = path {
         let paths = std::env::var_os("PATH").unwrap_or_default();
         let mut all = vec![dir.to_path_buf()];
@@ -46,8 +47,7 @@ fn larch_command(home: &Path, args: &[&str], path: Option<&Path>) -> Command {
 }
 
 /// Stands in for `larch serve` on a free port: its `/v1/models`, once.
-#[cfg(unix)]
-fn models_once() -> u16 {
+fn models_once(context: u32) -> u16 {
     use std::io::{Read, Write};
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -59,7 +59,9 @@ fn models_once() -> u16 {
         while !head.ends_with(b"\r\n\r\n") && conn.read(&mut byte).is_ok_and(|n| n == 1) {
             head.push(byte[0]);
         }
-        let body = r#"{"object":"list","data":[{"id":"m12","object":"model"}]}"#;
+        let body = format!(
+            r#"{{"object":"list","data":[{{"id":"m12","object":"model","context_length":{context}}}]}}"#
+        );
         let reply = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
@@ -106,7 +108,17 @@ fn serve_finds_an_ollama_model_by_its_tag() {
         stderr.contains(&format!("larch: qwen3.5:9b is {}", blob.display())),
         "{stderr}"
     );
-    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(larch::supervise::STARTUP_EXIT));
+    assert!(
+        stderr.contains("ERROR: server failed to start; server stopped:"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr
+            .lines()
+            .any(|line| line == larch::supervise::READY_LINE),
+        "{stderr}"
+    );
     let out = larch(
         &home,
         &["serve", "-m", "nothing:1b", "--cpu", "--port", "0"],
@@ -150,6 +162,17 @@ fn launch_without_a_server_or_a_model_says_what_to_pass() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(stderr.contains("model not found"), "{stderr}");
+    assert!(
+        stderr.contains("ERROR: server failed to start; server stopped:"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("agent not started"), "{stderr}");
+    assert!(
+        !stderr
+            .lines()
+            .any(|line| line == larch::supervise::READY_LINE),
+        "{stderr}"
+    );
     fs::remove_dir_all(&home).unwrap();
 }
 
@@ -160,16 +183,45 @@ fn launch_runs_claude_against_a_running_server() {
     let home = scratch("claude");
     let bin = fake_claude(
         &home,
-        "echo \"url=$ANTHROPIC_BASE_URL sonnet=$ANTHROPIC_DEFAULT_SONNET_MODEL args=$*\"\nexit 7\n",
+        "echo \"url=$ANTHROPIC_BASE_URL sonnet=$ANTHROPIC_DEFAULT_SONNET_MODEL context=$CLAUDE_CODE_MAX_CONTEXT_TOKENS output=$CLAUDE_CODE_MAX_OUTPUT_TOKENS args=$*\"\nexit 7\n",
     );
-    let port = models_once().to_string();
-    let args = ["launch", "claude", "--port", &port, "--", "-p", "hi"];
-    let out = larch(&home, &args, Some(&bin));
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    for (context, output) in [(65_536, 16_384), (262_144, 32_000)] {
+        let port = models_once(context).to_string();
+        let args = ["launch", "claude", "--port", &port, "--", "-p", "hi"];
+        let out = larch(&home, &args, Some(&bin));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(7), "{out:?}");
+        assert_eq!(
+            stdout.trim(),
+            format!(
+                "url=http://127.0.0.1:{port} sonnet=m12 context={context} output={output} args=-p hi"
+            )
+        );
+    }
+    fs::remove_dir_all(&home).unwrap();
+}
+
+/// On Windows npm installs a .cmd shim. It must receive the same environment as a native agent.
+#[cfg(windows)]
+#[test]
+fn launch_runs_claude_command_shim() {
+    let home = scratch("claude-cmd");
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(
+        bin.join("claude.cmd"),
+        "@echo off\r\necho context=%CLAUDE_CODE_MAX_CONTEXT_TOKENS% output=%CLAUDE_CODE_MAX_OUTPUT_TOKENS%\r\nexit /b 7\r\n",
+    )
+    .unwrap();
+    let port = models_once(65_536).to_string();
+    let mut cmd = larch_command(&home, &["launch", "claude", "--port", &port], None);
+    // Only the test shim on PATH: a real claude.exe elsewhere must not satisfy this test.
+    cmd.env("PATH", &bin);
+    let out = cmd.output().unwrap();
     assert_eq!(out.status.code(), Some(7), "{out:?}");
     assert_eq!(
-        stdout.trim(),
-        format!("url=http://127.0.0.1:{port} sonnet=m12 args=-p hi")
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "context=65536 output=16384"
     );
     fs::remove_dir_all(&home).unwrap();
 }
@@ -194,7 +246,7 @@ fn ctrl_c_stops_the_agents_turn_not_launch() {
         ready.display()
     );
     let bin = fake_claude(&home, &script);
-    let port = models_once().to_string();
+    let port = models_once(65_536).to_string();
     let mut launch = larch_command(&home, &["launch", "claude", "--port", &port], Some(&bin));
     // A process group of its own, as a shell gives a foreground job.
     let child = launch

@@ -44,6 +44,12 @@ pub struct Options {
     /// The port of the `larch serve` to use or start, on 127.0.0.1.
     #[arg(long, default_value_t = 8080)]
     pub port: u16,
+    /// Seats for a new server. Long explicit contexts default to one; otherwise use serve's defaults.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
+    pub seats: Option<u32>,
+    /// Requested context for a new server; above 32,768, retry smaller windows on memory refusal.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(512..=1048576))]
+    pub context: Option<u32>,
     /// Arguments passed to the agent, after `--`.
     #[arg(last = true)]
     pub args: Vec<OsString>,
@@ -54,7 +60,14 @@ pub struct Options {
 pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
     let key = env::var("LARCH_API_KEY").ok().filter(|k| !k.is_empty());
     let mut started = None;
-    let (name, context) = match (served(opts.port, key.as_deref())?, &opts.model) {
+    let running = served(opts.port, key.as_deref())?;
+    if running.is_some() && (opts.seats.is_some() || opts.context.is_some()) {
+        bail!(
+            "a server is already running on port {}: stop it or use another port to change seats or context",
+            opts.port
+        );
+    }
+    let (name, context) = match (running, &opts.model) {
         (Some(served), None) => served,
         (Some((name, context)), Some(model)) => {
             let path = crate::find_model(model)?;
@@ -79,7 +92,7 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
             opts.port
         ),
         (None, Some(model)) => {
-            started = Some(start(model, opts.port, err)?);
+            started = Some(start(model, opts.port, opts.seats, opts.context, err)?);
             served(opts.port, key.as_deref())?
                 .context("larch serve started but its /v1/models lists no model")?
         }
@@ -96,7 +109,25 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
     }
     let mut agent = agent_command(&opts.agent, &base, &name, context, key.as_deref());
     agent.args(&opts.args);
-    let mut agent = match agent.spawn() {
+    let spawned = agent.spawn();
+    // npm installs Windows command shims rather than native executables. Try the explicit .cmd
+    // name only if the native program was not found, and retain std's batch-file argument escaping.
+    #[cfg(windows)]
+    let spawned = match spawned {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut cmd = Command::new(format!("{}.cmd", opts.agent));
+            cmd.args(agent.get_args());
+            for (key, value) in agent.get_envs() {
+                match value {
+                    Some(value) => cmd.env(key, value),
+                    None => cmd.env_remove(key),
+                };
+            }
+            cmd.spawn()
+        }
+        result => result,
+    };
+    let mut agent = match spawned {
         Ok(agent) => agent,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             bail!(
@@ -169,12 +200,37 @@ fn served(port: u16, key: Option<&str>) -> Result<Option<(String, u32)>> {
     }
 }
 
+fn server_command(
+    exe: &Path,
+    model: &Path,
+    port: u16,
+    seats: Option<u32>,
+    context: Option<u32>,
+) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.arg("serve")
+        .arg("-m")
+        .arg(model)
+        .args(["--port", &port.to_string()]);
+    if let Some(seats) = seats {
+        cmd.args(["--seats", &seats.to_string()]);
+    }
+    if let Some(context) = context {
+        cmd.arg("--set")
+            .arg(format!("max_context={context}"))
+            .arg("--fit-context");
+    }
+    cmd
+}
+
 /// Starts `larch serve -m model` on `port` and waits until it is ready, with its stderr on ours
 /// until then and in a log file after, where it does not draw over the agent's screen. The
 /// returned listener is its guard: the server exits once the listener is gone.
 fn start(
     model: &Path,
     port: u16,
+    seats: Option<u32>,
+    context: Option<u32>,
     err: &mut impl Write,
 ) -> Result<(TcpListener, std::process::Child)> {
     let guard = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -189,12 +245,8 @@ fn start(
     fs::create_dir_all(&logs)?;
     let log_path = logs.join(format!("serve-{port}.log"));
     let log = File::create(&log_path).with_context(|| log_path.display().to_string())?;
-    let mut serve = Command::new(env::current_exe()?);
+    let mut serve = server_command(&env::current_exe()?, model, port, seats, context);
     serve
-        .arg("serve")
-        .arg("-m")
-        .arg(model)
-        .args(["--port", &port.to_string()])
         .env(ADDR_VAR, guard.local_addr()?.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -215,7 +267,9 @@ fn start(
     // The sender goes with the thread, at the server's last stderr byte: it exited unready.
     if !matches!(ready.recv(), Ok(Event::Ready(_))) {
         let status = server.wait()?;
-        bail!("larch serve exited before it was ready ({status})");
+        bail!(
+            "larch serve exited before it was ready ({status}); agent not started. See the server error above"
+        );
     }
     writeln!(err, "larch: the server's log is {}", log_path.display())?;
     Ok((guard, server))
@@ -348,6 +402,46 @@ mod tests {
         let mut envs = cmd.get_envs();
         let value = envs.find(|(k, _)| *k == key)?.1?;
         Some(value.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn server_commands_leave_default_seats_to_serve_and_pass_explicit_overrides() {
+        let command = |seats, context| {
+            server_command(
+                Path::new("larch"),
+                Path::new("model.gguf"),
+                8080,
+                seats,
+                context,
+            )
+        };
+        for context in [None, Some(8_192), Some(32_768), Some(262_144)] {
+            let cmd = command(None, context);
+            assert!(!cmd.get_args().any(|a| a == "--seats"));
+        }
+        let cmd = server_command(
+            Path::new("larch"),
+            Path::new("model.gguf"),
+            8080,
+            Some(1),
+            Some(262_144),
+        );
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+        assert_eq!(
+            args,
+            [
+                "serve",
+                "-m",
+                "model.gguf",
+                "--port",
+                "8080",
+                "--seats",
+                "1",
+                "--set",
+                "max_context=262144",
+                "--fit-context"
+            ]
+        );
     }
 
     #[test]

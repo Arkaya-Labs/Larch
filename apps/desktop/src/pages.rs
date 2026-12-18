@@ -3007,6 +3007,7 @@ pub fn connect(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
         model: &model,
         id: "",
         folder: &folder,
+        context: s.st.max_context,
         powershell: ps,
     });
     let code = sn.as_ref().map(|x| match s.snip {
@@ -3019,12 +3020,12 @@ pub fn connect(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
         _ => format!("{}\n\n# or over HTTP\n{}", x.mcp, x.mcp_http),
     });
     let what = [
-        "Serves the loaded model on an OpenAI-compatible API.",
+        "Starts a separate model API. Contexts above 32K use the saved request; smaller presets keep automatic sizing. Change --seats for concurrent chats.",
         "Sends one message from a terminal.",
         "Sends one message from PowerShell.",
         "Any app that speaks the OpenAI API.",
         "Any app that speaks the Anthropic Messages API.",
-        "Runs Claude Code on this computer's model.",
+        "Start the API first. Launch reads its actual context and configures Claude Code for it.",
         "Gives another assistant this one's tools, limited to your documents folder.",
     ][s.snip];
     let copy = code.clone().unwrap_or_default();

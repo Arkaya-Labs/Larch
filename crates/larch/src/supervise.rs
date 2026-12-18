@@ -17,6 +17,11 @@ use serde_json::json;
 
 /// Exit code of an engine fault (architecture 9.11): restart at once.
 const FAULT_EXIT: i32 = 3;
+/// Exit status of a serve startup error. Terminal only on the initial run with our error marker;
+/// a restart following an engine fault must still retry transient startup failures.
+pub const STARTUP_EXIT: i32 = 78;
+/// Identifies a Larch serve startup failure rather than an unrelated command's exit 78.
+pub const STARTUP_ERROR_PREFIX: &str = "larch: ERROR: server failed to start; server stopped:";
 /// A child stderr line that marks its first Ready; the log's `ready_ms` runs from spawn to it and its
 /// `recovery_ms` ends at it.
 // ponytail: a stderr line stands in for the ring's Ready HealthEvent. ceiling: chat and bench must
@@ -243,8 +248,9 @@ pub fn exit_with_supervisor() -> Result<()> {
     Ok(())
 }
 
-/// Runs `command` until it exits 0, restarting it each time it dies. Errors if the command cannot be
-/// started or `log` cannot be written, after the guard has cleaned up as at the end of any run.
+/// Runs `command` until it exits 0, restarting it each time it dies, except for a marked Larch
+/// startup refusal ([`STARTUP_EXIT`] on the first run before Ready). Errors if the command cannot
+/// be started, refuses startup or `log` cannot be written, after the guard has cleaned up.
 ///
 /// `log` gets two kinds of JSON line, paired by `restart`, n for the nth restart. A death line for
 /// each run that dies and is restarted, written once the run is cleaned up, before the backoff
@@ -336,6 +342,20 @@ pub fn run(command: &[OsString], log: &mut impl Write) -> Result<()> {
             return Ok(());
         }
         let code = status.code();
+        if code == Some(STARTUP_EXIT)
+            && restart == 0
+            && ready_ms.is_none()
+            && stderr_tail
+                .as_deref()
+                .is_some_and(|line| line.starts_with(STARTUP_ERROR_PREFIX))
+        {
+            anyhow::bail!(
+                "server startup failed ({status}); not restarting: {}",
+                stderr_tail
+                    .as_deref()
+                    .unwrap_or("see the server's stderr above")
+            );
+        }
         let delay = next_delay(
             &mut failures,
             code,

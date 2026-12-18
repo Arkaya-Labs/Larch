@@ -900,7 +900,8 @@ impl App {
 
     /// Saves the context window every load asks for, from the next start (a load placed for one
     /// window is not moved to another): `None` grows it to what memory holds, up to the model's
-    /// own. The engine still holds it to the model's training context.
+    /// own. The engine caps it at the model's training context, and load_fitting may retry smaller
+    /// windows on memory refusal. The actual fit is checked after the old engine releases memory.
     pub fn set_max_context(&self, n: Option<u32>) -> Result<(), String> {
         if let Some(n) = n {
             // The engine's `max_context` knob range; the engine also holds a window to the model's
@@ -1367,12 +1368,19 @@ impl App {
                     .file_name()
                     .map_or(path.into(), |f| f.to_string_lossy());
                 return Err(match e {
-                    larch::LoadError::DoesNotFit { need, have } => format!(
-                        "{file} needs {:.1} GB of GPU memory and {:.1} GB is free. Close what else uses the GPU, or pick a smaller quant.",
-                        // GiB, as the app's "GB" everywhere else.
-                        need as f64 / f64::from(1u32 << 30),
-                        have as f64 / f64::from(1u32 << 30)
-                    ),
+                    larch::LoadError::DoesNotFit { need, have } => {
+                        let advice = if self.inner.max_context.is_some() {
+                            "Close what else uses the GPU, pick a smaller quant, or reset Settings > Advanced > Context window to Auto and restart."
+                        } else {
+                            "Close what else uses the GPU or pick a smaller quant."
+                        };
+                        format!(
+                            "{file} needs {:.1} GB of GPU memory and {:.1} GB is free. {advice}",
+                            // GiB, as the app's "GB" everywhere else.
+                            need as f64 / f64::from(1u32 << 30),
+                            have as f64 / f64::from(1u32 << 30)
+                        )
+                    }
                     e => format!("Cannot load {path}: {e}"),
                 });
             }

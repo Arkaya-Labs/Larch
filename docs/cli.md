@@ -76,8 +76,9 @@ larch serve -m <dir>/m4.gguf
 | `--name <name>` | The model name `/v1/models` shows. The default is the file name without `.gguf` |
 | `--tool-format <f>` | `qwen3`, `llama3` or `mistral`, for a model whose GGUF names the wrong one (Mistral GGUFs say `llama`) |
 | `--tool-grammar` | Constrain tool calls to their schema, as the agent does |
-| `--seats <n>` | Chats answered at once. Fewer stream each chat faster while the others wait longer to start; more finish more in total. The default is the `max_batch_seqs` knob's, 16, or 8 with a DFlash drafter found beside the model (`LARCH_DRAFTER_BESIDE`); with 16 chats `--seats 4` streams each chat about 1.6 times faster for about 6% less in total; a Qwen 3.5/3.6 model answers at most 8 at once |
+| `--seats <n>` | Chats answered at once. Fewer stream each chat faster while the others wait longer to start; more finish more in total. The default is one for manually selected contexts above 32,768; otherwise the `max_batch_seqs` knob's, 16, or 8 with a DFlash drafter found beside the model (`LARCH_DRAFTER_BESIDE`); with 16 chats `--seats 4` streams each chat about 1.6 times faster for about 6% less in total; a Qwen 3.5/3.6 model answers at most 8 at once |
 | `--set <knob>=<value>` | Knob value at startup. You can repeat it |
+| `--fit-context` | With `--set max_context=N`, retry memory refusals at smaller contexts down to 32,768; the server reports its actual window |
 | `--device <n>`, `--cpu` | As for `chat` |
 
 Endpoints, request fields and authentication are in [HTTP API](api.md).
@@ -99,10 +100,15 @@ server. It never edits the agent's own configuration files. Ctrl-C reaches the a
 turn, and leaves the server running. The server's log goes to `logs/serve-<port>.log` in Larch's data
 folder, so it does not draw over the agent's screen.
 
-Run it again in another terminal and the second agent uses the same server, which serves both agents
-together. A server that `larch launch` started still stops when the agent it started for exits. For a
-server that agents come and go on, run `larch serve -m <model>` in a terminal of its own and launch
-agents without `-m`.
+Run it again in another terminal and the second agent uses the same server, with requests queued
+or batched according to its seats. A server that `larch launch` started still stops when the agent
+it started for exits. For a server that agents come and go on, run `larch serve -m <model>` in a
+terminal of its own and launch agents without `-m`. Newly started servers use serve's usual seat
+policy: an explicit context above 32,768 defaults to one seat unless overridden. Use `--seats 4`
+or `--seats 8` when you need concurrent helpers; `LARCH_SERVE_SEATS=0` preserves the knob's default.
+The KV pool is shared, not a full context allocation per seat. A long-context single-agent launch can use
+`larch launch claude -m model.gguf --context 262144`. It retries smaller windows on memory refusal
+and tells the agent the window that actually loaded.
 
 | Agent | What it gets |
 |---|---|
@@ -123,6 +129,8 @@ context gets Anthropic's `prompt is too long` message on every API, and the code
 |---|---|
 | `-m <model>` | The model to serve when no server is running, as `serve -m` takes it. With a server running, it must be the model that server serves |
 | `--port <n>` | The port of the server to use or start. The default is `8080` |
+| `--seats <n>` | Seats for a new server; defaults to serve's seat policy |
+| `--context <n>` | Requested context for a new server; above 32,768, retry smaller windows on memory refusal. Stop the existing server or choose a different port before changing seats or context |
 | `-- <args>` | Passed to the agent |
 
 `LARCH_API_KEY`, when set, is sent to the server and handed to the agent. Anthropic doesn't endorse
@@ -171,6 +179,6 @@ differ in model, workload, concurrency or context size, the command refuses.
 | `larch parity -m <gguf> --ref <dump.jsonl> --bound <kl> --margin <nats>` | Compares the logits of the engine with a llama.cpp dump. Exit code 0 is a pass, 1 is a missed gate and 2 means that it did not run |
 | `larch faster -m <gguf> [-o <out>]` | Writes the faster copy of a model an NVIDIA GPU holds only in part (the app's **Faster on this computer**; the copy runs faster only on a CUDA build), beside the model as `<name>.faster.gguf` by default. Only files Larch carries a routing histogram for are accepted; the source is checked, never changed, and an existing file at the output path is never replaced. The output folder's drive must support hard links (not FAT32 or exFAT) |
 | `larch tokcheck -m <gguf> --ref <tokens.jsonl>` | Compares the tokenizer with a llama.cpp tokenization dump |
-| `larch supervise -- <command>` | Runs a command and starts it again each time it fails, with a backoff. An engine fault (exit code 3) restarts it at once. An exit with code 0 ends the supervisor |
+| `larch supervise -- <command>` | Runs a command and starts it again each time it fails, with a backoff. An engine fault (exit code 3) restarts it at once. An exit with code 0 ends the supervisor. A marked Larch serve startup refusal (exit 78 on the first run before Ready) stops it with an error. Later failures and unrelated commands retain normal recovery |
 
 Each command prints its options with `--help`.

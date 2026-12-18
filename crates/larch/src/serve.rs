@@ -138,7 +138,8 @@ pub struct Options {
     pub thinking: Option<String>,
     /// Chats answered at once (`max_batch_seqs`). Fewer stream each chat's tokens faster while the
     /// rest wait longer for their first token; more finish more in total. The default is 8 for a
-    /// model with a drafter beside it. Qwen 4 sets none: it keeps guessing as chats join until they
+    /// model with a drafter beside it, or 1 for a manually chosen context above 32,768.
+    /// Qwen 4 otherwise sets none: it keeps guessing as chats join until they
     /// need the guesser's memory, and on a Mac then turns the guessing off for a plan that answers
     /// up to 16 at once. Another hybrid model (Qwen 3.5/3.6) answers at most 8. `--set
     /// max_batch_seqs` wins over it.
@@ -146,6 +147,10 @@ pub struct Options {
     // SERVE_DRAFTER_SEATS and the engine's hybrid slot caps.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
     pub seats: Option<u32>,
+    /// Retry smaller manually chosen contexts down to 32,768 on memory refusal.
+    /// The actual window is printed and advertised by /v1/models.
+    #[arg(long)]
+    pub fit_context: bool,
     /// Startup knob assignment, repeatable.
     #[arg(long = "set")]
     pub set: Vec<String>,
@@ -153,7 +158,8 @@ pub struct Options {
 
 /// The `max_batch_seqs` serve sets, None where it leaves the knob to `--set` or its default:
 /// `--set max_batch_seqs` (`set`) wins, then `--seats` (`asked`); else, unless LARCH_SERVE_SEATS=0
-/// (`env_off`), [`SERVE_DRAFTER_SEATS`] with a drafter beside the model (`drafter`) that is not Qwen
+/// (`env_off`), one seat for a manually selected long context, then [`SERVE_DRAFTER_SEATS`]
+/// with a drafter beside the model (`drafter`) that is not Qwen
 /// 4 (`qwen4`). Qwen 4 keeps the knob's default 16 unasked, with its own MTP block or none (no
 /// drafter file fits it): the automatic plan keeps the block beside one chat's state where it
 /// costs a chat, and on a Mac the engine switches it off once more chats need its memory (KV, or
@@ -167,13 +173,107 @@ fn serve_seats(
     drafter: bool,
     qwen4: bool,
     env_off: bool,
+    long_context: bool,
 ) -> Option<u32> {
     match (set, asked) {
         (true, _) => None,
         (false, Some(n)) => Some(n),
         (false, None) if env_off => None,
+        (false, None) if long_context => Some(1),
         (false, None) if qwen4 => None,
         (false, None) => drafter.then_some(SERVE_DRAFTER_SEATS),
+    }
+}
+
+/// The last explicit window and its override index. Validate every occurrence before loading,
+/// so a memory fallback cannot hide an invalid earlier assignment.
+fn manual_context(load: &LoadOptions) -> Result<Option<(usize, u32)>> {
+    let knob = crate::knob::spec("max_context")?;
+    let mut chosen = None;
+    for (i, &(id, value)) in load.knob_overrides.iter().enumerate() {
+        if id == knob_id::MAX_CONTEXT {
+            ensure!(
+                (knob.min..=knob.max).contains(&value) && value.fract() == 0.0,
+                "--set max_context must be a whole number from {} to {}",
+                knob.min,
+                knob.max
+            );
+            chosen = Some((i, value as u32));
+        }
+    }
+    Ok(chosen)
+}
+
+/// Keep explicit windows strict unless the caller opts in to a memory-only retry. Retrying the
+/// whole load lets the weight placement and drafter plan account for the smaller window too.
+fn load_for_context<T>(
+    mut load: LoadOptions,
+    manual: Option<(usize, u32)>,
+    fit_context: bool,
+    mut start: impl FnMut(LoadOptions) -> Result<T, crate::LoadError>,
+    err: &mut impl Write,
+) -> Result<T> {
+    let Some((index, mut context)) = manual else {
+        ensure!(!fit_context, "--fit-context requires --set max_context=N");
+        return Ok(start(load)?);
+    };
+    let requested = context;
+    let mut previous_need = None;
+    loop {
+        match start(load.clone()) {
+            Ok(model) => return Ok(model),
+            Err(e @ crate::LoadError::DoesNotFit { need, .. }) => {
+                // Match the app's load_fitting stop rule: if halving did not change the memory
+                // required, another full load is unlikely to help (weights, scratch or clamp).
+                let reason = if previous_need == Some(need) {
+                    Some(
+                        "Reducing the context did not reduce the memory required. Free device memory or use a smaller model or quant.",
+                    )
+                } else if context <= SERVE_CONTEXT {
+                    Some(
+                        "No further context fallback is available. Lower --set max_context, omit it for Auto, or use a smaller model or quant.",
+                    )
+                } else if !fit_context {
+                    Some(
+                        "Lower --set max_context, omit it for Auto, or use --fit-context to retry smaller windows.",
+                    )
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "Cannot fit a {context}-token context (requested {requested}). {reason}"
+                        )
+                    });
+                }
+                previous_need = Some(need);
+                let smaller = (context / 2).max(SERVE_CONTEXT);
+                writeln!(
+                    err,
+                    "larch: WARNING: {context}-token context does not fit ({e}); retrying {smaller} tokens"
+                )?;
+                context = smaller;
+                load.knob_overrides[index].1 = f64::from(context);
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Cannot load at {context} context tokens (requested {requested})")
+                });
+            }
+        }
+    }
+}
+
+/// Show the effective window before Ready, including when the model's own limit clamps it.
+fn report_context(err: &mut impl Write, requested: Option<u32>, actual: u32) -> io::Result<()> {
+    match requested {
+        Some(n) if n != actual => writeln!(
+            err,
+            "larch: WARNING: context fallback: requested {n} tokens; serving {actual} tokens instead (model or memory limit)"
+        ),
+        Some(n) => writeln!(err, "larch: requested {n} context tokens; serving {actual}"),
+        None => writeln!(err, "larch: automatic context: serving {actual} tokens"),
     }
 }
 
@@ -226,6 +326,11 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
         .iter()
         .map(|s| crate::knob::assignment(s))
         .collect::<Result<_>>()?;
+    let manual = manual_context(&load)?;
+    ensure!(
+        !opts.fit_context || manual.is_some(),
+        "--fit-context requires --set max_context=N"
+    );
     // Conversations share their system prompt and tools through the prefix cache, so serve turns
     // it on at the engine's cap (the whole pool); LARCH_PREFIX_CACHE_BLOCKS still sets it.
     if !env::var("LARCH_PREFIX_CACHE_BLOCKS").is_ok_and(|v| v.parse::<usize>().is_ok()) {
@@ -236,7 +341,7 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     // context to the load: it places the weights for SERVE_CONTEXT, grows the context to the
     // model's own with the memory left, and halves down to the engine's default where even
     // SERVE_CONTEXT does not fit.
-    if !(load.knob_overrides.iter()).any(|(k, _)| *k == knob_id::MAX_CONTEXT) {
+    if manual.is_none() {
         load.context_floor = Some(load.max_context);
         load.max_context = SERVE_CONTEXT.max(load.max_context);
     }
@@ -268,6 +373,7 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     // chat where the automatic plan keeps it (no drafter file fits Qwen 4:
     // `larch_model::DraftShape::fits`), and more chats needing its memory switch that off for 16
     // state slots.
+    // A manually selected long window defaults to one seat, unless explicitly overridden.
     // LARCH_SERVE_SEATS=0 keeps the knob's default.
     // ponytail: eight is one 24 GB Mac's measurement (q36, 16 conversations); revisit when a 16 GB
     // or 64 GB Mac shows another count winning there.
@@ -277,7 +383,15 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     }
     let seats_set = (load.knob_overrides.iter()).any(|(k, _)| *k == knob_id::MAX_BATCH_SEQS);
     let env_off = env::var("LARCH_SERVE_SEATS").is_ok_and(|v| v == "0");
-    if let Some(n) = serve_seats(opts.seats, seats_set, drafter.is_some(), qwen4, env_off) {
+    let long_context = manual.is_some_and(|(_, n)| n > SERVE_CONTEXT);
+    if let Some(n) = serve_seats(
+        opts.seats,
+        seats_set,
+        drafter.is_some(),
+        qwen4,
+        env_off,
+        long_context,
+    ) {
         load.knob_overrides
             .push((knob_id::MAX_BATCH_SEQS, f64::from(n)));
     }
@@ -299,7 +413,7 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     })?;
     // The weights can take a minute to read; say what is happening until the ready line.
     writeln!(err, "larch: loading {}", load.model.display())?;
-    let larch = Larch::load(load)?;
+    let larch = load_for_context(load, manual, opts.fit_context, Larch::load, err)?;
     let rejected: Vec<_> = larch
         .rejected_overrides()
         .iter()
@@ -309,12 +423,12 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
         })
         .collect();
     ensure!(rejected.is_empty(), "{}", rejected.join("; "));
-    writeln!(err, "{}", crate::supervise::READY_LINE)?;
+    let actual = larch.deployment().ctx_max;
+    report_context(err, manual.map(|(_, requested)| requested), actual)?;
     writeln!(
         err,
-        "serving {name} on http://{}/v1 with a {}-token context (--set max_context changes it)",
-        listener.local_addr()?,
-        larch.deployment().ctx_max
+        "serving {name} on http://{}/v1 with a {actual}-token context (--set max_context changes it)",
+        listener.local_addr()?
     )?;
     let server = Server {
         xml,
@@ -322,6 +436,9 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
         thinking: opts.thinking.as_deref().map(|t| t == "on"),
         ..Server::new(larch, name, key, opts.tool_format.as_deref())
     };
+    // Launch redirects stderr to a log after Ready. Keep all startup notices above this marker.
+    writeln!(err, "{}", crate::supervise::READY_LINE)?;
+    err.flush()?;
     serve(&server, listener);
     Ok(())
 }
@@ -2980,11 +3097,10 @@ fn event(out: &mut impl Write, v: &Value) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    /// `--set max_batch_seqs` wins, then `--seats`, then unless LARCH_SERVE_SEATS=0 the drafter's
-    /// seats for a model that is not Qwen 4; Qwen 4, with or without a drafter, and another model
-    /// without one keep the knob's default.
+    /// Explicit seats win. Long manual windows prioritize one chat; ordinary shared serving
+    /// keeps the previous drafter and Qwen 4 defaults, including the environment opt-out.
     #[test]
-    fn seats_come_from_the_set_then_the_flag_then_the_drafter_but_not_for_qwen_4() {
+    fn seats_come_from_the_set_then_the_flag_then_the_long_context_or_drafter() {
         use super::{SERVE_DRAFTER_SEATS, serve_seats};
         let (d, q) = (Some(SERVE_DRAFTER_SEATS), None);
         for (asked, set, drafter, qwen4, env_off, want) in [
@@ -3002,11 +3118,152 @@ mod tests {
             (None, true, false, true, false, None),
         ] {
             assert_eq!(
-                serve_seats(asked, set, drafter, qwen4, env_off),
+                serve_seats(asked, set, drafter, qwen4, env_off, false),
                 want,
                 "{asked:?} {set} {drafter} {qwen4} {env_off}"
             );
         }
+        for qwen4 in [false, true] {
+            for drafter in [false, true] {
+                assert_eq!(
+                    serve_seats(None, false, drafter, qwen4, false, true),
+                    Some(1)
+                );
+                assert_eq!(
+                    serve_seats(Some(8), false, drafter, qwen4, false, true),
+                    Some(8)
+                );
+                assert_eq!(
+                    serve_seats(Some(8), true, drafter, qwen4, false, true),
+                    None
+                );
+                assert_eq!(serve_seats(None, false, drafter, qwen4, true, true), None);
+            }
+        }
+    }
+
+    #[test]
+    fn manual_context_retries_only_memory_refusals_when_enabled() {
+        use super::{load_for_context, manual_context};
+        use crate::{LoadError, LoadOptions};
+        use larch_records::knob_id;
+        let mut load = LoadOptions::new("fake".into(), larch_kernels::CPU);
+        load.knob_overrides = vec![(knob_id::MAX_CONTEXT, 262_144.0)];
+        let manual = manual_context(&load).unwrap();
+        for fallback in [false, true] {
+            let mut seen = Vec::new();
+            let mut log = Vec::new();
+            let got = load_for_context(
+                load.clone(),
+                manual,
+                fallback,
+                |opts| {
+                    let context = opts.knob_overrides[0].1 as u32;
+                    seen.push(context);
+                    if context > 65_536 {
+                        Err(LoadError::DoesNotFit {
+                            need: u64::from(context),
+                            have: 65_536,
+                        })
+                    } else {
+                        Ok(context)
+                    }
+                },
+                &mut log,
+            );
+            if fallback {
+                assert_eq!(got.unwrap(), 65_536);
+                assert_eq!(seen, [262_144, 131_072, 65_536]);
+                let log = String::from_utf8(log).unwrap();
+                assert!(log.contains("WARNING: 262144-token context does not fit"));
+                assert!(log.contains("needs 262144 bytes, 65536 available"));
+                assert!(log.contains("retrying 65536"));
+            } else {
+                let error = format!("{:#}", got.unwrap_err());
+                assert!(error.contains("262144-token"));
+                assert!(error.contains("needs 262144 bytes, 65536 available"));
+                assert!(error.contains("use --fit-context"));
+                assert!(log.is_empty());
+                assert_eq!(seen, [262_144]);
+            }
+        }
+        let mut attempts = 0;
+        let got = load_for_context(
+            load.clone(),
+            manual,
+            true,
+            |_| {
+                attempts += 1;
+                Err::<(), _>(LoadError::Io)
+            },
+            &mut Vec::new(),
+        );
+        let error = format!("{:#}", got.unwrap_err());
+        assert!(error.contains("I/O error reading the model"));
+        assert!(error.contains("262144 context tokens"));
+        assert_eq!(attempts, 1);
+        let mut seen = Vec::new();
+        let got = load_for_context(
+            load.clone(),
+            manual,
+            true,
+            |opts| {
+                seen.push(opts.knob_overrides[0].1 as u32);
+                Err::<(), _>(LoadError::DoesNotFit { need: 2, have: 1 })
+            },
+            &mut Vec::new(),
+        );
+        let error = format!("{:#}", got.unwrap_err());
+        assert!(error.contains("131072-token context (requested 262144)"));
+        assert!(error.contains("Reducing the context did not reduce the memory required"));
+        assert!(error.contains("needs 2 bytes, 1 available"));
+        assert_eq!(seen, [262_144, 131_072]);
+
+        let mut seen = Vec::new();
+        let got = load_for_context(
+            load.clone(),
+            manual,
+            true,
+            |opts| {
+                let context = opts.knob_overrides[0].1 as u32;
+                seen.push(context);
+                Err::<(), _>(LoadError::DoesNotFit {
+                    need: u64::from(context),
+                    have: 1,
+                })
+            },
+            &mut Vec::new(),
+        );
+        let error = format!("{:#}", got.unwrap_err());
+        assert!(error.contains("32768-token context (requested 262144)"));
+        assert!(error.contains("No further context fallback is available"));
+        assert!(!error.contains("Use --fit-context"));
+        assert_eq!(seen, [262_144, 131_072, 65_536, 32_768]);
+        load.knob_overrides.insert(0, (knob_id::MAX_CONTEXT, 511.0));
+        assert!(manual_context(&load).is_err());
+    }
+
+    #[test]
+    fn startup_reports_the_effective_window() {
+        use super::report_context;
+        let mut log = Vec::new();
+        report_context(&mut log, Some(262_144), 65_536).unwrap();
+        assert_eq!(
+            String::from_utf8(log).unwrap(),
+            "larch: WARNING: context fallback: requested 262144 tokens; serving 65536 tokens instead (model or memory limit)\n"
+        );
+        let mut log = Vec::new();
+        report_context(&mut log, Some(65_536), 65_536).unwrap();
+        assert_eq!(
+            String::from_utf8(log).unwrap(),
+            "larch: requested 65536 context tokens; serving 65536\n"
+        );
+        let mut log = Vec::new();
+        report_context(&mut log, None, 65_536).unwrap();
+        assert_eq!(
+            String::from_utf8(log).unwrap(),
+            "larch: automatic context: serving 65536 tokens\n"
+        );
     }
 
     use std::{
