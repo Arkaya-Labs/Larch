@@ -938,8 +938,11 @@ impl Setup {
             "model-skip".into(),
             true,
             picked.is_none(),
-            "Skip for now",
-            "Download one later from Models in the app.",
+            // Other apps' downloads need no step here: the app's model list reads them in place
+            // (larch_fetch::other_model_dirs), so this only says so.
+            "Skip, or use models I already have",
+            "Larch finds models from Ollama, LM Studio, the Hugging Face cache and other apps on \
+             its own and lists them in Models. You can also download one there later.",
             String::new(),
             on(cx, |s, _| {
                 s.model = None;
