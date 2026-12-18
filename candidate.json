@@ -1,24 +1,24 @@
 {
   "schema": 1,
   "channel": "candidate",
-  "version": "0.1.3",
-  "manifest_url": "https://github.com/Arkaya-Labs/Larch/releases/download/v0.1.3/manifest-candidate.json",
-  "manifest_sha256": "57db2ff8fcc6f53e6754e8bbf1817f1231d2a2852a2a52b8061e4ac015325d14",
+  "version": "0.1.4",
+  "manifest_url": "https://github.com/Arkaya-Labs/Larch/releases/download/v0.1.4/manifest-candidate.json",
+  "manifest_sha256": "9aa84a467691544ceee39e9c03335287956174051bee667bd5864fceac146965",
   "setup": {
     "x86_64-unknown-linux-gnu": {
-      "url": "https://github.com/Arkaya-Labs/Larch/releases/download/v0.1.3/larch-setup-x86_64-unknown-linux-gnu",
-      "sha256": "7c3935d20826f4b3b353e8cf3570d7a41ac5fe14af9def3ab8a42b5d0b0514ec",
-      "size": 6279000
+      "url": "https://github.com/Arkaya-Labs/Larch/releases/download/v0.1.4/larch-setup-x86_64-unknown-linux-gnu",
+      "sha256": "79df85a5ec79c4594e8c7eee82feaae82cdac32060cd9e7a97077727ef4ee5b0",
+      "size": 6315504
     },
     "aarch64-apple-darwin": {
-      "url": "https://github.com/Arkaya-Labs/Larch/releases/download/v0.1.3/larch-setup-aarch64-apple-darwin",
-      "sha256": "a7fb186b155fafce44b03573240b9da05fcfbcc8307d13ed705adcce37de264d",
-      "size": 5235760
+      "url": "https://github.com/Arkaya-Labs/Larch/releases/download/v0.1.4/larch-setup-aarch64-apple-darwin",
+      "sha256": "293c0c109beaf963e4499933c0d7c5d4c2081c472fec50aa604ced76014348a0",
+      "size": 5260816
     },
     "x86_64-pc-windows-msvc": {
-      "url": "https://github.com/Arkaya-Labs/Larch/releases/download/v0.1.3/larch-setup-x86_64-pc-windows-msvc.exe",
-      "sha256": "c001e4a769c325524b502ec6425e5db43daa4a203081dc426239c2438f7fdb24",
-      "size": 5291008
+      "url": "https://github.com/Arkaya-Labs/Larch/releases/download/v0.1.4/larch-setup-x86_64-pc-windows-msvc.exe",
+      "sha256": "ecaaeaa8ed55ceb8b6dc9921defe57102fd84830a95c11c2d0310376d7bcb9ee",
+      "size": 5308416
     }
   }
 }
