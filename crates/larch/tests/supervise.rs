@@ -87,7 +87,7 @@ fn fake_child() {
     match play.as_str() {
         // seq <codes> <delay_ms>: on run n, arm the guard as `larch` does, report Ready unless
         // codes[n] ends in `q`, wait, print two lines, record the exit time and exit codes[n].
-        "seq" => {
+        "seq" | "serve-refusal" => {
             exit_with_supervisor().unwrap();
             let runs = dir.join("runs");
             let mut log = fs::read_to_string(&runs).unwrap_or_default();
@@ -103,6 +103,11 @@ fn fake_child() {
             thread::sleep(Duration::from_millis(rest[1].parse().unwrap()));
             eprintln!("fault in run {n}");
             eprintln!("shutdown of run {n}");
+            if play == "serve-refusal"
+                && code.trim_end_matches('q') == larch::supervise::STARTUP_EXIT.to_string()
+            {
+                eprintln!("{} test refusal", larch::supervise::STARTUP_ERROR_PREFIX);
+            }
             fs::write(dir.join(format!("exit-{n}")), ns().to_string()).unwrap();
             std::process::exit(code.trim_end_matches('q').parse().unwrap());
         }
@@ -365,12 +370,44 @@ fn a_terminal_startup_refusal_is_not_restarted() {
     let dir = temp("startup-refusal");
     let mut log = Vec::new();
     let code = format!("{}q,0", larch::supervise::STARTUP_EXIT);
-    let error = run(&fake("seq", &dir, &[&code, "10"]), &mut log).unwrap_err();
+    let error = run(&fake("serve-refusal", &dir, &[&code, "10"]), &mut log).unwrap_err();
     let error = error.to_string();
     assert!(error.contains("not restarting"), "{error}");
-    assert!(error.contains("shutdown of run 0"), "{error}");
-    assert_eq!(fs::read_to_string(dir.join("runs")).unwrap().lines().count(), 1);
+    assert!(error.contains("test refusal"), "{error}");
+    assert_eq!(
+        fs::read_to_string(dir.join("runs")).unwrap().lines().count(),
+        1
+    );
     assert!(log.is_empty(), "{log:?}");
+}
+
+/// A refusal after a fault or after Ready is not terminal, nor is an unrelated exit 78.
+#[test]
+fn startup_exit_does_not_break_fault_recovery_or_generic_supervision() {
+    let exit = larch::supervise::STARTUP_EXIT;
+    for (name, play, codes, count) in [
+        (
+            "refusal-after-fault",
+            "serve-refusal",
+            format!("3,{exit}q,0"),
+            3,
+        ),
+        (
+            "refusal-after-ready",
+            "serve-refusal",
+            format!("{exit},0"),
+            2,
+        ),
+        ("generic-exit-78", "seq", format!("{exit}q,0"), 2),
+    ] {
+        let dir = temp(name);
+        let mut log = Vec::new();
+        run(&fake(play, &dir, &[&codes, "10"]), &mut log).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("runs")).unwrap().lines().count(),
+            count
+        );
+    }
 }
 
 /// A restart that cannot be started still leaves the line about the run that died.

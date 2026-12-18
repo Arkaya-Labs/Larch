@@ -100,7 +100,7 @@ fn main() -> anyhow::Result<()> {
                 larch::serve::run(opts, &mut io::stderr())
             };
             if let Err(e) = start() {
-                eprintln!("larch: ERROR: server failed to start; server stopped: {e:#}");
+                eprintln!("{} {e:#}", larch::supervise::STARTUP_ERROR_PREFIX);
                 std::process::exit(larch::supervise::STARTUP_EXIT);
             }
             Ok(())
