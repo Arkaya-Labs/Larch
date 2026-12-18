@@ -375,7 +375,10 @@ fn a_terminal_startup_refusal_is_not_restarted() {
     assert!(error.contains("not restarting"), "{error}");
     assert!(error.contains("test refusal"), "{error}");
     assert_eq!(
-        fs::read_to_string(dir.join("runs")).unwrap().lines().count(),
+        fs::read_to_string(dir.join("runs"))
+            .unwrap()
+            .lines()
+            .count(),
         1
     );
     assert!(log.is_empty(), "{log:?}");
@@ -404,7 +407,10 @@ fn startup_exit_does_not_break_fault_recovery_or_generic_supervision() {
         let mut log = Vec::new();
         run(&fake(play, &dir, &[&codes, "10"]), &mut log).unwrap();
         assert_eq!(
-            fs::read_to_string(dir.join("runs")).unwrap().lines().count(),
+            fs::read_to_string(dir.join("runs"))
+                .unwrap()
+                .lines()
+                .count(),
             count
         );
     }

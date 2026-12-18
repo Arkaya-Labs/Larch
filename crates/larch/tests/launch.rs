@@ -193,7 +193,9 @@ fn launch_runs_claude_against_a_running_server() {
         assert_eq!(out.status.code(), Some(7), "{out:?}");
         assert_eq!(
             stdout.trim(),
-            format!("url=http://127.0.0.1:{port} sonnet=m12 context={context} output={output} args=-p hi")
+            format!(
+                "url=http://127.0.0.1:{port} sonnet=m12 context={context} output={output} args=-p hi"
+            )
         );
     }
     fs::remove_dir_all(&home).unwrap();

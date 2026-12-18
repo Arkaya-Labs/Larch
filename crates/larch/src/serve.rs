@@ -226,17 +226,25 @@ fn load_for_context<T>(
                 // Match the app's load_fitting stop rule: if halving did not change the memory
                 // required, another full load is unlikely to help (weights, scratch or clamp).
                 let reason = if previous_need == Some(need) {
-                    Some("Reducing the context did not reduce the memory required. Free device memory or use a smaller model or quant.")
+                    Some(
+                        "Reducing the context did not reduce the memory required. Free device memory or use a smaller model or quant.",
+                    )
                 } else if context <= SERVE_CONTEXT {
-                    Some("No further context fallback is available. Lower --set max_context, omit it for Auto, or use a smaller model or quant.")
+                    Some(
+                        "No further context fallback is available. Lower --set max_context, omit it for Auto, or use a smaller model or quant.",
+                    )
                 } else if !fit_context {
-                    Some("Lower --set max_context, omit it for Auto, or use --fit-context to retry smaller windows.")
+                    Some(
+                        "Lower --set max_context, omit it for Auto, or use --fit-context to retry smaller windows.",
+                    )
                 } else {
                     None
                 };
                 if let Some(reason) = reason {
                     return Err(e).with_context(|| {
-                        format!("Cannot fit a {context}-token context (requested {requested}). {reason}")
+                        format!(
+                            "Cannot fit a {context}-token context (requested {requested}). {reason}"
+                        )
                     });
                 }
                 previous_need = Some(need);

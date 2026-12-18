@@ -351,7 +351,9 @@ pub fn run(command: &[OsString], log: &mut impl Write) -> Result<()> {
         {
             anyhow::bail!(
                 "server startup failed ({status}); not restarting: {}",
-                stderr_tail.as_deref().unwrap_or("see the server's stderr above")
+                stderr_tail
+                    .as_deref()
+                    .unwrap_or("see the server's stderr above")
             );
         }
         let delay = next_delay(
