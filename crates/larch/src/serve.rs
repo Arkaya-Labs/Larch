@@ -218,19 +218,28 @@ fn load_for_context<T>(
         return Ok(start(load)?);
     };
     let requested = context;
+    let mut previous_need = None;
     loop {
         match start(load.clone()) {
             Ok(model) => return Ok(model),
-            Err(e @ crate::LoadError::DoesNotFit { .. }) => {
-                if !fit_context || context <= SERVE_CONTEXT {
+            Err(e @ crate::LoadError::DoesNotFit { need, .. }) => {
+                // Match the app's load_fitting stop rule: if halving did not change the memory
+                // required, another full load is unlikely to help (weights, scratch or clamp).
+                let reason = if previous_need == Some(need) {
+                    Some("Reducing the context did not reduce the memory required. Free device memory or use a smaller model or quant.")
+                } else if context <= SERVE_CONTEXT {
+                    Some("No further context fallback is available. Lower --set max_context, omit it for Auto, or use a smaller model or quant.")
+                } else if !fit_context {
+                    Some("Lower --set max_context, omit it for Auto, or use --fit-context to retry smaller windows.")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
                     return Err(e).with_context(|| {
-                        format!(
-                            "Cannot fit a {context}-token context (requested {requested}). \
-                             Lower --set max_context, omit it for Auto, or try --seats 1. \
-                             Use --fit-context to retry smaller windows (down to {SERVE_CONTEXT} tokens)"
-                        )
+                        format!("Cannot fit a {context}-token context (requested {requested}). {reason}")
                     });
                 }
+                previous_need = Some(need);
                 let smaller = (context / 2).max(SERVE_CONTEXT);
                 writeln!(
                     err,
@@ -3116,7 +3125,10 @@ mod tests {
                     serve_seats(Some(8), false, drafter, qwen4, false, true),
                     Some(8)
                 );
-                assert_eq!(serve_seats(Some(8), true, drafter, qwen4, false, true), None);
+                assert_eq!(
+                    serve_seats(Some(8), true, drafter, qwen4, false, true),
+                    None
+                );
                 assert_eq!(serve_seats(None, false, drafter, qwen4, true, true), None);
             }
         }
@@ -3141,7 +3153,10 @@ mod tests {
                     let context = opts.knob_overrides[0].1 as u32;
                     seen.push(context);
                     if context > 65_536 {
-                        Err(LoadError::DoesNotFit { need: 2, have: 1 })
+                        Err(LoadError::DoesNotFit {
+                            need: u64::from(context),
+                            have: 65_536,
+                        })
                     } else {
                         Ok(context)
                     }
@@ -3153,12 +3168,13 @@ mod tests {
                 assert_eq!(seen, [262_144, 131_072, 65_536]);
                 let log = String::from_utf8(log).unwrap();
                 assert!(log.contains("WARNING: 262144-token context does not fit"));
-                assert!(log.contains("needs 2 bytes, 1 available"));
+                assert!(log.contains("needs 262144 bytes, 65536 available"));
                 assert!(log.contains("retrying 65536"));
             } else {
                 let error = format!("{:#}", got.unwrap_err());
                 assert!(error.contains("262144-token"));
-                assert!(error.contains("needs 2 bytes, 1 available"));
+                assert!(error.contains("needs 262144 bytes, 65536 available"));
+                assert!(error.contains("use --fit-context"));
                 assert!(log.is_empty());
                 assert_eq!(seen, [262_144]);
             }
@@ -3190,8 +3206,30 @@ mod tests {
             &mut Vec::new(),
         );
         let error = format!("{:#}", got.unwrap_err());
-        assert!(error.contains("32768-token context (requested 262144)"));
+        assert!(error.contains("131072-token context (requested 262144)"));
+        assert!(error.contains("Reducing the context did not reduce the memory required"));
         assert!(error.contains("needs 2 bytes, 1 available"));
+        assert_eq!(seen, [262_144, 131_072]);
+
+        let mut seen = Vec::new();
+        let got = load_for_context(
+            load.clone(),
+            manual,
+            true,
+            |opts| {
+                let context = opts.knob_overrides[0].1 as u32;
+                seen.push(context);
+                Err::<(), _>(LoadError::DoesNotFit {
+                    need: u64::from(context),
+                    have: 1,
+                })
+            },
+            &mut Vec::new(),
+        );
+        let error = format!("{:#}", got.unwrap_err());
+        assert!(error.contains("32768-token context (requested 262144)"));
+        assert!(error.contains("No further context fallback is available"));
+        assert!(!error.contains("Use --fit-context"));
         assert_eq!(seen, [262_144, 131_072, 65_536, 32_768]);
         load.knob_overrides.insert(0, (knob_id::MAX_CONTEXT, 511.0));
         assert!(manual_context(&load).is_err());
@@ -3208,10 +3246,16 @@ mod tests {
         );
         let mut log = Vec::new();
         report_context(&mut log, Some(65_536), 65_536).unwrap();
-        assert_eq!(String::from_utf8(log).unwrap(), "larch: requested 65536 context tokens; serving 65536\n");
+        assert_eq!(
+            String::from_utf8(log).unwrap(),
+            "larch: requested 65536 context tokens; serving 65536\n"
+        );
         let mut log = Vec::new();
         report_context(&mut log, None, 65_536).unwrap();
-        assert_eq!(String::from_utf8(log).unwrap(), "larch: automatic context: serving 65536 tokens\n");
+        assert_eq!(
+            String::from_utf8(log).unwrap(),
+            "larch: automatic context: serving 65536 tokens\n"
+        );
     }
 
     use std::{
