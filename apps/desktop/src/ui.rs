@@ -3750,7 +3750,16 @@ pub fn relaunch(prefs: &Prefs, models: &[ModelEntry]) -> Option<(String, String,
 /// speculative-decoding helper (an MTP layer or a small drafter), never the model the repo is
 /// named for, so it comes last.
 pub fn pick_file(files: &[HfFile], have: Option<u64>) -> Option<&HfFile> {
-    let draft = |f: &HfFile| f.file.to_ascii_lowercase().contains("draft");
+    // By name: "draft" or "dflash" anywhere, or "mtp" as a whole word of the path (an `MTP/` folder,
+    // an `mtp-` file).
+    let draft = |f: &HfFile| {
+        let name = f.file.to_ascii_lowercase();
+        name.contains("draft")
+            || name.contains("dflash")
+            || name
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| w == "mtp")
+    };
     let at = |f: &HfFile| QUANTS.iter().position(|q| q.eq_ignore_ascii_case(&f.quant));
     let known = files.iter().any(|f| loads(&f.quant));
     let rank = |f: &HfFile| {
@@ -8433,6 +8442,24 @@ mod tests {
         let have = Some((16. * logic::GIB) as u64);
         assert_eq!(pick_file(&f, have).unwrap().quant, "Q4_K_M");
         assert_eq!(pick_file(&f[..1], have).unwrap().quant, "Q4_0");
+        // A repo's `MTP/` folder of helpers, named without "draft": single files of a liked quant
+        // beside a model that comes only as a split set.
+        let helper = |path: &str, quant: &str| HfFile {
+            file: path.into(),
+            ..file(quant, 0.3, 1)
+        };
+        let f = [
+            helper("MTP/dflash-model-Q4_K_M.gguf", "Q4_K_M"),
+            helper("MTP/mtp-model-Q4_K.gguf", "Q4_K"),
+            file("Q4_K_M", 9., 2),
+        ];
+        assert_eq!(pick_file(&f, have).unwrap().size_bytes, f[2].size_bytes);
+        // "mtp" inside another word is not a helper.
+        let named = [
+            helper("smtp-model-Q4_K_M.gguf", "Q4_K_M"),
+            file("Q8_0", 9., 2),
+        ];
+        assert_eq!(pick_file(&named, have).unwrap().quant, "Q4_K_M");
     }
 
     /// A send refused with no model loaded gives back its mode, attachment and folder, so the
