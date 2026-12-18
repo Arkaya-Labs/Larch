@@ -243,6 +243,21 @@ fn library(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
             libs.push(m.library.clone());
         }
     }
+    // Where downloads go, as Settings > Models shows it: None is the Hugging Face cache.
+    let target = (s.prefs.download_to.clone())
+        .filter(|l| s.st.libraries.contains(l))
+        .or_else(|| {
+            s.st.libraries
+                .first()
+                .cloned()
+                .filter(|_| s.st.hf_cache.is_none())
+        });
+    // The cache downloads go to has a card before its first model, so "Downloads land here"
+    // is always on one.
+    let cache = s.st.hf_cache.clone().filter(|_| target.is_none());
+    if let Some(c) = cache.clone().filter(|c| !libs.contains(c)) {
+        libs.push(c);
+    }
     let lib_cards = libs
         .iter()
         .enumerate()
@@ -268,7 +283,7 @@ fn library(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                             mono(home_short(l))
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
+                                .cut()
                                 .text_size(u(13.5)),
                         )
                         .when(removable, |d| {
@@ -309,16 +324,15 @@ fn library(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                                 }),
                         ),
                 )
-                .child(
-                    div()
-                        .text_size(u(13.))
-                        .text_color(th.ink3)
-                        .child(if i == 0 {
-                            "Downloads land here unless you pick another folder.".to_owned()
-                        } else {
-                            format!("Read in place from {source}.")
-                        }),
-                )
+                .child(div().text_size(u(13.)).text_color(th.ink3).child(
+                    if target.as_ref() == Some(l) || cache.as_ref() == Some(l) {
+                        "Downloads land here.".to_owned()
+                    } else if i == 0 {
+                        "Larch's own folder.".to_owned()
+                    } else {
+                        format!("Read in place from {source}.")
+                    },
+                ))
         })
         .collect::<Vec<_>>();
     let add = div()
@@ -1001,18 +1015,19 @@ fn discover(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
             cx,
         ))
     });
-    filters = filters
-        .child(filter_pill(
-            "f-runs",
-            "Runs in Larch".into(),
-            s.hf.runs,
-            Box::new(|s| s.hf.runs = !s.hf.runs),
-            cx,
-        ))
-        .child(eyebrow(th, "Use").text_color(th.ink3).ml(u(14.)).mr(u(4.)));
+    filters = filters.child(filter_pill(
+        "f-runs",
+        "Runs in Larch".into(),
+        s.hf.runs,
+        Box::new(|s| s.hf.runs = !s.hf.runs),
+        cx,
+    ));
+    // Each label stays on one row with its own chips, so a wrap never strands "Medium" alone.
+    let group = || div().flex().flex_none().items_center().gap(u(8.));
+    let mut uses = group().child(eyebrow(th, "Use").text_color(th.ink3).ml(u(14.)).mr(u(4.)));
     for u_ in USES {
         let on = s.hf.use_ == Some(u_);
-        filters = filters.child(pill(
+        uses = uses.child(pill(
             th,
             format!("f-use-{u_}"),
             u_,
@@ -1026,7 +1041,7 @@ fn discover(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
             }),
         ));
     }
-    filters = filters
+    let mut sizes = group()
         .child(eyebrow(th, "Size").text_color(th.ink3).ml(u(14.)).mr(u(4.)))
         .child(pill(
             th,
@@ -1036,7 +1051,7 @@ fn discover(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
             click(cx, |s, _| s.hf.size = None),
         ));
     for z in SIZES {
-        filters = filters.child(pill(
+        sizes = sizes.child(pill(
             th,
             format!("f-size-{z}"),
             z,
@@ -1046,6 +1061,7 @@ fn discover(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
             }),
         ));
     }
+    let filters = filters.child(uses).child(sizes);
     // Below this page width the columns wrap under each row's name, so they go unlabelled.
     let wide = s.room >= DISCOVER_ROW;
     let head = div()
@@ -2651,14 +2667,18 @@ pub fn engine(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
                             .child(div().size(u(9.)).rounded(u(2.)).bg(th2.accent))
                             .child(format!("Weights {}", logic::gb(w))),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(u(6.))
-                            .child(div().size(u(9.)).rounded(u(2.)).bg(th2.sun))
-                            .child(format!("Chat memory {}", logic::gb(kvb))),
-                    ),
+                    // A model larger than the GPU leaves the chats no share of the measure
+                    // (`memory_split`): no "0.0 GB" beside the row below, which has the figure.
+                    .when(kvb > 0, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(u(6.))
+                                .child(div().size(u(9.)).rounded(u(2.)).bg(th2.sun))
+                                .child(format!("Chat memory {}", logic::gb(kvb))),
+                        )
+                    }),
             )
         })
         .child(
@@ -3227,7 +3247,7 @@ fn theme_card(
                         .flex()
                         .flex_col()
                         .gap(u(8.))
-                        .child(serif("Good evening.", 13.).text_color(p.ink).truncate())
+                        .child(serif("Hello.", 13.).text_color(p.ink).truncate())
                         .child(
                             div()
                                 .flex()

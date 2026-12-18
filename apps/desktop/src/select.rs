@@ -48,6 +48,9 @@ struct Piece {
     /// Shared with the rendered text: every frame registers the whole thread again.
     text: SharedString,
     layout: TextLayout,
+    /// Bytes of `text` that only hold room for something drawn over them (an inline formula),
+    /// and what a copy takes in their place.
+    stands_for: Vec<(Range<usize>, String)>,
     /// Set once the layout is prepainted: every TextLayout query before that panics.
     ready: Rc<Cell<bool>>,
 }
@@ -175,12 +178,27 @@ impl Selection {
             key,
             text,
             layout,
+            stands_for: Vec::new(),
             ready: ready.clone(),
         });
         div()
             .cursor(CursorStyle::IBeam)
             .on_children_prepainted(move |_, _, _| ready.set(true))
             .child(el)
+    }
+
+    /// The layout of the piece registered at `key` this frame, for what is drawn over its text.
+    pub fn layout(&self, key: Key) -> Option<TextLayout> {
+        let pieces = self.pieces.borrow();
+        (pieces.iter().rev().find(|p| p.key == key)).map(|p| p.layout.clone())
+    }
+
+    /// Says what a copy takes for parts of the piece registered at `key` this frame: each range
+    /// of its text, in order, only holds room for what is drawn over it.
+    pub fn stands_for(&self, key: Key, parts: Vec<(Range<usize>, String)>) {
+        if let Some(p) = (self.pieces.borrow_mut().iter_mut()).rfind(|p| p.key == key) {
+            p.stands_for = parts;
+        }
     }
 
     /// Where the piece at `key` starts on screen, as last rendered.
@@ -232,8 +250,11 @@ impl Selection {
     /// The selected text, its pieces on lines of their own; None when nothing is selected.
     pub fn copied(&self) -> Option<String> {
         let pieces = self.pieces.borrow();
-        let parts: Vec<&str> = (pieces.iter())
-            .filter_map(|p| self.range(p.key, &p.text).map(|r| &p.text[r]))
+        let parts: Vec<String> = (pieces.iter())
+            .filter_map(|p| {
+                self.range(p.key, &p.text)
+                    .map(|r| shown(&p.text, &p.stands_for, r))
+            })
             .collect();
         (!parts.is_empty()).then(|| parts.join("\n"))
     }
@@ -270,6 +291,21 @@ impl Selection {
         };
         (start < end).then_some(start..end)
     }
+}
+
+/// The bytes `r` of a piece's `text` as a copy takes them: a part in `stands_for`, which holds
+/// room for something drawn, reads as what is drawn, whole, when any of it is selected.
+fn shown(text: &str, stands_for: &[(Range<usize>, String)], r: Range<usize>) -> String {
+    let (mut out, mut at) = (String::new(), r.start);
+    for (held, drawn) in stands_for {
+        if held.end <= r.start || held.start >= r.end {
+            continue;
+        }
+        out.push_str(&text[at.min(held.start)..held.start]);
+        out.push_str(drawn);
+        at = held.end.min(r.end).max(at);
+    }
+    out + &text[at..r.end]
 }
 
 /// One run for all of a plain text.
@@ -377,6 +413,20 @@ mod tests {
         // A press without a drag holds nothing.
         s.head = s.anchor;
         assert!(!s.holds(SIDE));
+    }
+
+    /// A copy takes a drawn formula's text for the dots that hold its room, whole even when
+    /// the selection ends inside them.
+    #[test]
+    fn a_copy_reads_what_is_drawn_over_held_room() {
+        let (text, held) = (
+            "so .... and ... end",
+            [(3..7, "x/y".to_owned()), (12..15, "√n".to_owned())],
+        );
+        assert_eq!(shown(text, &held, 0..text.len()), "so x/y and √n end");
+        assert_eq!(shown(text, &held, 5..13), "x/y and √n");
+        assert_eq!(shown(text, &held, 8..11), "and");
+        assert_eq!(shown(text, &[], 0..2), "so");
     }
 
     #[test]

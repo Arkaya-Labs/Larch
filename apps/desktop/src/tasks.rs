@@ -3341,6 +3341,8 @@ fn composer(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
             d.child(div().text_size(u(13.)).text_color(th.ink3).pb(u(6.)).child(
                 if s.task_planning == "disabled" {
                     "Just my steps needs at least one step. Press + to add it."
+                } else if s.task_repeat {
+                    "A repeating task runs the same steps each time. Press + to add them."
                 } else {
                     "No steps: Larch plans them from the goal. Press + to write your own."
                 },

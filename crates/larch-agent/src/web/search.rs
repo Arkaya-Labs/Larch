@@ -331,7 +331,9 @@ fn chain(
     let limited = reasons.iter().any(|r| r.contains(": rate-limited"));
     Err(ToolError::Search(match (limited, keys.is_empty()) {
         (true, true) => {
-            format!("search is rate-limited; add a key in Settings to lift it ({list})")
+            format!(
+                "search is rate-limited; add a search key in Settings > Advanced to lift it ({list})"
+            )
         }
         (true, false) => format!("search is rate-limited ({list})"),
         (false, _) => format!("search failed ({list})"),
@@ -592,6 +594,10 @@ fn parse(p: Provider, body: &str) -> Result<Vec<Hit>, String> {
             let (link, snippet, none) = &HTML[p as usize - Provider::DuckDuckGoHtml as usize];
             let links: Vec<_> = link.captures_iter(body).collect();
             if links.is_empty() && !body.contains(none) {
+                // Mojeek answers a client it suspects with HTTP 200 and a page titled Captcha.
+                if body.contains("<title>Captcha</title>") {
+                    return Err("rate-limited (captcha page)".into());
+                }
                 return Err(changed("no result links and no no-results notice"));
             }
             let hits = links.iter().enumerate().map(|(i, c)| {
@@ -846,6 +852,13 @@ mod tests {
     }
 
     #[test]
+    fn a_captcha_page_is_a_rate_limit_not_a_changed_layout() {
+        let page = "<html><head><title>Captcha</title></head><body>Verify</body></html>";
+        let e = parse(Provider::Mojeek, page).unwrap_err();
+        assert_eq!(e, "rate-limited (captcha page)");
+    }
+
+    #[test]
     fn a_changed_layout_fails_loudly() {
         let page = fixture("changed_layout.html");
         for p in [
@@ -1051,7 +1064,8 @@ mod tests {
         assert_eq!(paid.paths(), ["Serper"]);
     }
 
-    const RATE_LIMITED: &str = "search is rate-limited; add a key in Settings to lift it";
+    const RATE_LIMITED: &str =
+        "search is rate-limited; add a search key in Settings > Advanced to lift it";
 
     #[test]
     fn a_429_marks_the_provider_down_and_the_next_one_answers() {

@@ -135,6 +135,64 @@ pub(crate) fn short(user: &str) -> bool {
     !user.contains('\n') && !user.contains("```") && user.split_whitespace().count() <= SHORT_WORDS
 }
 
+/// What asks for a linked page to be read, as `said` reads the words around the link: a request
+/// to sum it up or explain it, or a question about what it says or whether it is up. Phrases,
+/// not lone nouns: "the summary line" and "a review" ask nothing of a page.
+const READS_PAGE: [&str; 29] = [
+    "summarize",
+    "summarise",
+    "summary of",
+    "tldr",
+    "tl dr",
+    "read this",
+    "read the",
+    "read it",
+    "explain this",
+    "explain the",
+    "review this",
+    "review the",
+    "what does",
+    "what is on",
+    "what s on",
+    "what is in",
+    "what s in",
+    "what is this",
+    "what s this",
+    "this page",
+    "the page",
+    "this article",
+    "the article",
+    "this site",
+    "about this",
+    "key points",
+    "main points",
+    "is down",
+    "is up",
+];
+
+/// One of these beside a link and at most two other words asks for the page too: "read
+/// https://example.com", "explain www.example.com please".
+const READS_LINK: [&str; 5] = ["read", "open", "explain", "review", "summary"];
+
+/// Whether `user`, which holds a link, asks for its page to be read: the link alone, or at most
+/// `SHORT_WORDS` words (on any number of lines, none of them a code block) with one of
+/// `READS_PAGE` outside its links: "Put https://example.com/about in the footer" asks nothing
+/// about the page, whatever its address spells. "Add a Markdown link to https://example.com"
+/// only mentions its link, and so does a long request that ends with one.
+fn reads_page(user: &str) -> bool {
+    let words = user.split_whitespace().count();
+    let link = |w: &&str| {
+        let w = w.to_lowercase();
+        ["http://", "https://", "www."]
+            .iter()
+            .any(|s| w.starts_with(s))
+    };
+    let rest: Vec<&str> = self::words(user).filter(|w| !link(w)).collect();
+    let text = rest.join(" ");
+    let asks = said(&text, &READS_PAGE) || (rest.len() <= 3 && said(&text, &READS_LINK));
+    words == 1 || (words <= SHORT_WORDS && !user.contains("```") && asks)
+}
+
 /// Whether `user`, a chat's first message, asks the web for the latest of something: a short
 /// question about the latest (`web_answer::asks_latest`) that names no path, none of the user's
 /// own things or the chat (`OWN`), and not the clock (`CLOCK`). "My current notes" stays the
@@ -376,7 +434,9 @@ pub(crate) fn user_paths(user: &str) -> Vec<&str> {
 /// message is pasted text or a how-to question, and so does a question about the user's files
 /// (`about_files`) in a chat with nothing attached (`NO_FOLDER`); a web search (not "why did you search"), or a
 /// dispute of a fact that changes, web_answer; a sentence that asks to "remember that",
-/// remember; a PDF path, or a URL of a host on the web, read_papers, which opens the link
+/// remember; a PDF path, or a URL of a host on the web in a message that asks for its page
+/// (`reads_page`: one that only mentions a link leaves reading it to the model), read_papers,
+/// which opens the link
 /// (web_answer would search instead); another path in the allowed folders, any call that reads;
 /// a chat's `first` message that asks the web for the latest (`latest_on_web`), web_answer;
 /// "the paper", or the name of a paper read before (`papers`, the files' stems), read_papers;
@@ -426,7 +486,8 @@ pub(crate) fn force(user: &str, ctx: &ToolCtx, papers: &[String], first: bool) -
         Some(Force::Tool("web_answer"))
     } else if asks_to_remember(user) {
         Some(Force::Tool("remember"))
-    } else if url || inside.iter().any(|p| p.to_lowercase().ends_with(".pdf")) {
+    } else if (url && reads_page(user)) || inside.iter().any(|p| p.to_lowercase().ends_with(".pdf"))
+    {
         Some(Force::Tool("read_papers"))
     } else if !inside.is_empty() {
         Some(Force::Any)
@@ -957,6 +1018,49 @@ mod tests {
                 None,
             ),
             (&format!("error at {app}:3:5"), false, None),
+            // A long request that only mentions a link is not a page to read.
+            (
+                "Reply with all of these: (1) a Python function fib(n) in a code block, (2) the \
+                 quadratic formula as display LaTeX, (3) a markdown table of the four inner \
+                 planets with their diameters in km, (4) a numbered list of three steps to boil \
+                 an egg with one bold word each, (5) a link to https://example.com.",
+                false,
+                None,
+            ),
+            // Nor is a short one that only puts a link somewhere.
+            (
+                "Add a Markdown link to https://example.com labeled Example.",
+                false,
+                None,
+            ),
+            // Nor one whose only word for a page is in the link itself.
+            ("Put https://example.com/about in the footer.", false, None),
+            (
+                "Link to https://example.com/read/this-page from the summary line.",
+                false,
+                None,
+            ),
+            // A request for the page is, with the link on its own line or alone.
+            (
+                "Summarize this page:\nhttps://example.com/a",
+                false,
+                Some(Force::Tool("read_papers")),
+            ),
+            (
+                "https://example.com/a",
+                false,
+                Some(Force::Tool("read_papers")),
+            ),
+            (
+                "read https://example.com/a",
+                false,
+                Some(Force::Tool("read_papers")),
+            ),
+            (
+                "what does this page say: https://example.com/a",
+                false,
+                Some(Force::Tool("read_papers")),
+            ),
             (&format!("how do I add {name} to my PATH"), false, None),
             ("why did you search the web for that?", false, None),
             ("how do I look up a key in a HashMap", false, None),

@@ -54,9 +54,9 @@ usage, rates, taxes or fees; a pay slip gives one income, the net pay (the take-
 out), dated the pay date, and none for gross pay, deductions, taxes, contributions or \
 year-to-date sums; a notice that a plan, policy, membership or lease renews gives one renewal, \
 the price it renews at, dated the notice, due the day it renews, and none for what it costs now. \
-Reply with only a JSON list and no other text: [{\"line\": 12, \"kind\": \"charge\", \"payee\": \
-\"...\", \"amount\": \"$1,850.00\", \"date\": \"2026-10-01\", \"due\": null, \"category\": \
-\"housing\"}]. If no line shows one, reply with only [].";
+Reply with only a JSON list, with no code fence and no other text: [{\"line\": 12, \"kind\": \
+\"charge\", \"payee\": \"...\", \"amount\": \"$1,850.00\", \"date\": \"2026-10-01\", \
+\"due\": null, \"category\": \"housing\"}]. If no line shows one, reply with only [].";
 
 /// Every kind, as the schema and `SYSTEM` name them (`Kind`'s serde names).
 const KINDS: [Kind; 5] = [

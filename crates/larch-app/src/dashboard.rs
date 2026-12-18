@@ -1031,6 +1031,7 @@ impl Inner {
         let failed = |e: store::StoreError| Ended::Failed(e.to_string());
         let audit = Audit::new(&self.data);
         let mut store = Store::open(&self.data).map_err(failed)?;
+        store.read_by(reader.described().0);
         let seen = kept(&store, sources, None);
         (store.refresh(&seen, Utc::now(), |_| Vec::new())).map_err(failed)?;
         for (i, source) in sources.iter().enumerate() {

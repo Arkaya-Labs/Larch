@@ -157,6 +157,10 @@ pub struct AppState {
     /// `HF_TOKEN` is set, and is sent instead of a saved token.
     #[serde(default)]
     pub hf_token_env: bool,
+    /// The web search provider a key is saved for (`SEARCH_PROVIDERS`, the first with one in
+    /// config.toml); never the key.
+    #[serde(default)]
+    pub search_key: Option<String>,
 }
 
 /// What the data folder and the model libraries take on disk, in bytes, by kind.
@@ -270,6 +274,10 @@ pub struct Message {
     /// any other message, and for a result whose call the chat did not keep.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
+    /// That call's arguments, with `tool`: a saved chat's step then reads as the live one did
+    /// ("Read notes.md"), not as its result alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_args: Option<serde_json::Value>,
 }
 
 /// An image `image_add` took for the next message: its reference (the sha256 of its bytes, what

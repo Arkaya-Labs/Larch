@@ -859,6 +859,7 @@ impl App {
         let saved = *lock(&self.inner.max_context_saved);
         let (hf_endpoint, hf_endpoint_env) = self.inner.hub.endpoint_state();
         let (hf_token, hf_token_hub, hf_token_env) = self.inner.hub.token_state();
+        let config = config::load(&self.inner.data).ok();
         AppState {
             health,
             model: st.model.as_ref().map(|m| m.path.clone()),
@@ -873,7 +874,10 @@ impl App {
             libraries: self.libraries(),
             hf_cache: self.inner.hf_cache().map(|d| d.display().to_string()),
             // A config.toml that does not read shows the default, which a chat's own load reports.
-            docs_keep_ready: config::load(&self.inner.data).map_or(true, |c| c.docs_keep_ready),
+            docs_keep_ready: config.as_ref().is_none_or(|c| c.docs_keep_ready),
+            search_key: (config.as_ref())
+                .and_then(|c| c.search_keys.first())
+                .map(|(p, _)| format!("{p:?}").to_lowercase()),
             tasks_web: self.inner.web.load(Ordering::Relaxed),
             // A chat's relative paths start at its first attachment, which the UI has.
             agent_folder: None,
@@ -1493,6 +1497,11 @@ impl App {
                     });
                     // A compaction's summary carries the turns it sums up.
                     (shown_name(&path, first), larch_agent::turns(&h) as u32)
+                }
+                // Held by another Larch (one still closing, as after a quick quit and reopen):
+                // nothing is wrong with it, so it keeps its name; opening it says who has it.
+                Err(e) if e.to_string().ends_with(larch::chat::IN_USE) => {
+                    (shown_name(&path, None), 0)
                 }
                 // Shown, not hidden: opening it gives the same error.
                 Err(e) => (format!("Unreadable: {e:#}"), 0),
@@ -2413,6 +2422,42 @@ impl App {
     /// Sets `docs_keep_ready` in config.toml (a pinned document is exported to disk and read back
     /// after a restart), from the next chat turn; off deletes the pin files already kept.
     pub fn set_docs_keep_ready(&self, on: bool) -> Result<(), String> {
+        self.set_config("docs_keep_ready", Some(&on.to_string()))?;
+        // Off frees the disk the kept documents took (#590 F10); a chat reads them again.
+        if on {
+            return Ok(());
+        }
+        self.clear_kept_documents().map(drop)
+    }
+
+    /// Saves `key` as `provider`'s web search key (config.toml `brave_key = "…"`; `provider` is
+    /// one of `SEARCH_PROVIDERS`), or removes it with None. Searches use it from the next one:
+    /// the keyed provider is asked first, and the key goes to it alone, in a header.
+    pub fn set_search_key(&self, provider: &str, key: Option<&str>) -> Result<(), String> {
+        if !SEARCH_PROVIDERS.contains(&provider) {
+            return Err(format!(
+                "{provider} is not a search provider Larch has a key for."
+            ));
+        }
+        let plain = |k: &&str| {
+            k.chars()
+                .all(|c| c.is_ascii_graphic() && c != '"' && c != '\\')
+        };
+        let value = match key.map(str::trim) {
+            None => None,
+            Some(k) if !k.is_empty() && plain(&k) => Some(format!("\"{k}\"")),
+            Some(_) => return Err("A key is one word of letters, digits and marks.".into()),
+        };
+        self.set_config(&format!("{provider}_key"), value.as_deref())
+    }
+
+    /// Sets `name` to `value` (as TOML) in config.toml, or removes its line with None. The file
+    /// is written readable by the user alone, as it may hold a search key.
+    fn set_config(&self, name: &str, value: Option<&str>) -> Result<(), String> {
+        // One edit at a time, from its read to its rename: two that read the same text would
+        // each write it back without the other's line (a key just removed would return), and
+        // they share the temporary file.
+        let _one = CONFIG_EDIT.lock().unwrap_or_else(PoisonError::into_inner);
         let path = config::path(&self.inner.data);
         let old = match fs::read_to_string(&path) {
             Ok(text) => text,
@@ -2421,13 +2466,7 @@ impl App {
         };
         let dir = path.parent().unwrap_or(&self.inner.data);
         fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
-        let new = with_docs_keep_ready(&old, on);
-        write_synced(&path, &path.with_extension("tmp"), new.as_bytes())?;
-        // Off frees the disk the kept documents took (#590 F10); a chat reads them again.
-        if on {
-            return Ok(());
-        }
-        self.clear_kept_documents().map(drop)
+        mcp::write_private(&path, with_setting(&old, name, value).as_bytes())
     }
 
     /// The chat's documents as its next question reads them (from the agent's extract cache), for
@@ -3462,7 +3501,9 @@ fn remove_orphan(path: &Path, branch: &str) -> Result<(), String> {
 
 /// A chat's title as the chat list shows it: the first words of its first message.
 fn title(first: &str) -> String {
-    larch_agent::user_text(first).chars().take(40).collect()
+    let text = larch_agent::user_text(first);
+    // Punctuation alone is no title to `short_title`: such a message shows as it is.
+    short_title(text).unwrap_or_else(|| text.chars().take(NAME_CHARS).collect())
 }
 
 /// What the model is told when it names a chat.
@@ -3743,11 +3784,16 @@ fn messages(history: Vec<ChatMessage>) -> Vec<Message> {
                         .find(|c| !c.id.is_empty() && c.id == m.tool_call_id)
                         .or_else(|| calls.get(answered).filter(|c| c.id.is_empty()));
                     answered += 1;
-                    by_id.map(|c| c.name.clone())
+                    by_id.map(|c| (c.name.clone(), c.arguments.clone()))
                 }
                 _ => None,
             };
-            Message { tool, ..message(m) }
+            let (tool, tool_args) = tool.unzip();
+            Message {
+                tool,
+                tool_args,
+                ..message(m)
+            }
         })
         .collect()
 }
@@ -3766,6 +3812,7 @@ fn message(m: ChatMessage) -> Message {
         truncated: m.truncated,
         images: m.images,
         tool: None,
+        tool_args: None,
     }
 }
 
@@ -4077,31 +4124,45 @@ const FILE_TYPES: [&str; 39] = [
     "BF16", "", "", "", "TQ1_0", "TQ2_0", "MXFP4_MOE",
 ];
 
+/// File types that name one tensor type: a file made as one holds most of its bytes in it.
+const PLAIN_TYPES: [&str; 8] = ["F32", "F16", "BF16", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0"];
+
 /// The quant a file was made as (`general.file_type`, as its file name spells it), else the type
 /// holding the most tensor bytes: a Q2_K file keeps some tensors in Q3_K, so the bytes alone
-/// mislabel it.
+/// mislabel it. A file type that names one tensor type is believed only when most of the bytes
+/// are of it: an NVFP4 file whose header says Q8_0 (as one build of Inkling 2 Mini does) is
+/// labelled by its bytes.
 fn quant_label<'a>(g: &Gguf, tensors: impl IntoIterator<Item = &'a TensorInfo>) -> String {
-    g.get("general.file_type")
-        .and_then(Value::as_u64)
+    let main = main_type(tensors);
+    let by_bytes = || {
+        main.and_then(|t| gguf::dtype(t).ok())
+            .map_or_else(String::new, |d| format!("{d:?}"))
+    };
+    let named = (g.get("general.file_type").and_then(Value::as_u64))
         .and_then(|t| FILE_TYPES.get(t as usize))
-        .filter(|n| !n.is_empty())
-        .map_or_else(|| main_quant(tensors), |n| (*n).to_owned())
+        .filter(|n| !n.is_empty());
+    match named {
+        None => by_bytes(),
+        Some(n) => {
+            let held = main.and_then(|t| GGML_NAMES.get(t as usize)).copied();
+            match held.filter(|h| PLAIN_TYPES.contains(n) && h != n && !h.is_empty()) {
+                Some(held) => held.to_owned(),
+                None => (*n).to_owned(),
+            }
+        }
+    }
 }
 
-/// The type holding the most tensor bytes, or "" when that type is not one larch knows.
+/// The tensor type holding the most bytes.
 // ponytail: the engine's `Weights::quant` is private; the type holding the most bytes is
 // recomputed here until larch-engine exposes it.
-fn main_quant<'a>(tensors: impl IntoIterator<Item = &'a TensorInfo>) -> String {
+fn main_type<'a>(tensors: impl IntoIterator<Item = &'a TensorInfo>) -> Option<u32> {
     let mut by_type = BTreeMap::new();
     for t in tensors {
         let n: &mut u64 = by_type.entry(t.ggml_type).or_default();
         *n = n.saturating_add(t.bytes);
     }
-    by_type
-        .into_iter()
-        .max_by_key(|&(_, b)| b)
-        .and_then(|(t, _)| gguf::dtype(t).ok())
-        .map_or_else(String::new, |d| format!("{d:?}"))
+    by_type.into_iter().max_by_key(|&(_, b)| b).map(|(t, _)| t)
 }
 
 /// The name shown in the model picker and in messages about the model.
@@ -4205,24 +4266,41 @@ fn write_synced(path: &Path, temp: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
-/// config.toml's text with `docs_keep_ready` set: its line replaced where there is one, else added.
-fn with_docs_keep_ready(text: &str, on: bool) -> String {
-    let line = format!("docs_keep_ready = {on}");
+/// The web search providers a key can be saved for, as config.toml names them (`<name>_key`).
+pub const SEARCH_PROVIDERS: [&str; 4] = ["brave", "serper", "tavily", "exa"];
+
+/// Held while config.toml is read, edited and replaced (`App::set_config`).
+static CONFIG_EDIT: Mutex<()> = Mutex::new(());
+
+/// config.toml's text with `name` set to `value`: its line replaced where there is one, else
+/// added; with None its line is gone. Every other line stays as written, and so does a
+/// byte-order mark at the start, which the loader reads past: left on the first line it hid
+/// that line's name, so a key there was neither replaced nor removed.
+fn with_setting(text: &str, name: &str, value: Option<&str>) -> String {
+    const BOM: char = '\u{feff}';
+    let (mark, text) = match text.strip_prefix(BOM) {
+        Some(rest) => (BOM.to_string(), rest),
+        None => (String::new(), text),
+    };
+    let line = value.map(|v| format!("{name} = {v}"));
     let mut found = false;
     let mut out: Vec<&str> = text
         .lines()
-        .map(|l| match l.split_once('=') {
-            Some((k, _)) if k.trim() == "docs_keep_ready" => {
+        .filter_map(|l| match l.split_once('=') {
+            Some((k, _)) if k.trim() == name => {
                 found = true;
-                line.as_str()
+                line.as_deref()
             }
-            _ => l,
+            _ => Some(l),
         })
         .collect();
-    if !found {
-        out.push(&line);
+    if let Some(line) = line.as_deref().filter(|_| !found) {
+        out.push(line);
     }
-    out.join("\n") + "\n"
+    match out.is_empty() {
+        true => mark,
+        false => mark + &out.join("\n") + "\n",
+    }
 }
 
 fn engine_error(e: EngineError) -> String {
@@ -4961,6 +5039,16 @@ mod tests {
     /// The kept title loses words past 40 characters and its loose ends; punctuation alone is
     /// no title.
     #[test]
+    fn a_first_message_is_cut_at_a_word() {
+        assert_eq!(
+            title("Write a 600 word story about a lighthouse keeper"),
+            "Write a 600 word story about a"
+        );
+        assert_eq!(title("hello"), "hello");
+        assert_eq!(title("?!"), "?!");
+    }
+
+    #[test]
     fn a_long_title_is_cut_at_a_word() {
         assert_eq!(
             short_title(" Two-Player Connect-4 Game.\n").as_deref(),
@@ -5221,6 +5309,12 @@ mod tests {
         let mut g = Gguf::parse(&larch_model::tiny::gguf(larch_model::Arch::Llama, 3)).unwrap();
         g.kv.insert("general.file_type".into(), Value::U32(10));
         assert_eq!(quant_label(&g, &g.tensors), "Q2_K");
+        // A header that says Q8_0 over tensors of another type is not believed.
+        g.kv.insert("general.file_type".into(), Value::U32(7));
+        g.tensors.iter_mut().for_each(|t| t.ggml_type = 40);
+        assert_eq!(quant_label(&g, &g.tensors), "NVFP4");
+        g.tensors.iter_mut().for_each(|t| t.ggml_type = 8);
+        assert_eq!(quant_label(&g, &g.tensors), "Q8_0");
         g.tensors[0].ggml_type = 10;
         assert!(!runnable(&g));
         g.tensors[1].ggml_type = 30;
@@ -5351,12 +5445,79 @@ mod tests {
     /// The setting replaces its line, or is added, and leaves the other lines as they are.
     #[test]
     fn docs_keep_ready_is_set_in_config_text() {
-        assert_eq!(with_docs_keep_ready("", false), "docs_keep_ready = false\n");
+        let set = |text| with_setting(text, "docs_keep_ready", Some("false"));
+        assert_eq!(set(""), "docs_keep_ready = false\n");
         let kept = "# mine\nthinking = \"off\"\n  docs_keep_ready=true # old\nweb_pages = 3\n";
         assert_eq!(
-            with_docs_keep_ready(kept, false),
+            set(kept),
             "# mine\nthinking = \"off\"\ndocs_keep_ready = false\nweb_pages = 3\n"
         );
+        // Removed, its line goes and the others stay; removing what is not there changes nothing.
+        assert_eq!(
+            with_setting(kept, "docs_keep_ready", None),
+            "# mine\nthinking = \"off\"\nweb_pages = 3\n"
+        );
+        assert_eq!(with_setting("", "brave_key", None), "");
+        // A byte-order mark stays where it is, and the line after it is found.
+        let marked = "\u{feff}serper_key = \"old\"\nweb_pages = 3\n";
+        assert_eq!(
+            with_setting(marked, "serper_key", Some("\"new\"")),
+            "\u{feff}serper_key = \"new\"\nweb_pages = 3\n"
+        );
+        assert_eq!(
+            with_setting(marked, "serper_key", None),
+            "\u{feff}web_pages = 3\n"
+        );
+    }
+
+    /// A search key is saved in config.toml for the agent's search to read, shown by its
+    /// provider alone, kept from other users, and removed again; a key that would break the
+    /// file's line is refused.
+    #[test]
+    fn a_search_key_is_saved_private_and_removed() {
+        let dir = std::env::temp_dir().join(format!("larch-search-key-{}", std::process::id()));
+        let app = App::new(dir.clone(), larch_kernels::CPU, |_| {}).unwrap();
+        assert_eq!(app.app_state().search_key, None);
+        app.set_search_key("serper", Some(" sk-123_ab ")).unwrap();
+        assert_eq!(app.app_state().search_key.as_deref(), Some("serper"));
+        let path = config::path(&dir);
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "serper_key = \"sk-123_ab\"\n");
+        assert_eq!(config::load(&dir).unwrap().search_keys.len(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        // Another setting keeps the key and the file's privacy.
+        app.set_docs_keep_ready(true).unwrap();
+        assert_eq!(app.app_state().search_key.as_deref(), Some("serper"));
+        for bad in ["", "two words", "a\"b", "a\\b"] {
+            assert!(app.set_search_key("serper", Some(bad)).is_err(), "{bad:?}");
+        }
+        assert!(app.set_search_key("bing", Some("k")).is_err());
+        // Edits that overlap each keep the other's line.
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let app = &app;
+                s.spawn(move || match i % 2 {
+                    0 => app.set_search_key("brave", Some("k")).unwrap(),
+                    _ => app.set_docs_keep_ready(true).unwrap(),
+                });
+            }
+        });
+        let text = fs::read_to_string(&path).unwrap();
+        for line in ["serper_key", "brave_key", "docs_keep_ready = true"] {
+            assert!(text.contains(line), "{line} in {text:?}");
+        }
+        app.set_search_key("brave", None).unwrap();
+        app.set_search_key("serper", None).unwrap();
+        assert_eq!(app.app_state().search_key, None);
+        drop(app);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Unload stops a naming job and waits for it to let go of its engine, refusing while it

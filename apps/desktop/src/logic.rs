@@ -10,7 +10,7 @@ use larch_agent::folio::{
     cite::{self, CiteResult},
     map,
 };
-use larch_app::contract::DocState;
+use larch_app::contract::{DocState, Intent};
 use regex::Regex;
 use serde_json::Value;
 
@@ -654,6 +654,17 @@ pub fn paper_message(text: &str) -> Option<(String, Vec<String>)> {
     (1..=8).contains(&files.len()).then_some((question, files))
 }
 
+re!(
+    TASK_MSG,
+    r#"^Use (?:(?:research|web_answer) with|ask_docs with folder "(?:[^"\\]|\\.)*" and) question ("(?:[^"\\]|\\.)*")\. (?:Keep source quotes|Cite the exact file)"#
+);
+
+/// A saved Web, Research or documents request as the user typed it: `prompt` wraps the question
+/// in words for the model, which the live chat never shows.
+pub fn task_message(text: &str) -> Option<String> {
+    serde_json::from_str(&TASK_MSG.captures(text)?[1]).ok()
+}
+
 /// What "+ Attach" does with the picked `paths`: the images, which join the next message, and the
 /// paths of every other file or folder, a PDF, Markdown or text file too, which are attached to
 /// the chat: Folio reads its documents, ask_docs and the file tools the rest. A paper kept aside
@@ -820,6 +831,19 @@ pub fn send_task(chip: Option<&str>, typed: &str, repo: bool, files: bool) -> Op
         // Images with no words are a plain chat turn: the model reads them.
         None if typed.is_empty() || files => None,
         None => research_mode(typed),
+    }
+}
+
+/// The intent a send carries. The Code chip on a folder is a change only where code mode is on
+/// (`AppState::code_mode`): off, the core answers a change with no tool, so the turn goes as any
+/// other, with its file tools in the folder.
+pub fn send_intent(chip: Option<&str>, repo: bool, code_mode: bool) -> Option<Intent> {
+    match chip {
+        Some("Code") if repo && code_mode => Some(Intent::Change),
+        Some("Code") if repo => None,
+        Some("Code") => Some(Intent::Code),
+        Some("Write") => Some(Intent::Chat),
+        _ => None,
     }
 }
 
@@ -1138,6 +1162,8 @@ pub fn tidy_sum(name: &str, sum: &str) -> String {
         "write_file" if sum.starts_with("wrote ") && sum.contains(" bytes to ") => {
             format!("{} bytes", &sum[6..sum.find(" bytes").unwrap_or(6)])
         }
+        // The fact's file name: the step's line already quotes the fact.
+        "remember" => String::new(),
         "search" if sum.starts_with("no line matches ") => "no matches".into(),
         "search" => lines.map_or("1 match".into(), |n| format!("{n} matches")),
         "view" => lines.map_or("1 line".into(), |n| format!("{n} lines")),
@@ -1468,8 +1494,8 @@ pub enum Span {
     Strike,
     /// A link's words, and where it goes.
     Link(String),
-    /// Inline math, as Unicode (`math::unicode`).
-    Math,
+    /// Inline math, as Unicode (`math::unicode`), and its TeX source.
+    Math(String),
 }
 
 re!(
@@ -1519,7 +1545,8 @@ pub fn spans(s: &str) -> Vec<(String, Span)> {
             if price || tex.len() > 300 {
                 push(whole.as_str(), Span::Plain);
             } else {
-                push(&crate::math::unicode(tex.as_str()), Span::Math);
+                let tex = tex.as_str();
+                push(&crate::math::unicode(tex), Span::Math(tex.to_owned()));
             }
         } else {
             // `\$`: a dollar sign.
@@ -2092,6 +2119,16 @@ mod tests {
         assert_eq!(research_mode("What does the word research mean?"), None);
     }
 
+    /// The Code chip on a folder is a change only with code mode on; off, it is an ordinary turn.
+    #[test]
+    fn the_code_chip_is_a_change_only_with_code_mode_on() {
+        assert_eq!(send_intent(Some("Code"), true, true), Some(Intent::Change));
+        assert_eq!(send_intent(Some("Code"), true, false), None);
+        assert_eq!(send_intent(Some("Code"), false, false), Some(Intent::Code));
+        assert_eq!(send_intent(Some("Write"), true, true), Some(Intent::Chat));
+        assert_eq!(send_intent(None, true, true), None);
+    }
+
     /// With files attached, a message's words never send it to research or the web; the chips
     /// still do (#591 review).
     #[test]
@@ -2255,6 +2292,7 @@ mod tests {
             "Looking for *.rs"
         );
         assert_eq!(tidy_sum("list_dir", "1 lines"), "1 item");
+        assert_eq!(tidy_sum("remember", "user-s-dog-is-named-biscuit"), "");
         assert_eq!(tidy_sum("write_file", "wrote 120 bytes to /a"), "120 bytes");
         assert_eq!(
             tidy_sum("run_tests", "4 passed, 1 failed"),
@@ -2419,12 +2457,24 @@ mod tests {
         );
     }
 
+    /// A saved task request reads as the question typed, whatever it holds; other text is left.
+    #[test]
+    fn a_saved_task_request_is_its_question() {
+        let q = "What changed in \"v2\"? Compare a\\b.";
+        for task in [Task::Web, Task::Research, Task::Docs] {
+            let sent = prompt(task, q, "/home/me/my \"notes\"").unwrap();
+            assert_eq!(task_message(&sent).as_deref(), Some(q), "{sent}");
+        }
+        assert_eq!(task_message("Use web_answer with question, please"), None);
+        assert_eq!(task_message("What is 2+2?"), None);
+    }
+
     /// `$…$` is math, but prices are not: `$5 and $10`, `$20/$30`.
     #[test]
     fn inline_math_and_dollars() {
         let math = |s: &str| -> Vec<String> {
             (spans(s).into_iter())
-                .filter(|(_, k)| *k == Span::Math)
+                .filter(|(_, k)| matches!(k, Span::Math(_)))
                 .map(|(t, _)| t)
                 .collect()
         };
@@ -2438,7 +2488,10 @@ mod tests {
         // The character after a closing `$` is not used up.
         assert_eq!(
             spans("$x$**b**"),
-            [("x".into(), Span::Math), ("b".into(), Span::Bold)]
+            [
+                ("x".into(), Span::Math("x".into())),
+                ("b".into(), Span::Bold)
+            ]
         );
         // Long inline math stays as written.
         let long = format!("${}$", "x+".repeat(200) + "x");
