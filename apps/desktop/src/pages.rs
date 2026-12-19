@@ -1299,13 +1299,19 @@ fn discover(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                                             t.split(" · ")
                                                 .map(|p| tag(&th2, p.to_owned()))
                                                 .collect::<Vec<_>>()
-                                        })),
+                                        }))
+                                        // With the quant dropdown, "Reads images" no longer fit
+                                        // beside it and ran under the next column's note.
+                                        .when(reads_images(r.m, r.file), |d| {
+                                            d.child(tag(&th2, "Reads images".to_owned()))
+                                        }),
                                 ),
                         )
                         .child(
                             div()
                                 .w(u(200.))
                                 .flex()
+                                .flex_wrap()
                                 .gap(u(8.))
                                 .items_baseline()
                                 // The row opens the list of every quant in the repo; the
@@ -1334,10 +1340,7 @@ fn discover(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                                         .text_size(u(13.))
                                         .text_color(th2.ink3)
                                         .child(logic::gb(f.size_bytes))
-                                }))
-                                .when(reads_images(r.m, r.file), |d| {
-                                    d.child(tag(&th2, "Reads images".to_owned()))
-                                }),
+                                })),
                         )
                         .child(div().w(u(280.)).child(fit))
                         .child(
