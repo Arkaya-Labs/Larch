@@ -151,8 +151,10 @@ jobs:
         run: xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
       - run: rustup toolchain install  # the channel in rust-toolchain.toml
       # Tests first: the workspace build unifies features and relinks release/larch*, so the
-      # build after it leaves the -p binaries that ship.
+      # build after it leaves the -p binaries that ship. A release skips them, as the check job
+      # does: ci.yml ran them on this commit's push to dev, and the archives are built afresh.
       - run: cargo test --locked --release --workspace
+        if: ${{ !inputs.release }}
       - run: cargo build --locked --release -p larch -p larch-agent
         if: ${{ !inputs.release }}
       # Loose files, as the Windows and Linux packages hold; no ._* AppleDouble files.
