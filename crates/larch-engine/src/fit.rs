@@ -204,35 +204,59 @@ fn kv_block_charge_with(backend: Backend, c: &ModelConfig, kv: DType, in_place: 
 /// its copy holds the file's bytes, and Splash keeps max(2 %, 1 GiB) under the working set for the
 /// same load (8 Dec, M5 24 GB, q36, 4 chats with the drafter: 1,762 KV blocks against 1,440
 /// native). Raise it if a planes load shows memory pressure level 2 where the mapped one does not.
-/// On Metal it is at least [`other_gpu_bytes`], what other processes hold of the GPU budget.
+/// On Metal, when other processes hold more of the GPU budget than a desktop does
+/// ([`DESKTOP_GPU`]), it is at least what they hold ([`other_gpu_bytes`]).
 fn headroom(before: &DeviceProps, c: &ModelConfig, mapped: bool) -> u64 {
     let tuned = tuned_headroom(before, c, mapped);
-    if before.backend == Backend::Metal {
-        tuned.max(other_gpu_bytes())
-    } else {
-        tuned
+    if before.backend != Backend::Metal {
+        return tuned;
+    }
+    match other_gpu_bytes(before) {
+        others if others > DESKTOP_GPU => tuned.max(others),
+        _ => tuned,
     }
 }
 
-/// GPU memory in use by every process when this one first planned a load on Metal: Larch's own
-/// memory is not on the GPU yet then, so it is other apps' (a Blender render, the window server).
+/// What other processes may hold of the GPU before a Metal plan reserves it: a desktop's own use is
+/// already priced by the tuned headroom, so a quiet machine plans as before. On the 24 GB M5 Pro the
+/// window server alone read 678 and 790 MB, and 966 MB with one browser tab open, against a tuned
+/// MoE headroom of 763 MB, and those loads served; beside Blender's 2.0 to 2.6 GB they faulted
+/// (18-19 Dec 2026). Revisit if a fault's `Insufficient Memory` shows up with other apps under it.
+const DESKTOP_GPU: u64 = 1 << 30;
+
+/// GPU memory in use by other processes when this one first planned a load on Metal (a Blender
+/// render, the window server): the driver's system-wide figure less this process's own allocations
+/// then (the app's window shares its Metal device), with none of the model on the GPU yet.
 /// Metal's `vram_free` counts only this process's allocations, but a command buffer's memory must
 /// fit in one budget the whole machine shares, about the working set Metal reports: on the 24 GB
 /// M5 Pro, beside Blender's 2.0 to 2.6 GB, m18 planned 18.9 GB under the 4 % headroom, and its
 /// first JSON request ended the device with `Insufficient Memory`; planned to 16.6 GB it served
 /// every request (18 Dec 2026). Read once, so every plan in the process prices the same reserve.
 // ponytail: a load later in a long-lived process (the app's model switch) keeps the first reading,
-// and an app that starts on the GPU after the load is not seen; restart serve after starting one.
-fn other_gpu_bytes() -> u64 {
+// and an app that starts on the GPU after the load is not seen; restart serve, or reopen the app,
+// after starting one. Reading per load needs the reading carried with the load's `before`.
+fn other_gpu_bytes(before: &DeviceProps) -> u64 {
     #[cfg(test)]
-    return tests::OTHER_GPU.get();
+    return others(tests::GPU_IN_USE.get(), before);
     #[cfg(all(not(test), target_os = "macos"))]
     {
         static READ: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        *READ.get_or_init(|| larch_sys::apple_gpu::gpu_memory_in_use().unwrap_or(0))
+        *READ.get_or_init(|| {
+            larch_sys::apple_gpu::gpu_memory_in_use().map_or(0, |used| others(used, before))
+        })
     }
     #[cfg(all(not(test), not(target_os = "macos")))]
-    0
+    {
+        let _ = before;
+        0
+    }
+}
+
+/// Of `used`, the GPU memory every process holds, what is not this process's: Metal's
+/// `vram_total - vram_free` is its `currentAllocatedSize`.
+#[cfg(any(test, target_os = "macos"))]
+fn others(used: u64, before: &DeviceProps) -> u64 {
+    used.saturating_sub(before.vram_total.saturating_sub(before.vram_free))
 }
 
 fn tuned_headroom(before: &DeviceProps, c: &ModelConfig, mapped: bool) -> u64 {
@@ -1222,8 +1246,9 @@ pub(crate) fn fit_seats(
 #[cfg(test)]
 mod tests {
     thread_local! {
-        /// What [`super::other_gpu_bytes`] reads in a test: no other process, unless set.
-        pub(super) static OTHER_GPU: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// The system-wide GPU memory in use [`super::other_gpu_bytes`] reads in a test: none, unless
+        /// set.
+        pub(super) static GPU_IN_USE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 
     use larch_kernels::{Backend, DType, DeviceProps};
@@ -1803,30 +1828,43 @@ mod tests {
         assert!(h.max_seqs_fit >= 4 * d.max_seqs_fit, "{h:?} against {d:?}");
     }
 
-    /// On Metal the headroom keeps free at least what other processes hold of the GPU, so a plan
-    /// beside another GPU app is smaller (18 Dec, M5 Pro: m18 beside Blender ended its device with
-    /// `Insufficient Memory`); less than the tuned headroom changes nothing, and CUDA ignores it.
+    /// On Metal the headroom keeps free at least what other processes hold of the GPU when that is
+    /// more than a desktop holds, so a plan beside another GPU app is smaller (18 Dec, M5 Pro: m18
+    /// beside Blender ended its device with `Insufficient Memory`). A desktop's own use (a browser
+    /// open) and this process's allocations change nothing, and CUDA ignores it.
     #[test]
     fn metal_headroom_keeps_what_other_apps_hold() {
         let mut moe = m8b();
         moe.arch = larch_model::Arch::Qwen3Moe;
         let metal = card(Backend::Metal, 8 << 30, DeviceProps::CAP_UNIFIED);
         let cuda = card(Backend::Cuda, 8 << 30, 0);
-        OTHER_GPU.set(100 << 20);
-        assert_eq!(super::headroom(&metal, &moe, true), (8 << 30) / 25);
-        OTHER_GPU.set(2 << 30);
+        let tuned = (8 << 30) / 25;
+        GPU_IN_USE.set(100 << 20);
+        assert_eq!(super::headroom(&metal, &moe, true), tuned);
+        // A desktop with a browser: more than the tuned headroom, still under DESKTOP_GPU.
+        GPU_IN_USE.set(966 << 20);
+        assert_eq!(super::headroom(&metal, &moe, true), tuned);
+        GPU_IN_USE.set(2 << 30);
         assert_eq!(super::headroom(&metal, &moe, true), 2 << 30);
         assert_eq!(super::headroom(&metal, &moe, false), 2 << 30);
-        OTHER_GPU.set(1 << 30);
-        assert_eq!(super::headroom(&metal, &moe, false), (8 << 30) / 20 * 3);
         assert_eq!(super::headroom(&cuda, &moe, true), 512 << 20);
+        // Above a desktop's but under a dense or unmapped MoE's tuned headroom: the tuned one.
+        GPU_IN_USE.set(1100 << 20);
+        assert_eq!(super::headroom(&metal, &moe, false), (8 << 30) / 20 * 3);
+        // This process's own allocations (the app's window) are not another app's.
+        let mut own = metal.clone();
+        own.vram_free -= 1 << 30;
+        GPU_IN_USE.set(2 << 30);
+        assert_eq!(super::headroom(&own, &moe, true), tuned);
+        GPU_IN_USE.set(3 << 30);
+        assert_eq!(super::headroom(&own, &moe, true), 2 << 30);
         // The weights get that much less room, as the plan beside the other app must.
         let room = || super::weights_room(&metal, &moe, (4096, 0.85, 1), 0, true, DType::F16);
-        OTHER_GPU.set(0);
+        GPU_IN_USE.set(0);
         let quiet = room();
-        OTHER_GPU.set(2 << 30);
-        assert_eq!(quiet - room(), (2 << 30) - (8 << 30) / 25);
-        OTHER_GPU.set(0);
+        GPU_IN_USE.set(2 << 30);
+        assert_eq!(quiet - room(), (2 << 30) - tuned);
+        GPU_IN_USE.set(0);
     }
 
     /// Any MoE on a unified GPU (Qwen 3 or Qwen 3.5) leaves 15 % to the OS, 4 % on Metal when its

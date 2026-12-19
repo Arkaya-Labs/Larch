@@ -45,9 +45,10 @@ before 1.0, a minor version can change interfaces and file formats.
   the pay slips read (`bench/agent/ledger-recall`).
 
 ### Engine
-- On a Mac, a load keeps free the GPU memory other apps hold when it plans, so a model no longer
-  loses its GPU with `Insufficient Memory` beside another GPU app: beside a Blender render on a
-  24 GB Mac, m18 and q36 each failed on their first request, and now serve.
+- On a Mac, when other apps hold more of the GPU than a desktop does (about 1 GB), a load keeps
+  that memory free when it plans, so a model no longer loses its GPU with `Insufficient Memory`
+  beside another GPU app: beside a Blender render on a 24 GB Mac, m18 and q36 each failed on their
+  first request, and now serve. A quiet desktop plans as before.
 - A GPU fault's log names the GPU's own reason on a `larch fault detail:` line, such as Metal's
   `Insufficient Memory` or a GPU timeout.
 
