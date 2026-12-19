@@ -1489,7 +1489,7 @@ pub enum Span {
 
 re!(
     INLINE,
-    r"`([^`\n]+)`|\*\*([^*\n]+)\*\*|(^|[\s(])[*_]([^*_\n]+)[*_]([\s).,;:!?]|$)|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|~~([^~\n]+)~~|\$\$([^$\n]+)\$\$|\\\((.+?)\\\)|\\\$|\$([^\s$](?:[^$\n]*[^\s$\\])?)\$"
+    r"`([^`\n]+)`|\*\*([^*\n]+)\*\*|(^|[\s(])[*_]([^*_\n]+)[*_]([\s).,;:!?]|$)|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|~~([^~\n]+)~~|\$\$([^$\n]+)\$\$|\\\((.+?)\\\)|\\\$|\$([^\s$](?:[^$\n]*[^\s$\\])?)\$|\$[ \t]+([^\s$](?:[^$\n]*[^\s$\\])?)[ \t]+\$"
 );
 
 /// A line split into spans: inline code, bold, italics, struck text, links and inline math.
@@ -1526,12 +1526,17 @@ pub fn spans(s: &str) -> Vec<(String, Span)> {
             }
         } else if m.get(8).is_some() {
             push(g(8), Span::Strike);
-        } else if let Some(tex) = m.get(9).or(m.get(10)).or(m.get(11)) {
-            // `$20/$30` is two prices: a `$…$` right before a digit is not math. Long math stays
-            // as written.
-            let price =
-                m.get(11).is_some() && s[whole.end()..].starts_with(|c: char| c.is_ascii_digit());
-            if price || tex.len() > 300 {
+        } else if let Some(tex) = m.get(9).or(m.get(10)).or(m.get(11)).or(m.get(12)) {
+            // `$20/$30` is two prices: a `$…$` right before a digit is not math. Models also pad
+            // math with spaces (`$ x^2 + 5 $`); padded, it is math only with a TeX or operator
+            // sign in it, so `$ 5 for that and $ 10` stays prices. Long math stays as written.
+            let price = (m.get(11).is_some() || m.get(12).is_some())
+                && s[whole.end()..].starts_with(|c: char| c.is_ascii_digit());
+            let words = m.get(12).is_some()
+                && !tex
+                    .as_str()
+                    .contains(['\\', '^', '_', '=', '{', '+', '<', '>']);
+            if price || words || tex.len() > 300 {
                 push(whole.as_str(), Span::Plain);
             } else {
                 let tex = tex.as_str();
@@ -2482,6 +2487,16 @@ mod tests {
         };
         assert_eq!(math("so $x^2$ grows, \\(\\alpha\\) too"), ["x²", "α"]);
         assert_eq!(math("then $$a_1$$ ends"), ["a₁"]);
+        // Math padded with spaces, as Qwen 4 writes it.
+        assert_eq!(
+            math("of $ x^2 + 5 $ is: $ \\frac{d}{dx}(5) = 0 $ (a constant), so $ 2x + 3x^2 $."),
+            [
+                crate::math::unicode("x^2 + 5"),
+                crate::math::unicode("\\frac{d}{dx}(5) = 0"),
+                crate::math::unicode("2x + 3x^2"),
+            ]
+        );
+        assert!(math("I paid $ 5 for that and $ 10 for this").is_empty());
         assert!(math("it costs $5 and $10 later").is_empty());
         assert!(math("from $20/$30 a month").is_empty());
         assert!(math("pay \\$5 and \\$6").is_empty());
