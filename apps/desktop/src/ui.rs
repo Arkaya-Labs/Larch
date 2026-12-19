@@ -3748,11 +3748,12 @@ pub fn relaunch(prefs: &Prefs, models: &[ModelEntry]) -> Option<(String, String,
 /// before split sets, else the smallest. Only a repo with no file the engine `loads` offers another
 /// quant: a Q2_K that fits is no use when the engine cannot load it. A `draft` file is a
 /// speculative-decoding helper (an MTP layer or a small drafter), never the model the repo is
-/// named for, so it comes last.
+/// named for, so it comes last. When every file looks like one, the words name the model itself
+/// (an "…-MTP-GGUF" repo), so none is a helper and the quant preference holds.
 pub fn pick_file(files: &[HfFile], have: Option<u64>) -> Option<&HfFile> {
     // By name: "draft" or "dflash" anywhere, or "mtp" as a whole word of the path (an `MTP/` folder,
     // an `mtp-` file).
-    let draft = |f: &HfFile| {
+    let named = |f: &HfFile| {
         let name = f.file.to_ascii_lowercase();
         name.contains("draft")
             || name.contains("dflash")
@@ -3760,6 +3761,8 @@ pub fn pick_file(files: &[HfFile], have: Option<u64>) -> Option<&HfFile> {
                 .split(|c: char| !c.is_ascii_alphanumeric())
                 .any(|w| w == "mtp")
     };
+    let all = files.iter().all(named);
+    let draft = |f: &HfFile| !all && named(f);
     let at = |f: &HfFile| QUANTS.iter().position(|q| q.eq_ignore_ascii_case(&f.quant));
     let known = files.iter().any(|f| loads(&f.quant));
     let rank = |f: &HfFile| {
@@ -8460,6 +8463,15 @@ mod tests {
             file("Q8_0", 9., 2),
         ];
         assert_eq!(pick_file(&named, have).unwrap().quant, "Q4_K_M");
+        // A repo whose model files all carry "MTP" in their names keeps the quant preference
+        // instead of falling back to the smallest file.
+        let mtp = |quant: &str, gb: f64| HfFile {
+            file: format!("Model-35B-MTP-{quant}.gguf"),
+            ..file(quant, gb, 1)
+        };
+        let f = [mtp("Q3_K_M", 16.), mtp("Q4_K_M", 21.), mtp("Q8_0", 37.)];
+        let big = Some((48. * logic::GIB) as u64);
+        assert_eq!(pick_file(&f, big).unwrap().quant, "Q4_K_M");
     }
 
     /// A send refused with no model loaded gives back its mode, attachment and folder, so the
