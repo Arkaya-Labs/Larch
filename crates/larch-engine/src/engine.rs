@@ -3978,12 +3978,17 @@ impl Engine {
             match catch_unwind(AssertUnwindSafe(|| self.turn())) {
                 Ok(Ok(true)) => {}
                 Ok(Ok(false)) => break None,
-                Ok(Err(e)) => break Some(backend_fault(e.code())),
-                Err(_) => break Some((FaultCode::Panic, EngineError::Internal(0))),
+                Ok(Err(e)) => break Some((backend_fault(e.code()), larch_kernels::last_error())),
+                Err(_) => {
+                    break Some(((FaultCode::Panic, EngineError::Internal(0)), String::new()));
+                }
             }
         };
         if !self.failed() {
-            self.stop(fault);
+            match fault {
+                Some((fault, detail)) => self.fault(fault, detail),
+                None => self.stop(None),
+            }
         }
     }
 
@@ -4654,13 +4659,21 @@ impl Engine {
         job(model.transformer(), &self.s);
     }
 
+    /// Ends the engine on a fault (9.11), as [`Self::stop`] does, logging `detail`: the kernel
+    /// library's text for a failed backend status (Metal's command-buffer error, say), read on this
+    /// thread right after the call that failed, else empty. A status Rust made itself (a missing
+    /// plan, say) leaves the text of this thread's last failed library call, which may be older.
+    fn fault(&mut self, fault: (FaultCode, EngineError), detail: String) {
+        crate::lifecycle::fault(&self.sh, fault, &detail, self.opts.on_fault);
+    }
+
     /// Ends the engine (9.11). Health leaves Ready first, under the lock `submit` sends under, so the
     /// drain below sees every accepted request. On a fault, running requests get its error and queued
     /// ones `NotReady(Failed)`, and with `OnFault::Exit` the process exits with code 3; on shutdown
     /// every request gets `NotReady(Draining)`. The KV accounting is not touched: it may be what failed.
     fn stop(&mut self, fault: Option<(FaultCode, EngineError)>) {
         if let Some(fault) = fault {
-            crate::lifecycle::fault(&self.sh, fault, self.opts.on_fault);
+            self.fault(fault, String::new());
             return;
         }
         let now = self.sh.now();
@@ -5821,18 +5834,23 @@ impl Engine {
                 )),
             ),
             result => {
-                let (fault, error) = match result {
-                    Ok(Err(LoadError::Backend(code))) => backend_fault(code),
+                let ((fault, error), detail) = match result {
+                    Ok(Err(LoadError::Backend(code))) => {
+                        (backend_fault(code), larch_kernels::last_error())
+                    }
                     Ok(Err(e)) => (
-                        FaultCode::LoadError,
-                        EngineError::Internal(crate::invalid::RELOAD_MODEL | e.code()),
+                        (
+                            FaultCode::LoadError,
+                            EngineError::Internal(crate::invalid::RELOAD_MODEL | e.code()),
+                        ),
+                        String::new(),
                     ),
-                    Err(_) => (FaultCode::Panic, EngineError::Internal(0)),
+                    Err(_) => ((FaultCode::Panic, EngineError::Internal(0)), String::new()),
                     Ok(Ok(_)) => unreachable!(),
                 };
                 // The pool reset's and dropped carries' Reload reclaims, while the ring is open.
                 self.flush_spans();
-                self.stop(Some((fault, error)));
+                self.fault((fault, error), detail);
                 (false, Err(error))
             }
         };
@@ -10409,6 +10427,7 @@ mod tests {
         crate::lifecycle::fault(
             &h.shared,
             (FaultCode::DeviceLost, EngineError::DeviceLost),
+            "",
             crate::OnFault::Fail,
         );
         release.send(()).unwrap();
@@ -10473,6 +10492,7 @@ mod tests {
         crate::lifecycle::fault(
             &e.sh,
             (FaultCode::Panic, EngineError::Internal(0)),
+            "",
             crate::OnFault::Fail,
         );
         e.end_ab(AbEnd::Stop);
