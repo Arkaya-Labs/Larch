@@ -361,7 +361,12 @@ pub(crate) fn watchdog(
                 if sh.watch.expired(sh.now()) {
                     // ponytail: EngineError has no Timeout contract variant; upgrade when the records
                     // owner adds the approved variant. DeviceLost requires the same process restart.
-                    fault(&sh, (FaultCode::Timeout, EngineError::DeviceLost), on_fault);
+                    fault(
+                        &sh,
+                        (FaultCode::Timeout, EngineError::DeviceLost),
+                        "",
+                        on_fault,
+                    );
                     if sh.watch.stopped.load(Ordering::Acquire) {
                         return;
                     }
@@ -377,8 +382,15 @@ pub(crate) fn watchdog(
         })
 }
 
-/// Serializes final host records and closes admission before notifying any caller.
-pub(crate) fn fault(sh: &Shared, (code, error): (FaultCode, EngineError), on_fault: OnFault) {
+/// Serializes final host records and closes admission before notifying any caller. A non-empty
+/// `detail` (the backend's own words for the failure) is logged on a `larch fault detail:` line
+/// after the fault line, so a report can tell a GPU timeout from a page fault or lost memory.
+pub(crate) fn fault(
+    sh: &Shared,
+    (code, error): (FaultCode, EngineError),
+    detail: &str,
+    on_fault: OnFault,
+) {
     let detected = Instant::now();
     let detected_ns = wall_ns();
     // CI runners exited up to 59 ms past a held hook (macOS; windows-2022 16 ms; runs at 10 and
@@ -549,6 +561,7 @@ pub(crate) fn fault(sh: &Shared, (code, error): (FaultCode, EngineError), on_fau
     sh.watch.stopped.store(true, Ordering::Release);
     // Neither stderr nor a contributor's fsync callback can delay the fault thread indefinitely.
     let ring = sh.ring.clone();
+    let detail = detail.to_owned();
     let (tx, rx) = sync_channel(1);
     let _ = std::thread::Builder::new()
         .name("larch-fault-flush".into())
@@ -557,6 +570,9 @@ pub(crate) fn fault(sh: &Shared, (code, error): (FaultCode, EngineError), on_fau
                 std::io::stderr(),
                 "larch fault={code:?} detected_ns={detected_ns}"
             );
+            if !detail.is_empty() {
+                let _ = writeln!(std::io::stderr(), "larch fault detail: {detail}");
+            }
             if let Some(hook) = hook {
                 let _ =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(ring, deadline)));
@@ -614,6 +630,7 @@ mod tests {
         fault(
             &e.shared,
             (FaultCode::Panic, EngineError::Internal(0)),
+            "",
             OnFault::Fail,
         );
         assert!(
@@ -645,6 +662,7 @@ mod tests {
             fault(
                 &sh,
                 (FaultCode::Timeout, EngineError::DeviceLost),
+                "",
                 OnFault::Fail,
             );
         });
@@ -781,6 +799,7 @@ mod tests {
         fault(
             &e.shared,
             (FaultCode::Panic, EngineError::Internal(0)),
+            "",
             OnFault::Fail,
         );
         let result = done.recv_timeout(Duration::from_millis(100));
@@ -820,6 +839,7 @@ mod tests {
         fault(
             &e.shared,
             (FaultCode::Panic, EngineError::Internal(0)),
+            "",
             OnFault::Fail,
         );
         let result = done.recv_timeout(Duration::from_millis(100));
@@ -847,6 +867,7 @@ mod tests {
         fault(
             &e.shared,
             (FaultCode::Panic, EngineError::Internal(0)),
+            "",
             OnFault::Fail,
         );
         assert_eq!(e.health().state, HealthState::Failed);

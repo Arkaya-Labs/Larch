@@ -3748,29 +3748,33 @@ pub fn relaunch(prefs: &Prefs, models: &[ModelEntry]) -> Option<(String, String,
 /// before split sets, else the smallest. Only a repo with no file the engine `loads` offers another
 /// quant: a Q2_K that fits is no use when the engine cannot load it. A `draft` file is a
 /// speculative-decoding helper (an MTP layer or a small drafter), never the model the repo is
-/// named for, so it comes last. When every file says "MTP", the word names the model itself (an
-/// "…-MTP-GGUF" repo), so it marks no helper there; "draft" and "dflash" still do.
+/// named for, so it comes last. When every offered file says "MTP", the word names the model itself
+/// (an `…-MTP-GGUF` repo) and marks no helper, though "draft" and "dflash" still do; when every
+/// offered file reads as a helper, none is demoted.
 pub fn pick_file(files: &[HfFile], have: Option<u64>) -> Option<&HfFile> {
+    let at = |f: &HfFile| QUANTS.iter().position(|q| q.eq_ignore_ascii_case(&f.quant));
+    let known = files.iter().any(|f| loads(&f.quant));
+    let offered = |f: &&HfFile| !known || loads(&f.quant);
     // By name: "draft" or "dflash" anywhere, or "mtp" as a whole word of the path (an `MTP/` folder,
-    // an `mtp-` file). "mtp" alone is ambiguous: when every file says it, it names the model.
+    // an `mtp-` file).
     let mtp = |f: &HfFile| {
         (f.file.to_ascii_lowercase())
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|w| w == "mtp")
     };
-    let all_mtp = files.iter().all(mtp);
-    let draft = |f: &HfFile| {
+    let all_mtp = files.iter().filter(offered).all(mtp);
+    let helper = |f: &HfFile| {
         let name = f.file.to_ascii_lowercase();
         name.contains("draft") || name.contains("dflash") || (!all_mtp && mtp(f))
     };
-    let at = |f: &HfFile| QUANTS.iter().position(|q| q.eq_ignore_ascii_case(&f.quant));
-    let known = files.iter().any(|f| loads(&f.quant));
+    let model = files.iter().filter(offered).any(|f| !helper(f));
+    let draft = |f: &HfFile| model && helper(f);
     let rank = |f: &HfFile| {
         (if draft(f) { 1000 } else { 0 })
             + (if f.parts.len() > 1 { 100 } else { 0 })
             + at(f).unwrap_or(99)
     };
-    let mut c: Vec<&HfFile> = files.iter().filter(|f| !known || loads(&f.quant)).collect();
+    let mut c: Vec<&HfFile> = files.iter().filter(offered).collect();
     c.sort_by_key(|f| (rank(f), f.size_bytes));
     c.iter()
         .find(|f| !draft(f) && have.is_none_or(|h| f.size_bytes + logic::GIB as u64 <= h))
@@ -8463,22 +8467,34 @@ mod tests {
             file("Q8_0", 9., 2),
         ];
         assert_eq!(pick_file(&named, have).unwrap().quant, "Q4_K_M");
-        // A repo whose model files all carry "MTP" in their names keeps the quant preference
-        // instead of falling back to the smallest file.
-        let mtp = |quant: &str, gb: f64| HfFile {
-            file: format!("Model-35B-MTP-{quant}.gguf"),
-            ..file(quant, gb, 1)
+        // A repo whose model files all carry "MTP" (or "DFlash") in their names: none is demoted,
+        // so the liked quant that fits wins, as it would without the word.
+        let have = Some((48. * logic::GIB) as u64);
+        let named = |q: &str, gb: f64| HfFile {
+            file: format!("Ornith-35B-A3B-MTP-{q}.gguf"),
+            ..file(q, gb, 1)
         };
-        let f = [mtp("Q3_K_M", 16.), mtp("Q4_K_M", 21.), mtp("Q8_0", 37.)];
-        let big = Some((48. * logic::GIB) as u64);
-        assert_eq!(pick_file(&f, big).unwrap().quant, "Q4_K_M");
+        let all = [
+            named("Q3_K_M", 16.),
+            named("Q4_K_M", 21.),
+            named("Q5_K_M", 25.),
+        ];
+        let plain = all.clone().map(|f| HfFile {
+            file: f.file.replace("-MTP", ""),
+            ..f
+        });
+        assert_eq!(
+            pick_file(&all, have).unwrap().quant,
+            pick_file(&plain, have).unwrap().quant
+        );
+        assert_eq!(pick_file(&all, have).unwrap().quant, "Q4_K_M");
         // Such a repo's dflash helper is still a helper.
-        let f = [mtp("Q4_K_M", 21.), {
-            let mut d = mtp("Q4_K_M", 1.1);
-            d.file = "Model-35B-MTP-dflash-Q4_K_M.gguf".into();
+        let f = [named("Q4_K_M", 21.), {
+            let mut d = named("Q4_K_M", 1.1);
+            d.file = "Ornith-35B-A3B-MTP-dflash-Q4_K_M.gguf".into();
             d
         }];
-        assert_eq!(pick_file(&f, big).unwrap().size_bytes, f[0].size_bytes);
+        assert_eq!(pick_file(&f, have).unwrap().size_bytes, f[0].size_bytes);
     }
 
     /// A send refused with no model loaded gives back its mode, attachment and folder, so the

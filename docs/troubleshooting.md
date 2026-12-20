@@ -74,6 +74,13 @@ larch supervise -- larch serve -m model.gguf
 The supervisor restarts it at once after an engine fault, and kill and restart takes under 2 s.
 If the same fault keeps happening, report it with the log.
 
+The `larch fault detail:` line after `larch fault=` gives the GPU's own reason, when it gave one. On
+a Mac, `Insufficient Memory` means the model and another app using the GPU, such as a 3D renderer or
+a game, did not both fit. When other apps hold more of the GPU than a desktop does (about 1 GB),
+Larch keeps that much free when it first loads a model, so start the other app first, then start
+`larch serve` or open Larch; after starting it later, restart `larch serve` or quit and reopen
+Larch. Lowering `--set max_context` also leaves more room.
+
 ## The agent won't use tools, or uses the wrong one
 
 - Check the folder is allowed: `--allow` on the command line, or **Tools** in the app.
