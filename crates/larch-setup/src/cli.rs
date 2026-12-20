@@ -416,6 +416,7 @@ fn mutate(
             ..
         }
     );
+    running::leave_install()?;
     let t = acquire(root, relaunch || args.txn_child)?;
     let txn = args.txn_id.clone().unwrap_or_else(id);
     let os = Os::current()?;
