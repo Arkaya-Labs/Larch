@@ -1,5 +1,17 @@
 use super::*;
 use std::process::{Child, Command};
+/// Moves this process's working folder out of the installation on Windows. Windows keeps a
+/// process's working folder open, and no process can rename a folder another one works in (os
+/// error 32). The Start menu shortcut starts the app in its own `app` folder and the app starts
+/// `update --relaunch-app`, so this process, and the copy `restart` starts after it, would hold
+/// the very folder the update moves aside. The temp folder is never part of a plan, and leaves an
+/// uninstall free to remove the root.
+pub(super) fn leave_install() -> Result<()> {
+    if cfg!(windows) {
+        env::set_current_dir(env::temp_dir())?;
+    }
+    Ok(())
+}
 /// Runs from a stable copy before a transaction replaces setup itself; on Windows returns the
 /// copy for the caller to wait on once it has released the lock, unless this is the installed
 /// setup, which exits so its folder can be swapped.
@@ -167,10 +179,31 @@ pub(super) fn launch(app: &txn::Component, error: Option<&str>, roots: &Roots) -
         })
     };
     let mut c = Command::new(exe);
+    // The app starts where its Start menu shortcut starts it, not in setup's temp folder.
+    #[cfg(windows)]
+    c.current_dir(&app.dest);
     if let Some(txn) = error {
         c.args(["--setup-error", txn]);
     }
     roots.isolate(&mut c);
     c.env_remove("LARCH_RELEASES_TOKEN").spawn()?;
     Ok(())
+}
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    /// An update the app started from its own folder (a Start menu launch) can still move that
+    /// folder aside.
+    #[test]
+    fn an_update_started_in_the_app_folder_can_move_it() {
+        let root = env::temp_dir().join(format!("larch-cwd-{}", std::process::id()));
+        let app = root.join("app");
+        fs::create_dir_all(&app).unwrap();
+        env::set_current_dir(&app).unwrap();
+        // Working in the folder holds it, as in the 0.1.4 report (os error 32).
+        assert!(fs::rename(&app, root.join("moved")).is_err());
+        leave_install().unwrap();
+        fs::rename(&app, root.join("moved")).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
 }
