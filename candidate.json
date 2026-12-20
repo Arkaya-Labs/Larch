@@ -3,7 +3,7 @@
   "channel": "candidate",
   "version": "0.1.4",
   "manifest_url": "https://github.com/Arkaya-Labs/Larch/releases/download/v0.1.4/manifest-candidate.json",
-  "manifest_sha256": "60ffe493dce63f97bcfe95046b55be42ff8b933ea4a82803e8febe944ce74356",
+  "manifest_sha256": "91dff08d3739232cd08d461f3a0f05b2a64ccfdab2fa4ac28edf86c3aae09eb7",
   "setup": {
     "x86_64-unknown-linux-gnu": {
       "url": "https://github.com/Arkaya-Labs/Larch/releases/download/v0.1.4/larch-setup-x86_64-unknown-linux-gnu",
@@ -17,7 +17,7 @@
     },
     "x86_64-pc-windows-msvc": {
       "url": "https://github.com/Arkaya-Labs/Larch/releases/download/v0.1.4/larch-setup-x86_64-pc-windows-msvc.exe",
-      "sha256": "589a89b788b489c79d711499f43543b8f0c9dc26430234ae3dd7d8a1fe6e746d",
+      "sha256": "fe924f07c927a5e6755564f95003986afae8db4d01e281a265f05e7321e710a6",
       "size": 5308416
     }
   }
