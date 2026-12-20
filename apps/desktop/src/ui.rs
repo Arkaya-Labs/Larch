@@ -3748,22 +3748,25 @@ pub fn relaunch(prefs: &Prefs, models: &[ModelEntry]) -> Option<(String, String,
 /// before split sets, else the smallest. Only a repo with no file the engine `loads` offers another
 /// quant: a Q2_K that fits is no use when the engine cannot load it. A `draft` file is a
 /// speculative-decoding helper (an MTP layer or a small drafter), never the model the repo is
-/// named for, so it comes last. When every offered file reads as a helper, the words name the model
-/// itself (an `…-MTP-GGUF` repo) and none is demoted.
+/// named for, so it comes last. When every offered file says "MTP", the word names the model itself
+/// (an `…-MTP-GGUF` repo) and marks no helper, though "draft" and "dflash" still do; when every
+/// offered file reads as a helper, none is demoted.
 pub fn pick_file(files: &[HfFile], have: Option<u64>) -> Option<&HfFile> {
-    // By name: "draft" or "dflash" anywhere, or "mtp" as a whole word of the path (an `MTP/` folder,
-    // an `mtp-` file).
-    let helper = |f: &HfFile| {
-        let name = f.file.to_ascii_lowercase();
-        name.contains("draft")
-            || name.contains("dflash")
-            || name
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|w| w == "mtp")
-    };
     let at = |f: &HfFile| QUANTS.iter().position(|q| q.eq_ignore_ascii_case(&f.quant));
     let known = files.iter().any(|f| loads(&f.quant));
     let offered = |f: &&HfFile| !known || loads(&f.quant);
+    // By name: "draft" or "dflash" anywhere, or "mtp" as a whole word of the path (an `MTP/` folder,
+    // an `mtp-` file).
+    let mtp = |f: &HfFile| {
+        (f.file.to_ascii_lowercase())
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w == "mtp")
+    };
+    let all_mtp = files.iter().filter(offered).all(mtp);
+    let helper = |f: &HfFile| {
+        let name = f.file.to_ascii_lowercase();
+        name.contains("draft") || name.contains("dflash") || (!all_mtp && mtp(f))
+    };
     let model = files.iter().filter(offered).any(|f| !helper(f));
     let draft = |f: &HfFile| model && helper(f);
     let rank = |f: &HfFile| {
@@ -8485,6 +8488,13 @@ mod tests {
             pick_file(&plain, have).unwrap().quant
         );
         assert_eq!(pick_file(&all, have).unwrap().quant, "Q4_K_M");
+        // Such a repo's dflash helper is still a helper.
+        let f = [named("Q4_K_M", 21.), {
+            let mut d = named("Q4_K_M", 1.1);
+            d.file = "Ornith-35B-A3B-MTP-dflash-Q4_K_M.gguf".into();
+            d
+        }];
+        assert_eq!(pick_file(&f, have).unwrap().size_bytes, f[0].size_bytes);
     }
 
     /// A send refused with no model loaded gives back its mode, attachment and folder, so the
