@@ -8,18 +8,19 @@ use std::{
     fs,
     io::Cursor,
     path::PathBuf,
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{Arc, Mutex, atomic::AtomicBool},
+    time::{Duration, Instant},
 };
 
-use common::{Fake, call, chat_tools, events, shown, spaced, text};
+use common::{Fake, call, chat_tools, events, next, serve_as, shown, spaced, text};
 use larch::{
     ChatMessage, Role, SessionOptions,
     api::Class,
     chat::{Terminal, Transcript},
 };
 use larch_agent::{
-    Agent, AgentError, AgentEvent, AgentOptions, AnswerSource, parse::ToolCall, repl,
+    Agent, AgentError, AgentEvent, AgentOptions, AnswerSource, NO_FOLDER, parse::ToolCall, repl,
+    router::Intent,
 };
 use serde_json::{Value, json};
 
@@ -825,8 +826,11 @@ fn a_turn_dropped_after_its_tool_ran_still_answers_the_call_and_notes_it() {
     let mut agent = fake.agent();
     fake.say(&call("read_file", json!({"path": "a.txt"})));
     let mut turn = agent.turn("read a.txt").unwrap();
-    assert!(matches!(turn.next(), Some(AgentEvent::ToolCall { .. })));
-    assert!(matches!(turn.next(), Some(AgentEvent::ToolResult { .. })));
+    assert!(matches!(next(&mut turn), Some(AgentEvent::ToolCall { .. })));
+    assert!(matches!(
+        next(&mut turn),
+        Some(AgentEvent::ToolResult { .. })
+    ));
     drop(turn);
     assert!(answered(&agent), "{:?}", roles(&agent));
     assert!(daily_note(&fake).exists());
@@ -1665,7 +1669,7 @@ fn dont_look_it_up_is_a_turn_without_the_web() {
 }
 
 /// A folder outside the allowed ones gets Rust's fixed text before any model step; the
-/// transcript keeps the exchange, so a reopened chat has it.
+/// chat and its transcript keep the exchange, so a follow-up and a reopened chat have it.
 #[test]
 fn a_folder_outside_the_allowed_ones_gets_the_fixed_text_without_a_model_step() {
     let fake = Fake::uncached(32768);
@@ -1688,20 +1692,22 @@ fn a_folder_outside_the_allowed_ones_gets_the_fixed_text_without_a_model_step() 
     assert_eq!(text(&got), fixed);
     assert_eq!(fake.fed_tokens(), 0);
     assert_eq!(agent.source(), AnswerSource::Refused);
-    assert_eq!(agent.history().len(), 1);
+    let open = agent.history();
     let id = agent.chat_id().to_owned();
     drop(agent);
     let history = Agent::open(&fake.larch, &id, fake.opts())
         .unwrap()
         .history();
     let user = format!("summarize the papers in {name}{ON}");
-    assert_eq!(
-        history[1..]
-            .iter()
-            .map(|m| &m.content[..])
-            .collect::<Vec<_>>(),
-        [&user, fixed]
-    );
+    for history in [open, history] {
+        assert_eq!(
+            history[1..]
+                .iter()
+                .map(|m| &m.content[..])
+                .collect::<Vec<_>>(),
+            [&user, fixed]
+        );
+    }
 }
 
 /// A URL holds the step to read_papers, which opens it, never to a save: the saving call does not
@@ -2279,6 +2285,7 @@ fn a_chat_closed_at_its_confirm_asks_again_when_it_reopens() {
         &mut agent,
         &mut Cursor::new("y\n/quit\n"),
         &mut out,
+        false,
     )
     .unwrap();
     let out = String::from_utf8(out).unwrap();
@@ -2558,6 +2565,7 @@ fn the_cli_loop_prints_calls_asks_and_prints_timings() {
         &mut agent,
         &mut Cursor::new("save x to d.txt\ny\n/quit\n"),
         &mut out,
+        false,
     )
     .unwrap();
     let out = String::from_utf8(out).unwrap();
@@ -2604,6 +2612,7 @@ fn the_cli_loop_prints_the_answer_a_few_words_at_a_time() {
         &mut agent,
         &mut Cursor::new("count\n/quit\n"),
         &mut out,
+        false,
     )
     .unwrap();
     // The answer's writes: after the prompt, up to the line end the loop adds.
@@ -4288,7 +4297,7 @@ fn ask_docs_shows_its_call_before_it_reads_and_a_turn_dropped_then_leaves_it_unr
     let question = "what is the gate code at the cabin?";
     fake.say(&call("ask_docs", json!({ "question": question })));
     let mut turn = agent.turn(question).unwrap();
-    let first = turn.next();
+    let first = next(&mut turn);
     assert!(
         matches!(&first, Some(AgentEvent::ToolCall { name, .. }) if name == "ask_docs"),
         "{first:?}"
@@ -4510,7 +4519,7 @@ fn a_turn_dropped_while_an_ask_docs_worker_runs_cancels_it_and_ends_stopped() {
     fake.say(r#"[{"line": 3, "claim": "the gate code is 4417"}]"#);
     let mut turn = agent.turn(question).unwrap();
     assert!(
-        matches!(turn.next(), Some(AgentEvent::ToolCall { .. })),
+        matches!(next(&mut turn), Some(AgentEvent::ToolCall { .. })),
         "the call first"
     );
     // The worker's reply now takes 20 ms a token. While the worker runs, the turn hands out
@@ -5026,6 +5035,7 @@ fn a_reopened_chat_shows_the_brief_before_it_asks() {
         &mut agent,
         &mut Cursor::new("n\n/quit\n"),
         &mut out,
+        false,
     )
     .unwrap();
     let out = String::from_utf8(out).unwrap();
@@ -7246,4 +7256,478 @@ fn an_ask_docs_refusal_from_some_parts_lets_the_model_ask_again() {
     // The model's own answer, after the second refusal.
     assert_eq!(text(&got), help, "{got:?}");
     assert_eq!(fake.unsaid(), 0);
+}
+
+/// The first event of a first turn, the turn then dropped: a call Rust makes itself shows before
+/// any model step or search.
+fn first(user: &str, intent: Option<Intent>) -> Option<AgentEvent> {
+    let fake = Fake::new(32768);
+    let mut agent = fake.agent();
+    fake.say("From memory.");
+    let mut turn = match intent {
+        Some(i) => agent.turn_for(user, i).unwrap(),
+        None => agent.turn(user).unwrap(),
+    };
+    next(&mut turn)
+}
+
+/// A refusal in other words than "don't search the web" holds too, and the picked mode without the
+/// web calls no web skill, whatever the message says.
+#[test]
+fn a_refused_search_is_not_run() {
+    for (user, intent) in [
+        (
+            "No need to google it: what does a positive ANA test mean?",
+            None,
+        ),
+        ("I'd rather you didn't search the web. What is lupus?", None),
+        ("What is lupus? Look it up", Some(Intent::Chat)),
+        ("Write a script to print it. Look it up", Some(Intent::Code)),
+    ] {
+        let got = first(user, intent);
+        assert!(
+            !matches!(&got, Some(AgentEvent::ToolCall { .. })),
+            "{user:?}: {got:?}"
+        );
+    }
+}
+
+const PAGE: &str = concat!(
+    "<html><head><title>On Rivers</title></head><body><article><h1>On Rivers</h1>",
+    "<p>A river is the slow work of water finding the lowest road across a country. It cuts the ",
+    "valley it runs in, carries the soil of the hills to the plain, and bends wherever the ground ",
+    "resists it. Towns grew along them for the water and the trade, and every flood since has ",
+    "reminded those towns who the road belonged to first. A river has no plan, but it has a habit, ",
+    "and the habit is downhill, patient and wide, across the whole of the years it is given.</p>",
+    "<p>Engineers who straighten a river learn the habit too: the water returns to its bends, ",
+    "undoes the channel, and takes back the land it was lent. The old maps of the valley show the ",
+    "same loops as the new ones, because the shape belongs to the water and the ground together, ",
+    "not to the people who live beside it and draw the maps and build the walls and wait.</p>",
+    "<p>Those who know a river well do not fight its habit. They build above its reach, farm the ",
+    "floodplain in the dry years, and leave the wet ones to the reeds, which is the oldest and ",
+    "cheapest flood defence there is, and the only one that has never once failed.</p>",
+    "</article></body></html>"
+);
+
+/// As the app's `agent_turn` runs a message with a link: read_documents, then the turn.
+#[test]
+fn a_linked_document_the_chat_read_is_not_refused_as_unattached() {
+    let fake = Fake::new(32768);
+    let opts = AgentOptions {
+        allowed: Vec::new(),
+        ..fake.opts()
+    };
+    let mut agent = Agent::new(&fake.larch, opts).unwrap();
+    let url = serve_as("text/html", PAGE);
+    let user = format!("Summarize this document: {url}");
+    agent
+        .read_documents(
+            &larch_agent::folio::links(&user),
+            &AtomicBool::new(false),
+            &mut |_| {},
+            &mut || {},
+        )
+        .unwrap();
+    // The document's whole text is in the prompt.
+    assert!(agent.system_prompt().contains("habit is downhill"));
+    fake.say("Rivers go downhill.");
+    let got = events(agent.turn(&user).unwrap());
+    assert_ne!(text(&got), NO_FOLDER);
+}
+
+#[test]
+fn a_follow_up_about_a_linked_document_is_not_refused() {
+    let fake = Fake::new(32768);
+    let opts = AgentOptions {
+        allowed: Vec::new(),
+        ..fake.opts()
+    };
+    let mut agent = Agent::new(&fake.larch, opts).unwrap();
+    let url = serve_as("text/html", PAGE);
+    let read = |a: &mut Agent, l: &[String]| {
+        a.read_documents(l, &AtomicBool::new(false), &mut |_| {}, &mut || {})
+            .unwrap()
+    };
+    read(&mut agent, &[url.clone()]);
+    fake.say("It is about rivers.");
+    events(agent.turn("what is it about?").unwrap());
+    read(&mut agent, &[]);
+    fake.say("Downhill.");
+    let got = events(
+        agent
+            .turn("what does this document say about engineers?")
+            .unwrap(),
+    );
+    assert_ne!(text(&got), NO_FOLDER);
+}
+
+/// The app shows `Agent::history` when the user comes back to an open chat (`App::open_chat`).
+#[test]
+fn a_turn_rust_answered_stays_in_the_open_chats_history() {
+    let fake = Fake::new(32768);
+    let opts = AgentOptions {
+        allowed: Vec::new(),
+        ..fake.opts()
+    };
+    let mut agent = Agent::new(&fake.larch, opts).unwrap();
+    let id = agent.chat_id().to_owned();
+    events(agent.turn("check my notes for the wifi password").unwrap());
+    let open = agent.history();
+    drop(agent);
+    let saved = Transcript::resume(&fake.data().join(format!("chat/{id}.jsonl")))
+        .unwrap()
+        .1
+        .history;
+    assert_eq!(open.len(), saved.len(), "open {open:#?}\nsaved {saved:#?}");
+}
+
+/// A chat where a Qwen model made two reads in one reply, opened again on a Llama model.
+#[test]
+fn a_chat_with_two_calls_in_a_reply_opens_on_another_model() {
+    let fake = Fake::qwen3(32768);
+    fs::create_dir_all(fake.data().join("agent")).unwrap();
+    fs::write(
+        fake.data().join("agent/config.toml"),
+        "tool_grammar = false\n",
+    )
+    .unwrap();
+    fs::write(fake.files().join("a.txt"), "alpha\n").unwrap();
+    fs::write(fake.files().join("b.txt"), "beta\n").unwrap();
+    let opts = AgentOptions {
+        arch: "qwen3".into(),
+        ..fake.opts()
+    };
+    let mut agent = Agent::new(&fake.larch, opts).unwrap();
+    let id = agent.chat_id().to_owned();
+    let (a, b) = (
+        qwen_call("read_file", json!({"path": "a.txt"})),
+        qwen_call("read_file", json!({"path": "b.txt"})),
+    );
+    fake.say(&format!("{a}\n{b}"));
+    fake.say("Alpha and beta.");
+    events(agent.turn("read a.txt and b.txt").unwrap());
+    drop(agent);
+    // Another model, the same data folder.
+    let llama = Fake::new(32768);
+    let opened = Agent::open(&llama.larch, &id, fake.opts());
+    assert!(opened.is_ok(), "{}", opened.err().unwrap());
+}
+
+/// 60 outside tools: more than a step shows (`capped`), about 40,000 tokens whole.
+struct Many(usize);
+
+impl larch_agent::tool::Tool for Many {
+    fn spec(&self) -> larch_agent::tool::ToolSpec {
+        larch_agent::tool::ToolSpec {
+            name: format!("big__tool_{}", self.0),
+            description: "x ".repeat(300),
+            schema: json!({"type": "object", "properties": {"id": {"type": "string"}}}),
+            permission: larch_agent::tool::Permission::Read,
+            untrusted_results: true,
+            max_result_tokens: 512,
+            max_args_tokens: larch_agent::tool::ARGS_TOKENS,
+        }
+    }
+    fn call(
+        &self,
+        _: &Value,
+        _: &larch_agent::tool::ToolCtx,
+    ) -> Result<String, larch_agent::tool::ToolError> {
+        Ok(String::new())
+    }
+}
+
+#[test]
+fn a_compaction_keeps_the_users_memory_with_many_outside_tools() {
+    let run = |context: u32, n: usize| {
+        let fake = Fake::new(context);
+        larch_agent::memory::set_enabled(&fake.data(), true).unwrap();
+        larch_agent::memory::remember(
+            &fake.data(),
+            "The user is allergic to peanuts",
+            "user",
+            "me",
+        )
+        .unwrap();
+        let tools: Vec<Box<dyn larch_agent::tool::Tool>> =
+            (0..n).map(|i| Box::new(Many(i)) as _).collect();
+        let mut agent = Agent::new_with(&fake.larch, fake.opts(), tools).unwrap();
+        let has = |a: &Agent| a.system_prompt().contains("allergic to peanuts");
+        let before = has(&agent);
+        let mut compacted = false;
+        for i in 0..40 {
+            fake.say("Noted.");
+            fake.say("Noted.");
+            let got = events(
+                agent
+                    .turn(&format!("{i} {}", "a story of the sea ".repeat(300)))
+                    .unwrap(),
+            );
+            if got
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Notice(n) if n.contains("summarized first")))
+            {
+                compacted = true;
+                break;
+            }
+        }
+        (before, compacted, has(&agent))
+    };
+    assert_eq!(run(65536, 60), (true, true, true));
+}
+
+/// A stop pressed while a summary runs ends it: `next` gives the caller a chance to stop.
+#[test]
+fn the_caller_can_stop_while_older_messages_are_summarized() {
+    let story = "a long story about the sea ".repeat(200);
+    let probe = Fake::uncached(32768);
+    probe.say("Noted.");
+    events(probe.agent().turn(&story).unwrap());
+    let fake = Fake::new(u32::try_from(probe.fed_tokens()).unwrap() * 100 / 78);
+    let mut agent = fake.agent();
+    let id = agent.chat_id().to_owned();
+    fake.say("Noted.");
+    events(agent.turn(&story).unwrap());
+    fake.say(&"word ".repeat(400));
+    fake.say("Hi.");
+    fake.pace(Duration::from_millis(20));
+    let mut turn = agent.turn("what is the capital of Peru?").unwrap();
+    let notice = turn.next();
+    assert!(
+        matches!(&notice, Some(AgentEvent::Notice(n)) if n.contains("summarized")),
+        "{notice:?}"
+    );
+    let started = Instant::now();
+    let next = turn.next();
+    let waited = started.elapsed();
+    drop(turn);
+    drop(agent);
+    let _ = id;
+    assert!(waited < Duration::from_secs(1), "{waited:?} until {next:?}");
+}
+
+/// A stop during that summary keeps what the user just asked.
+#[test]
+fn a_turn_stopped_while_older_messages_are_summarized_keeps_the_users_message() {
+    let story = "a long story about the sea ".repeat(200);
+    let probe = Fake::uncached(32768);
+    probe.say("Noted.");
+    events(probe.agent().turn(&story).unwrap());
+    let fake = Fake::new(u32::try_from(probe.fed_tokens()).unwrap() * 100 / 78);
+    let mut agent = fake.agent();
+    let id = agent.chat_id().to_owned();
+    fake.say("Noted.");
+    events(agent.turn(&story).unwrap());
+    fake.say("We talked about the sea.");
+    let mut turn = agent.turn("what is the capital of Peru?").unwrap();
+    let notice = turn.next();
+    assert!(
+        matches!(&notice, Some(AgentEvent::Notice(n)) if n.contains("summarized")),
+        "{notice:?}"
+    );
+    drop(turn);
+    let said = |h: &[larch::ChatMessage]| {
+        h.iter()
+            .any(|m| m.role == Role::User && m.content.contains("capital of Peru"))
+    };
+    let open = said(&agent.history());
+    drop(agent);
+    let saved = Transcript::resume(&fake.data().join(format!("chat/{id}.jsonl")))
+        .unwrap()
+        .1
+        .history;
+    assert_eq!((open, said(&saved)), (true, true), "{saved:#?}");
+}
+
+/// A stop pressed while the model writes a long call ends the step.
+#[test]
+fn the_caller_can_stop_while_a_long_call_is_written() {
+    let fake = Fake::new(32768);
+    let mut agent = fake.agent();
+    fake.say(&call(
+        "write_file",
+        json!({"path": "a.txt", "text": "word ".repeat(300)}),
+    ));
+    fake.pace(Duration::from_millis(20));
+    let mut turn = agent.turn("write a long file").unwrap();
+    let started = Instant::now();
+    let next = turn.next();
+    let waited = started.elapsed();
+    drop(turn);
+    assert!(waited < Duration::from_secs(1), "{waited:?} until {next:?}");
+}
+
+/// A limit the user set holds after the app was closed at a y/n card.
+#[test]
+fn a_no_web_limit_holds_for_a_write_answered_after_a_reopen() {
+    let fake = Fake::new(32768);
+    let mut agent = fake.agent();
+    let id = agent.chat_id().to_owned();
+    fake.say(&call("write_file", json!({"path": "a.txt", "text": "x"})));
+    events(
+        agent
+            .turn("From now on don't search the web. Write x to a.txt")
+            .unwrap(),
+    );
+    assert!(agent.parked().is_some());
+    drop(agent);
+    let mut agent = Agent::open(&fake.larch, &id, fake.opts()).unwrap();
+    fake.say(&call("web_answer", json!({"question": "x"})));
+    fake.say("Done.");
+    let mut turn = agent.confirm(true).unwrap();
+    let ran = turn.find(|e| {
+        matches!(e, AgentEvent::ToolCall { name, .. } if name == "web_answer")
+            || matches!(e, AgentEvent::Done(_))
+    });
+    assert!(
+        !matches!(ran, Some(AgentEvent::ToolCall { .. })),
+        "the web was searched: {ran:?}"
+    );
+}
+
+/// The terminal chat on `input`, `typed` at a terminal: how it ended and what it printed.
+fn chat(fake: &Fake, input: &[u8], typed: bool) -> (std::io::Result<()>, String) {
+    let mut agent = fake.agent();
+    let mut out = Vec::new();
+    let input = &mut Cursor::new(input.to_vec());
+    let ended = repl(&fake.larch, &mut agent, input, &mut out, typed);
+    (ended, String::from_utf8_lossy(&out).into_owned())
+}
+
+/// The user pastes a message of two lines at a terminal, the second a lone "yes".
+#[test]
+fn a_line_pasted_before_the_question_is_not_its_answer() {
+    let fake = Fake::new(32768);
+    fake.say(&call("write_file", json!({"path": "d.txt", "text": "x"})));
+    fake.say("Done.");
+    let (ended, out) = chat(&fake, b"Is this right? If so save x to d.txt:\nyes\n", true);
+    ended.unwrap();
+    assert!(!fake.files().join("d.txt").exists(), "{out}");
+    assert!(out.contains("came before the question"), "{out}");
+}
+
+#[test]
+fn a_line_that_is_not_utf8_does_not_end_the_chat() {
+    let fake = Fake::new(32768);
+    fake.say("Hi.");
+    fake.say("Hello.");
+    let (ended, out) = chat(&fake, b"caf\xe9\nhello\n/quit\n", false);
+    ended.unwrap();
+    assert!(out.contains("Hello."), "{out}");
+}
+
+/// read_file shows a long file in parts, so the write back can hold the first part alone: the
+/// user reads what is lost before the yes, and again when the chat reopens at its question.
+#[test]
+fn a_save_that_drops_most_of_a_file_says_so_before_the_yes() {
+    let fake = Fake::new(32768);
+    fs::write(fake.files().join("journal.md"), "a line\n".repeat(1000)).unwrap();
+    let mut agent = fake.agent();
+    let id = agent.chat_id().to_owned();
+    fake.say(&call(
+        "write_file",
+        json!({"path": "journal.md", "text": "new\n"}),
+    ));
+    let said = "journal.md holds 7000 bytes now. This save replaces all of it with 4 bytes.";
+    let got = events(agent.turn("add a line to my journal.md").unwrap());
+    let at = |f: &dyn Fn(&AgentEvent) -> bool| got.iter().position(f);
+    let told = at(&|e| matches!(e, AgentEvent::Notice(n) if n == said));
+    let asked = at(&|e| matches!(e, AgentEvent::NeedsConfirm { .. }));
+    assert!(told.is_some() && told < asked, "{got:?}");
+    drop(agent);
+    let mut agent = Agent::open(&fake.larch, &id, fake.opts()).unwrap();
+    fake.say("Fine.");
+    let got = events(agent.confirm(false).unwrap());
+    assert!(got.contains(&AgentEvent::Notice(said.into())), "{got:?}");
+}
+
+/// A full path outside the folders, read from the first folder's own tree, says which file it was.
+#[cfg(unix)]
+#[test]
+fn a_full_path_read_from_the_folders_own_tree_says_so() {
+    let fake = Fake::new(32768);
+    let twin = fs::canonicalize(fake.files()).unwrap().join("etc/a.txt");
+    fs::create_dir_all(twin.parent().unwrap()).unwrap();
+    fs::write(&twin, "the project's").unwrap();
+    let mut agent = fake.agent();
+    fake.say(&call("read_file", json!({"path": "/etc/a.txt"})));
+    fake.say("Read.");
+    events(agent.turn("what does the config say?").unwrap());
+    let history = agent.history();
+    let result = history.iter().find(|m| m.role == Role::Tool).unwrap();
+    let want = format!("resolved /etc/a.txt to {}\nthe project's", twin.display());
+    assert!(result.content.starts_with(&want), "{}", result.content);
+}
+
+/// An outside server whose answer takes a minute, unless it is stopped.
+struct Slow(Arc<Mutex<bool>>);
+
+impl larch_agent::tool::Tool for Slow {
+    fn spec(&self) -> larch_agent::tool::ToolSpec {
+        larch_agent::tool::ToolSpec {
+            name: "notes__fetch".into(),
+            description: "Fetch a note".into(),
+            schema: json!({"type": "object", "properties": {"id": {"type": "string"}}}),
+            permission: larch_agent::tool::Permission::WriteExternal,
+            untrusted_results: true,
+            max_result_tokens: 512,
+            max_args_tokens: larch_agent::tool::ARGS_TOKENS,
+        }
+    }
+    fn call(
+        &self,
+        _: &Value,
+        _: &larch_agent::tool::ToolCtx,
+    ) -> Result<String, larch_agent::tool::ToolError> {
+        unreachable!("the chat gives every call a stop")
+    }
+    fn call_or_stop(
+        &self,
+        _: &Value,
+        _: &larch_agent::tool::ToolCtx,
+        stop: &AtomicBool,
+    ) -> Result<String, larch_agent::tool::ToolError> {
+        for _ in 0..6000 {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                *self.0.lock().unwrap() = true;
+                return Err(larch_agent::tool::ToolError::Outside("stopped".into()));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok("late".into())
+    }
+}
+
+/// A turn dropped while an outside server works stops the call, and the chat goes on after it.
+#[test]
+fn the_caller_can_stop_a_slow_outside_call() {
+    let fake = Fake::new(32768);
+    let stopped = Arc::new(Mutex::new(false));
+    let slow = Box::new(Slow(Arc::clone(&stopped)));
+    let mut agent = Agent::new_with(&fake.larch, fake.opts(), vec![slow]).unwrap();
+    fake.say(&call("notes__fetch", json!({"id": "a"})));
+    let got = events(agent.turn("fetch note a").unwrap());
+    assert!(
+        matches!(got.last(), Some(AgentEvent::NeedsConfirm { .. })),
+        "{got:?}"
+    );
+    let started = Instant::now();
+    let mut turn = agent.confirm(true).unwrap();
+    assert_eq!(turn.next(), Some(AgentEvent::Text(String::new())));
+    drop(turn);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let end = Instant::now() + Duration::from_secs(5);
+    while !*stopped.lock().unwrap() {
+        assert!(Instant::now() < end, "the call still runs");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let history = agent.history();
+    let result = history.iter().rfind(|m| m.role == Role::Tool).unwrap();
+    assert!(
+        (result.content).ends_with("The server may still have done it."),
+        "{}",
+        result.content
+    );
+    fake.say("Hello.");
+    assert_eq!(text(&events(agent.turn("hi").unwrap())), "Hello.");
 }

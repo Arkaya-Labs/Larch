@@ -42,8 +42,9 @@ impl Router {
     }
 }
 
-/// The first git checkout a request names, anywhere in it; `intent` says whether it asks for a
-/// change to it (code mode) or about it.
+/// The first git checkout a request names by its path, anywhere in it; `intent` says whether it
+/// asks for a change to it (code mode) or about it. A plain word is no path, though a folder of
+/// that name may be in the working directory.
 pub fn named_repo(request: &str) -> Option<PathBuf> {
     // A sentence's end trims, never a path's start (`./toy`).
     let trim = |w: &str| {
@@ -54,10 +55,15 @@ pub fn named_repo(request: &str) -> Option<PathBuf> {
     let words = request
         .split_whitespace()
         .map(trim)
-        .filter(|w| !w.is_empty());
+        .filter(|w| names_folder(w));
     words
         .filter_map(|w| crate::tool::expand_home(&w).ok())
         .find(|p| p.join(".git").exists())
+}
+
+/// Whether `word` is written as a path.
+fn names_folder(word: &str) -> bool {
+    word.contains(std::path::is_separator) || word == "~"
 }
 
 /// The mode the user picked for a message (the desktop app's chips, the Iris panel): whether it
@@ -257,6 +263,9 @@ mod tests {
         // A folder that is not a checkout, and no folder.
         assert_eq!(named_repo(&format!("fix {}", tmp.path().display())), None);
         assert_eq!(named_repo("code a linked list in cpp"), None);
+        // A word is no path, though the working directory (this crate's) holds what it names.
+        assert!(std::path::Path::new("src").exists() && names_folder("./src"));
+        assert!(!names_folder("src") && !names_folder("notes"));
     }
 
     #[test]

@@ -140,8 +140,9 @@ const NO_TOOLS_CALL: &str = "a tool call on a turn without tools";
 /// What a turn shows its caller, in order.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentEvent {
-    /// Answer text, as it comes; never a tool call's markup. Empty while ask_docs reads: a turn
-    /// the caller drops then stops the skill.
+    /// Answer text, as it comes; never a tool call's markup. Empty while a skill or a step works
+    /// with nothing to show (a summary, a long call), so the caller can stop the turn: one
+    /// it drops then stops there.
     Text(String),
     /// A valid call the model made.
     ToolCall {
@@ -353,8 +354,24 @@ enum State {
     /// An ask_docs or read_papers call, started at the turn's next read, so the caller has shown
     /// the call by then.
     Ask(Box<Ask>),
+    /// A call of an outside server's tool, started as an `Ask` is: it can take minutes.
+    Call(Box<Calling>),
     End,
 }
+
+/// An outside server's tool call, prepared, and what its result goes back with.
+struct Calling {
+    call: ToolCall,
+    id: String,
+    more: bool,
+    /// The user's yes, of a call that asked.
+    confirmed: Option<bool>,
+    /// Once it runs.
+    running: Option<OnThread>,
+}
+
+/// A tool call on a thread of its own: its result to come, and its stop.
+type OnThread = (mpsc::Receiver<Result<String, ToolError>>, Arc<AtomicBool>);
 
 /// An ask_docs or read_papers call the model's step wrote, and what its answer goes out with.
 struct Ask {
@@ -509,7 +526,7 @@ impl<'a> Turn<'a> {
             None if !agent.run.images.is_empty() => {
                 if !agent.session.sees_images() {
                     agent.run.images.clear();
-                    return Turn::fixed(agent, notices, user, NO_VISION.into(), true);
+                    return Turn::fixed(agent, notices, user, NO_VISION.into());
                 }
                 // A kept "no tools" or "no web search" holds for a pasted screenshot too: unset,
                 // the turn offered every tool and its note ended the limit for every turn after.
@@ -520,7 +537,7 @@ impl<'a> Turn<'a> {
                 // Research mode: the user's choice, so Rust makes the call (v3 R4).
                 if let Some((effort, request)) = agent.family.and(signals::research(user)) {
                     if request.is_empty() {
-                        return Turn::fixed(agent, notices, user, RESEARCH_HOW.into(), false);
+                        return Turn::fixed(agent, notices, user, RESEARCH_HOW.into());
                     }
                     let args = serde_json::json!({"question": request, "effort": effort});
                     return Turn::call(agent, notices, user, research::TOOL, args);
@@ -562,13 +579,14 @@ impl<'a> Turn<'a> {
                 let question = signals::web_question(user);
                 match force {
                     Some(Force::Fixed(text)) => {
-                        return Turn::fixed(agent, notices, user, text, false);
+                        return Turn::fixed(agent, notices, user, text);
                     }
                     Some(Force::Tool(web_answer::TOOL))
                         if first
                             && signals::short(user)
                             && !question.is_empty()
                             && agent.run.limit.is_none()
+                            && !agent.run.no_web
                             && agent.tools.contains(&web_answer::TOOL) =>
                     {
                         let args = serde_json::json!({ "question": question });
@@ -610,18 +628,9 @@ impl<'a> Turn<'a> {
         }
     }
 
-    /// The turn Rust answers with `text` before any model step (D6.1): shown, and kept in the
-    /// transcript only, so the session keeps its parked KV; `asked` (a question sent with images a
-    /// text-only model cannot see) goes into the session's history too.
-    // ponytail: the model sees any other fixed exchange only once the chat is reopened; restore it
-    // into the session if a follow-up needs it sooner
-    fn fixed(
-        agent: &'a mut Agent,
-        notices: Vec<String>,
-        user: &str,
-        text: String,
-        asked: bool,
-    ) -> Turn<'a> {
+    /// The turn Rust answers with `text` before any model step (D6.1): shown, and kept in the chat
+    /// and its transcript as any other exchange.
+    fn fixed(agent: &'a mut Agent, notices: Vec<String>, user: &str, text: String) -> Turn<'a> {
         let mut events: VecDeque<_> = notices.into_iter().map(AgentEvent::Notice).collect();
         let message = |role, content| ChatMessage {
             role,
@@ -632,15 +641,12 @@ impl<'a> Turn<'a> {
             message(Role::User, agent.noted(user)),
             message(Role::Assistant, text.clone()),
         ];
-        // A question that came with images is the user's own (the model could not see them): the
-        // session's history takes it, so a follow-up knows it was asked; the restore drops the parked
-        // KV, and that turn prefills again.
-        if asked {
-            let mut history = agent.session.history();
-            history.extend(exchange.iter().cloned());
-            if let Err(e) = agent.session.restore(agent.opts.clone(), history) {
-                events.push_back(AgentEvent::Notice(format!("the chat's history: {e}")));
-            }
+        // The session's history takes it too, so the open chat shows it and a follow-up knows it was
+        // asked; the restore drops the parked KV, and the next turn prefills again.
+        let mut history = agent.session.history();
+        history.extend(exchange.iter().cloned());
+        if let Err(e) = agent.session.restore(agent.opts.clone(), history) {
+            events.push_back(AgentEvent::Notice(format!("the chat's history: {e}")));
         }
         if let Err(e) =
             (agent.transcript).append_turn(Terminal::Eos, Some(NO_STEP), 0, Some(exchange))
@@ -759,6 +765,16 @@ impl<'a> Turn<'a> {
                 }
             }
             Some(Ok(call)) if call.args == parked.call.args => {
+                if crate::is_outside(&call.name) {
+                    turn.state = State::Call(Box::new(Calling {
+                        call,
+                        id: parked.id,
+                        more: parked.more,
+                        confirmed: Some(true),
+                        running: None,
+                    }));
+                    return turn;
+                }
                 turn.call_tool(&parked.call, Some(true))
             }
             Some(Ok(call)) => {
@@ -1659,7 +1675,15 @@ impl<'a> Turn<'a> {
                     p if !p.asks(false, self.agent.untrusted()) && unseen.is_none() => {
                         match crate::is_outside(&call.name) {
                             true => match self.agent.prepare(&call) {
-                                Ok(call) => self.call_tool(&call, None),
+                                Ok(call) => {
+                                    return Ok(State::Call(Box::new(Calling {
+                                        call,
+                                        id,
+                                        more,
+                                        confirmed: None,
+                                        running: None,
+                                    })));
+                                }
                                 Err(e) => self.not_run(&call, None, Some(&e)),
                             },
                             false => self.call_tool(&call, None),
@@ -1670,6 +1694,7 @@ impl<'a> Turn<'a> {
                     _ => match self.agent.prepare(&call) {
                         Ok(call) => {
                             self.events.extend(unseen.map(AgentEvent::Notice));
+                            self.events.extend(shrinks(&call).map(AgentEvent::Notice));
                             self.events
                                 .push_back(AgentEvent::NeedsConfirm { call: call.clone() });
                             self.agent.run.parked = Some(Parked { call, id, more });
@@ -1686,6 +1711,45 @@ impl<'a> Turn<'a> {
                 Ok(self.send(Next::Tools(vec![(id, content)])))
             }
         }
+    }
+
+    /// Runs an outside server's call on a thread of its own, one step per read as `ask` does, so the
+    /// caller can stop a server that takes its time; then its result goes back to the model.
+    fn calling(&mut self, mut calling: Box<Calling>) -> State {
+        let a = &*self.agent;
+        let Some((done, _)) = &calling.running else {
+            let (send, done) = mpsc::channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            let (registry, ctx, audit) = (Arc::clone(&a.registry), a.ctx.clone(), a.audit.clone());
+            let event = AuditEvent {
+                confirmed: calling.confirmed,
+                ..a.audit_event()
+            };
+            let (call, stopped) = (calling.call.clone(), Arc::clone(&stop));
+            thread::spawn(move || {
+                let tool = (registry.get(&call.name)).expect("a validated call's tool");
+                let ran = tool::run_or_stop(tool, &call.args, &ctx, &audit, event, &stopped);
+                // A turn that was dropped takes no result.
+                let _ = send.send(ran);
+            });
+            calling.running = Some((done, stop));
+            return State::Call(calling);
+        };
+        let ran = match done.recv_timeout(TICK) {
+            Ok(ran) => ran,
+            Err(RecvTimeoutError::Timeout) => {
+                self.events.push_back(AgentEvent::Text(String::new()));
+                return State::Call(calling);
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(ToolError::Outside("it stopped without an answer".into()))
+            }
+        };
+        let mut content = self.took(&calling.call, ran, false, None);
+        if calling.more {
+            content = format!("{content}\n{}", ParseError::MultipleCalls);
+        }
+        self.send(Next::Tools(vec![(calling.id, content)]))
     }
 
     /// Runs an ask_docs call, one step per read: it starts the skill, then hands out an empty
@@ -2298,7 +2362,9 @@ impl<'a> Turn<'a> {
                     // A fresh system prompt: facts the user saved in this chat are in MEMORY.md now.
                     // Not its rev: the tools stay as they are, so the next turn's `reread_memory`
                     // still sees a change since and brings the tools to it.
-                    let memory = a.fitted_memory_block(&a.tools.clone());
+                    // Fitted to the tools a step shows at most, as at the open: past the caps, the
+                    // whole list of a chat with many outside tools left the memory no room.
+                    let memory = a.fitted_memory_block(&crate::capped(&a.tools, &a.registry));
                     a.memory_block.clone_from(&memory);
                     let plain = system_prompt(
                         &a.folders.block,
@@ -2377,7 +2443,11 @@ impl<'a> Turn<'a> {
                 let line = format!("{}{path}", resolved(&call.args));
                 (&corrected, Some(line))
             }
-            None => (call, None),
+            None => {
+                let moved = tool::moved(call, &a.ctx);
+                let line = moved.map(|to| format!("{}{to}", resolved(&call.args)));
+                (call, line)
+            }
         };
         let event = AuditEvent {
             confirmed,
@@ -2610,6 +2680,41 @@ impl<'a> Turn<'a> {
         Ok(())
     }
 
+    /// Puts `user`, a message no step was sent for, after `before` in the chat and the transcript
+    /// with an empty answer cut short, as a stop before an answer's first token leaves one.
+    fn keep_unanswered(
+        &mut self,
+        mut before: Vec<ChatMessage>,
+        user: String,
+    ) -> Result<(), String> {
+        let a = &mut *self.agent;
+        let images = std::mem::take(&mut a.run.images);
+        let exchange = [
+            ChatMessage {
+                role: Role::User,
+                content: user,
+                images: images.iter().map(|i| i.hex()).collect(),
+                ..ChatMessage::default()
+            },
+            ChatMessage {
+                role: Role::Assistant,
+                truncated: true,
+                ..ChatMessage::default()
+            },
+        ];
+        before.extend_from_slice(&exchange);
+        (a.session.restore(a.opts.clone(), before.clone())).map_err(|e| e.to_string())?;
+        if !images.is_empty() {
+            let path = larch::chat::transcript_path(&a.ctx.data_dir, &a.chat_id)
+                .map_err(|e| format!("the chat's images: {e:#}"))?;
+            let lost = larch::chat::resume_images(&mut a.session, &path, &before);
+            a.notices.extend(lost);
+        }
+        (a.transcript)
+            .append_turn(Terminal::Cancelled, None, 0, Some(exchange))
+            .map_err(|e| format!("the chat could not be saved: {e:#}"))
+    }
+
     /// Logs a model step; `detail` names the call the user's words held it to.
     fn audit_step(
         &mut self,
@@ -2650,15 +2755,22 @@ impl Iterator for Turn<'_> {
     type Item = AgentEvent;
 
     fn next(&mut self) -> Option<AgentEvent> {
+        let started = Instant::now();
         loop {
             if let Some(event) = self.events.pop_front() {
                 return Some(event);
+            }
+            // A step that shows nothing (a summary, a long call, a long prompt read) hands back an
+            // empty text each tick, as a skill's run does, so the caller can stop the turn.
+            if matches!(self.state, State::Step(_)) && started.elapsed() >= TICK {
+                return Some(AgentEvent::Text(String::new()));
             }
             self.state = match std::mem::replace(&mut self.state, State::End) {
                 State::End => return None,
                 State::Send(next) => self.send(next),
                 State::Step(step) => self.pull(step),
                 State::Ask(ask) => self.ask(ask),
+                State::Call(calling) => self.calling(calling),
             };
         }
     }
@@ -2687,7 +2799,46 @@ impl Drop for Turn<'_> {
                 .and_then(|()| self.record(Terminal::Cancelled, None, 0));
             self.agent.notices.extend(stopped.err());
         }
-        if let State::Step(step) = state {
+        // An outside call is told to stop and not waited for: a remote server's answer cannot be cut
+        // short.
+        if let State::Call(calling) = &state {
+            if let Some((_, stop)) = &calling.running {
+                stop.store(true, Ordering::Relaxed);
+            }
+            // A change the user allowed may be made by now: the model must not make it twice.
+            let said = match calling.confirmed {
+                Some(_) => &format!("{STOPPED} The server may still have done it."),
+                None => STOPPED,
+            };
+            let stopped = self
+                .close_call(vec![calling.id.clone()], said, "", true)
+                .and_then(|()| self.record(Terminal::Cancelled, None, 0));
+            self.agent.notices.extend(stopped.err());
+        }
+        // Dropped while the chat's older messages are summarized, or before the first step was
+        // sent: the message waits for a step that never comes.
+        let held = match (&state, self.agent.run.phase) {
+            (State::Step(_) | State::Send(_), Phase::Summary) => {
+                Some(std::mem::take(&mut self.agent.run.user))
+            }
+            (State::Send(Next::Turn(text)), Phase::Chat) => Some(text.clone()),
+            _ => None,
+        };
+        if let Some(user) = held {
+            let before = match state {
+                State::Step(step) => {
+                    let Step {
+                        mut stream, before, ..
+                    } = *step;
+                    stream.cancel();
+                    before
+                }
+                _ => self.agent.session.history(),
+            };
+            self.agent.run.phase = Phase::Chat;
+            let kept = self.keep_unanswered(before, user);
+            self.agent.notices.extend(kept.err());
+        } else if let State::Step(step) = state {
             let Step {
                 mut stream, before, ..
             } = *step;
@@ -3044,11 +3195,7 @@ impl Agent {
         let last = (history.iter().rev())
             .filter(|m| context::is_turn(m) && !m.content.ends_with(CONTINUE))
             .find(|m| ![NO_TOOLS, NO_WEB].iter().any(|n| m.content.ends_with(n)));
-        let kept = last.and_then(|m| {
-            ([(NO_TOOLS_KEPT, false), (NO_WEB_KEPT, true)].into_iter())
-                .find(|(note, _)| m.content.ends_with(note))
-                .map(|(_, web)| Limit { web, kept: true })
-        });
+        let kept = last.and_then(|m| noted_limit(&m.content));
         let grants = force.is_some_and(|f| match (f, kept) {
             (Force::Fixed(_), _) => false,
             (_, Some(Limit { web: true, .. })) => searches(f),
@@ -3104,7 +3251,19 @@ impl Agent {
             })
             .collect::<Vec<_>>();
         let first = !history.iter().any(|m| m.role == Role::User);
-        signals::force(user, &self.ctx, &papers, first)
+        let force = signals::force(user, &self.ctx, &papers, first);
+        // "This document" is one the chat holds or read before, with nothing attached: a link's,
+        // or read_papers'. A path the user writes is still not attached.
+        let read = || {
+            self.pinned.is_some()
+                || self.large.is_some()
+                || (history.iter().flat_map(|m| &m.tool_calls)).any(|c| c.name == read_papers::TOOL)
+        };
+        let unattached = matches!(&force, Some(Force::Fixed(t)) if t == signals::NO_FOLDER);
+        match unattached && signals::user_paths(user).is_empty() && read() {
+            true => None,
+            false => force,
+        }
     }
 
     /// The outside server `user` names (`signals::outside`), of those whose tools this chat
@@ -3149,6 +3308,8 @@ impl Agent {
     fn mode(&self, force: Force) -> Option<Mode> {
         match force {
             _ if !self.tool_grammar => None,
+            // A mode the user picked (`Run::no_web`) offers no search to hold a step to.
+            Force::Tool(tool) if self.run.no_web && WEB_TOOLS.contains(&tool) => None,
             Force::Tool(tool) if self.tools.contains(&tool) => Some(Mode::Named(tool.into())),
             Force::Any => Some(Mode::Required),
             _ => None,
@@ -3318,6 +3479,9 @@ impl Agent {
     /// it, so every open drops it again.
     pub(crate) fn settle_calls(&mut self) -> Result<(), EngineError> {
         let mut history = self.session.history();
+        // The steps after a yes go on under the turn's own "no web search".
+        let asked = history.iter().rev().find(|m| context::is_turn(m));
+        self.run.limit = asked.and_then(|m| noted_limit(&m.content));
         if let Some(c) = history.last().and_then(|m| m.tool_calls.first()) {
             let call = ToolCall {
                 name: c.name.clone(),
@@ -3339,6 +3503,7 @@ impl Agent {
                                 // The turn it belongs to, the last one, is the fact's source.
                                 self.ctx.source =
                                     format!("chat {} turn {}", self.chat_id, self.turns);
+                                self.notices.extend(shrinks(&call));
                                 self.run.parked = Some(Parked {
                                     call,
                                     id: c.id.clone(),
@@ -3446,6 +3611,27 @@ impl Agent {
         }
         Ok(())
     }
+}
+
+/// What the user should know before a yes to `call`, prepared (`tools::files::shrinks`).
+fn shrinks(call: &ToolCall) -> Option<String> {
+    (call.name == "write_file")
+        .then(|| crate::tools::files::shrinks(&call.args))
+        .flatten()
+}
+
+/// The limit the turn of the user message `content` ran under, as the note after it says
+/// (`Agent::noted`).
+fn noted_limit(content: &str) -> Option<Limit> {
+    [
+        (NO_TOOLS, false, false),
+        (NO_TOOLS_KEPT, false, true),
+        (NO_WEB, true, false),
+        (NO_WEB_KEPT, true, true),
+    ]
+    .into_iter()
+    .find(|(note, ..)| content.ends_with(note))
+    .map(|(_, web, kept)| Limit { web, kept })
 }
 
 /// Whether the daily note keeps `call`: not a `recall`, whose line would copy what memory holds
@@ -3769,6 +3955,8 @@ pub(crate) fn messages(system: &str, user: &str, anchor: bool) -> Vec<Message> {
 fn run_params(a: &Agent, kind: Kind, thinking: Thinking) -> GenParams {
     GenParams {
         stream_thinking: true,
+        // An event for each part of the prompt read, so a stop ends a long one (`Turn::next`).
+        progress: true,
         ..params(
             &a.registry,
             a.offered(),
@@ -4087,7 +4275,7 @@ search failed and stop; do not state dates, numbers or announcements from your o
 Otherwise answer from your own knowledge and say so. Answer only what was asked, and leave out \
 anything you are not sure of.";
 
-/// The result of an ask_docs call the user stopped before its answer was shown.
+/// The result of an ask_docs or outside call the user stopped before its answer was shown.
 const STOPPED: &str = "[agent] The user stopped the turn before this call's answer was shown.";
 
 /// The question of the research call the user stopped in the last turn; `None` when the last

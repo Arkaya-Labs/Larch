@@ -3,7 +3,7 @@
 
 use std::{
     env, fs,
-    io::{self, BufReader, Write},
+    io::{self, BufReader, IsTerminal, Write},
     net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     process::ExitCode,
@@ -1749,6 +1749,7 @@ fn run() -> Result<ExitCode> {
                 &mut agent,
                 &mut io::stdin().lock(),
                 &mut io::stdout().lock(),
+                io::stdin().is_terminal(),
             )?;
             Ok(ExitCode::SUCCESS)
         }

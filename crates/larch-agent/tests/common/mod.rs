@@ -665,11 +665,19 @@ pub fn spaced(name: &str, args: serde_json::Value) -> String {
     format!(r#"{{"name": "{name}", "parameters": {args}}}"#)
 }
 
-/// Every event of a turn, or of the confirm that continues it, less the empty texts a running
-/// ask_docs hands out as time passes.
+/// Every event of a turn, or of the confirm that continues it, less the empty texts a turn hands
+/// out as time passes.
 pub fn events(turn: impl IntoIterator<Item = AgentEvent>) -> Vec<AgentEvent> {
-    let ticks = |e: &AgentEvent| matches!(e, AgentEvent::Text(t) if t.is_empty());
-    turn.into_iter().filter(|e| !ticks(e)).collect()
+    turn.into_iter().filter(|e| !tick(e)).collect()
+}
+
+fn tick(event: &AgentEvent) -> bool {
+    matches!(event, AgentEvent::Text(t) if t.is_empty())
+}
+
+/// The turn's next event that is not an empty text, as in [`events`].
+pub fn next(turn: &mut impl Iterator<Item = AgentEvent>) -> Option<AgentEvent> {
+    turn.find(|e| !tick(e))
 }
 
 /// The text events of `events`, joined.
