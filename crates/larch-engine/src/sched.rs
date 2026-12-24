@@ -2760,6 +2760,34 @@ impl Scheduler {
         out
     }
 
+    /// Holds every request to `window`, the loaded context, as `submit` held it to the one it was
+    /// told: a reload the engine makes by itself may leave a smaller one under them. One whose
+    /// tokens no longer fit ends with PromptTooLong, or with Length where it has answered; the
+    /// others answer to the window and no further. True where any ended.
+    pub(crate) fn hold_to_window(&mut self, window: usize, now: u64) -> bool {
+        let mut over = Vec::new();
+        for r in self.reqs.values_mut() {
+            let tokens = match r.observe {
+                true => r.prompt_len + r.forced.len(),
+                false => r.seq.tokens.len() + usize::from(r.max_tokens > r.generated),
+            };
+            if tokens > window {
+                over.push((r.id, tokens as u32, !r.observe && r.generated > 0));
+            } else if !r.observe {
+                r.max_tokens = r.max_tokens.min((window - r.prompt_len) as u32);
+            }
+        }
+        for &(id, tokens, answered) in &over {
+            let limit = window as u32;
+            let end = match answered {
+                true => Ok(Finish::Length),
+                false => Err(EngineError::PromptTooLong { tokens, limit }),
+            };
+            self.finish(id, end, now);
+        }
+        !over.is_empty()
+    }
+
     /// Gives request `id` a pin read's marks, which keep it from going across a reload (tests).
     #[cfg(test)]
     pub(crate) fn set_pin_mark(&mut self, id: u64, mark: usize) {
