@@ -1837,6 +1837,8 @@ impl Ecl {
         let mut ask_now = None;
         // A write in the open chat reads the file beside it again.
         let (mut refresh, opened) = (false, self.open.as_ref() == Some(&id));
+        // The chat forgot a fact, which the side panel lists. A save has its own event.
+        let mut forgot = false;
         let t = self
             .threads
             .entry(id.clone())
@@ -1922,6 +1924,7 @@ impl Ecl {
             }
             ChatEvent::ToolResult { name, summary } => {
                 refresh = name == "write_file";
+                forgot = name == "forget";
                 t.tool_result(name, summary)
             }
             ChatEvent::Confirm { name, args } => {
@@ -2005,6 +2008,9 @@ impl Ecl {
         }
         if refresh && opened {
             self.refresh_file(cx);
+        }
+        if forgot {
+            self.load_memory(cx);
         }
     }
 
@@ -6614,7 +6620,7 @@ impl Ecl {
                 }
                 Item::Text { text, cut } => {
                     let head = i == 0 || matches!(t.items[i - 1], Item::User { .. });
-                    let copy = text.clone();
+                    let copy = logic::without_checks(text).into_owned();
                     // The answer stays as written; each cite it makes is a button below it.
                     let cited = t.cites.get(&i).cloned().unwrap_or_default();
                     div()
@@ -6625,7 +6631,7 @@ impl Ecl {
                         .child(if panel == Some(i) {
                             markdown(th, &self.sel, i, &logic::without_sources(text))
                         } else {
-                            markdown(th, &self.sel, i, text)
+                            markdown(th, &self.sel, i, &logic::without_checks(text))
                         })
                         .when(!cited.is_empty(), |d| {
                             d.child(div().flex().flex_wrap().gap(u(8.)).children(
@@ -7428,7 +7434,7 @@ impl Ecl {
         // counted the same way.
         let heads = logic::heading_blocks(&logic::without_sources(text), &a.sections);
         let stats = t.reply_stats(self.last.as_ref().map_or(0., |s| s.tok_s));
-        let mem: Vec<&Fact> = self.facts.iter().take(3).collect();
+        let (mem, older) = logic::panel_facts(&self.facts);
         let th2 = *th;
         // Sources and sections stay links: a drag across one would open it on release.
         let sel = &self.sel;
@@ -7600,11 +7606,21 @@ impl Ecl {
                         div()
                             .text_size(u(13.))
                             .text_color(th2.ink3)
+                            // A saved fact is at most 240 bytes (`memory::remember`); one written
+                            // by hand into its file may be longer.
                             .child(side(format!(
                                 "“{}”",
-                                logic::clip(logic::fact_sentence(&f.text), 60)
+                                logic::clip(logic::fact_sentence(&f.text), 240)
                             )))
                     }))
+                    .when(older > 0, |d| {
+                        d.child(
+                            div()
+                                .text_size(u(12.))
+                                .text_color(th2.ink3)
+                                .child(side(format!("{older} older in Settings, Memory"))),
+                        )
+                    })
             });
         selects(panel, cx)
     }
