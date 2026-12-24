@@ -1597,6 +1597,14 @@ fn a_number_no_cited_card_or_snippet_holds_gets_a_note() {
         "{}",
         run.markdown
     );
+    // Several share one note.
+    let tmp = tempfile::tempdir().unwrap();
+    fake.say("It is 215 metres tall, has 49 floors and cost 2.2 billion [1].");
+    let run = read(&fake, tmp.path(), &found, TOWER_QUESTION);
+    assert_eq!(
+        notes(&run.markdown),
+        ["_215, 49 and 2.2 are not in the pages it cites._"]
+    );
     // A number only the search's snippet holds is in what the reader saw.
     let snippet = json!([{"title": "Harbor Tower", "url": tower.url(TOWER),
                           "snippet": "The tower opened in 1999."}]);

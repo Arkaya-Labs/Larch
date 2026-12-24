@@ -1102,11 +1102,9 @@ impl WebAnswer {
             // list's marker, as read_papers reads it.
             // ponytail: "5%" and "3x" are skipped too, as `numbers` drops the mark; keep it when the
             // audit log shows an invented one-digit result
-            for n in numbers(&CITATION.replace_all(&text, "")) {
-                if checkable(&n, false) && !held.contains(&n) {
-                    notes.push(format!("_{n} is not in the pages it cites._"));
-                }
-            }
+            let mut loose = numbers(&CITATION.replace_all(&text, ""));
+            loose.retain(|n| checkable(n, false) && !held.contains(n));
+            notes.extend(not_in_pages(&loose));
             quoted
         };
         let error = if a.finish == Finish::Length {
@@ -2525,7 +2523,7 @@ fn ranges_out(answer: &str) -> String {
 }
 
 /// A year a question or an answer names: 1800 to 2099.
-static YEAR: LazyLock<Regex> =
+pub(crate) static YEAR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(?:1[89]|20)[0-9]{2}\b").expect("a valid pattern"));
 
 /// Words too common to pick an excerpt by.
@@ -2775,10 +2773,10 @@ fn backed(
         let seen: String = cards.iter().map(card_text).chain(results).collect();
         let seen = format!("{asked}{seen}");
         let held = [numbers(&seen), numbers(&other_forms(&seen))].concat();
-        for n in numbers(text).into_iter().filter(|n| checkable(n, false)) {
-            if !held.contains(&n) {
-                note(format!("_{n} is not in the pages it cites._"));
-            }
+        let mut loose = numbers(text);
+        loose.retain(|n| checkable(n, false) && !held.contains(n));
+        if let Some(n) = not_in_pages(&loose) {
+            note(n);
         }
     }
     let years: Vec<&str> = YEAR.find_iter(question).map(|m| m.as_str()).collect();
@@ -2854,6 +2852,20 @@ fn backed(
         }
     }
     (quoted, notes)
+}
+
+/// The note for an answer's `loose` numbers, on none of the pages it cites: one for them all, as a
+/// line for each read as part of the answer (nine under one answer, 15 Dec 2026). The app lists it
+/// in the side panel, by its words (`logic::without_checks` there).
+fn not_in_pages(loose: &[String]) -> Option<String> {
+    let (last, rest) = loose.split_last()?;
+    Some(match rest {
+        [] => format!("_{last} is not in the pages it cites._"),
+        _ => format!(
+            "_{} and {last} are not in the pages it cites._",
+            rest.join(", ")
+        ),
+    })
 }
 
 /// A citation of page numbers, a range too: "[2]", "[1, 3]", "[1-2]".
