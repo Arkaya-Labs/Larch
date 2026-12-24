@@ -37,7 +37,7 @@ use crate::{
             self, AnswerRequest, AskDocs, Cited, Facts, Gathered, Log, Source, citations, cites,
             ms, squash,
         },
-        read_papers::{KV_BLOCK_TOKENS, TEMPLATE_TOKENS, checkable},
+        read_papers::{KV_BLOCK_TOKENS, TEMPLATE_TOKENS, checkable, opens_decimal},
         research::Evidence,
     },
     tool::{Permission, Registry, ToolCtx, ToolError},
@@ -2629,11 +2629,19 @@ static DIGITS: LazyLock<Regex> =
 /// Where in `s` the first of `nums` (as `numbers` reads them) starts, by byte.
 fn number_at(s: &str, nums: &[String]) -> Option<usize> {
     (DIGITS.find_iter(s))
-        .find(|m| {
-            let held = [numbers(m.as_str()), numbers(&other_forms(m.as_str()))].concat();
+        .map(|m| {
+            // From the point that opens it (".038"), which `DIGITS` leaves out.
+            let point = s[..m.start()].strip_suffix('.');
+            let from = point
+                .filter(|b| opens_decimal(b))
+                .map_or(m.start(), str::len);
+            (from, &s[from..m.end()])
+        })
+        .find(|(_, run)| {
+            let held = [numbers(run), numbers(&other_forms(run))].concat();
             nums.iter().any(|n| held.contains(n))
         })
-        .map(|m| m.start())
+        .map(|(from, _)| from)
 }
 
 /// The sentence of a card's `text` that backs `claim` best, with the heading above it: the most
@@ -2825,7 +2833,7 @@ fn backed(
             };
             // The fact must stand in one sentence: a page's 2024 final is no answer for 2023's,
             // nor its 212 metres for 212 feet.
-            let e_held = [numbers(&e), numbers(&other_forms(&e))].concat();
+            let e_held = [numbers(&e), numbers(&other_forms(&e)), numbers(&heading)].concat();
             let out_of = |m: &&String| !e_held.contains(m) && !heading.contains(m.as_str());
             for m in nums.iter().filter(|m| held.contains(m)).filter(out_of) {
                 note(format!(
@@ -2956,6 +2964,7 @@ fn refuses(answer: &str) -> bool {
 /// The numbers in `text`, each once, as its digits: "$1,850.00" is "1850", "12.50%" "12.5", "07"
 /// "7", and "34-27" and "34 to 27" are both "34" and "27". A comma before three digits groups
 /// thousands and a full stop before a digit is a decimal point; any other mark ends the number.
+/// A point that opens a decimal (`opens_decimal`) is one too: ".038" is "0.038".
 fn numbers(text: &str) -> Vec<String> {
     let (mut out, mut rest) = (Vec::new(), text);
     while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
@@ -2971,7 +2980,12 @@ fn numbers(text: &str) -> Vec<String> {
             }
             i += 1;
         }
+        let before = &text[..text.len() - b.len()];
         rest = &rest[start + i..];
+        // With a point of its own ("2.4.0" in ".2.4.0") it is no decimal the first point opens.
+        if !n.contains('.') && before.strip_suffix('.').is_some_and(opens_decimal) {
+            n.insert_str(0, "0.");
+        }
         // A version ("2.4.0") is no number f64 reads, and stays as written.
         let n = n.parse::<f64>().map_or(n, |f| f.to_string());
         if !out.contains(&n) {
@@ -3747,6 +3761,37 @@ mod tests {
     }
 
     #[test]
+    fn a_point_that_opens_a_decimal_is_read_with_its_zero() {
+        for (text, read) in [
+            (".038", "0.038"),
+            ("p = .038.", "0.038"),
+            ("p<.0380", "0.038"),
+            ("(.038)", "0.038"),
+            ("\".038\"", "0.038"),
+            ("**.038**", "0.038"),
+            ("\u{201c}.038\u{201d}", "0.038"),
+            ("$.99", "0.99"),
+            ("-.5", "0.5"),
+            // The point ends or joins something else, so the digits stand alone as before.
+            ("Fig.12", "12"),
+            ("...12", "12"),
+            ("(Table 2).12", "2 12"),
+            ("[Table 2].12", "2 12"),
+            ("\u{201c}so\u{201d}.12", "12"),
+            ("\"so\".12", "12"),
+            ("**so**.12", "12"),
+            ("3..12", "3 12"),
+            ("v.2.4.0", "2.4.0"),
+            (".2.4.0", "2.4.0"),
+            ("0.038", "0.038"),
+        ] {
+            assert_eq!(numbers(text).join(" "), read, "{text}");
+        }
+        assert_eq!(numbers("from .038 to .5, not 1.5"), ["0.038", "0.5", "1.5"]);
+        assert_eq!(numbers(&other_forms("p = .038 or 3,75")), ["0.038", "3.75"]);
+    }
+
+    #[test]
     fn a_lone_last_asks_for_no_latest_but_one_before_a_word_does() {
         for (question, latest) in [
             ("how long does the iPhone 17 battery last", false),
@@ -4154,6 +4199,32 @@ The crowd was 41,000.\n\nThe 2024 final was postponed.\n";
     }
 
     #[test]
+    fn a_decimal_with_no_zero_before_its_point_is_checked_as_that_decimal() {
+        let page = |text| card(1, "https://a.com/p", None, text);
+        let c = page("The effect was small (p = .038) in both groups.\n");
+        let asked = "Was the effect significant?";
+        let (_, notes) = checked("The effect had p = 38 [1].", &[&c], asked);
+        assert_eq!(notes, ["_38 is not in the page it cites [1]._"]);
+        for answer in ["The effect had p = 0.038", "The effect had p = .038"] {
+            let (_, notes) = checked(&format!("{answer} [1]."), &[&c], asked);
+            assert!(notes.is_empty(), "{answer}: {notes:?}");
+            let (_, notes) = checked(answer, &[&c], asked);
+            assert_eq!(notes, ["_The answer cites no page._"], "{answer}");
+        }
+        // In the heading above the sentence shown.
+        let line = "Reaction times stayed shorter across every patient group tested.";
+        let headed = format!("## Results at p = .038\n\n{line}\n");
+        let answer = "Reaction times stayed shorter across every patient group, p = .038 [1].";
+        let (quoted, notes) = checked(answer, &[&page(&headed)], asked);
+        assert_eq!(quoted, [Some(line.to_string())]);
+        assert!(notes.is_empty(), "{notes:?}");
+        // Its unit is read too.
+        let far = page("The shop is .5 miles away.\n");
+        let (_, notes) = checked("It is 0.5 km away [1].", &[&far], "How far is the shop?");
+        assert_eq!(notes, ["_Page [1] gives 0.5 in other units than \"km\"._"]);
+    }
+
+    #[test]
     fn names_a_reader_writes_of_a_right_answer_get_no_note() {
         let c = card(
             1,
@@ -4251,6 +4322,10 @@ metres tall.\n\nSearch result: Texas beat Ohio 34-27 on Oct 31.";
             format!("The tower opened after delays {filler}and today it reaches 212 metres.");
         let (_, e) = excerpt(&late, "The tower is 212 metres tall [1].", &[]).unwrap();
         assert!(e.contains("212 metres"), "{e}");
+        // Nor from a decimal with no zero before its point, which the cut keeps.
+        let bare = format!("The effect opened small {filler}and it reached p = .038 at last.");
+        let (_, e) = excerpt(&bare, "The effect had p = 0.038 [1].", &[]).unwrap();
+        assert!(e.contains("p = .038"), "{e}");
         // Characters whose lower case is longer, and a line with no spaces.
         let wide = format!("{} the tower is 333 metres tall", "\u{130}".repeat(150));
         assert!(

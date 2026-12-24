@@ -214,6 +214,50 @@ fn numbers_a_summary_gives_are_checked_against_its_paper() {
 }
 
 #[test]
+fn a_decimal_with_no_leading_zero_is_one_number() {
+    let none = Vec::<String>::new();
+    // ".038" and "0.038" are the same number, whichever side drops the zero.
+    for summary in ["p = .038", "p = 0.038", "(p=.038).", "p\u{a0}<\u{a0}.038"] {
+        for paper in ["p = .038", "p = 0.038.", "(p=.0380)", "p of\u{a0}.038"] {
+            assert_eq!(unchecked(summary, paper), none, "{summary:?} in {paper:?}");
+        }
+    }
+    assert_eq!(unchecked("from .12 to 0.45", "95% CI [.12,.45]"), none);
+    // Quotes and emphasis around it are no part of it, as a web answer's check reads them.
+    assert_eq!(unchecked("**.038**", "\".038\""), none);
+    assert_eq!(unchecked("it is 0.12", "**so**.12 We"), ["0.12"]);
+    // One that is not there is named as the summary writes it.
+    assert_eq!(unchecked("p = .038", "p = .04"), [".038"]);
+    assert_eq!(unchecked("a .5% gain", "a 5% gain"), [".5"]);
+    // Never a match inside a longer number, before or after, nor its digits alone.
+    for paper in ["10.038", "3.038", "3.0.038", ".0381", ".1038", "038", "38"] {
+        assert_eq!(unchecked("p = .038", paper), [".038"], "{paper:?}");
+        assert_eq!(unchecked("p = 0.038", paper), ["0.038"], "{paper:?}");
+    }
+    assert_eq!(unchecked("38 runs", "p = .38"), ["38"]);
+}
+
+#[test]
+fn a_point_that_opens_no_decimal_is_not_part_of_a_number() {
+    let none = Vec::<String>::new();
+    // A section's number is read as before, and its last part is no decimal.
+    assert_eq!(unchecked("Section 3.2", "3.2 Training"), none);
+    assert_eq!(unchecked("Section 3.2", "3.20.1 Data"), ["3.2"]);
+    assert_eq!(unchecked("Section 3.2.10", "3.2 Training"), ["10"]);
+    assert_eq!(unchecked("it is .10", "3.2.10 Data"), [".10"]);
+    // Nor is a number after a full stop, an abbreviation's or a sentence's (a footnote's mark).
+    assert_eq!(unchecked("see Fig.12", "Figure 12"), none);
+    for paper in [
+        "Fig.12",
+        "as shown.12 We",
+        "(Table 2).12 We",
+        "and so on...12",
+    ] {
+        assert_eq!(unchecked("it is 0.12", paper), ["0.12"], "{paper:?}");
+    }
+}
+
+#[test]
 fn a_call_reads_files_and_folders_in_order_each_once_and_at_most_eight() {
     let fake = Fake::new(4096);
     let dir = fake.files().join("papers");

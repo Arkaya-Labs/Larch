@@ -1032,16 +1032,38 @@ pub fn arxiv(url: &str) -> Option<String> {
 /// its decimal point, at least two characters, with a point, or one digit before "%" or "x" (a
 /// result, where a lone digit is mostly a list's "1." or a "Table 3"); a number is found only
 /// whole, give or take trailing zeros: "93.4" in "93.40" and "93.4%", "95" in "95.0", never "95"
-/// in "950" or "193.4".
+/// in "950" or "193.4". A decimal's leading zero may be left out on either side: ".038" is "0.038".
 pub fn unchecked(summary: &str, text: &str) -> Vec<String> {
-    let squash = |s: &str| s.replace([',', '\u{202f}', '\u{a0}'], "");
+    // A mark before a point groups no thousands, and stays: "[.12,.45]" is two numbers.
+    let squash = |s: &str| {
+        let mut rest = s.chars().peekable();
+        let mut out = String::with_capacity(s.len());
+        while let Some(c) = rest.next() {
+            if !matches!(c, ',' | '\u{202f}' | '\u{a0}') || rest.peek() == Some(&'.') {
+                out.push(c);
+            }
+        }
+        out
+    };
     let text = squash(text);
     let summary = squash(summary);
     let mut out: Vec<String> = Vec::new();
     for number in numbers(&summary) {
-        let found = text.match_indices(&number).any(|(i, _)| {
-            let before = text[..i].chars().next_back();
-            let after: String = (text[i + number.len()..].chars())
+        // A decimal below one is sought from its point, and may have a "0" before it.
+        let sought = match number.strip_prefix('0') {
+            Some(point) if point.starts_with('.') => point,
+            _ => &number,
+        };
+        let bare = sought.starts_with('.');
+        let found = text.match_indices(sought).any(|(i, _)| {
+            let before = &text[..i];
+            let whole = |s: &str| !s.ends_with(|c: char| c.is_ascii_digit() || c == '.');
+            let starts = match before.strip_suffix('0') {
+                Some(zero) if bare => whole(zero),
+                None if bare => opens_decimal(before),
+                _ => whole(before),
+            };
+            let after: String = (text[i + sought.len()..].chars())
                 .take_while(|c| c.is_ascii_digit() || *c == '.')
                 .collect();
             // A point that ends a sentence is not part of the number.
@@ -1055,7 +1077,7 @@ pub fn unchecked(summary: &str, text: &str) -> Vec<String> {
                             .is_some_and(|z| z.bytes().all(|b| b == b'0'))
                 }
             };
-            !before.is_some_and(|c| c.is_ascii_digit() || c == '.') && zeros
+            starts && zeros
         });
         if !found && !out.contains(&number) {
             out.push(number);
@@ -1070,12 +1092,25 @@ pub(crate) fn checkable(number: &str, result: bool) -> bool {
     number.len() >= 2 || result
 }
 
+/// Whether a point between `before` and a digit starts a decimal with no leading zero ("p = .038"),
+/// and is not a section's ("3.2.10"), an abbreviation's ("Fig.12"), an ellipsis's or the full stop
+/// before a footnote's mark ("(Table 2).12").
+pub(crate) fn opens_decimal(before: &str) -> bool {
+    // A straight quote mark or an emphasis mark may open or close: what is before it tells.
+    let before = before.trim_end_matches(['"', '\'', '*', '_', '`']);
+    !before.ends_with(|c: char| c.is_alphanumeric() || ".)]}%\u{201d}\u{2019}\u{bb}".contains(c))
+}
+
 fn numbers(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        if !bytes[i].is_ascii_digit() || (i > 0 && (bytes[i - 1].is_ascii_alphanumeric())) {
+        let bare = bytes[i] == b'.'
+            && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+            && opens_decimal(&text[..i]);
+        let digit = bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric());
+        if !bare && !digit {
             i += 1;
             continue;
         }
