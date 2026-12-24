@@ -821,6 +821,24 @@ pub fn near_path(call: &ToolCall, ctx: &ToolCtx, clues: &Clues) -> Option<String
     near.next().is_none().then(|| format!("{parent}{meant}"))
 }
 
+/// The file `call` reads when its full path is outside the folders and the first folder has one of
+/// its own under that path (`ToolCtx::resolve`): the result says so, as "/tmp/a.txt" may be meant.
+pub fn moved(call: &ToolCall, ctx: &ToolCtx) -> Option<String> {
+    if !NEAR_TOOLS.contains(&call.name.as_str()) {
+        return None;
+    }
+    let path = Path::new(call.args.get("path")?.as_str()?);
+    let first = first_folder(ctx.allowed.first()?).ok()?;
+    let inside = path.starts_with(&first) || ctx.allowed.iter().any(|a| path.starts_with(a));
+    if !path.is_absolute() || inside {
+        return None;
+    }
+    let real = plain(ctx.resolve(path.to_str()?, false).ok()?);
+    let there = first.join(path.components().skip(1).collect::<PathBuf>());
+    (fs::canonicalize(there).ok().map(plain) == Some(real.clone()))
+        .then(|| real.display().to_string())
+}
+
 /// `text` cut to `max_result_tokens * 4` bytes, at the last character boundary at or below that,
 /// with a `... N more lines` tail.
 // ponytail: bytes stand in for tokens (4 per token); count with the tokenizer when the bench shows
@@ -871,6 +889,18 @@ pub fn run(
     audit: &Audit,
     event: AuditEvent,
 ) -> Result<String, ToolError> {
+    run_or_stop(tool, args, ctx, audit, event, &AtomicBool::new(false))
+}
+
+/// `run`, given up once `stop` is set where the tool can be (`Tool::call_or_stop`).
+pub(crate) fn run_or_stop(
+    tool: &dyn Tool,
+    args: &Value,
+    ctx: &ToolCtx,
+    audit: &Audit,
+    event: AuditEvent,
+    stop: &AtomicBool,
+) -> Result<String, ToolError> {
     let spec = tool.spec();
     let mut event = AuditEvent {
         tool: Some(spec.name.clone()),
@@ -888,7 +918,7 @@ pub fn run(
             })
             .map_err(audit_failed)?;
     }
-    let result = tool.call(args, ctx);
+    let result = tool.call_or_stop(args, ctx, stop);
     event.kind = if write {
         EventKind::Outcome
     } else {
