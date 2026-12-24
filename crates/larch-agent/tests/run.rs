@@ -6144,6 +6144,66 @@ fn an_explicit_remember_saves_unasked_with_a_receipt_that_undoes_it() {
     assert_eq!(left, ["The user drinks green tea"]);
 }
 
+/// A fact dated to a year nobody said goes back to the model once, with today's date: "I started
+/// this month", said in 2026, was saved as a month of 2025. The same call again is the model's word.
+#[test]
+fn a_remember_dated_to_a_year_nobody_said_goes_back_once() {
+    let fake = Fake::new(32768);
+    let mut agent = fake.agent();
+    let save = |text: &str| spaced("remember", json!({"text": text, "type": "user"}));
+    let results = |got: &[AgentEvent]| -> Vec<String> {
+        (got.iter())
+            .filter_map(|e| match e {
+                AgentEvent::ToolResult { name, summary } if name == "remember" => {
+                    Some(summary.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let facts = || -> Vec<String> {
+        (larch_agent::memory::list(&fake.data()).unwrap().into_iter())
+            .map(|f| f.text)
+            .collect()
+    };
+    let today = larch::bench::utc_now()[..10].to_owned();
+    let year = &today[..4];
+    // The model reads why, and the fact it saves next is the one kept.
+    fake.say(&save("The user started at the bakery in March 1987."));
+    let right = format!("The user started at the bakery in March {year}.");
+    fake.say(&save(&right));
+    fake.say("Saved.");
+    let got = events(agent.turn("remember that I started at the bakery").unwrap());
+    let results = results(&got);
+    assert_eq!(results.len(), 2, "{got:?}");
+    assert_eq!(
+        results[0],
+        format!(
+            "failed: not saved yet: nobody said 1987, and today is {today}; save it again with the \
+             right date, or as it is if that is right"
+        )
+    );
+    assert_eq!(facts(), [right.as_str()]);
+    // A year the model worked out is saved the second time, whatever the user said.
+    let born = "The user's father was born in 1951.";
+    fake.say(&save(born));
+    fake.say(&save(born));
+    fake.say("Saved.");
+    events(
+        agent
+            .turn("remember my father turned 75 this year")
+            .unwrap(),
+    );
+    assert_eq!(facts(), [right.as_str(), born]);
+    // A year the user said is saved at once.
+    let moved = "The user moved to Porto in 2019.";
+    fake.say(&save(moved));
+    fake.say("Saved.");
+    events(agent.turn("remember I moved to Porto in 2019").unwrap());
+    assert_eq!(facts(), [right.as_str(), born, moved]);
+    assert_eq!(fake.unsaid(), 0);
+}
+
 #[test]
 fn a_remember_after_an_untrusted_result_still_asks() {
     let fake = Fake::new(32768);
