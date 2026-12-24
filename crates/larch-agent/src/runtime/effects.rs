@@ -469,3 +469,40 @@ pub fn web_search_tool() -> std::sync::Arc<dyn Tool> {
 pub fn fetch_page_tool() -> std::sync::Arc<dyn Tool> {
     std::sync::Arc::new(crate::web::fetch::FetchPage)
 }
+
+/// web_answer as a task step's tool (W2): the chat's web skill (`WebAnswer::configured`) on
+/// `larch`, with the settings of `data_dir`'s config.toml, searching and fetching with the
+/// built-in web_search and fetch_page. A step reads a short answer whose quotes and numbers Rust
+/// checked against the pages, with their addresses, rather than 300-byte snippets and a page's
+/// first 16 KB; the driver still holds its result to a quarter of the context. Its fetches open
+/// only its own search's results, as a chat's do. A step holds no model seat between its turns,
+/// so the answer's own reads take seats as a chat's do.
+pub fn web_answer_tool(
+    larch: &larch::Larch,
+    data_dir: &std::path::Path,
+) -> std::sync::Arc<dyn Tool> {
+    use crate::skills::{ask_docs::AskDocs, web_answer};
+    // A config.toml that does not read gives the defaults: the step runs as a new chat would.
+    let config = crate::config::load(data_dir).unwrap_or_default();
+    let deployment = larch.deployment();
+    let family = crate::parse::family_for(deployment.arch.as_str(), config.tool_format.as_deref());
+    let docs = AskDocs::configured(family, &config);
+    let skill = web_answer::WebAnswer::configured(docs, &config, deployment.params_b);
+    let workers = crate::workers::Workers {
+        max_workers: config.max_workers,
+        prefix_cache: larch
+            .prefix_cache_stats()
+            .is_some_and(|s| s.capacity_blocks > 0),
+    };
+    std::sync::Arc::new(web_answer::WebTool {
+        engine: Some((
+            larch.clone(),
+            skill,
+            workers,
+            std::sync::Arc::new(tool::Registry::builtin()),
+        )),
+        seen: Default::default(),
+        stop: Default::default(),
+        progress: None,
+    })
+}

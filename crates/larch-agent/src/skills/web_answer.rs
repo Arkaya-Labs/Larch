@@ -452,6 +452,24 @@ impl Skill for WebAnswer {
 }
 
 impl WebAnswer {
+    /// The skill with config.toml's settings and the switches' (`snippet_tier`, `park`, ...) on a
+    /// model of `params_b` billion parameters, over `docs`: what a chat runs (`Agent`), and a task
+    /// step's web_answer (`runtime::effects::web_answer_tool`).
+    pub fn configured(docs: AskDocs, config: &crate::config::Config, params_b: f32) -> WebAnswer {
+        WebAnswer {
+            docs,
+            pages: config.web_pages,
+            reader: config.web_reader,
+            snippets: snippet_tier(),
+            one_page: one_page_tier(),
+            park: park(),
+            race: race(),
+            short: short_answer(),
+            read_thinking: read_thinking(params_b),
+            dates: page_dates(params_b),
+        }
+    }
+
     /// Whether the snippet tier runs on `question`: a short one.
     pub(crate) fn tiered(&self, question: &str) -> bool {
         self.snippets && signals::short(question)
@@ -2880,7 +2898,7 @@ static FORMS: LazyLock<[Regex; 3]> = LazyLock::new(|| {
 
 /// `text` with the numbers of `FORMS` as `numbers` reads them: "3.75", "1099", "3". Only the
 /// pages' side reads them, as a page outside English writes "3,75 %" and an answer "3.75%".
-fn other_forms(text: &str) -> String {
+pub(crate) fn other_forms(text: &str) -> String {
     let [decimal, grouped, ordinal] = &*FORMS;
     let text = decimal.replace_all(text, "$1.$2");
     let text = grouped.replace_all(&text, |c: &regex::Captures| {
@@ -2956,7 +2974,7 @@ fn refuses(answer: &str) -> bool {
 /// The numbers in `text`, each once, as its digits: "$1,850.00" is "1850", "12.50%" "12.5", "07"
 /// "7", and "34-27" and "34 to 27" are both "34" and "27". A comma before three digits groups
 /// thousands and a full stop before a digit is a decimal point; any other mark ends the number.
-fn numbers(text: &str) -> Vec<String> {
+pub(crate) fn numbers(text: &str) -> Vec<String> {
     let (mut out, mut rest) = (Vec::new(), text);
     while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
         let b = &rest.as_bytes()[start..];
