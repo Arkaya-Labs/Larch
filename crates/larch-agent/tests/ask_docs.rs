@@ -16,11 +16,11 @@ use larch_agent::{
     parse::Family,
     skill::{Skill, SkillError, SkillInput, SkillRun},
     skills::ask_docs::{
-        AnswerRequest, AskDocs, CHUNK_BYTES, Chunk, Cited, DOCS_WORKERS, Excerpt, Fact, Facts,
-        FactsError, Gathered, HEADER_BYTES, HEADING_BYTES, MAX_FILE_BYTES, MAX_PDFS, NOT_FOUND,
-        WORKER_SYSTEM, answer_request, cite, conflicts, cover_names, disagreeing, excerpt,
-        facts_grammar, file_words, gather, gather_in, head, missing_names, page_lines, parse_facts,
-        pointers, question_names, rank, rank_pages, with_pages, without_conflict_talk,
+        AnswerRequest, AskDocs, CHUNK_BYTES, Chunk, Cited, DOCS_WORKERS, Excerpt, FIXED, Fact,
+        Facts, FactsError, Gathered, HEADER_BYTES, HEADING_BYTES, MAX_FILE_BYTES, MAX_PDFS,
+        NOT_FOUND, WORKER_SYSTEM, answer_request, cite, conflicts, cover_names, disagreeing,
+        excerpt, facts_grammar, file_words, gather, gather_in, head, missing_names, page_lines,
+        parse_facts, pointers, question_names, rank, rank_pages, with_pages, without_conflict_talk,
     },
     tool::{ToolCtx, ToolError},
     workers::Workers,
@@ -156,11 +156,15 @@ fn a_changed_pdf_misses_the_cache() {
 #[test]
 fn the_first_line_says_why_nothing_was_read() {
     let tmp = tempfile::tempdir().unwrap();
-    let docx = concat!(env!("CARGO_MANIFEST_DIR"), "/../../bench/agent/docs-docx");
-    let g = gather(&ctx(tmp.path(), Path::new(docx)), docx).unwrap();
+    let others = folder(
+        tmp.path(),
+        &[("lease.pages", "x"), ("questions.json", "[]")],
+    );
+    let others = others.to_str().unwrap();
+    let g = gather(&ctx(tmp.path(), Path::new(others)), others).unwrap();
     assert_eq!(
-        head(&g, docx),
-        format!("No readable files in {docx} (saw: .docx, .json)")
+        head(&g, others),
+        format!("No readable files in {others} (saw: .json, .pages)")
     );
     let empty = tmp.path().join("empty");
     fs::create_dir(&empty).unwrap();
@@ -171,6 +175,21 @@ fn the_first_line_says_why_nothing_was_read() {
     let scan = scan.to_str().unwrap();
     let g = gather(&ctx(tmp.path(), Path::new(scan)), scan).unwrap();
     assert_eq!(head(&g, scan), "No text in scan-passport.pdf");
+}
+
+/// A Word document is read as its paragraphs, so a lease saved from Word answers as its PDF does
+/// (bench/agent/docs-docx, whose one question said "no files" before).
+#[test]
+fn a_word_document_is_read_as_its_paragraphs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let docx = concat!(env!("CARGO_MANIFEST_DIR"), "/../../bench/agent/docs-docx");
+    let g = gather(&ctx(tmp.path(), Path::new(docx)), docx).unwrap();
+    assert_eq!(head(&g, docx), "Read 1 file (0 pdf, 0 md, 0 txt, 1 docx)");
+    let text = &g.texts[Path::new("lease-alder-street.docx")];
+    assert_eq!(
+        text.lines().next(),
+        Some("Monthly rent: $1,850, due on the first day of each month.")
+    );
 }
 
 #[test]
@@ -571,7 +590,9 @@ fn docs_workers_7_and_14_pick_the_counts() {
         .map(|(f, t)| (f.as_str(), t.as_str()))
         .collect();
     let folder = folder(tmp.path(), &files);
-    for (workers, want) in [(None, 7), (Some(7), 7), (Some(14), 14)] {
+    // No worker finds a fact, so the next best chunks are read once more: as many again, or the
+    // 6 that are left of the 20.
+    for (workers, want) in [(None, 14), (Some(7), 14), (Some(14), 20)] {
         let skill = AskDocs {
             docs_workers: workers.unwrap_or(AskDocs::default().docs_workers),
             ..AskDocs::default()
@@ -1987,6 +2008,78 @@ fn shape(events: &[AuditEvent]) -> Vec<(EventKind, Option<String>, u64, Option<S
         .collect()
 }
 
+/// On a chat's documents read by parts, an answer whose number no page has is written once more,
+/// told the sentence and the number, before it shows (C2); the same answer again keeps its note.
+#[test]
+fn an_answer_on_a_chats_documents_that_fails_their_check_is_written_once_more() {
+    use larch_agent::folio::{Rep, source};
+    let tmp = tempfile::tempdir().unwrap();
+    // Pages, as a PDF's extracted text has them: a form feed after each.
+    let paged = format!("{LEASE}\u{c}Page two.\n");
+    let folder = folder(tmp.path(), &[("lease.md", &paged)]);
+    // The chat's copy of the lease gives another rent, so the answer's $1,450 is on no page.
+    let docs = [source::doc(
+        0,
+        "lease.md",
+        "sha",
+        Rep::Text,
+        paged.replace("1,450", "1,540"),
+    )];
+    let input = SkillInput {
+        folder: folder.to_str().unwrap().into(),
+        question: "How much is the rent?".into(),
+        search: String::new(),
+    };
+    let workers = Workers {
+        max_workers: 3,
+        prefix_cache: false,
+    };
+    let run = unheld(AskDocs::default())
+        .run_on(
+            &scripted(),
+            &ctx(tmp.path(), &folder),
+            workers,
+            &input,
+            &docs,
+        )
+        .unwrap();
+    let events = logged(tmp.path());
+    let answers: Vec<&AuditEvent> = (events.iter())
+        .filter(|e| e.step.as_deref() == Some("answer"))
+        .collect();
+    assert_eq!(answers.len(), 2, "{events:?}");
+    assert_eq!(answers[0].error.as_deref(), Some(FIXED));
+    let told = answers[0].detail.as_ref().unwrap()["problems"].to_string();
+    assert!(
+        told.contains("gives 1450, which is in none of the documents"),
+        "{told}"
+    );
+    assert!(
+        run.markdown
+            .starts_with("The rent is $1,450 a month [p. 1]."),
+        "{}",
+        run.markdown
+    );
+    // What the check still finds on the second try goes to the audit log, not under the answer.
+    assert!(!run.markdown.contains("not found"), "{}", run.markdown);
+    let checks: Vec<String> = (events.iter())
+        .filter(|e| e.step.as_deref() == Some("check"))
+        .map(|e| e.detail.as_ref().unwrap()["checks"].to_string())
+        .collect();
+    assert_eq!(
+        checks,
+        [r#"["_Number not found anywhere in the text: 1450._"]"#]
+    );
+    // On the files alone, nothing is checked against pages, and the writer answers once.
+    let tmp = tempfile::tempdir().unwrap();
+    let files = self::folder(tmp.path(), &[("lease.md", LEASE)]);
+    ask_rent(tmp.path(), &files);
+    let answers = (logged(tmp.path()).iter())
+        .filter(|e| e.step.as_deref() == Some("answer"))
+        .count();
+    assert_eq!(answers, 1);
+}
+
 #[test]
 fn a_llama_3_run_answers_from_the_lines_and_cites_them() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2166,16 +2259,21 @@ fn the_audit_log_holds_the_chosen_chunks_and_each_workers_reply_hash() {
     let folder = folder(tmp.path(), &files);
     ask_rent(tmp.path(), &folder);
     let log = logged(tmp.path());
-    let rank = log
-        .iter()
-        .find(|e| e.step.as_deref() == Some("rank"))
-        .unwrap();
-    let chosen = rank.detail.as_ref().unwrap()["chosen"].as_array().unwrap();
-    assert_eq!(chosen.len(), DOCS_WORKERS, "{chosen:?}");
-    let scores: Vec<f64> = chosen
-        .iter()
+    // The seven notes rank first and give no fact, so a second round reads the chunk left, the
+    // lease: each round's chunks are logged, best first.
+    let rounds: Vec<_> = (log.iter())
+        .filter(|e| e.step.as_deref() == Some("rank"))
+        .map(|e| e.detail.as_ref().unwrap()["chosen"].as_array().unwrap())
+        .collect();
+    assert_eq!(
+        rounds.iter().map(|r| r.len()).collect::<Vec<_>>(),
+        [DOCS_WORKERS, 1]
+    );
+    // The first round's are scored; the second reads all that is left, which needs no score.
+    let scores: Vec<f64> = (rounds[0].iter())
         .map(|c| c["score"].as_f64().unwrap())
         .collect();
+    let chosen: Vec<_> = rounds.into_iter().flatten().collect();
     assert!(scores.windows(2).all(|w| w[0] >= w[1]), "{scores:?}");
     // One event per worker, in the order of the chunks it read, with the reply's length and hash:
     // its text, which quotes the documents, is logged only when LARCH_AGENT_LOG_REPLIES asks.
@@ -2184,7 +2282,7 @@ fn the_audit_log_holds_the_chosen_chunks_and_each_workers_reply_hash() {
         .filter(|e| e.step.as_deref() == Some("worker"))
         .map(|e| e.detail.clone().unwrap())
         .collect();
-    assert_eq!(workers.len(), DOCS_WORKERS);
+    assert_eq!(workers.len(), DOCS_WORKERS + 1);
     for (worker, chunk) in workers.iter().zip(chosen) {
         let hash = larch::bench::hex(&larch::bench::sha256(BAD.as_bytes()));
         let last = if chunk["file"] == "lease.md" { 9 } else { 1 };
@@ -2429,7 +2527,7 @@ fn a_folder_without_documents_says_so() {
     let folder = folder(tmp.path(), &[("scan.pdf", "%PDF-1.4\n")]);
     let run = ask_rent(tmp.path(), &folder);
     let note = format!(
-        "_No .pdf, .md or .txt file was read from {}._",
+        "_No .pdf, .docx, .md or .txt file was read from {}._",
         folder.display()
     );
     assert_eq!(run.markdown, format!("{NOT_FOUND}\n\n{note}"));
@@ -3235,4 +3333,49 @@ fn the_models_search_words_rank_with_the_question() {
     };
     assert!(!chosen("").contains(&"rules.md".to_owned()));
     assert_eq!(chosen("modified AGI phased out")[0], "rules.md");
+}
+
+/// The best parts gave no fact, so the next best are read once before the answer is "not found":
+/// the lease ranks after three notes that say "rent" more often, and two workers read at a time.
+/// Each round is ranked and logged, and a worker of the first that gave no list is still said.
+#[test]
+fn the_next_best_parts_are_read_when_the_best_give_no_fact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let note = "Pancakes. Rent rent rent rent rent rent.\n";
+    let files = [
+        ("a.md", note),
+        ("b.md", note),
+        ("c.md", note),
+        ("lease.md", LEASE),
+    ];
+    let folder = folder(tmp.path(), &files);
+    let skill = AskDocs {
+        docs_workers: 2,
+        ..AskDocs::default()
+    };
+    let run = ask_with(skill, tmp.path(), &folder, "How much is the rent?");
+    assert!(run.markdown.starts_with(CITED), "{}", run.markdown);
+    let ranked: Vec<Vec<String>> = (run.steps.iter())
+        .filter(|e| e.step.as_deref() == Some("rank"))
+        .map(|e| {
+            let chosen = e.detail.as_ref().unwrap()["chosen"].as_array().unwrap();
+            (chosen
+                .iter()
+                .map(|c| c["file"].as_str().unwrap().to_owned()))
+            .collect()
+        })
+        .collect();
+    assert_eq!(ranked, [["a.md", "b.md"], ["c.md", "lease.md"]]);
+    // The three notes' workers gave no list, in either round.
+    assert!(
+        run.markdown.contains("for 3 of 4 excerpts"),
+        "{}",
+        run.markdown
+    );
+    // A folder whose every part was read is not read again.
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = self::folder(tmp.path(), &files[..2]);
+    let run = ask_with(skill, tmp.path(), &folder, "How much is the rent?");
+    let rounds = (run.steps.iter()).filter(|e| e.step.as_deref() == Some("rank"));
+    assert_eq!(rounds.count(), 1);
 }

@@ -218,7 +218,7 @@ fn a_call_reads_files_and_folders_in_order_each_once_and_at_most_eight() {
     let fake = Fake::new(4096);
     let dir = fake.files().join("papers");
     fs::create_dir_all(&dir).unwrap();
-    for name in ["b.pdf", "a.txt", "notes.docx", "c.md"] {
+    for name in ["b.pdf", "a.txt", "notes.pages", "c.md"] {
         fs::write(dir.join(name), "x").unwrap();
     }
     fs::write(fake.files().join("z.txt"), "x").unwrap();

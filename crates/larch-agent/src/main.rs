@@ -466,6 +466,29 @@ enum Cmd {
               value_parser = clap::value_parser!(u32).range(1..))]
         idle_cycles: u32,
     },
+    /// Tier 0 of the accuracy bench, with no model, in seconds: for each question with gold
+    /// passages, whether ask_docs reads them (its first and second reads) and their rank, then
+    /// right answers built from the passages, each changed in one way, through the document checks.
+    DocChecks {
+        /// The documents, in docfollow's `docs.json` schema.
+        #[arg(long)]
+        docs: PathBuf,
+        /// The questions, in docfollow's `questions.jsonl` schema, with an optional `search`.
+        #[arg(long)]
+        questions: PathBuf,
+        /// The folder holding the documents' files.
+        #[arg(long)]
+        cache: PathBuf,
+        /// Parts per read, as config.toml's `docs_workers`.
+        #[arg(long, default_value_t = larch_agent::skills::ask_docs::DOCS_WORKERS)]
+        parts: usize,
+        /// Tokens around each part, as config.toml's `docs_window`.
+        #[arg(long, default_value_t = 0)]
+        window: u32,
+        /// Where the report goes.
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
     /// Prints a saved `bench --replay` report's table, as the run printed it at its end.
     ReplayTable {
         /// The report (`bench --json`).
@@ -2446,6 +2469,24 @@ fn run() -> Result<ExitCode> {
             report.run = Some(run);
             report.score = Some(score);
             save(&json, &report)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::DocChecks {
+            docs,
+            questions,
+            cache,
+            parts,
+            window,
+            json,
+        } => {
+            use larch_agent::bench::doc_checks;
+            let reading = doc_checks::Reading { parts, window };
+            let report = doc_checks::run(&docs, &questions, &cache, reading)?;
+            print!("{}", doc_checks::table(&report));
+            if let Some(json) = json {
+                fs::write(&json, serde_json::to_string_pretty(&report)?)
+                    .with_context(|| format!("writing {}", json.display()))?;
+            }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::ReplayTable { report } => {

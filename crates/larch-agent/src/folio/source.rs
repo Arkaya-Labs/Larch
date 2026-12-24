@@ -350,9 +350,17 @@ pub fn load(data_dir: &Path, chat_id: &str) -> io::Result<Vec<Entry>> {
     }
 }
 
+/// Held while a source record is read and written again, so two of this process's writers (the
+/// app's read at attach, `folio::prepare`, and a question's) never drop each other's entry, which
+/// would move a letter.
+static RECORD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Adds `entry` to chat `chat_id`'s source record, or puts it in the place, and the letter, of
 /// the entry with its source, which the chat read again; the document's index.
 pub fn add(data_dir: &Path, chat_id: &str, mut entry: Entry) -> io::Result<usize> {
+    let _held = RECORD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut docs = load(data_dir, chat_id)?;
     let index = (docs.iter().position(|d| d.source == entry.source)).unwrap_or(docs.len());
     entry.letter = doc(index, "", "", Rep::Text, String::new()).letter();

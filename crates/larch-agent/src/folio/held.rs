@@ -29,6 +29,8 @@ pub struct Env<'a> {
     pub context: u32,
     /// Whether pins are kept on disk (`config.toml`'s `docs_keep_ready`).
     pub keep: bool,
+    /// Every set goes to ask_docs, whatever its size (`config.toml`'s `docs_route = "large"`).
+    pub large: bool,
     /// The most bytes of pins kept (`docs_cache_bytes`); `None` is `cache::budget`'s default.
     pub budget: Option<u64>,
     /// Set by the user's Stop.
@@ -127,11 +129,17 @@ impl Held {
         let fit = |n: u32| in_time(env.larch.document_fit(n), n, rate);
         // Pinned past the default context's plain-text room, so its file keeps it; a set the pin
         // refuses (too slow to read in time) goes in as text where the loaded context holds it.
-        let plan = match route(docs.clone(), env.context.min(PLAIN_CONTEXT), count, fit) {
-            Route::Large { .. } if env.context > PLAIN_CONTEXT => {
-                route(docs, env.context, count, fit)
-            }
-            plan => plan,
+        let plan = match env.large {
+            true => Route::Large {
+                docs,
+                fits_pages: None,
+            },
+            false => match route(docs.clone(), env.context.min(PLAIN_CONTEXT), count, fit) {
+                Route::Large { .. } if env.context > PLAIN_CONTEXT => {
+                    route(docs, env.context, count, fit)
+                }
+                plan => plan,
+            },
         };
         let (docs, kind) = match plan {
             Route::Small(docs) => (docs, Kind::Small),

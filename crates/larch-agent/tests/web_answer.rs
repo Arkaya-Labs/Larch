@@ -27,7 +27,7 @@ use larch_agent::{
     parse::Family,
     skill::{SkillError, SkillRun},
     skills::{
-        ask_docs::{AskDocs, CHUNK_BYTES, UNNAMED, WORKER_SYSTEM},
+        ask_docs::{AskDocs, CHUNK_BYTES, FIXED, UNNAMED, WORKER_SYSTEM},
         web_answer::{self, NOT_FOUND, Park, Reader, WebAnswer},
     },
     tool::{ARGS_TOKENS, Permission, Registry, Tool, ToolCtx, ToolError, ToolSpec},
@@ -1504,12 +1504,15 @@ fn a_short_answer_that_quotes_anyway_has_its_quote_checked() {
     assert_eq!(fake.unsaid(), 0);
 }
 
+/// A quote the page does not hold is the reader's to fix once (C2); written the same again, the
+/// answer stays as the model wrote it, and the note follows it.
 #[test]
 fn a_quote_the_page_does_not_hold_gets_a_note_and_the_answer_stays() {
     let tmp = tempfile::tempdir().unwrap();
     let (_tower, found) = site(&[(TOWER, MD, TOWER_PAGE)]);
     let fake = Fake::new(32768);
     let answer = "The tower is \"painted a bright shade of green\" [1].";
+    fake.say(answer);
     fake.say(answer);
     let run = read(&fake, tmp.path(), &found, TOWER_QUESTION);
     assert_eq!(run.answer, answer);
@@ -1520,6 +1523,29 @@ fn a_quote_the_page_does_not_hold_gets_a_note_and_the_answer_stays() {
         "{}",
         run.markdown
     );
+    assert_eq!(fake.unsaid(), 0);
+}
+
+/// Told the quote its page does not hold, the reader writes the answer again before it shows,
+/// thinking off (C2), and the fixed answer shows with no note.
+#[test]
+fn a_quote_the_page_does_not_hold_is_written_again_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_tower, found) = site(&[(TOWER, MD, TOWER_PAGE)]);
+    let fake = Fake::new(32768);
+    fake.say("The tower is \"painted a bright shade of green\" [1].");
+    let fixed = "The tower is \"212 metres tall\" [1].";
+    fake.say(fixed);
+    let run = read(&fake, tmp.path(), &found, TOWER_QUESTION);
+    assert_eq!(run.answer, fixed);
+    assert!(notes(&run.markdown).is_empty(), "{}", run.markdown);
+    let told = "the quote \"painted a bright shade of green\" is not on the page it cites";
+    assert!(fake.fed().contains(told), "{}", fake.fed());
+    let retried = (logged(tmp.path()).into_iter())
+        .filter(|e| e.error.as_deref() == Some(FIXED))
+        .count();
+    assert_eq!(retried, 1);
+    assert_eq!(fake.unsaid(), 0);
 }
 
 /// The notes under a plain answer: its paragraphs in italics.
@@ -2264,30 +2290,42 @@ fn the_audit_log_holds_one_read_turn_with_its_notes() {
     let (_tower, found) = site(&[(TOWER, MD, TOWER_PAGE)]);
     let fake = Fake::new(32768);
     fake.say("<think>The page gives the height.</think>It is 215 metres tall [1].");
+    // The number is on no page, so the reader writes once more, thinking off (C2), the same.
+    fake.say("It is 215 metres tall [1].");
     let run = read(&fake, tmp.path(), &found, TOWER_QUESTION);
     assert_eq!(run.answer, "It is 215 metres tall [1].");
     let steps: Vec<_> = (run.steps.iter())
         .map(|e| e.step.as_deref().unwrap())
         .collect();
-    assert_eq!(steps, ["search", "fetch", "read", "recheck"]);
+    assert_eq!(steps, ["search", "fetch", "read", "read", "recheck"]);
     let reads: Vec<_> = (logged(tmp.path()).into_iter())
         .filter(|e| e.step.as_deref() == Some("read"))
         .collect();
-    assert_eq!(reads.len(), 1, "{reads:?}");
-    let r = &reads[0];
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    // The first answer's turn, with its thinking and what it had to fix.
+    let tried = reads[0].detail.as_ref().unwrap();
+    assert_eq!(reads[0].error.as_deref(), Some(FIXED));
+    assert!(
+        tried["thinking_tokens"].as_u64().is_some_and(|t| t > 0),
+        "{tried}"
+    );
+    assert_eq!(
+        tried["problems"],
+        json!(["215 is on none of the pages or search results"])
+    );
+    // The answer's turn, with its notes.
+    let r = &reads[1];
     assert_eq!(r.kind, EventKind::Turn);
     assert_eq!(r.skill.as_deref(), Some("web-answer"));
     assert!(r.prompt_tokens.is_some_and(|t| t > 0), "{r:?}");
     assert!(r.wall_ms.is_some(), "{r:?}");
     let detail = r.detail.as_ref().unwrap();
-    assert!(
-        detail["thinking_tokens"].as_u64().is_some_and(|t| t > 0),
-        "{detail}"
-    );
+    assert_eq!(detail["thinking_tokens"].as_u64(), Some(0), "{detail}");
     assert_eq!(
         detail["notes"],
         json!(["_215 is not in the pages it cites._"])
     );
+    assert_eq!(fake.unsaid(), 0);
 }
 
 /// The read event of `run`, which is one.

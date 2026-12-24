@@ -290,6 +290,12 @@ pub(crate) struct Run {
     empty: Option<(&'static str, String)>,
     /// The model steps this turn has finished.
     steps: u32,
+    /// The checked start of a documents answer whose next sentence failed its check (C2): the
+    /// turn's one retry writes the answer on from there, shown after it. Set, the retry is spent.
+    fix: Option<String>,
+    /// The chat's documents' headings and labels (`folio::map::labels`), read once a turn for
+    /// the checks of its answer's sentences.
+    sections: Option<Vec<(String, folio::Range)>>,
     /// Each call run this turn by name and canonical arguments (`call_key`): the step it ran
     /// after, whether it may run once more as it failed on the network, and whether it is one the
     /// user declined (it did not run).
@@ -468,10 +474,19 @@ struct Step {
     shown: usize,
     /// Text pieces read, about a token each.
     pieces: usize,
+    /// Bytes of `text` whose sentences passed their checks against the chat's documents: on a
+    /// documents chat's answer only those show while it streams (C2, `Turn::checked`).
+    checked: usize,
 }
 
 /// Tokens of a reply with no newline and no call's opener that make it prose, which then shows.
 const PROSE_TOKENS: usize = 40;
+
+/// Characters of a failed sentence the retry's message quotes, to say where to write again from.
+const FIX_FROM: usize = 80;
+
+/// What shows while a documents answer's failed sentence is written again (C2).
+pub const FIXING: &str = "Fixing a part that did not match the documents.";
 
 /// The events of one turn, produced as the caller reads them. Dropping it mid-answer cancels the
 /// answer; the history and the transcript keep what the model had said, held-back text included.
@@ -804,7 +819,10 @@ impl<'a> Turn<'a> {
             .flatten();
         let kind = if forced.is_some() { Kind::Retry } else { kind };
         // A held step writes no plain reply, and a step after a call has had a search's chance.
-        a.run.watch = kind == Kind::Chat && a.run.phase == Phase::Chat && a.run.calls == 0;
+        a.run.watch = kind == Kind::Chat
+            && a.run.phase == Phase::Chat
+            && a.run.calls == 0
+            && a.run.fix.is_none();
         // The gate reads the turn's first chat step; it and a step the router has decided run
         // without thinking.
         let gating = a.run.gate
@@ -814,7 +832,12 @@ impl<'a> Turn<'a> {
             && a.run.images.is_empty();
         // A turn on documents thinks in a block of its own (`folio::thinking`): without one the
         // model reasoned in the answer itself.
-        let thinking = match (gating || a.run.masked, a.pinned.is_some()) {
+        // So does the retry of a documents answer that failed its check (C2): it fixes named
+        // sentences, and a think block would spend the time the user waits on.
+        let thinking = match (
+            gating || a.run.masked || a.run.fix.is_some(),
+            a.pinned.is_some(),
+        ) {
             (true, _) => Thinking {
                 budget: 0,
                 ..a.thinking
@@ -1205,6 +1228,10 @@ impl<'a> Turn<'a> {
                 }
                 let family = self.agent.family.filter(|_| !self.agent.allow().is_empty());
                 let end = streamed(&step.text, step.shown, step.pieces, family);
+                let end = match self.checked(&mut step, end) {
+                    Ok(end) => end,
+                    Err(problems) => return self.fix(step, problems),
+                };
                 let shows = self.agent.run.phase == Phase::Chat && self.agent.run.empty.is_none();
                 if shows && end > step.shown {
                     let text = step.text[step.shown..end].to_owned();
@@ -1248,6 +1275,95 @@ impl<'a> Turn<'a> {
         }
     }
 
+    /// How much of `step`'s text, `end` bytes of it showable, shows on a documents chat's answer
+    /// (C2): its sentences that are whole and passed their checks against the documents
+    /// (`folio::cite::to_fix`: a quote on the place it cites, a cited sentence's numbers on its
+    /// place), so a wrong one never shows; `end` on any other step. A sentence that fails is the
+    /// turn's one retry (`Err`, its problems); once that is spent it shows, and its note follows
+    /// the answer. A sentence is about half a second of the 35B's writing (est.), the wait added.
+    fn checked(&mut self, step: &mut Step, end: usize) -> Result<usize, Vec<String>> {
+        let a = &mut *self.agent;
+        let Some((docs, _)) = a.pinned.as_ref().filter(|_| a.run.phase == Phase::Chat) else {
+            return Ok(end);
+        };
+        // A retry's leading space or newline follows a start that ends in one: not shown.
+        if a.run.fix.is_some() {
+            step.shown = step
+                .shown
+                .max(step.text.len() - step.text.trim_start().len());
+        }
+        let whole = folio::cite::settled(&step.text[..end]);
+        if whole > step.checked {
+            let answer = format!(
+                "{}{}",
+                a.run.fix.as_deref().unwrap_or_default(),
+                &step.text[..whole]
+            );
+            let sections = (a.run.sections).get_or_insert_with(|| folio::map::labels(docs));
+            let problems = folio::cite::to_fix(&answer, docs, &a.run.task, sections);
+            if !problems.is_empty() && a.run.fix.is_none() {
+                return Err(problems);
+            }
+            step.checked = whole;
+        }
+        Ok(end.min(step.checked))
+    }
+
+    /// Sends the turn's one retry of a documents answer whose sentence failed its check (C2):
+    /// the step stops there and its checked start stays shown, and the model, thinking off,
+    /// writes the answer on from that sentence, told each problem. The history keeps the try
+    /// until the retry's answer takes its place (`mend`); the transcript never has it.
+    fn fix(&mut self, step: Box<Step>, problems: Vec<String>) -> State {
+        let Step {
+            mut stream,
+            text,
+            checked,
+            ..
+        } = *step;
+        stream.cancel();
+        let failed = text[checked..].trim();
+        let mut from: String = failed.chars().take(FIX_FROM).collect();
+        if from.len() < failed.len() {
+            from.push_str("...");
+        }
+        let why = format!("documents check: {}", problems.join("; "));
+        self.audit_step(None, None, Some(why), None, None);
+        self.events.push_back(AgentEvent::Notice(FIXING.into()));
+        self.agent.run.fix = Some(text[..checked].to_owned());
+        State::Send(Next::User(format!(
+            "A check of your answer against the documents found: {}. Write your answer again \
+             from \"{from}\" to its end, and nothing before that: take each quote and number \
+             exactly from the page you cite and cite the page it is on, or say that the \
+             documents do not show it.",
+            problems.join("; ")
+        )))
+    }
+
+    /// Puts `answer`, a retried documents answer whole (its checked start and the retry's text),
+    /// in the history in place of the try, the check's message and the retry's text, so the next
+    /// turn and a reopened chat read the answer as it showed. History of another shape (the
+    /// retry called a tool) stays as it is. The restore drops the parked KV, once, on this path;
+    /// the documents' own pin stays.
+    fn mend(&mut self, answer: &str) -> Result<(), String> {
+        let a = &mut *self.agent;
+        let mut history = a.session.history();
+        let n = history.len();
+        let roles: Vec<Role> = history[n.saturating_sub(3)..]
+            .iter()
+            .map(|m| m.role)
+            .collect();
+        if roles != [Role::Assistant, Role::User, Role::Assistant] {
+            return Ok(());
+        }
+        history.truncate(n - 2);
+        history[n - 3] = ChatMessage {
+            role: Role::Assistant,
+            content: answer.to_owned(),
+            ..ChatMessage::default()
+        };
+        (a.session.restore(a.opts.clone(), history)).map_err(|e| e.to_string())
+    }
+
     /// Takes back a watched step whose reply tripped `hit` (D5): the step is cancelled and the
     /// history put back as it was before the user's message, so neither it nor the transcript
     /// keeps the reply, and the message goes again with its first step held to `mode`.
@@ -1275,6 +1391,7 @@ impl<'a> Turn<'a> {
         self.audit_step(None, None, Some(hit.why().into()), None, None);
         let correction = match hit {
             Hit::DeniedFiles => "Correction: I can read your files. Reading now.",
+            Hit::Figure => "Checking the web before I answer.",
             _ => "Correction: I can search the web. Searching now.",
         };
         self.events.push_back(AgentEvent::Notice(correction.into()));
@@ -1296,7 +1413,7 @@ impl<'a> Turn<'a> {
             return Ok(());
         };
         let reply = &step.text[..shown(&step.text, true)];
-        let hit = signals::check_reply(reply, a.cutoff_year(), &[web_answer::TOOL]);
+        let hit = signals::check_reply(reply, &a.run.task, a.cutoff_year(), &[web_answer::TOOL]);
         let answer = |text: &str| match hit {
             Some(Hit::UnsearchedNo | Hit::AfterCutoff) => fixed.clone(),
             _ => format!("{first}\n\n{text}"),
@@ -1520,13 +1637,28 @@ impl<'a> Turn<'a> {
                 self.record(terminal, metrics, dropped)?;
                 self.retry(Next::User(NO_TOOLS_RETRY.into()), &NO_TOOLS_CALL)
             }
-            // A turn on documents is an ordinary answer, streamed as it comes; a cut one says so
-            // under it, and the answer itself is never rewritten. Its quote and number checks go
-            // to the audit log, not under the answer (`folio::notes`).
+            // A turn on documents is an ordinary answer, streamed a checked sentence at a time
+            // (C2, `checked`); a cut one says so under it. Rust never rewrites it: a failed
+            // sentence is the model's to write again, once. What its quote and number checks
+            // still find goes to the audit log, not under the answer (`folio::notes`).
             Checked::Answer if a.pinned.is_some() && a.run.phase == Phase::Chat => {
                 let docs = &a.pinned.as_ref().expect("pinned").0;
-                let notes = folio::notes(&step.text, docs, cut);
-                let checks = folio::check_notes(&step.text, docs);
+                let start = a.run.fix.clone();
+                let answer = match &start {
+                    Some(start) => format!("{start}{}", step.text.trim_start()),
+                    None => step.text.clone(),
+                };
+                // The last sentence, which streaming leaves to the end (C2); a cut answer has
+                // none whole.
+                if start.is_none() && !cut {
+                    let sections = (a.run.sections).get_or_insert_with(|| folio::map::labels(docs));
+                    let problems = folio::cite::to_fix(&answer, docs, &a.run.task, sections);
+                    if !problems.is_empty() {
+                        return Ok(self.fix(step, problems));
+                    }
+                }
+                let notes = folio::notes(&answer, docs, cut);
+                let checks = folio::check_notes(&answer, docs, &a.run.task);
                 if !checks.is_empty() {
                     let event = AuditEvent {
                         kind: EventKind::Step,
@@ -1538,10 +1670,13 @@ impl<'a> Turn<'a> {
                         (self.events).push_back(AgentEvent::Notice(format!("audit log: {e}")));
                     }
                 }
+                if start.is_some() {
+                    self.mend(&answer)?;
+                }
                 self.record(terminal, metrics.clone(), dropped)?;
                 self.show(&step.text[step.shown..]);
                 let notes = (!notes.is_empty()).then(|| format!("\n\n{}", notes.join("\n\n")));
-                let shown = format!("{}{}", step.text, notes.as_deref().unwrap_or_default());
+                let shown = format!("{answer}{}", notes.as_deref().unwrap_or_default());
                 if let Some(notes) = notes {
                     self.show(&notes);
                 }
@@ -1623,7 +1758,7 @@ impl<'a> Turn<'a> {
                     name: call.name.clone(),
                     args: call.args.clone(),
                 });
-                if let Some(content) = self.repeated(&call) {
+                if let Some(content) = self.repeated(&call).or_else(|| self.in_prompt(&call)) {
                     return Ok(self.send(Next::Tools(vec![(id, content)])));
                 }
                 let unseen = self.agent.unseen(&call);
@@ -2109,6 +2244,10 @@ impl<'a> Turn<'a> {
                 engine: Some((a.larch.clone(), skill, workers)),
                 stop: Arc::clone(&stop),
                 read: Arc::clone(&a.run.docs_read),
+                docs: match (&a.large, &a.held) {
+                    (Some(_), Some(held)) => held.docs.clone(),
+                    _ => Vec::new(),
+                },
             }),
         };
         let (ctx, audit, event) = (a.ctx.clone(), a.audit.clone(), a.audit_event());
@@ -2321,6 +2460,9 @@ impl<'a> Turn<'a> {
                     let (kept, notes) =
                         context::images_across(&a.session.history(), |r| a.session.image_note(r));
                     exchange[0].images = kept;
+                    exchange[1]
+                        .content
+                        .push_str(&context::web_facts(&a.session.history()));
                     exchange[1]
                         .content
                         .push_str(&context::earlier_images(&notes));
@@ -2580,6 +2722,46 @@ impl<'a> Turn<'a> {
             summary: summary.into(),
         });
         Some(content.into())
+    }
+
+    /// What the model gets, with its result event, for a `read_file` or `search_files` call on a
+    /// document whose whole text the prompt already holds (`Agent::pin_documents`); `None` when
+    /// the call may run. The rule in the prompt alone did not hold a small model to it: on a
+    /// pinned datasheet every run opened the file again, three or four times, and answered from
+    /// the tool's cut lines instead of the pages (Mac, 24 Nov). The tool list stays as it is, as
+    /// the pin's tokens start with it. A file that is not a pinned document, and a search of a
+    /// folder that holds other files, still run.
+    fn in_prompt(&mut self, call: &ToolCall) -> Option<String> {
+        let (docs, _) = self.agent.pinned.as_ref()?;
+        if !["read_file", "search_files"].contains(&call.name.as_str()) {
+            return None;
+        }
+        let name = |p: &Path| Some(p.file_name()?.to_str()?.to_lowercase());
+        let doc = |p: &Path| {
+            let asked = name(p)?;
+            (docs.iter()).find(|d| name(Path::new(&d.name)).as_ref() == Some(&asked))
+        };
+        let doc = match call.args["path"].as_str().filter(|p| *p != ".") {
+            Some(path) => doc(Path::new(path))?,
+            // A search of everything attached, when that is only the documents here.
+            None => {
+                let allowed = &self.agent.ctx.allowed;
+                let all = (allowed.iter()).all(|p| p.is_file() && doc(p).is_some());
+                docs.first().filter(|_| all && !allowed.is_empty())?
+            }
+        };
+        let content = format!(
+            "{NOT_RUN} The whole text of {} is in this prompt already, as document {}, with a \
+             mark such as [p. 3] where each page starts. Answer from that text and quote it with \
+             its page; no tool shows more of it.",
+            doc.name,
+            doc.letter()
+        );
+        self.events.push_back(AgentEvent::ToolResult {
+            name: call.name.clone(),
+            summary: "skipped: the document is already in the prompt".into(),
+        });
+        Some(content)
     }
 
     fn show(&mut self, text: &str) {
@@ -3164,7 +3346,7 @@ impl Agent {
         }
         let allow = self.allow();
         let reply = &text[..shown(text, !allow.is_empty())];
-        let mut hit = signals::check_reply(reply, self.cutoff_year(), &allow)?;
+        let mut hit = signals::check_reply(reply, &self.run.task, self.cutoff_year(), &allow)?;
         if hit != Hit::DeniedFiles {
             // A sentence this chat's search already said needs no new search (a user, 31 Oct): the M5
             // took back "The Brewers won the 2026 World Series" from the repeat of that question.
@@ -3185,7 +3367,7 @@ impl Agent {
             let unsaid: String = (reply.split_inclusive(['.', '!', '?', '\n']))
                 .filter(|s| !said(s))
                 .collect();
-            hit = signals::check_reply(&unsaid, self.cutoff_year(), &allow)?;
+            hit = signals::check_reply(&unsaid, &self.run.task, self.cutoff_year(), &allow)?;
         }
         let force = match hit {
             Hit::DeniedFiles => Force::Any,
@@ -3479,6 +3661,7 @@ fn step(mut stream: Seated, before: Vec<ChatMessage>, stop_loops: bool) -> State
         text: String::new(),
         shown: 0,
         pieces: 0,
+        checked: 0,
     }))
 }
 
@@ -4196,9 +4379,17 @@ pub(crate) fn system_prompt(
 // ponytail: by architecture, so Qwen3's 2507 update (Jun 2025) reads as the first release's
 // Mar 2025, and a Mistral GGUF (architecture llama) as Llama 3.1's; read general.name when a
 // later cutoff shows up as needless searches
+//
+// Qwen 3.5 and 3.6 (`qwen35`, `qwen35moe`) and Qwen 4 (`qwen4exp` in the GGUF, `qwen4` in the
+// engine) publish no cutoff (their model cards and Model Studio pages, read 7 Dec 2026). Qwen
+// 3.5 came out on 16 Feb 2026, so its knowledge ends in 2025 at the latest: 2025, which also
+// covers Qwen 3.6 (2 Apr 2026). Qwen 4 came out on 3 Dec 2026: 2026. An early year costs a
+// search on a result the model may know; a late one lets a result it cannot know through.
 pub fn knows_until(arch: &str) -> Option<&'static str> {
     match arch {
         "qwen3" | "qwen3moe" => Some("Mar 2025"),
+        "qwen35" | "qwen35moe" => Some("2025"),
+        "qwen4" | "qwen4exp" => Some("2026"),
         "llama" => Some("Dec 2023"),
         _ => None,
     }

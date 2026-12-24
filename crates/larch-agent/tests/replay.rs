@@ -411,14 +411,12 @@ fn a_note_under_the_answer_never_changes_its_verdict() {
     let mut open = open();
     open["not"] = json!(["not in the pages"]);
     let dir = market(&[open, close()]);
-    // No 40 is on the page, so each answer gets the note.
-    let rows = plain(
-        dir.path(),
-        &[
-            "The market opens at 8 am [1], 40 weeks a year.",
-            "It closes at 4 pm [1], 40 weeks a year.",
-        ],
+    // No 40 is on the page, so each answer is written once more (C2), the same, and gets the note.
+    let (opens, closes) = (
+        "The market opens at 8 am [1], 40 weeks a year.",
+        "It closes at 4 pm [1], 40 weeks a year.",
     );
+    let rows = plain(dir.path(), &[opens, opens, closes, closes]);
     let scored: Vec<_> = (rows.iter())
         .map(|r| (r.id.as_str(), r.right, r.notes.clone()))
         .collect();

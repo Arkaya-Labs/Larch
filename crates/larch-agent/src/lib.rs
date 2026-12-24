@@ -65,7 +65,7 @@ use larch::{
 use tempfile::NamedTempFile;
 
 pub use context::{is_turn, turns};
-pub use run::{AgentEvent, AnswerSource, LOOPED, NO_VISION, Turn, knows_until, user_text};
+pub use run::{AgentEvent, AnswerSource, FIXING, LOOPED, NO_VISION, Turn, knows_until, user_text};
 pub use signals::NO_FOLDER;
 pub use tools::files::save_over;
 
@@ -1854,6 +1854,7 @@ impl Agent {
             namespace: self.namespace,
             context: self.max_context,
             keep: config.docs_keep_ready,
+            large: config.docs_large,
             budget: config.docs_cache_bytes,
             stop,
             tools: self.pin_tools(),
@@ -1942,6 +1943,7 @@ impl Agent {
             namespace: self.namespace,
             context: self.max_context,
             keep: config.docs_keep_ready,
+            large: config.docs_large,
             budget: config.docs_cache_bytes,
             stop,
             tools,

@@ -743,7 +743,7 @@ fn ask_docs_takes_its_folders_from_the_current_one() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let shown = stdout
         .strip_prefix(
-            "The documents do not answer this question.\n\n_No .pdf, .md or .txt file was read from ",
+            "The documents do not answer this question.\n\n_No .pdf, .docx, .md or .txt file was read from ",
         )
         .and_then(|s| s.strip_suffix("._\n"))
         .unwrap_or_else(|| panic!("{stdout}"));

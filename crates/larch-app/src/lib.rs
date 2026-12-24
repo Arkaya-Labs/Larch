@@ -328,6 +328,9 @@ struct Inner {
     /// Larch's model libraries: `<data>/models` first, then the folders the user added
     /// (`<data>/settings.json`). Models download into one of them.
     libraries: Mutex<Vec<PathBuf>>,
+    /// The documents being read at attach (`Inner::prepare`): each chat, path and stop, which
+    /// `detach` sets.
+    preparing: Mutex<Vec<(String, PathBuf, Arc<AtomicBool>)>>,
     /// "Let tasks use the web", kept in settings.json (on by default): a task saved while it is
     /// on may have its steps call web_search and fetch_page, while it stays on.
     web: Arc<AtomicBool>,
@@ -820,6 +823,7 @@ impl App {
                 state: Mutex::default(),
                 hub,
                 building: Mutex::default(),
+                preparing: Mutex::default(),
                 others: Mutex::new(larch_fetch::other_model_dirs()),
                 gpu: OnceLock::new(),
                 libraries: Mutex::new(libraries),
@@ -1748,6 +1752,7 @@ impl App {
             list.push(real.clone());
         }
         self.inner.save_attached(chat_id, &list)?;
+        self.inner.prepare(chat_id, real.clone());
         let s = if n == 1 { "" } else { "s" };
         let line = format!("Attached {} ({n} file{s})", tilde(&real));
         Ok(Attached {
@@ -1762,6 +1767,28 @@ impl App {
         // As `shown` gives it: a folder's trailing separator is no part of the path.
         list.retain(|p| p != Path::new(path));
         self.inner.save_attached(chat_id, &list)?;
+        // A read at attach stops first, between files and pages, and is waited for (`STOPPING`
+        // at most), so it writes nothing of the file after `forget`.
+        let preparing = || {
+            self.inner
+                .preparing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        let stops: Vec<Arc<AtomicBool>> = (preparing().iter())
+            .filter(|(chat, p, _)| chat == chat_id && p == Path::new(path))
+            .map(|(_, _, stop)| stop.clone())
+            .collect();
+        stops.iter().for_each(|s| s.store(true, Ordering::Relaxed));
+        let until = Instant::now() + STOPPING;
+        let running = || {
+            preparing()
+                .iter()
+                .any(|(_, _, s)| stops.iter().any(|t| Arc::ptr_eq(s, t)))
+        };
+        while running() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         // After the list is saved, which `forget` reads to keep what another chat still holds.
         larch_agent::folio::forget(&self.inner.data, Path::new(path))
             .map_err(|e| format!("cannot forget what the chat read of {path}: {e}"))?;
@@ -2619,6 +2646,91 @@ impl Inner {
         })
     }
 
+    /// Reads the documents at `path`, just attached to chat `chat`, on a thread of its own (E1,
+    /// P8): their text into the extract cache and the chat's source record, and the pages with no
+    /// text layer from their pictures (`folio::prepare`), so a scan is read rather than left out
+    /// and the first question opens them from the caches. The chip says which pages it reads, then
+    /// `PREPARED`; what it leaves out is a notice. Pictures are read only while no reply is being
+    /// written in any chat: OCR slowed the 35B's decode 4-5 % (13 Nov). It holds no strong
+    /// reference to the app, which may go meanwhile: it stops then.
+    fn prepare(self: &Arc<Self>, chat: &str, path: PathBuf) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let ours = stop.clone();
+        let job = (chat.to_owned(), path.clone(), stop.clone());
+        (self
+            .preparing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner))
+        .push(job);
+        let (app, data, chat) = (Arc::downgrade(self), self.data.clone(), chat.to_owned());
+        let spawned = std::thread::Builder::new()
+            .name("larch-prepare".into())
+            .spawn(move || {
+                let tell = |event: ChatEvent| {
+                    if let Some(app) = app.upgrade() {
+                        (app.emit)(Event::Chat {
+                            id: chat.clone(),
+                            event,
+                        });
+                    }
+                };
+                let pictures = |line: &str| {
+                    loop {
+                        let Some(app) = app.upgrade() else {
+                            stop.store(true, Ordering::Relaxed);
+                            return;
+                        };
+                        if stop.load(Ordering::Relaxed) || !app.lock().any_busy() {
+                            break;
+                        }
+                        drop(app);
+                        std::thread::sleep(PREPARE_WAIT);
+                    }
+                    tell(ChatEvent::Documents {
+                        state: DocState::Preparing,
+                        text: line.to_owned(),
+                    });
+                };
+                let ctx = larch_agent::tool::ToolCtx {
+                    allowed: vec![path.clone()],
+                    data_dir: data,
+                    source: String::new(),
+                };
+                match larch_agent::folio::prepare(&ctx, &chat, &stop, &pictures) {
+                    Ok((read, left_out)) => {
+                        for (name, why) in left_out {
+                            let text = format!("{name} is left out of the documents: {why}.");
+                            tell(ChatEvent::Notice { text });
+                        }
+                        if read > 0 && !stop.load(Ordering::Relaxed) {
+                            tell(ChatEvent::Documents {
+                                state: DocState::Prepared,
+                                text: PREPARED.into(),
+                            });
+                        }
+                    }
+                    // Stopped by a detach or the app's end: nobody waits for it.
+                    Err(_) if stop.load(Ordering::Relaxed) => {}
+                    // The first question reads them again, and says why it cannot.
+                    Err(e) => tell(ChatEvent::Notice {
+                        text: format!("{} could not be read ahead: {e}", tilde(&path)),
+                    }),
+                }
+                if let Some(app) = app.upgrade() {
+                    let mut jobs = app.preparing.lock().unwrap_or_else(PoisonError::into_inner);
+                    jobs.retain(|(_, _, s)| !Arc::ptr_eq(s, &stop));
+                }
+            });
+        if spawned.is_err() {
+            // Nothing is lost: the first question reads them, as before attach read ahead.
+            let mut jobs = self
+                .preparing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            jobs.retain(|(_, _, s)| !Arc::ptr_eq(s, &ours));
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         // A panicked command must not take every later one with it.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -3428,6 +3540,16 @@ impl State {
         }
     }
 
+    /// A reply, an agent turn or a code run is being written in any chat.
+    fn any_busy(&self) -> bool {
+        (self
+            .chats
+            .keys()
+            .chain(self.agents.keys())
+            .chain(self.codes.keys()))
+        .any(|id| self.busy(id))
+    }
+
     /// A reply, an agent turn or a code run is being written in chat `id`.
     fn busy(&self, id: &str) -> bool {
         self.chats.get(id).is_some_and(|c| c.turn.is_some())
@@ -4235,6 +4357,11 @@ fn tasks_web(file: &std::io::Result<Vec<u8>>) -> bool {
         },
     }
 }
+
+/// What a chat's document chip says once the documents attached to it were read (`Inner::prepare`).
+const PREPARED: &str = "Ready to ask";
+/// How long a read at attach waits before it looks again whether a reply is still written.
+const PREPARE_WAIT: Duration = Duration::from_millis(250);
 
 /// The capabilities "Let tasks use the web" grants: web_search's and fetch_page's.
 const WEB_GRANTS: [&str; 2] = ["network.web_search", "network.fetch_page"];

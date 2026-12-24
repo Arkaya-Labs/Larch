@@ -5728,22 +5728,22 @@ fn a_folder_attached_mid_chat_is_read_by_the_next_question_about_the_files() {
 fn a_folder_without_readable_files_is_the_answer_with_what_to_do() {
     let fake = Fake::new(32768);
     let mut agent = fake.agent();
-    fs::write(fake.files().join("lease.docx"), "PK").unwrap();
+    fs::write(fake.files().join("lease.pages"), "PK").unwrap();
     fake.say(&call("ask_docs", json!({"question": "what is the rent?"})));
     fake.say("A model step would say this.");
     let got = events(agent.turn("what is the rent?").unwrap());
     assert_eq!(names(&got), ["call", "result", "text", "done"], "{got:?}");
     let folder = shown(fake.files().parent().unwrap(), "files");
     let answer = format!(
-        "I can read .pdf, .md and .txt files. Attach a folder or files of those types, then ask \
-         again.{}",
+        "I can read .pdf, .docx, .md and .txt files. Attach a folder or files of those types, \
+         then ask again.{}",
         folder_line(&fake)
     );
     assert_eq!(text(&got), answer);
     // The first line is the model's, in the tool message; the user neither sees nor hears it.
     let history = agent.history();
     let [result, reply] = history.last_chunk::<2>().unwrap();
-    let head = format!("No readable files in {folder} (saw: .docx)\n\n[agent] ");
+    let head = format!("No readable files in {folder} (saw: .pages)\n\n[agent] ");
     assert!(result.content.starts_with(&head), "{}", result.content);
     assert_eq!(reply.content, answer);
     // No free step: the files were not read, so the model has nothing to answer from.
@@ -6994,6 +6994,44 @@ fn a_text_only_model_answers_an_image_with_the_fixed_text_and_stores_nothing() {
     assert!(!saved.contains("\"images\":[\""), "{saved}");
 }
 
+/// A small model opened a pinned document again with the file tools and answered from their cut
+/// lines (Mac, 24 Nov): the call does not run, and its result sends the model back to the text in
+/// its prompt. Another file is still read.
+#[test]
+fn a_file_tool_on_a_pinned_document_does_not_run_and_another_file_is_read() {
+    let fake = Fake::new(32768);
+    fs::write(fake.files().join("lease.md"), "Rent is $1,200 a month.\n").unwrap();
+    fs::write(fake.files().join("a.txt"), "alpha\n").unwrap();
+    let mut agent = fake.agent();
+    agent.pin_documents(Some(pinned_docs())).unwrap();
+    fake.say(&call("read_file", json!({"path": "lease.md"})));
+    fake.say(&call(
+        "search_files",
+        json!({"query": "rent", "path": "Lease.md"}),
+    ));
+    fake.say(&call("read_file", json!({"path": "a.txt"})));
+    fake.say("\"Rent is $1,200 a month.\" [p. 1]");
+    let got = events(agent.turn("What is the rent?").unwrap());
+    let skipped = "skipped: the document is already in the prompt";
+    let results: Vec<&str> = (got.iter())
+        .filter_map(|e| match e {
+            AgentEvent::ToolResult { summary, .. } => Some(summary.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, [skipped, skipped, "alpha\n"], "{got:?}");
+    let history = agent.history();
+    let told = &history[3].content;
+    assert!(
+        told.starts_with("[agent] Not run:")
+            && told.contains("lease.md")
+            && told.contains("document A"),
+        "{told}"
+    );
+    assert_eq!(history[7].content, "alpha\n");
+    assert_eq!(fake.unsaid(), 0);
+}
+
 /// Documents as a chat on them takes them.
 fn pinned_docs() -> Vec<larch_agent::folio::Doc> {
     use larch_agent::folio::{Rep, source};
@@ -7013,11 +7051,15 @@ fn a_chat_on_documents_is_an_ordinary_turn_after_the_folio_block_with_checks_in_
     assert_eq!(agent.system_prompt(), system(&docs, &plain));
     assert!(agent.system_prompt().starts_with(&block(&docs)));
     assert!(agent.system_prompt().contains(&dated()));
-    // The answer is shown as the model wrote it, and nothing follows it: the checks on the quote
-    // that is not on its page and the number the documents lack go to the audit log, as under
-    // the answer they read as part of it (Qwen 4, Mac, 15 Dec). Nothing is rewritten.
-    let said = "\"Rent is $1,500 a month.\" [p. 1] \"The lease ends 3 March 2027.\" [p. 1] The deposit is 9,999.";
-    fake.say(said);
+    // The answer is shown as the model wrote it, and nothing follows it. The quote that is not on
+    // its page failed its check, so the model wrote it once more from there (C2); the same again
+    // stands, and what the checks still find on it and on the number the documents lack goes to
+    // the audit log: under the answer it read as part of it (Qwen 4, Mac, 15 Dec).
+    let start = "\"The lease ends 3 March 2027.\" [p. 1] The deposit is 9,999. ";
+    let failed = "\"Rent is $1,500 a month.\" [p. 1]";
+    let said = format!("{start}{failed}");
+    fake.say(&said);
+    fake.say(failed);
     let got = events(agent.turn("When does the lease end?").unwrap());
     assert_eq!(names(&got).last(), Some(&"done"), "{got:?}");
     let shown = text(&got);
@@ -7027,7 +7069,7 @@ fn a_chat_on_documents_is_an_ordinary_turn_after_the_folio_block_with_checks_in_
         .collect();
     let checks = serde_json::to_string(&checks).unwrap();
     assert!(
-        checks.contains("Rent is $1,500 a month.") && checks.contains("1500, 9999"),
+        checks.contains("Rent is $1,500 a month.") && checks.contains("9999, 1500"),
         "{checks}"
     );
     assert!(
@@ -7052,6 +7094,60 @@ fn a_chat_on_documents_is_an_ordinary_turn_after_the_folio_block_with_checks_in_
     // Unpinned, the chat's own prompt is back.
     agent.pin_documents(None).unwrap();
     assert_eq!(agent.system_prompt(), plain);
+}
+
+/// A documents answer shows a sentence once it passes its check (C2). A cited number that is in
+/// no document stops the answer there, as the next sentence begins: the model, told the
+/// problem, writes it again from that sentence, the checked start stays, and the history keeps
+/// the answer as it showed.
+#[test]
+fn a_documents_answer_whose_sentence_fails_its_check_is_written_again_from_there() {
+    let fake = Fake::new(32768);
+    let mut agent = fake.agent();
+    agent.pin_documents(Some(pinned_docs())).unwrap();
+    let start = "The lease ends 3 March 2027 [p. 1]. ";
+    // The check runs as the next sentence's first letter comes, one token, and stops the try
+    // there. A paced engine runs at most one pass after the cancel; it takes the newline, or the
+    // retry does, whose leading space is no part of the answer.
+    fake.pace(Duration::from_millis(20));
+    let tried = format!("{start}Rent is $1,500 a month [p. 1]. ");
+    fake.say_tokens(&fake.tokenizer.encode(&tried, false));
+    fake.say_tokens(&[fake.byte(b'T')]);
+    fake.say_tokens(&fake.tokenizer.encode("\n", false));
+    fake.say("Rent is $1,200 a month [p. 1].");
+    let got = events(
+        agent
+            .turn("When does the lease end, and what is the rent?")
+            .unwrap(),
+    );
+    fake.pace(Duration::ZERO);
+    let answer = format!("{start}Rent is $1,200 a month [p. 1].");
+    assert_eq!(text(&got), answer, "{got:?}");
+    assert!(
+        got.contains(&AgentEvent::Notice(larch_agent::FIXING.into())),
+        "{got:?}"
+    );
+    assert!(
+        fake.fed()
+            .contains("\"Rent is $1,500 a month\" gives 1500, which is in none of the documents")
+    );
+    assert_eq!(roles(&agent), ["system", "user", "assistant"]);
+    assert_eq!(agent.history()[2].content, answer);
+    assert_eq!(fake.unsaid(), 0);
+    // One retry a turn: a second miss shows, and its note goes to the audit log.
+    fake.say("Rent is $1,500 a month [p. 1].");
+    fake.say("Rent is $1,500 a month [p. 1].");
+    let got = events(agent.turn("And the rent again?").unwrap());
+    assert_eq!(text(&got), "Rent is $1,500 a month [p. 1].");
+    let checks: Vec<Value> = (audit(&fake).into_iter())
+        .filter(|e| e["step"] == "check")
+        .collect();
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert_eq!(
+        checks[0]["detail"]["checks"][0],
+        "_Number not found anywhere in the text: 1500._"
+    );
+    assert_eq!(fake.unsaid(), 0);
 }
 
 #[test]
@@ -7121,6 +7217,10 @@ fn a_pinned_chat_drops_its_oldest_exchanges_for_room_and_keeps_the_documents() {
 /// wording.
 const NOT_IN_PARTS: &str = "[agent] ask_docs read only the parts of the documents";
 
+/// The parts of the guide below that share a word with its question: a call of ask_docs reads its
+/// best 7, and when they give no fact, the next 7.
+const RULES: usize = 24;
+
 /// After a refusal from only some parts, the retry may be ask_docs and no other skill: a web
 /// search's figures shown beside the documents' are what that refusal guards against.
 #[test]
@@ -7129,7 +7229,7 @@ fn after_a_refusal_from_some_parts_only_ask_docs_may_run() {
     // The scripted replies are not the grammar's (`tool_grammar` has its own tests).
     config(&fake, "tool_grammar = false\n");
     let mut agent = fake.agent();
-    let guide: String = (1..=12)
+    let guide: String = (1..=RULES)
         .map(|n| {
             format!(
                 "Rule {n} of the guide: a limit applies. {}\n\n",
@@ -7139,8 +7239,9 @@ fn after_a_refusal_from_some_parts_only_ask_docs_may_run() {
         .collect();
     fs::write(fake.files().join("guide.md"), guide).unwrap();
     let question = "what is the limit for this year?";
+    // No part read gives a fact, so each call reads the next best parts once more.
     fake.say(&call("ask_docs", json!({ "question": question })));
-    for _ in 0..larch_agent::skills::ask_docs::DOCS_WORKERS {
+    for _ in 0..14 {
         fake.say("[]");
     }
     // A web search is no skill this step may call; ask_docs, with other words, is.
@@ -7149,8 +7250,8 @@ fn after_a_refusal_from_some_parts_only_ask_docs_may_run() {
         "ask_docs",
         json!({ "question": question, "search": "annual limit" }),
     ));
-    // The retry reads the 5 parts with the question's words the first call left.
-    for _ in 0..5 {
+    // The retry reads the 10 parts with the question's words the first call left, in two rounds.
+    for _ in 0..RULES - 14 {
         fake.say("[]");
     }
     fake.say("The guide's parts read do not say.");
@@ -7175,7 +7276,7 @@ fn an_ask_docs_refusal_from_some_parts_lets_the_model_ask_again() {
     let fake = Fake::new(32768);
     let mut agent = fake.agent();
     // More chunks that share the question's words than ask_docs has workers.
-    let guide: String = (1..=12)
+    let guide: String = (1..=RULES)
         .map(|n| {
             format!(
                 "Rule {n} of the guide: a limit applies. {}\n\n",
@@ -7187,13 +7288,13 @@ fn an_ask_docs_refusal_from_some_parts_lets_the_model_ask_again() {
     let question = "what is the limit for this year?";
     let search = json!({ "question": question, "search": "annual limit" });
     fake.say(&call("ask_docs", json!({ "question": question })));
-    for _ in 0..larch_agent::skills::ask_docs::DOCS_WORKERS {
+    for _ in 0..14 {
         fake.say("[]");
     }
     // Asked again, with other words: skills stay open after this refusal.
     fake.say(&call("ask_docs", search));
-    // The retry reads the 5 parts with the question's words the first call left.
-    for _ in 0..5 {
+    // The retry reads the 10 parts with the question's words the first call left, in two rounds.
+    for _ in 0..RULES - 14 {
         fake.say("[]");
     }
     let help = "The parts of the guide I read do not say. In general, a limit is set each year.";
@@ -7219,7 +7320,7 @@ fn an_ask_docs_refusal_from_some_parts_lets_the_model_ask_again() {
         })
         .collect();
     assert!(
-        notices.contains(&"Read 7 of 24 parts, those that best match the question."),
+        notices.contains(&"Read 14 of 48 parts, those that best match the question."),
         "{notices:?}"
     );
     assert!(
@@ -7228,7 +7329,7 @@ fn an_ask_docs_refusal_from_some_parts_lets_the_model_ask_again() {
             .all(|n| !n.starts_with('_') && !n.ends_with('_')),
         "{notices:?}"
     );
-    // The retry read parts the first call had not.
+    // Each round of each call read parts the ones before had not.
     let chosen: Vec<Vec<u64>> = (audit(&fake).iter())
         .filter(|e| e["step"] == "rank")
         .map(|e| {
@@ -7237,12 +7338,10 @@ fn an_ask_docs_refusal_from_some_parts_lets_the_model_ask_again() {
                 .collect()
         })
         .collect();
-    assert_eq!(chosen.len(), 2, "{chosen:?}");
-    assert_eq!((chosen[0].len(), chosen[1].len()), (7, 5), "{chosen:?}");
-    assert!(
-        chosen[1].iter().all(|l| !chosen[0].contains(l)),
-        "{chosen:?}"
-    );
+    let sizes: Vec<usize> = chosen.iter().map(Vec::len).collect();
+    assert_eq!(sizes, [7, 7, 7, 3], "{chosen:?}");
+    let lines: std::collections::BTreeSet<u64> = chosen.concat().into_iter().collect();
+    assert_eq!(lines.len(), RULES, "{chosen:?}");
     // The model's own answer, after the second refusal.
     assert_eq!(text(&got), help, "{got:?}");
     assert_eq!(fake.unsaid(), 0);

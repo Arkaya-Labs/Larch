@@ -679,8 +679,12 @@ pub fn attach_waits(live: bool, refused: Option<&str>) -> bool {
 /// A cite of a pinned-document answer, ready for the page view.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CiteLink {
-    /// What its button says: "p. 3", "B, p. 12", and ": quote not found" after it when it is not.
+    /// What its button says: "p. 3", "B, p. 12", then what the check of its quote came to (C8):
+    /// ": quote checked" on the page it cites, ": quote on p. 5" on another, ": quote not found"
+    /// in no document. A cite without a quote has no mark: nothing was checked.
     pub label: String,
+    /// The quote is on the page the cite names.
+    pub checked: bool,
     /// The quote is in none of the documents; the view shows the page the cite names, unmarked.
     pub missing: bool,
     /// The page view's title: "report.pdf, p. 3", the page the quote is on.
@@ -692,7 +696,7 @@ pub struct CiteLink {
 }
 
 /// The cites of `answer` to `docs`, as folio checks them (the answer is not changed), each once:
-/// a cite whose quote is elsewhere opens the page where it is.
+/// a cite whose quote is elsewhere opens the page where it is, and one with no quote its page.
 pub fn cite_links(answer: &str, docs: &[Doc]) -> Vec<CiteLink> {
     let mut out: Vec<CiteLink> = Vec::new();
     for v in cite::check(answer, docs, &map::labels(docs)).results {
@@ -712,11 +716,15 @@ pub fn cite_links(answer: &str, docs: &[Doc]) -> Vec<CiteLink> {
                 v.doc.map_or(doc.letter(), |d| docs[d].letter())
             ),
         };
-        if missing {
-            label.push_str(": quote not found");
-        }
+        let checked = *result == CiteResult::Matched;
+        label.push_str(&match result {
+            CiteResult::Matched => ": quote checked".to_owned(),
+            CiteResult::NotFound => ": quote not found".to_owned(),
+            CiteResult::FoundElsewhere(_) => format!(": quote on p. {}", n + 1),
+        });
         let link = CiteLink {
             label,
+            checked,
             missing,
             title: format!("{}, p. {}", base_name(&doc.name), n + 1),
             page: doc
@@ -731,6 +739,33 @@ pub fn cite_links(answer: &str, docs: &[Doc]) -> Vec<CiteLink> {
         };
         if !out.contains(&link) {
             out.push(link);
+        }
+    }
+    // A cite with no quote ("Revenue fell 8% [p. 3]", as every cite of an answer read by parts)
+    // opens its page, unmarked; a page a quote's button already names gets no second one.
+    for r in cite::cited(answer, docs, &map::labels(docs)) {
+        let Some(doc) = docs.iter().find(|d| d.index == r.doc) else {
+            continue;
+        };
+        let n = doc.page_of(r.start);
+        let page = &doc.pages[n];
+        let label = match docs.len() {
+            1 => format!("p. {}", n + 1),
+            _ => format!("{}, p. {}", doc.letter(), n + 1),
+        };
+        let title = format!("{}, p. {}", base_name(&doc.name), n + 1);
+        let named = |l: &CiteLink| l.title == title || l.label.split(':').next() == Some(&label);
+        if !out.iter().any(named) {
+            out.push(CiteLink {
+                label,
+                checked: false,
+                missing: false,
+                title,
+                page: (doc.text.get(page.start..page.end))
+                    .unwrap_or_default()
+                    .to_owned(),
+                hit: None,
+            });
         }
     }
     out
@@ -2651,8 +2686,8 @@ mod tests {
         assert_eq!(got.len(), 1, "each cite once");
         let c = &got[0];
         assert_eq!(
-            (c.label.as_str(), c.title.as_str(), c.missing),
-            ("p. 3", "0.pdf, p. 3", false)
+            (c.label.as_str(), c.title.as_str(), c.missing, c.checked),
+            ("p. 3: quote checked", "0.pdf, p. 3", false, true)
         );
         assert_eq!(
             &c.page[c.hit.clone().unwrap()],
@@ -2664,9 +2699,33 @@ mod tests {
         let c = &got[0];
         assert_eq!(
             (c.label.as_str(), c.title.as_str()),
-            ("B, p. 2", "1.pdf, p. 2")
+            ("B, p. 2: quote checked", "1.pdf, p. 2")
         );
         assert_eq!(&c.page[c.hit.clone().unwrap()], "the longer rate text");
+    }
+
+    /// A cite with no quote opens its page with nothing marked, once; the page a quote's cite
+    /// names gets no second button.
+    #[test]
+    fn a_cite_without_a_quote_opens_its_page() {
+        let two = docs(&[&["A one."], &["B one.", "B two has the rate."]]);
+        let got = cite_links(
+            "The rate is up [B, p. 2]. It is [B, p. 2] and [A, p. 1].",
+            &two,
+        );
+        let shown: Vec<_> = (got.iter())
+            .map(|c| (c.label.as_str(), c.title.as_str(), c.hit.is_none()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("B, p. 2", "1.pdf, p. 2", true),
+                ("A, p. 1", "0.pdf, p. 1", true)
+            ]
+        );
+        assert_eq!(got[0].page.trim(), "B two has the rate.");
+        let d = docs(&[&["First page.", "Second page has words in it."]]);
+        assert_eq!(cite_links(r#""page has words in it" [p. 1]"#, &d).len(), 1);
     }
 
     /// A quote that is not on its page opens where it is, or is marked when it is nowhere.
@@ -2674,7 +2733,10 @@ mod tests {
     fn a_cite_that_misses_is_marked_or_opens_where_the_quote_is() {
         let d = docs(&[&["First page.", "Second page has words in it."]]);
         let c = &cite_links(r#""page has words in it" [p. 1]"#, &d)[0];
-        assert_eq!((c.title.as_str(), c.missing), ("0.pdf, p. 2", false));
+        assert_eq!(
+            (c.label.as_str(), c.title.as_str(), c.missing, c.checked),
+            ("p. 1: quote on p. 2", "0.pdf, p. 2", false, false)
+        );
         assert_eq!(&c.page[c.hit.clone().unwrap()], "page has words in it");
         let c = &cite_links(r#""no such thing" [p. 1]"#, &d)[0];
         assert_eq!(
@@ -2686,6 +2748,7 @@ mod tests {
             ),
             ("p. 1: quote not found", "0.pdf, p. 1", true, true)
         );
+        assert!(!c.checked);
     }
 
     #[test]

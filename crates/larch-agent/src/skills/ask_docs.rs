@@ -16,9 +16,10 @@ use std::{
 };
 
 use larch::{
-    EngineError, Finish, GenParams, Larch, SessionOptions,
+    EngineError, Finish, GenParams, Larch, Prompt, SessionOptions,
     api::{Grammar, GrammarError, json_schema_regex},
 };
+use larch_model::Message;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -27,7 +28,7 @@ use crate::runtime::inference::SeatAdmission;
 use crate::{
     audit::{Audit, AuditEvent, EventKind},
     config::Thinking,
-    folio::source,
+    folio::{self, cite, source},
     memory::{
         self,
         dates::{day_of_month, month_of, year_of},
@@ -119,16 +120,18 @@ pub const NO_READABLE: &str = "No readable files in ";
 pub const NO_MATCH: &str = "No files match ";
 
 /// What follows `NO_READABLE` or `NO_MATCH`: what the user can do.
-const ATTACH_DOCS: &str = "I can read .pdf, .md and .txt files. Attach a folder or files of \
-those types, then ask again.";
+const ATTACH_DOCS: &str = "I can read .pdf, .docx, .md and .txt files. Attach a folder or files \
+of those types, then ask again.";
 
-/// What follows `NO_TEXT`: what the user can do.
-const ATTACH_TEXT: &str = "I found no text in these PDFs: they look like scans, or locked or \
+/// What follows `NO_TEXT`: what the user can do. A Word document gives no text only when it is
+/// empty or damaged, or when this machine has none of `read_papers::docx_text`'s readers.
+const ATTACH_TEXT: &str = "I found no text in these files: they look like scans, or locked or \
 damaged files, which I can't read yet. Attach a copy with text (a searchable PDF, .md or .txt), \
 then ask again.";
 
 /// The first line of ask_docs's result for `g`, gathered from `folder`: `Read N files (k pdf, m
-/// md, j txt)`, with `; no text in a.pdf` after it when a PDF gave none; else `No text in a.pdf`,
+/// md, j txt)`, with `, d docx` in the brackets when it read Word documents and `; no text in
+/// a.pdf` after it when a PDF gave none; else `No text in a.pdf`,
 /// `No readable files in <folder> (saw: .docx)`, `No readable files in <folder> (3 skipped)` when
 /// documents were there but not read, or `No files match <folder>`.
 pub fn head(g: &Gathered, folder: &str) -> String {
@@ -162,6 +165,10 @@ pub fn head(g: &Gathered, folder: &str) -> String {
         n(".md"),
         n(".txt")
     );
+    // After the three counts the bench and older chats read, and only when there are any.
+    if n(".docx") > 0 {
+        line.insert_str(line.len() - 1, &format!(", {} docx", n(".docx")));
+    }
     if !blank.is_empty() {
         line.push_str(&format!("; no text in {blank}"));
     }
@@ -190,6 +197,55 @@ pub(crate) const SEARCHED: &str = "\n\n_Searched the files in ";
 /// read, not every part of the documents ("_Read 7 of 319 parts, those that best match the
 /// question._"): `run` finds the partial read by it, so it is the note's whole fixed wording.
 pub const PARTS_READ: &str = " parts, those that best match the question._";
+
+/// The note under an answer from a chat's documents read by parts (E8): the pages its pieces came
+/// from, "_Read pp. 3, 12 and 40-41 of 120._", each document's letter first when there are several
+/// ("_Read A pp. 3-4 of 12; B p. 40 of 98._"), so the person knows the rest was not read. `None`
+/// when no piece read has pages: a Markdown or Word file has none.
+fn pages_read(
+    chosen: &[(usize, Option<f64>)],
+    g: &Gathered,
+    docs: &[folio::Doc],
+) -> Option<String> {
+    let mut read: BTreeMap<&Path, BTreeSet<usize>> = BTreeMap::new();
+    for c in chosen.iter().filter_map(|&(i, _)| g.chunks.get(i)) {
+        let last = c.line + u32::try_from(c.text.lines().count().max(1) - 1).unwrap_or(0);
+        if let (Some(a), Some(b)) = (g.page(&c.file, c.line), g.page(&c.file, last)) {
+            read.entry(c.file.as_path()).or_default().extend(a..=b);
+        }
+    }
+    let mut parts: Vec<(String, String)> = Vec::new();
+    for (file, pages) in read {
+        let name = slashed(file);
+        let letter = (docs.len() > 1)
+            .then(|| docs.iter().find(|d| d.name == name).map(folio::Doc::letter))
+            .flatten();
+        let mut runs: Vec<String> = Vec::new();
+        let mut pages = pages.into_iter().peekable();
+        while let Some(start) = pages.next() {
+            let mut end = start;
+            while pages.next_if_eq(&(end + 1)).is_some() {
+                end += 1;
+            }
+            runs.push(match end > start {
+                true => format!("{start}-{end}"),
+                false => start.to_string(),
+            });
+        }
+        let several = runs.len() > 1 || runs[0].contains('-');
+        let listed = match runs.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => runs.join(""),
+        };
+        let total = g.pages.get(file).map_or(0, Vec::len);
+        let p = if several { "pp." } else { "p." };
+        let at = letter.map(|l| format!("{l} ")).unwrap_or_default();
+        parts.push((at.clone(), format!("{at}{p} {listed} of {total}")));
+    }
+    parts.sort();
+    let parts: Vec<String> = parts.into_iter().map(|(_, p)| p).collect();
+    (!parts.is_empty()).then(|| format!("_Read {}._", parts.join("; ")))
+}
 
 /// The start of the note under `NOT_FOUND` when the answer was withheld for a name it lacks.
 pub const WITHHELD: &str = "An answer was withheld";
@@ -229,6 +285,10 @@ enum Verdict {
 
 /// The error of a writer's turn whose thinking was cut and which then said "not found".
 pub(crate) const RETRIED: &str = "thinking cut, then no answer: answered again without thinking";
+
+/// The audit log's error on an answer that failed the check against its sources, which the
+/// model then wrote once more (C2): a documents writer's or a web reader's.
+pub const FIXED: &str = "failed the check against its sources: written again";
 
 /// The start of the note when some excerpts' workers gave no list of facts.
 pub const NO_LIST: &str = "No list of facts came back";
@@ -638,8 +698,10 @@ pub struct Chunk {
     /// The line of the file the chunk starts on, counted from 1.
     pub line: u32,
     /// The titles of the `#` headings the chunk's first line is under, outermost first; a
-    /// heading the chunk starts with is one of them. Each is at most `HEADING_BYTES`, and the
-    /// chunks under the same headings share one list.
+    /// heading the chunk starts with is one of them. A PDF's chunk has the one section heading
+    /// it is under (`under_headings`). A chunk that starts inside a Markdown table ends the list
+    /// with the table's header row (`table_head`, P9), so its rows keep their column names. Each
+    /// is at most `HEADING_BYTES`, and the chunks under the same headings share one list.
     pub heading: Arc<[String]>,
     /// The byte of the file the chunk starts at.
     pub start: usize,
@@ -686,9 +748,9 @@ pub struct Gathered {
     /// notes under `rank_pages` would give most of 7 slots to files that only share a word with
     /// the question. Fetched pages, each found for the question, go through `rank_pages`.
     pub folder: bool,
-    /// The extensions of the files `gather` saw and does not read, such as `.docx`.
+    /// The extensions of the files `gather` saw and does not read, such as `.pages`.
     pub others: BTreeSet<String>,
-    /// PDFs that gave no text: a scan, or a file the reader could not open.
+    /// PDFs and Word documents that gave no text: a scan, or a file the reader could not open.
     pub blank: Vec<PathBuf>,
     /// `.md` and `.txt` files over `MAX_FILE_BYTES`, which are not read (counted in `skipped`
     /// too): the notes name them.
@@ -776,8 +838,8 @@ pub fn with_pages(markdown: &str, facts: &Facts, g: &Gathered) -> String {
     .0
 }
 
-/// Every `.pdf`, `.md` and `.txt` file under `folder` (or `folder` itself when it is one such
-/// file), hidden ones skipped, cut into chunks of at most `CHUNK_BYTES`. The folder must resolve inside an allowed folder, which is checked before
+/// Every `.pdf`, `.docx`, `.md` and `.txt` file under `folder` (or `folder` itself when it is one
+/// such file), hidden ones skipped, cut into chunks of at most `CHUNK_BYTES`. The folder must resolve inside an allowed folder, which is checked before
 /// anything is read, and so must each file: a link can lead out. The agent's own folder in the
 /// data folder is left out wherever it is. A file or subfolder that cannot be read is counted, not
 /// an error. The walk stops after `MAX_ENTRIES` entries, and `stopped` says so.
@@ -891,7 +953,7 @@ fn gather_until(
                     gathered.next = Some(rel.clone());
                 }
                 let path = root.join(&rel);
-                if extension(&path).is_some_and(|e| e != ".pdf")
+                if extension(&path).is_some_and(|e| e != ".pdf" && e != ".docx")
                     && fs::metadata(&path).is_ok_and(|m| m.len() > MAX_FILE_BYTES)
                 {
                     gathered.oversized.push(rel);
@@ -910,7 +972,11 @@ fn gather_until(
             }
             false => text,
         };
-        gathered.chunks.extend(split(&rel, &text));
+        let mut chunks = split(&rel, &text);
+        if gathered.pages.contains_key(&rel) {
+            under_headings(&mut chunks, &text);
+        }
+        gathered.chunks.extend(chunks);
         // ponytail: a second copy of each file beside its chunks, up to MAX_FILES MB, which the
         // windows read; hold ranges into it instead when a folder that size runs short of memory
         gathered.texts.insert(rel, text);
@@ -1004,8 +1070,9 @@ pub(crate) fn scope(ctx: &ToolCtx, root: &Path) -> (Vec<PathBuf>, Option<PathBuf
 }
 
 /// The text of the file at `path`, if it is `visible`, a document (`is_doc`), and a plain file
-/// of at most `MAX_FILE_BYTES` (a PDF: read_papers' cap) that reads; `Some(None)` for a PDF that
-/// gives no text. A PDF past the `pdfs` left, or stopped, is not read.
+/// of at most `MAX_FILE_BYTES` (a PDF or Word document: read_papers' cap) that reads;
+/// `Some(None)` for one of those that gives no text. One past the `pdfs` left, or stopped, is not
+/// read: a Word document is extracted and cached as a PDF is (`pdf_text`), and counts as one.
 fn read(
     ctx: &ToolCtx,
     bases: &[PathBuf],
@@ -1015,7 +1082,7 @@ fn read(
     pdfs: &mut usize,
 ) -> Option<Option<String>> {
     let (real, meta) = visible(ctx, bases, path, data)?;
-    let pdf = extension(&real).is_some_and(|e| e == ".pdf");
+    let pdf = extension(&real).is_some_and(|e| e == ".pdf" || e == ".docx");
     let cap = if pdf {
         read_papers::MAX_FILE_BYTES
     } else {
@@ -1131,8 +1198,8 @@ fn walk(
     Ok(())
 }
 
-/// Whether `folder` is a folder of papers: everything in it that is not hidden is a `.pdf`, `.md`
-/// or `.txt` file, no subfolder. A repo or a folder of notes and code is not one, whatever
+/// Whether `folder` is a folder of papers: everything in it that is not hidden is a `.pdf`,
+/// `.docx`, `.md` or `.txt` file, no subfolder. A repo or a folder of notes and code is not one, whatever
 /// README it holds.
 pub(crate) fn papers_folder(folder: &Path) -> bool {
     let Ok(entries) = fs::read_dir(folder) else {
@@ -1152,13 +1219,13 @@ pub(crate) fn papers_folder(folder: &Path) -> bool {
     any
 }
 
-/// Whether the path names a `.pdf`, `.md` or `.txt` file.
+/// Whether the path names a `.pdf`, `.docx`, `.md` or `.txt` file.
 fn is_doc(path: &Path) -> bool {
     extension(path).is_some_and(|e| DOCS.contains(&e.as_str()))
 }
 
 /// The documents ask_docs reads, as the first line of its result counts them.
-const DOCS: [&str; 3] = [".pdf", ".md", ".txt"];
+const DOCS: [&str; 4] = [".pdf", ".docx", ".md", ".txt"];
 
 /// Whether the file is hidden: its name starts with `.`, or macOS or Windows marks it hidden in
 /// `meta`, as they mark ~/Library and AppData, where the agent's own data lives.
@@ -1266,15 +1333,73 @@ pub(crate) fn split_at(file: &Path, text: &str, cap: usize) -> Vec<Chunk> {
                 }
             }
             read = read.max(first);
+            let heading = match table_head(text, start) {
+                Some(head) => titles.iter().cloned().chain([head]).collect(),
+                None => Arc::clone(&titles),
+            };
             Chunk {
                 file: file.into(),
                 line,
-                heading: Arc::clone(&titles),
+                heading,
                 start,
                 text: text[start..end].into(),
             }
         })
         .collect()
+}
+
+/// The header row of the Markdown table whose rows run up to `start` and on from it: a piece cut
+/// inside a table (P9). Its rows alone were numbers without their columns' names, which a worker
+/// and the ranking read as the header (cut-chunk tables lost table questions in arXiv 2604.12047).
+/// The first row of the run, at most `HEADING_BYTES`; `None` when `start` begins no row of a
+/// table that began before it.
+fn table_head(text: &str, start: usize) -> Option<String> {
+    let row = |l: &str| l.trim_start().starts_with('|');
+    if !text[start..].lines().next().is_some_and(row) {
+        return None;
+    }
+    let head = (text[..start].lines().rev())
+        .take_while(|l| row(l))
+        .last()?
+        .trim();
+    Some(head[..head.floor_char_boundary(HEADING_BYTES)].to_owned())
+}
+
+/// Gives each of a PDF's `chunks` (`split` of `text`) the section heading it is under, as a
+/// Markdown file's chunks have theirs from `#` lines: the last line before the chunk's end of
+/// its first line that heads a section (`read_papers::heading`: "3.2 Results", "Abstract") and
+/// stands alone between blank lines. The
+/// ranking and the worker then read "# guide.pdf > 3.2 Results", so a question in the heading's
+/// words finds the section's parts and a fact names its section. A PDF has no `#` lines, and its
+/// chunks carried the file name alone.
+// ponytail: the nearest heading only, not its parents, and read_papers' rule for one (a short
+// numbered line, or a known section name); take `folio::map`'s sections when a contract's
+// "ARTICLE 12" or a filing's "Item 1A" is seen to rank badly
+fn under_headings(chunks: &mut [Chunk], text: &str) {
+    let (mut at, mut heads) = (0, Vec::new());
+    let mut lines = text.split_inclusive('\n').peekable();
+    let mut alone = true;
+    while let Some(line) = lines.next() {
+        // A heading stands alone between blank lines: a wrapped line of a paragraph that starts
+        // "A Roth IRA" reads as a lettered heading too.
+        let ends = lines.peek().is_none_or(|next| next.trim().is_empty());
+        let heads_one = alone && ends && read_papers::heading(line).is_some();
+        alone = line.trim().is_empty();
+        if heads_one {
+            let title = line.trim();
+            let title = title[..title.floor_char_boundary(HEADING_BYTES)].trim_end();
+            heads.push((at, Arc::<[String]>::from([title.to_owned()])));
+        }
+        at += line.len();
+    }
+    for chunk in chunks.iter_mut().filter(|c| c.heading.is_empty()) {
+        // A chunk that starts with a heading is under it.
+        let first = chunk.text.find('\n').map_or(chunk.text.len(), |i| i + 1);
+        let before = heads.partition_point(|&(at, _)| at < chunk.start + first);
+        if let Some((_, title)) = before.checked_sub(1).map(|i| &heads[i]) {
+            chunk.heading = Arc::clone(title);
+        }
+    }
 }
 
 /// The level and title of a Markdown heading line ("## Rent" is 2 and "Rent"), the title cut to
@@ -1303,7 +1428,7 @@ pub fn rank(
     if chunks.len() <= top {
         return Ok((0..chunks.len()).map(|i| (i, None)).collect());
     }
-    scored(chunks, &rank_query(question), top)
+    scored(chunks, &rank_query(question), top, false)
 }
 
 /// `chosen` (best first) with each name the question gives (`question_names`) that a chunk holds
@@ -1378,7 +1503,7 @@ pub(crate) fn rank_stems(
     if chunks.len() <= top {
         return Ok((0..chunks.len()).map(|i| (i, None)).collect());
     }
-    scored(chunks, &stems(question), top)
+    scored(chunks, &stems(question), top, false)
 }
 
 /// The FTS5 query of the question's `rank_words`, each exact and as a prefix, so the exact form
@@ -1401,6 +1526,34 @@ fn stems(question: &str) -> String {
     words.join(" OR ")
 }
 
+/// `rank` for the chunks of a folder's documents: each word matched by its stem and a chunk's
+/// header weighing more (`scored` with `docs`). In the piece check (7 Dec, no model) the part
+/// that holds the answer was in the first read for 47 of 54 docfollow rows (41 with `rank`, none
+/// lost) and 38 of 70 contract and tax-guide rows (36; 8 gained, 3 lost, those by a rank or two).
+// ponytail: porter is English only, and a stem can match an unrelated word; keep an exact column
+// beside the stemmed one if a run shows a stem's match outranking the exact word.
+pub fn rank_docs(
+    chunks: &[Chunk],
+    question: &str,
+    top: usize,
+) -> rusqlite::Result<Vec<(usize, Option<f64>)>> {
+    if chunks.len() <= top {
+        return Ok((0..chunks.len()).map(|i| (i, None)).collect());
+    }
+    scored(chunks, &rank_query(question), top, true)
+}
+
+/// Every chunk that shares a word with `question` (`rank_query`), best first as `rank_docs`
+/// orders them: the order it cuts at its `top`, which the piece check reads the gold part's
+/// place in.
+pub(crate) fn rank_all(chunks: &[Chunk], question: &str) -> rusqlite::Result<Vec<usize>> {
+    Ok(
+        (scored(chunks, &rank_query(question), usize::MAX, true)?.into_iter())
+            .map(|(i, _)| i)
+            .collect(),
+    )
+}
+
 /// Chunks of one page `rank_pages` keeps among the chosen.
 const PER_PAGE: usize = 2;
 
@@ -1417,7 +1570,7 @@ pub fn rank_pages(
         return rank(chunks, question, top);
     }
     let mut seen: BTreeMap<&Path, usize> = BTreeMap::new();
-    let mut all = scored(chunks, &rank_query(question), usize::MAX)?;
+    let mut all = scored(chunks, &rank_query(question), usize::MAX, false)?;
     // A page whose every line scores about 0 (a word on all its lines, as "cookies" on a cookie
     // page or "Texas" on a Texas recap) has scores that say nothing, so its chunks keep the page's
     // order, a recap's lead first, after its longest list or table: the ranker sent intros and
@@ -1487,30 +1640,50 @@ pub(crate) fn longest_list(chunks: &[Chunk], page: &Path) -> Option<usize> {
         .map(|(_, i)| i)
 }
 
-/// The best `top` of `chunks` that match the FTS5 `query`, by BM25, best first.
+/// How much more a document chunk's header (its file and section names) weighs than its text in
+/// `rank_docs`: a section named for the question's words is where its answer most often is.
+/// 3 against 1 read one more gold part in the piece check than 1 against 1 (7 Dec: 2, 3 and 5
+/// gave the same).
+const HEAD_WEIGHT: f64 = 3.0;
+
+/// The best `top` of `chunks` that match the FTS5 `query`, by BM25, best first: with `docs`,
+/// each word by its stem (FTS5's porter tokenizer: "contributions" finds "contribution") and the
+/// header weighing `HEAD_WEIGHT` times the text; else exact words, the header as the text's
+/// first line.
 fn scored(
     chunks: &[Chunk],
     query: &str,
     top: usize,
+    docs: bool,
 ) -> rusqlite::Result<Vec<(usize, Option<f64>)>> {
     if query.is_empty() {
         return Ok(Vec::new());
     }
     let conn = Connection::open_in_memory()?;
-    conn.execute_batch("CREATE VIRTUAL TABLE chunks USING fts5(text, pointers UNINDEXED)")?;
+    let (table, order) = match docs {
+        true => (
+            "head, text, pointers UNINDEXED, tokenize = 'porter unicode61'",
+            format!("bm25(chunks, {HEAD_WEIGHT}, 1.0)"),
+        ),
+        false => ("head UNINDEXED, text, pointers UNINDEXED", "rank".into()),
+    };
+    conn.execute_batch(&format!("CREATE VIRTUAL TABLE chunks USING fts5({table})"))?;
     let mut insert =
-        conn.prepare("INSERT INTO chunks (rowid, text, pointers) VALUES (?1, ?2, ?3)")?;
+        conn.prepare("INSERT INTO chunks (rowid, head, text, pointers) VALUES (?1, ?2, ?3, ?4)")?;
     for (i, chunk) in chunks.iter().enumerate() {
-        let text = format!("{}\n{}", chunk.header(), chunk.text);
-        insert.execute(params![i as i64, text, pointers(chunk)])?;
+        let (head, text) = match docs {
+            true => (chunk.header(), chunk.text.clone()),
+            false => (String::new(), format!("{}\n{}", chunk.header(), chunk.text)),
+        };
+        insert.execute(params![i as i64, head, text, pointers(chunk)])?;
     }
     // Contents and index chunks rank after every other match, not out: one `pointers` takes for
     // them by mistake still ranks when nothing else matches. Ties go by position, so a folder
-    // ranks the same way every time. FTS5's rank is BM25 negated.
-    let mut best = conn.prepare(
-        "SELECT rowid, rank FROM chunks WHERE chunks MATCH ?1 \
-         ORDER BY pointers, rank, rowid LIMIT ?2",
-    )?;
+    // ranks the same way every time. FTS5's rank and bm25() are BM25 negated.
+    let mut best = conn.prepare(&format!(
+        "SELECT rowid, {order} AS score FROM chunks WHERE chunks MATCH ?1 \
+         ORDER BY pointers, score, rowid LIMIT ?2"
+    ))?;
     let top = i64::try_from(top).unwrap_or(i64::MAX);
     best.query_map(params![query, top], |r| {
         Ok((r.get::<_, i64>(0)? as usize, Some(-r.get::<_, f64>(1)?)))
@@ -2118,7 +2291,7 @@ impl Skill for AskDocs {
         SkillSpec {
             name: NAME.into(),
             description:
-                "Answers a question from the .pdf, .md and .txt files in a folder, citing \
+                "Answers a question from the .pdf, .docx, .md and .txt files in a folder, citing \
                           file:line for each fact."
                     .into(),
             tools: Vec::new(),
@@ -2133,13 +2306,48 @@ impl Skill for AskDocs {
         input: &SkillInput,
     ) -> Result<SkillRun, SkillError> {
         let stop = AtomicBool::default();
-        self.run_until(larch, ctx, workers, input, false, &mut Vec::new(), &stop)
+        self.run_until(
+            larch,
+            ctx,
+            workers,
+            input,
+            false,
+            &[],
+            &mut Vec::new(),
+            &stop,
+        )
     }
 }
 
 impl AskDocs {
+    /// `run` on `docs`, a chat's documents read by parts (`folio::Route::Large`): the answer
+    /// cites their pages as the chat's own answers do, is written once more when it fails their
+    /// checks (C2), and has their notes.
+    pub fn run_on(
+        &self,
+        larch: &Larch,
+        ctx: &ToolCtx,
+        workers: Workers,
+        input: &SkillInput,
+        docs: &[folio::Doc],
+    ) -> Result<SkillRun, SkillError> {
+        let never = AtomicBool::default();
+        self.run_until(
+            larch,
+            ctx,
+            workers,
+            input,
+            false,
+            docs,
+            &mut Vec::new(),
+            &never,
+        )
+    }
+
     /// `run`, which `stop` ends with `EngineError::Cancelled`: no worker group starts once it is
     /// set, and every stream of the workers and of the answer is dropped before its next token.
+    /// `docs`, the chat's documents when it reads them by parts, give the answer the chat's page
+    /// citations and their checks (`cite::lettered`, `cite::to_fix`); none, the files' own.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_until(
         &self,
@@ -2148,6 +2356,7 @@ impl AskDocs {
         workers: Workers,
         input: &SkillInput,
         all: bool,
+        docs: &[folio::Doc],
         read: &mut Vec<(PathBuf, u32)>,
         stop: &AtomicBool,
     ) -> Result<SkillRun, SkillError> {
@@ -2173,6 +2382,12 @@ impl AskDocs {
             gathered.chunks = left;
         }
         let request = |f: &Facts| answer_request(self.family, &input.question, f, &gathered.texts);
+        // On a chat's documents, the checks of the notes below, run before the answer shows (C2).
+        let sections = folio::map::labels(docs);
+        let check = |text: &str, facts: &Facts| {
+            let shown = cite::lettered(&with_pages(text, facts, &gathered), docs);
+            cite::to_fix(&shown, docs, &input.question, &sections)
+        };
         let source = Source {
             gathered: &gathered,
             question: &input.question,
@@ -2181,6 +2396,7 @@ impl AskDocs {
             request: &request,
             not_found: NOT_FOUND,
             documents: true,
+            check: (!docs.is_empty()).then_some(&check as &Check),
         };
         let Answered {
             answer: answered,
@@ -2197,7 +2413,7 @@ impl AskDocs {
         };
         if gathered.files == 0 {
             notes.push(format!(
-                "_No .pdf, .md or .txt file was read from {}._",
+                "_No .pdf, .docx, .md or .txt file was read from {}._",
                 input.folder
             ));
         } else if gathered.chunks.is_empty() {
@@ -2215,16 +2431,28 @@ impl AskDocs {
             // "Do not answer" is the parts' that were read: the chat may ask again with other
             // words (`run::NOT_IN_PARTS`), and the person knows the rest was not read.
             notes.push(format!("_Read {} of {parts}{PARTS_READ}", chosen.len()));
+        } else if !docs.is_empty() && chosen.len() < parts {
+            notes.extend(pages_read(&chosen, &gathered, docs));
         }
         read.extend(chosen.iter().map(|&(i, _)| place(&gathered.chunks[i])));
         notes.extend(unread(&gathered));
-        let markdown = [answered.clone()]
-            .into_iter()
+        // On a chat's documents read by parts (`docs`), the answer cites pages as the chat's own
+        // answers do. What its checks still find after the retry goes to the audit log, not under
+        // the answer (`folio::notes`).
+        let mut shown = with_pages(&answered, &facts, &gathered);
+        if !docs.is_empty() && answered != NOT_FOUND {
+            shown = cite::lettered(&shown, docs);
+            let checks = folio::check_notes(&shown, docs, &input.question);
+            if !checks.is_empty() {
+                log.write(step("check", 0.0, Some(json!({ "checks": checks }))))?;
+            }
+        }
+        let notes = (notes.iter()).map(|n| with_pages(n, &facts, &gathered));
+        let markdown = std::iter::once(shown)
             .chain(notes)
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("\n\n");
-        let markdown = with_pages(&markdown, &facts, &gathered);
         let line = format!(
             "{NAME} on {}: \"{}\": {} facts cited, {} dropped, {} workers without a list",
             input.folder,
@@ -2271,13 +2499,7 @@ impl AskDocs {
         stop: &AtomicBool,
     ) -> Result<Answered, SkillError> {
         let gathered = source.gathered;
-        let Extracted {
-            facts,
-            copy,
-            excerpts,
-            origin,
-            chosen,
-        } = self.extract(
+        let mut first = self.extract(
             larch,
             ctx,
             workers,
@@ -2288,6 +2510,35 @@ impl AskDocs {
             log,
             stop,
         )?;
+        // The best parts gave no fact: the next best are read once before Rust abstains. A long
+        // file's answer often ranks just past the parts read (a tax guide's, 21st of 319, 24 Nov),
+        // and a model told "not found" does not always ask again with better words.
+        let more = first.chosen.len() < gathered.chunks.len();
+        if source.documents && more && first.facts.cited.is_empty() && !first.chosen.is_empty() {
+            let read: Vec<usize> = first.chosen.iter().map(|c| c.0).collect();
+            let next = self.extract_until(
+                larch,
+                ctx,
+                workers,
+                gathered,
+                source.extract,
+                ranked_by,
+                source.today,
+                log,
+                stop,
+                stop,
+                true,
+                &read,
+            )?;
+            first = first.then(next)?;
+        }
+        let Extracted {
+            facts,
+            copy,
+            excerpts,
+            origin,
+            chosen,
+        } = first;
         let namespace = crate::namespace(&ctx.data_dir);
 
         // Said under the answer, so a cut reply or a failed worker does not pass for an answer.
@@ -2300,7 +2551,8 @@ impl AskDocs {
             // ponytail: every fact that passed goes to the orchestrator; cap the list by tokens
             // when a run fails with the prompt too long for the context
             let request = (source.request)(&facts);
-            let write = |thinking: Thinking, log: &mut Log| {
+            // `again`: the answer before and what it must fix, as the turns after the prompt.
+            let write = |thinking: Thinking, again: Option<(&str, &str)>, log: &mut Log| {
                 let mut session = larch.session(SessionOptions {
                     system: Some(request.system.clone()),
                     // One turn, then dropped, which frees any park: nothing could reuse its KV.
@@ -2309,15 +2561,29 @@ impl AskDocs {
                 });
                 let id = session.id();
                 let p = answer_params(self.family, thinking, namespace);
-                let reply = SeatAdmission::of(larch)
-                    .seat(p.class, stop, || session.send(&request.prompt, p));
+                let reply = SeatAdmission::of(larch).seat(p.class, stop, || match again {
+                    None => session.send(&request.prompt, p),
+                    Some((before, fix)) => {
+                        let message = |role: &str, content: &str| Message {
+                            role: role.into(),
+                            content: content.into(),
+                        };
+                        let messages = vec![
+                            message("system", &request.system),
+                            message("user", &request.prompt),
+                            message("assistant", before),
+                            message("user", fix),
+                        ];
+                        session.generate(Prompt::Messages(messages), p)
+                    }
+                });
                 reply.and_then(|s| answer(id, s, stop)).or_else(|e| {
                     log.write(failed("answer", id, start, &e))?;
                     Err(SkillError::Engine(e))
                 })
             };
             let mut thinking = self.thinking;
-            let mut a = write(thinking, log)?;
+            let mut a = write(thinking, None, log)?;
             // A think block cut at its budget, then "not found" with no citation, though facts
             // passed: the thinking stopped before it weighed them, so the writer answers again
             // without it.
@@ -2333,7 +2599,37 @@ impl AskDocs {
                     ..turn("answer", &a, Some(RETRIED.into()))
                 })?;
                 thinking.budget = 0;
-                a = write(thinking, log)?;
+                a = write(thinking, None, log)?;
+            }
+            // A quote or number of the answer that its cited page does not back (C2): the writer,
+            // told each, writes it once more, thinking off, before it shows. What it still gets
+            // wrong is noted under it.
+            let problems = match source.check {
+                Some(check) if a.finish != Finish::Length => {
+                    check(&cite(a.text.trim(), &request.facts).0, &facts)
+                }
+                _ => Vec::new(),
+            };
+            if !problems.is_empty() {
+                log.write(AuditEvent {
+                    wall_ms: Some(ms(start)),
+                    detail: Some(
+                        json!({"problems": problems, "thinking_tokens": thought(larch, &a)}),
+                    ),
+                    ..turn("answer", &a, Some(FIXED.into()))
+                })?;
+                thinking.budget = 0;
+                let fix = format!(
+                    "A check of your answer against the documents found: {}. Write your whole \
+                     answer again: take each quote and number exactly from the fact you cite, and \
+                     cite that fact, or say that the documents do not show it.",
+                    problems.join("; ")
+                );
+                let again = write(thinking, Some((a.text.trim(), &fix)), log)?;
+                // An empty retry leaves the answer as it was, with its notes.
+                if !again.text.trim().is_empty() {
+                    a = again;
+                }
             }
             let max_tokens = answer_params(self.family, thinking, namespace).max_tokens;
             let limit = format!("the limit of {max_tokens} tokens");
@@ -2550,13 +2846,26 @@ impl AskDocs {
         stop: &AtomicBool,
     ) -> Result<Extracted, SkillError> {
         self.extract_until(
-            larch, ctx, workers, gathered, question, ranked_by, today, log, stop, stop, true,
+            larch,
+            ctx,
+            workers,
+            gathered,
+            question,
+            ranked_by,
+            today,
+            log,
+            stop,
+            stop,
+            true,
+            &[],
         )
     }
 
     /// `extract`, whose workers `cut` ends too: a cut that is not `stop` (research's wall time)
     /// keeps the facts of the workers done by then. With `helpers`, each worker is a helper the
-    /// chat shows (`Workers::run_helpers`), named by what it reads (`reading`).
+    /// chat shows (`Workers::run_helpers`), named by what it reads (`reading`). The chunks in
+    /// `read` (indices into `gathered.chunks`) were read before and are left out: the next best
+    /// are ranked in their place, and none when `read` holds every match.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn extract_until(
         &self,
@@ -2571,15 +2880,27 @@ impl AskDocs {
         stop: &AtomicBool,
         cut: &AtomicBool,
         helpers: bool,
+        read: &[usize],
     ) -> Result<Extracted, SkillError> {
         // The chunks the workers read, so a run that found nothing shows what it looked at.
         let place = |c: &Chunk| json!({"file": slashed(&c.file), "line": c.line});
+        let top = self.docs_workers;
         let chosen = log.step(
             "rank",
-            || match gathered.folder {
-                true => rank(&gathered.chunks, ranked_by, self.docs_workers)
-                    .map(|c| cover_names(&gathered.chunks, c, ranked_by, self.docs_workers)),
-                false => rank_pages(&gathered.chunks, ranked_by, self.docs_workers),
+            || match (gathered.folder, read.is_empty()) {
+                (true, true) => rank_docs(&gathered.chunks, ranked_by, top)
+                    .map(|c| cover_names(&gathered.chunks, c, ranked_by, top)),
+                (false, true) => rank_pages(&gathered.chunks, ranked_by, top),
+                // The best past those read: the same ranking over both, less the ones read.
+                (folder, false) => match folder {
+                    true => rank_docs(&gathered.chunks, ranked_by, top + read.len()),
+                    false => rank(&gathered.chunks, ranked_by, top + read.len()),
+                }
+                .map(|c| {
+                    (c.into_iter().filter(|(i, _)| !read.contains(i)))
+                        .take(top)
+                        .collect()
+                }),
             },
             |chosen| {
                 let chosen: Vec<_> = chosen
@@ -2593,6 +2914,18 @@ impl AskDocs {
                 json!({ "chosen": chosen, "ranked_by": ranked_by })
             },
         )?;
+        // Nothing past the chunks read matches: no worker runs, and no prompt is anchored for none.
+        if !read.is_empty() && chosen.is_empty() {
+            let facts = Facts::default();
+            let copy = serde_json::to_value(&facts).map_err(|e| SkillError::Log(e.into()))?;
+            return Ok(Extracted {
+                facts,
+                copy,
+                excerpts: Vec::new(),
+                origin: Vec::new(),
+                chosen,
+            });
+        }
         let chunks: Vec<_> = chosen.iter().map(|&(i, _)| &gathered.chunks[i]).collect();
         let excerpts: Vec<_> = (chunks.iter())
             .map(|c| excerpt(gathered, c, self.docs_window))
@@ -2758,7 +3091,13 @@ pub(crate) struct Source<'a> {
     /// says facts disagree goes when Rust found none. Web pages' URLs name more than their pages
     /// do, and a news answer says "conflict" of a war.
     pub documents: bool,
+    /// What the writer's answer, its citations as sources (`cite`), must fix to pass the checks
+    /// shown under it (C2): with any, it is written once more, told them, before it shows.
+    pub check: Option<&'a Check<'a>>,
 }
+
+/// What an answer, its citations as sources, must fix (`Source::check`).
+pub(crate) type Check<'a> = dyn Fn(&str, &Facts) -> Vec<String> + 'a;
 
 /// What `AskDocs::extract` gives back.
 pub(crate) struct Extracted {
@@ -2772,6 +3111,25 @@ pub(crate) struct Extracted {
     pub origin: Vec<usize>,
     /// The chunks the workers read, best first.
     pub chosen: Vec<(usize, Option<f64>)>,
+}
+
+impl Extracted {
+    /// This round and `next`, a later one over other chunks, as one: the chunks and excerpts of
+    /// both in the order read, each fact still by its excerpt, and the counts summed, so a worker
+    /// of either round that gave no list is still said.
+    fn then(mut self, next: Extracted) -> Result<Extracted, SkillError> {
+        let before = self.excerpts.len();
+        self.origin.extend(next.origin.iter().map(|k| k + before));
+        self.excerpts.extend(next.excerpts);
+        self.chosen.extend(next.chosen);
+        self.facts.cited.extend(next.facts.cited);
+        self.facts.dropped += next.facts.dropped;
+        self.facts.moved += next.facts.moved;
+        self.facts.unparsed += next.facts.unparsed;
+        self.facts.conflicts = conflicts(&self.facts.cited);
+        self.copy = serde_json::to_value(&self.facts).map_err(|e| SkillError::Log(e.into()))?;
+        Ok(self)
+    }
 }
 
 /// What `AskDocs::answer` gives back.
@@ -3070,7 +3428,7 @@ pub const TOOL: &str = "ask_docs";
 /// The tool's description: a question about what the documents say goes here, a file the user
 /// names to read_file.
 const TOOL_DESCRIPTION: &str = "Answers a question about what the user's documents say, from the \
-.pdf, .md and .txt files in a folder, citing file:line for each fact. Use it for a question about the \
+.pdf, .docx, .md and .txt files in a folder, citing file:line for each fact. Use it for a question about the \
 content of the user's files; to open a file the user names, use read_file.";
 
 /// The `question` argument's description. The user's words, as they gave them: a model told
@@ -3091,6 +3449,9 @@ pub(crate) struct DocsTool {
     pub(crate) stop: Arc<AtomicBool>,
     /// The parts this turn's earlier calls read, which a retry leaves out (`AskDocs::run_until`).
     pub(crate) read: Arc<Mutex<Vec<(PathBuf, u32)>>>,
+    /// The chat's documents when they are read by parts (`folio::Route::Large`), whose page
+    /// citations and checks the answer gets; empty otherwise.
+    pub(crate) docs: Vec<folio::Doc>,
 }
 
 impl crate::tool::Tool for DocsTool {
@@ -3148,7 +3509,10 @@ impl crate::tool::Tool for DocsTool {
             search: search.into(),
         };
         let mut read = (self.read.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
-        match skill.run_until(larch, ctx, *workers, &input, all, &mut read, &self.stop) {
+        let docs = &self.docs;
+        match skill.run_until(
+            larch, ctx, *workers, &input, all, docs, &mut read, &self.stop,
+        ) {
             // The folder too, so "which folder did you read?" has an answer (a user's chat named
             // another one).
             Ok(run) => {
@@ -3172,5 +3536,106 @@ impl crate::tool::Tool for DocsTool {
             Err(SkillError::Tool(e)) => Err(e),
             Err(e) => Err(ToolError::Skill(e.to_string())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// E8: a found answer on documents read by parts names the pages read, in runs, each
+    /// document's letter first when there are several; a file without pages adds none.
+    #[test]
+    fn a_partial_read_names_its_pages() {
+        let chunk = |file: &str, line: u32, text: &str| Chunk {
+            file: file.into(),
+            line,
+            heading: Arc::from([]),
+            start: 0,
+            text: text.into(),
+        };
+        // Page starts: lines 1, 11, 21, 31 and 41 (five pages) and 1, 6 (two).
+        let mut g = Gathered::default();
+        g.pages.insert("a.pdf".into(), vec![1, 11, 21, 31, 41]);
+        g.pages.insert("b.pdf".into(), vec![1, 6]);
+        g.chunks = vec![
+            chunk("a.pdf", 2, "one\n"),
+            chunk("a.pdf", 19, "two\nthree\nfour\nfive\n"),
+            chunk("a.pdf", 41, "six\n"),
+            chunk("b.pdf", 7, "seven\n"),
+            chunk("notes.md", 1, "eight\n"),
+            chunk("a.pdf", 33, "unread\n"),
+        ];
+        let doc = |i, name: &str| folio::source::doc(i, name, "sha", folio::Rep::Pdf, "x".into());
+        let docs = [doc(0, "a.pdf"), doc(1, "b.pdf")];
+        let chosen = |at: &[usize]| at.iter().map(|&i| (i, None)).collect::<Vec<_>>();
+        assert_eq!(
+            pages_read(&chosen(&[3, 1, 0, 2, 4]), &g, &docs).as_deref(),
+            Some("_Read A pp. 1-3 and 5 of 5; B p. 2 of 2._")
+        );
+        assert_eq!(
+            pages_read(&chosen(&[0, 2]), &g, &docs[..1]).as_deref(),
+            Some("_Read pp. 1 and 5 of 5._")
+        );
+        assert_eq!(pages_read(&chosen(&[4]), &g, &docs), None);
+    }
+
+    /// P9: a piece cut inside a table names the table's header row after its headings, so its
+    /// rows keep their columns; the piece that holds the header row, and text after the table,
+    /// do not; the text stays the file's, line for line.
+    #[test]
+    fn a_piece_cut_inside_a_table_keeps_its_header_row() {
+        let rows: String = (1..=40)
+            .map(|n| format!("| Trim {n} | {} hp | {} lb-ft |\n", 200 + n, 180 + n))
+            .collect();
+        let text = format!(
+            "# Specs\n\n| Model | Power | Torque |\n|---|---|---|\n{rows}\nAll trims are AWD.\n"
+        );
+        let chunks = split_at(Path::new("car.md"), &text, 256);
+        assert!(chunks.len() > 3, "{chunks:?}");
+        let head = "# car.md > Specs > | Model | Power | Torque |";
+        let cut: Vec<&Chunk> = (chunks.iter())
+            .filter(|c| c.text.starts_with("| Trim"))
+            .collect();
+        assert!(
+            !cut.is_empty() && cut.iter().all(|c| c.header() == head),
+            "{cut:?}"
+        );
+        assert_eq!(chunks[0].header(), "# car.md > Specs");
+        let last = chunks.last().unwrap();
+        assert!(last.text.contains("All trims are AWD."));
+        assert!(
+            !last.text.starts_with('|') || last.header() == head,
+            "{last:?}"
+        );
+        let joined: String = chunks.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(joined.replace("\n\n", "\n"), text.replace("\n\n", "\n"));
+    }
+
+    /// A PDF's chunk is under the last section heading before it, as a Markdown file's is under
+    /// its `#` lines; text before the first heading has none.
+    #[test]
+    fn a_pdfs_chunks_are_under_their_section_headings() {
+        let body = |word: &str| format!("{}\n\n", format!("{word} ").repeat(150).trim_end());
+        let text = format!(
+            "{}1 Who Can Open One\n\n{}{}2.1 Limits\n\n{}A Roth IRA Conversion\nis taxed. {}",
+            body("front"),
+            body("open"),
+            body("more"),
+            body("limit"),
+            body("wrapped")
+        );
+        let mut chunks = split(Path::new("guide.pdf"), &text);
+        under_headings(&mut chunks, &text);
+        let under = |word: &str| {
+            let c = (chunks.iter().find(|c| c.text.contains(word))).unwrap();
+            c.header()
+        };
+        assert_eq!(under("front front"), "# guide.pdf");
+        assert_eq!(under("open open"), "# guide.pdf > 1 Who Can Open One");
+        assert_eq!(under("more more"), "# guide.pdf > 1 Who Can Open One");
+        assert_eq!(under("limit limit"), "# guide.pdf > 2.1 Limits");
+        // A paragraph's first line is no heading, however it reads.
+        assert_eq!(under("wrapped wrapped"), "# guide.pdf > 2.1 Limits");
     }
 }
