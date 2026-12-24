@@ -483,27 +483,111 @@ fn about_itself(assumption: &str) -> bool {
     .any(|p| a.contains(p))
 }
 
-/// The years 1900 to 2099 written in `text`.
-fn years(text: &str) -> Vec<u32> {
-    (text.split(|c: char| !c.is_ascii_digit()))
-        .filter(|w| w.len() == 4)
-        .filter_map(|w| w.parse().ok())
-        .filter(|y| (1900..2100).contains(y))
+/// The years 1900 to 2099 written in `text`, each as its first and last: "2012" is itself, "the
+/// 1990s" ten years, "the 2000s" the century.
+fn years(text: &str) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for run in text.split(|c: char| !c.is_ascii_digit()) {
+        let after = &text[at + run.len()..];
+        // The next run starts after this one and the character that ended it.
+        at += run.len() + after.chars().next().map_or(0, char::len_utf8);
+        let Some(year) = (run.len() == 4)
+            .then(|| run.parse().ok())
+            .flatten()
+            .filter(|y| (1900..2100).contains(y))
+        else {
+            continue;
+        };
+        let several = (after.strip_prefix(['s', 'S']))
+            .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric));
+        out.push(match several {
+            true if year % 100 == 0 => (year, year + 99),
+            true if year % 10 == 0 => (year, year + 9),
+            _ => (year, year),
+        });
+    }
+    out
+}
+
+/// Words that leave a period open to later years: "since 2020", "2015-present".
+const NO_END: [&str; 9] = [
+    "since", "after", "present", "onward", "onwards", "later", "newer", "now", "today",
+];
+
+/// Words that leave it open to earlier ones: "before 2010".
+const NO_START: [&str; 5] = ["before", "until", "till", "earlier", "older"];
+
+/// The first and last year an assumption names, 0 or `u32::MAX` where it leaves that end open;
+/// `None` when it names no year.
+// ponytail: a word list, which leaves an end open when in doubt: a page of another period read is
+// a slot lost, a page dropped may be the one that answers. Grow it from briefs whose period
+// dropped a good page
+fn period(assumption: &str) -> Option<(u32, u32)> {
+    let named = years(assumption);
+    let said = words(assumption);
+    let any = |of: &[&str]| said.iter().any(|w| of.contains(&w.as_str()));
+    let before_year = |w: &str| (said.windows(2)).any(|p| p[0] == w && !years(&p[1]).is_empty());
+    let first = named.iter().map(|y| y.0).min()?;
+    let last = named.iter().map(|y| y.1).max()?;
+    // "from 2019" has no end, "from 2015 to 2020" has; "up to 2013" has no start.
+    let no_end = any(&NO_END) || (named.len() == 1 && before_year("from"));
+    let no_start = any(&NO_START) || before_year("by") || (named.len() == 1 && before_year("to"));
+    Some((
+        if no_start { 0 } else { first },
+        if no_end { u32::MAX } else { last },
+    ))
+}
+
+/// The months, which a page's date writes in full or as their first letters.
+const MONTHS: [&str; 12] = [
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+];
+
+/// The years a page's title and first line name of its subject: not the year of a date ("Updated
+/// March 3, 2025", "2025-03-03"), which is when the page was written.
+fn titled_years(title: &str) -> Vec<(u32, u32)> {
+    let said = words(title);
+    let month = |w: &str| w.len() >= 3 && MONTHS.iter().any(|m| m.starts_with(w));
+    let day = |w: &str| w.len() <= 2 && w.parse::<u8>().is_ok_and(|d| (1..=31).contains(&d));
+    let at = |i: Option<usize>| i.and_then(|i| said.get(i)).map_or("", String::as_str);
+    (0..said.len())
+        .filter(|&i| {
+            let (one, two) = (at(i.checked_sub(1)), at(i.checked_sub(2)));
+            let (next, after) = (at(Some(i + 1)), at(Some(i + 2)));
+            !(month(one)
+                || (day(one) && (month(two) || day(two)))
+                || (day(next) && day(after))
+                || ["updated", "published", "posted"].contains(&one))
+        })
+        .flat_map(|i| years(&said[i]))
         .collect()
 }
 
-/// Whether a page's `title` names only years outside the span the `assumptions` name, a year's
-/// slack each side ("2026 BMW M3 CS review" under "the 2008-2014 IS F against the E92 M3"). An
-/// assumption that names some of the `subjects` dates only those, so a title that names a subject
-/// no assumption dates is never off-period: "2021 Lexus LC 500 review" under "the 2014 Aston
-/// Martin DB9" is in period (a user's run, 6 Dec). A title with no year, or assumptions with none,
-/// is never off-period.
+/// Whether a page's `title` names only years outside the period the `assumptions` name (`period`),
+/// a year's slack each side ("2026 BMW M3 CS review" under "the 2008-2014 IS F against the E92
+/// M3"). An assumption that names some of the `subjects` dates only those, so a title that names a
+/// subject no assumption dates is never off-period: "2021 Lexus LC 500 review" under "the 2014
+/// Aston Martin DB9" is in period (a user's run, 6 Dec). A title with no year, or assumptions with
+/// none, is never off-period.
 fn off_period(assumptions: &[String], subjects: &[Subject], title: &str) -> bool {
     // Only the years assumed, not those ruled out ("...; not the 2026 M3"), and the subjects
     // they are of.
-    let assumed: Vec<(Vec<u32>, Vec<&Subject>)> = (assumptions.iter())
+    let assumed: Vec<(Option<(u32, u32)>, Vec<&Subject>)> = (assumptions.iter())
         .map(|a| {
-            let a = a.to_lowercase();
+            // A space first, so that a leading "not" is found as one inside is.
+            let a = format!(" {}", a.to_lowercase());
             let cut = [" not ", "rather than", "instead of", "excluding"]
                 .iter()
                 .filter_map(|w| a.find(w))
@@ -511,21 +595,22 @@ fn off_period(assumptions: &[String], subjects: &[Subject], title: &str) -> bool
                 .unwrap_or(a.len());
             let said = words(&a[..cut]);
             let of = subjects.iter().filter(|s| s.written(&said)).collect();
-            (years(&a[..cut]), of)
+            (period(&a[..cut]), of)
         })
         .collect();
-    let dated = years(title);
+    let dated = titled_years(title);
     // Off-period for `of` (`None`: for any subject) when every year the title names lies outside
     // the years assumed of it.
     let off = |of: Option<&Subject>| {
-        let span: Vec<u32> = (assumed.iter())
+        let span: Vec<(u32, u32)> = (assumed.iter())
             .filter(|(_, about)| of.is_none_or(|s| about.is_empty() || about.contains(&s)))
-            .flat_map(|(y, _)| y.iter().copied())
+            .filter_map(|(period, _)| *period)
             .collect();
-        let (Some(lo), Some(hi)) = (span.iter().min(), span.iter().max()) else {
+        let first = span.iter().map(|p| p.0).min();
+        let (Some(lo), Some(hi)) = (first, span.iter().map(|p| p.1).max()) else {
             return false;
         };
-        !dated.is_empty() && dated.iter().all(|y| *y + 1 < *lo || *y > hi + 1)
+        !dated.is_empty() && (dated.iter()).all(|y| y.1 + 1 < lo || y.0 > hi.saturating_add(1))
     };
     let said = words(title);
     let named: Vec<&Subject> = subjects.iter().filter(|s| s.written(&said)).collect();
@@ -3881,6 +3966,52 @@ mod tests {
             ("what does my RISC-V report say", &riscv),
         ] {
             assert_eq!(asked_about(tmp.path(), asked).as_ref(), Some(id), "{asked}");
+        }
+    }
+
+    /// A period open at one end filters only the other, a decade is ten years, and a year ruled
+    /// out, or a page's own date, is no year of the subject's.
+    #[test]
+    fn a_period_open_at_one_end_filters_only_the_other() {
+        let off = |assumed: &str, title: &str| off_period(&[assumed.to_string()], &[], title);
+        for (assumed, title) in [
+            (
+                "developments since 2020",
+                "EV battery recycling: 2024 report",
+            ),
+            (
+                "the period from 2015 to the present",
+                "The state of solar power in 2023",
+            ),
+            (
+                "solar power, 2015-present",
+                "The state of solar power in 2023",
+            ),
+            ("rules in force after 2018", "GDPR fines in 2024"),
+            ("models from 2019 onwards", "2024 heat pump review"),
+            ("the 1990s", "The 1996 Telecommunications Act explained"),
+            ("not the 2020 model", "2022 iPhone SE review"),
+            ("prices before 2010", "House prices in 1995"),
+            ("demand by 2030", "Copper demand in 2024"),
+            (
+                "the 2008-2014 cars",
+                "Lexus IS F buying guide Updated March 3, 2025",
+            ),
+            (
+                "the 2008-2014 cars",
+                "Lexus IS F buying guide By A. Vale | 3 March 2025",
+            ),
+        ] {
+            assert!(!off(assumed, title), "{assumed}: {title}");
+        }
+        for (assumed, title) in [
+            ("developments since 2020", "EV battery recycling in 2012"),
+            ("the period from 2015 to 2020", "Solar power in 2023"),
+            ("the 1990s", "The 2015 broadband rules explained"),
+            ("prices before 2010", "House prices in 2024"),
+            ("the 2008-2014 cars", "2026 BMW M3 CS review"),
+        ] {
+            assert!(off(assumed, title), "{assumed}: {title}");
         }
     }
 }
