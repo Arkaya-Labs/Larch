@@ -30,7 +30,7 @@ use crate::runtime::inference::SeatAdmission;
 use crate::{
     audit::AuditEvent,
     config::{self, Thinking},
-    memory, run,
+    memory, run, signals,
     skill::{Skill, SkillError, SkillInput, SkillRun, SkillSpec, TypedResult},
     skills::{
         ask_docs::{self, AskDocs, Chunk, Cited, Gathered, Log, citations, ms},
@@ -2739,20 +2739,30 @@ pub fn saved_id(data_dir: &Path, text: &str) -> Option<String> {
     })
 }
 
-/// The id of the saved report a chat message asks about: it says "report", asks for no new one,
-/// and shares at least two words and half of the report's request, the newest report on a tie.
-/// A model took "my e-bike commuting report" for a file (a user's Mac check, 28 Oct).
+/// The id of the saved report a chat message asks about: a message of its own, not a pasted text
+/// (`signals::short`), says "report", asks for no new one (`asks_for_new`), and shares at least
+/// two words and half of the report's request, the newest report on a tie. A model took "my
+/// e-bike commuting report" for a file (a user's Mac check, 28 Oct).
 pub fn asked_about(data_dir: &Path, user: &str) -> Option<String> {
-    let said: BTreeSet<String> = (user.split(|c: char| !c.is_alphanumeric()))
+    let said: Vec<String> = (user.split(|c: char| !c.is_alphanumeric()))
+        .filter(|w| !w.is_empty())
         .map(str::to_lowercase)
         .collect();
-    if !said.contains("report") || NEW_REPORT.iter().any(|w| said.contains(*w)) {
+    if !signals::short(user) || !said.iter().any(|w| w == "report") || asks_for_new(&said) {
         return None;
     }
     let asked = title_words(user);
     newest_saved(data_dir, |title| {
-        let shared = title.intersection(&asked).count();
-        (shared >= 2 && shared * 2 >= title.len()).then_some(shared)
+        // The "e" of "e-mail" and the year of "the 2026 sales report" name no report: they count
+        // only beside a word that does, for a title that has no two such words ("RISC-V").
+        let names = |w: &&String| w.chars().count() > 1 && years(w).is_empty();
+        let all = title.intersection(&asked).count();
+        let named = title.intersection(&asked).filter(names).count();
+        let (shared, of) = match title.iter().filter(names).count() {
+            0 | 1 if named > 0 => (all, title.len()),
+            n => (named, n),
+        };
+        (shared >= 2 && shared * 2 >= of).then_some(all)
     })
 }
 
@@ -2760,6 +2770,21 @@ pub fn asked_about(data_dir: &Path, user: &str) -> Option<String> {
 const NEW_REPORT: [&str; 7] = [
     "write", "make", "create", "new", "another", "redo", "update",
 ];
+
+/// Whether a message's words, in lower case, ask for a report to be written: one of `NEW_REPORT`,
+/// "a report" or "a detailed report" (the nearest "a", "an", "the", "my" or the like before
+/// "report" is "a"), or "report on ..." as its first words.
+fn asks_for_new(said: &[String]) -> bool {
+    let is = |w: &String, of: &[&str]| of.contains(&w.as_str());
+    let first = said.iter().find(|w| !is(w, &["please"]));
+    let ordered = first.is_some_and(|w| w == "report");
+    let one = (0..said.len()).filter(|&i| said[i] == "report").any(|i| {
+        let article = (said[..i].iter().rev())
+            .find(|w| is(w, &["a", "an", "the", "my", "our", "your", "this", "that"]));
+        article.is_some_and(|w| is(w, &["a", "an"]))
+    });
+    ordered || one || said.iter().any(|w| is(w, &NEW_REPORT))
+}
 
 /// A title's words that name its subject: lower case, less `COMMON`, a plural as its singular.
 fn title_words(text: &str) -> BTreeSet<String> {
@@ -3821,5 +3846,41 @@ mod tests {
         let text = "1. It opened in 1931.\n2. It is tall [1].";
         assert_eq!(unsourced(text), ["1. It opened in 1931.\n"]);
         assert_eq!(strip(text), ("2. It is tall [1].".to_string(), 1));
+    }
+
+    /// A message that says "report" of another one, or asks for one, opens no saved report: the
+    /// letters of "e-mail", a year and a report asked for name none.
+    #[test]
+    fn a_message_about_another_report_opens_no_saved_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bikes = save(tmp.path(), "best e-bikes for commuting in 2026", "bikes");
+        let cars = save(tmp.path(), "electric car sales in Germany", "cars");
+        let riscv = save(tmp.path(), "RISC-V", "riscv");
+        for other in [
+            "Proofread this e-mail: The 2026 sales report is late, sorry.",
+            "Draft an e-mail to my boss: the quarterly report slips to January 2026",
+            "I need a report on e-bike battery fires",
+            "I need a detailed report on e-bikes for commuting",
+            "Give me a report on electric car sales in Norway",
+            "Report on electric car sales in Norway",
+            "Please fix the grammar of the text below.\nThe report on electric car sales in \
+             Germany was late.",
+        ] {
+            assert_eq!(asked_about(tmp.path(), other), None, "{other}");
+        }
+        for (asked, id) in [
+            (
+                "give me the main points of my e-bike commuting report",
+                &bikes,
+            ),
+            (
+                "what does the report on electric car sales in Germany say",
+                &cars,
+            ),
+            // A title of one word and a letter is still named by both.
+            ("what does my RISC-V report say", &riscv),
+        ] {
+            assert_eq!(asked_about(tmp.path(), asked).as_ref(), Some(id), "{asked}");
+        }
     }
 }
