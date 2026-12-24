@@ -37,7 +37,7 @@ use crate::{
             self, AnswerRequest, AskDocs, Cited, Facts, Gathered, Log, Source, citations, cites,
             ms, squash,
         },
-        read_papers::{KV_BLOCK_TOKENS, TEMPLATE_TOKENS, checkable},
+        read_papers::{KV_BLOCK_TOKENS, TEMPLATE_TOKENS, checkable, opens_decimal},
         research::Evidence,
     },
     tool::{Permission, Registry, ToolCtx, ToolError},
@@ -2959,14 +2959,6 @@ fn on_page(page: &str, quote: &str) -> Option<String> {
 /// no page, and squashed and case folded it holds `REFUSAL`.
 fn refuses(answer: &str) -> bool {
     citations(answer, |_| None).1 == 0 && squash(answer).0.to_ascii_lowercase().contains(REFUSAL)
-}
-
-/// Whether a point after `before`, with a digit after it, opens a decimal ("p = .038"): not after
-/// a letter, a digit, another point or a closing mark ("Fig.12", "...12", "(Table 2).12").
-fn opens_decimal(before: &str) -> bool {
-    // A straight quote mark or an emphasis mark may open or close: what is before it tells.
-    let before = before.trim_end_matches(['"', '\'', '*', '_', '`']);
-    !before.ends_with(|c: char| c.is_alphanumeric() || ".)]}\u{201d}\u{2019}\u{bb}".contains(c))
 }
 
 /// The numbers in `text`, each once, as its digits: "$1,850.00" is "1850", "12.50%" "12.5", "07"

@@ -1095,8 +1095,10 @@ pub(crate) fn checkable(number: &str, result: bool) -> bool {
 /// Whether a point between `before` and a digit starts a decimal with no leading zero ("p = .038"),
 /// and is not a section's ("3.2.10"), an abbreviation's ("Fig.12"), an ellipsis's or the full stop
 /// before a footnote's mark ("(Table 2).12").
-fn opens_decimal(before: &str) -> bool {
-    !before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '.' | ')' | ']' | '%' | '”'))
+pub(crate) fn opens_decimal(before: &str) -> bool {
+    // A straight quote mark or an emphasis mark may open or close: what is before it tells.
+    let before = before.trim_end_matches(['"', '\'', '*', '_', '`']);
+    !before.ends_with(|c: char| c.is_alphanumeric() || ".)]}%\u{201d}\u{2019}\u{bb}".contains(c))
 }
 
 fn numbers(text: &str) -> Vec<String> {

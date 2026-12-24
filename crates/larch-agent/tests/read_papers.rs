@@ -223,6 +223,9 @@ fn a_decimal_with_no_leading_zero_is_one_number() {
         }
     }
     assert_eq!(unchecked("from .12 to 0.45", "95% CI [.12,.45]"), none);
+    // Quotes and emphasis around it are no part of it, as a web answer's check reads them.
+    assert_eq!(unchecked("**.038**", "\".038\""), none);
+    assert_eq!(unchecked("it is 0.12", "**so**.12 We"), ["0.12"]);
     // One that is not there is named as the summary writes it.
     assert_eq!(unchecked("p = .038", "p = .04"), [".038"]);
     assert_eq!(unchecked("a .5% gain", "a 5% gain"), [".5"]);
