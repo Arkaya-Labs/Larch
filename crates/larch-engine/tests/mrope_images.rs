@@ -544,3 +544,47 @@ fn a_request_image_waits_for_the_paste_in_flight() {
     assert_eq!(e.tiles_encoded(), before + 2, "each image encodes once");
     e.shutdown();
 }
+
+/// A chat with an image under the model's own MTP drafter: the block embeds token ids, which an
+/// image's rows have none of, and the request answers with the tokens it gives without a drafter.
+#[test]
+fn an_image_prompt_with_the_mtp_drafter_answers() {
+    let (model, mmproj) = files();
+    std::fs::write(&model, tiny::gguf_mtp(Arch::Qwen35, 5)).unwrap();
+    let answer = |drafter: Option<PathBuf>| {
+        let mut o = EngineOptions::new(model.clone(), CPU);
+        (o.mmproj, o.drafter, o.guess_chats) = (Some(mmproj.clone()), drafter, 1);
+        (o.max_context, o.kv_pool_fraction) = (512, 0.3);
+        let e = start(o).unwrap();
+        let v = e.vision().expect("a projector");
+        let image = palette();
+        let (w, h) = (image.width(), image.height());
+        let mut prompt = text(9, 1);
+        let at = prompt.len() as u32;
+        prompt.extend(image_tokens(image.digest(), v.tokens_for(w, h)));
+        prompt.extend(text(5, 2));
+        let mut r = Request::new(prompt, 24);
+        r.images = vec![ImageSpan {
+            at,
+            rows: v.tokens_for(w, h),
+            tile_rows: v.unit_rows(w, h),
+            image: image.clone(),
+            pixels: Some(Arc::new(v.cut(&image.decode().unwrap()))),
+        }];
+        let asked = e.submit(r).unwrap();
+        let mut ids = Vec::new();
+        for ev in asked.events.iter() {
+            match ev {
+                EngineEvent::Token { id, .. } => ids.push(id),
+                EngineEvent::Done { .. } => break,
+                EngineEvent::Prefilled { .. } => {}
+                end => panic!("{end:?}"),
+            }
+        }
+        e.shutdown();
+        ids
+    };
+    let plain = answer(None);
+    assert_eq!(plain.len(), 24);
+    assert_eq!(answer(Some("mtp".into())), plain);
+}
