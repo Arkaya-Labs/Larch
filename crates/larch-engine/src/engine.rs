@@ -4511,6 +4511,8 @@ impl Engine {
                     }
                     self.sched.admit(r);
                 }
+                // One submitted during a switch's reload was held to the window before it.
+                self.hold_to_window();
                 // Publish the scheduler's count before releasing the in-flight count. A concurrent
                 // submit then sees the request in at least one of the two counters.
                 self.sh
@@ -5394,6 +5396,15 @@ impl Engine {
         l.info.deployment.ctx_max as usize
     }
 
+    /// Holds every request to the loaded window ([`Scheduler::hold_to_window`]): a switch's reload
+    /// may leave a smaller one under those accepted before it.
+    fn hold_to_window(&mut self) {
+        // Nothing is loaded after a reload that failed past the teardown: the fault ends them.
+        if self.loaded.is_some() && self.sched.hold_to_window(self.window(), self.sh.now()) {
+            self.flush_spans();
+        }
+    }
+
     fn carry_in(&mut self, key: Option<CarryKey>, carried: Vec<Carry>) -> Result<(), KError> {
         let same = key.is_some() && key == carry_key(self.loaded.as_ref().expect("rebuilt engine"));
         let (disk, carried): (Vec<_>, Vec<_>) =
@@ -5753,6 +5764,10 @@ impl Engine {
             if let Some(seats) = change.max_batch_seqs {
                 self.cfg.values[knob_id::MAX_BATCH_SEQS as usize] = f64::from(seats);
             }
+            // The load may hold fewer prompt rows than the live chunk, and the model refuses a
+            // step past them as InvalidArg, which would end the engine.
+            let chunk = knob_id::PREFILL_CHUNK_TOKENS as usize;
+            self.cfg.values[chunk] = cfg.values[chunk];
             self.loaded = Some(loaded);
             // The load takes the largest context its plan holds, so the same memory gives the same
             // context: a reload keeps the window unless its plan holds less, as one with more seats
@@ -6140,9 +6155,10 @@ impl Engine {
 
     /// Latches [`Self::restoring`] when a request waits for a seat the documents plan lacks and
     /// no pin is held, and holds new requests back until the started ones end; a pin that
-    /// returns first keeps the plan.
+    /// returns first keeps the plan, and a reload that arrives first runs in its place.
     fn watch_restore(&mut self) {
-        if !self.docs_unpinned() {
+        // A pending reload replaces the restore, and waits for a queue that the hold would keep.
+        if self.reload.is_some() || !self.docs_unpinned() {
             if std::mem::take(&mut self.restoring) {
                 self.sched.hold =
                     self.swap.is_some() || self.job.is_some() || self.switch.is_some();
@@ -6183,6 +6199,7 @@ impl Engine {
         let resume = reply.is_none() || self.rebuild();
         self.sh.switching.store(false, Ordering::Release);
         queued.into_iter().for_each(|r| self.sched.admit(r));
+        self.hold_to_window();
         self.sched.hold = self.swap.is_some() || self.job.is_some();
         resume
     }
@@ -6426,6 +6443,7 @@ impl Engine {
         self.pressure = None;
         self.sh.switching.store(false, Ordering::Release);
         queued.into_iter().for_each(|r| self.sched.admit(r));
+        self.hold_to_window();
         self.sched.hold = self.swap.is_some() || self.job.is_some();
         let way = if off { "off" } else { "on" };
         match reply.map(|rx| rx.try_recv()) {
@@ -6511,6 +6529,7 @@ impl Engine {
         let resume = reply.is_none() || self.rebuild();
         self.sh.switching.store(false, Ordering::Release);
         queued.into_iter().for_each(|r| self.sched.admit(r));
+        self.hold_to_window();
         self.sched.hold = self.swap.is_some() || self.job.is_some();
         match reply.map(|rx| rx.try_recv()) {
             Some(Ok(Ok(()))) => self.demand.switched(seats),
@@ -6891,7 +6910,7 @@ impl Engine {
             (self.sched.costs).record_draft(plan.drafts, plan.draft_ns);
         }
         if self.sched.tapping() {
-            self.publish_taps();
+            self.publish_taps(&plan);
         }
         phase_mark("post:observe");
         self.observe_drafts(&plan)?;
@@ -7145,9 +7164,17 @@ impl Engine {
 
     /// Hands each tapped request its rows from the step's download, at the step boundary: they
     /// leave with its Done, from [`Scheduler::complete`].
-    fn publish_taps(&mut self) {
+    fn publish_taps(&mut self, plan: &StepPlan) {
         let loaded = self.loaded.as_ref().expect("loaded engine");
         let st = &loaded.staging;
+        // A preempted request reads its prompt again from its start: the rows this chunk and the
+        // ones after it give are given again, not twice.
+        for &(id, start, _) in &plan.prefill {
+            let r = self.sched.req_mut(id).expect("planned request");
+            let before = r.tap_rows.iter().filter(|&&p| (p as usize) < start);
+            let before = before.count() * r.activations.len();
+            r.rows.truncate(before);
+        }
         let (d, n) = (loaded.model.config().d_model as usize, st.taps.len());
         let out: &[f32] = bytemuck::cast_slice(&st.out[st.tap_out.min(st.out.len())..]);
         for (j, &(id, _)) in st.taps.iter().enumerate() {
@@ -7556,6 +7583,10 @@ impl Engine {
         // graph-capable backend); upload deltas to a resident table (9.4) if the upload shows in a
         // decode profile.
         for (i, id) in seqs().enumerate() {
+            // The table's row is one window wide, which admission holds every sequence to.
+            if req(id).seq.blocks.len() > width {
+                return Err(KError::InvalidArg);
+            }
             for (j, &block) in req(id).seq.blocks.iter().enumerate() {
                 packed[at[3] + i * width + j] = block as i32;
             }
@@ -7894,15 +7925,18 @@ impl Engine {
                     })
                 })
                 .collect::<Result<Vec<_>, KError>>()?;
-            (loaded.model).forward_embeds(
-                &self.s,
-                &batch,
-                state.as_ref(),
-                &pool,
-                &logits,
-                tap.as_ref(),
-                &runs,
-            )?;
+            let mut embed = |taps: Option<&Taps>| {
+                let st = state.as_ref();
+                (loaded.model).forward_embeds(&self.s, &batch, st, &pool, &logits, taps, &runs)
+            };
+            let ran = embed(tap.as_ref());
+            // Refused before any work, as below: the images' step runs without the taps.
+            if n_taps > 0 && ran == Err(KError::Unsupported) {
+                embed(None)?;
+                *untapped = true;
+            } else {
+                ran?;
+            }
             false
         } else {
             match (cached, &state) {
@@ -7924,7 +7958,14 @@ impl Engine {
                 }
                 (None, Some(st)) => {
                     let t = tap.as_ref();
-                    (loaded.model).forward_state(&self.s, &batch, st, &pool, &logits, t)?;
+                    let ran = (loaded.model).forward_state(&self.s, &batch, st, &pool, &logits, t);
+                    // A hybrid without layer taps refuses them before any work, as below.
+                    if n_taps > 0 && ran == Err(KError::Unsupported) {
+                        (loaded.model).forward_state(&self.s, &batch, st, &pool, &logits, None)?;
+                        *untapped = true;
+                    } else {
+                        ran?;
+                    }
                     false
                 }
                 (None, None) if tap.is_none() => loaded
@@ -9907,6 +9948,36 @@ mod tests {
             tapped_rows(&tapped, last);
         }
         drop(decoding);
+    }
+
+    /// A preempted request reads its prompt again from its start: each row it asked for comes back
+    /// once, the rows of the chunks it ran twice included.
+    #[test]
+    fn a_preempted_request_returns_each_tapped_row_once() {
+        let (mut e, h, _decoding) = tapped_mixed();
+        let prompt: Vec<u32> = (0..128).map(|i| i % 50 + 1).collect();
+        let tapped = Request {
+            activations: vec![1],
+            activation_rows: vec![3, 100],
+            ..Request::new(prompt.clone(), 0)
+        };
+        let tapped = h.submit(tapped).unwrap();
+        assert!(e.turn().unwrap()); // tokens 0..64: row 3
+        e.cfg.values[knob_id::MAX_BATCH_SEQS as usize] = 7.0;
+        assert!(e.turn().unwrap()); // the newest goes back to the queue
+        assert_eq!(e.sched.tot.preemptions, 1);
+        e.cfg.values[knob_id::MAX_BATCH_SEQS as usize] = 8.0;
+        for _ in 0..4 {
+            assert!(e.turn().unwrap());
+        }
+        let got = (tapped.events.try_iter())
+            .find_map(|ev| match ev {
+                EngineEvent::Done { activations, .. } => Some(activations),
+                _ => None,
+            })
+            .unwrap();
+        let ids: Vec<f32> = got.iter().map(|r| r[0]).collect();
+        assert_eq!(ids, [prompt[3] as f32, prompt[100] as f32]);
     }
 
     /// A tapped mixed step serves its decoders with one download (its one host sync: the taps'
@@ -15032,6 +15103,165 @@ mod tests {
             assert_eq!(restored_at, Some(seats));
             assert!(e.docs_before.is_none() && !e.restoring);
             std::fs::remove_file(&e.opts.model).unwrap();
+        }
+
+        /// A reload that arrives while a restore holds the queue lets the queue go, so that it
+        /// drains and the reload runs: a reload waits for an empty queue, which the hold prevents.
+        #[test]
+        fn a_reload_that_arrives_while_a_restore_holds_the_queue_runs() {
+            let (mut e, h, _) = on_documents_plan(Arch::Llama);
+            let seats = e.cfg.values[knob_id::MAX_BATCH_SEQS as usize] as u32;
+            let hs: Vec<_> = (0..=seats)
+                .map(|i| h.submit(Request::new(vec![1, 2, 3 + i], 20)).unwrap())
+                .collect();
+            for _ in 0..50 {
+                if e.restoring {
+                    break;
+                }
+                assert!(e.turn().unwrap());
+            }
+            assert!(e.restoring, "the queue is held");
+            let (reply, rx) = std::sync::mpsc::sync_channel(1);
+            e.handle(crate::Msg::Reload(documents(2048), None, reply))
+                .unwrap();
+            let (mut ran, mut done) = (None, 0);
+            // Bounded: before the fix the reload and the held request waited for each other.
+            for _ in 0..500 {
+                assert!(e.turn().unwrap());
+                done += (hs.iter().flat_map(|h| h.events.try_iter()))
+                    .filter(|ev| matches!(ev, EngineEvent::Done { .. }))
+                    .count();
+                ran = ran.or(rx.try_recv().ok());
+                if ran.is_some() && done == hs.len() {
+                    break;
+                }
+            }
+            assert_eq!((ran, done), (Some(Ok(())), hs.len()));
+            std::fs::remove_file(&e.opts.model).unwrap();
+        }
+
+        /// The requests that wait while the documents plan goes back are held to the smaller
+        /// window as `submit` would have held them: a prompt past it ends with PromptTooLong, the
+        /// room of an answer is cut to it, and the engine never plans empty steps for a prompt its
+        /// pool cannot hold.
+        #[test]
+        fn a_request_queued_across_a_restore_is_held_to_the_smaller_window() {
+            let (mut e, h, _) = on_documents_plan(Arch::Llama);
+            // The tiny model's trained length caps both plans at one window: shrink the plan before.
+            let before = e.docs_before.as_mut().unwrap();
+            before.max_context = 64;
+            before.seats.0 = 1.0;
+            before.drafter = (None, None);
+            let seats = e.cfg.values[knob_id::MAX_BATCH_SEQS as usize] as u32;
+            let started: Vec<_> = (0..seats)
+                .map(|i| h.submit(Request::new(vec![1, 2, 3 + i], 20)).unwrap())
+                .collect();
+            let long: Vec<u32> = (0..200).map(|i| i % 97 + 1).collect();
+            let long = h.submit(Request::new(long, 4)).unwrap();
+            let open = Request {
+                ignore_eos: true,
+                ..Request::new(vec![7, 8, 9, 10], 500)
+            };
+            let open = h.submit(open).unwrap();
+            let ends = |h: &crate::RequestHandle| {
+                (h.events.try_iter())
+                    .find(|ev| matches!(ev, EngineEvent::Done { .. } | EngineEvent::Error(_)))
+            };
+            let (mut long_end, mut open_end) = (None, None);
+            // Bounded: before the check, the engine planned empty steps for the long prompt forever.
+            for _ in 0..400 {
+                assert!(e.turn().unwrap());
+                long_end = long_end.or_else(|| ends(&long));
+                open_end = open_end.or_else(|| ends(&open));
+                if long_end.is_some() && open_end.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(e.window(), 64, "the plan went back");
+            assert!(
+                matches!(
+                    long_end,
+                    Some(EngineEvent::Error(EngineError::PromptTooLong {
+                        tokens: 201,
+                        limit: 64
+                    }))
+                ),
+                "{long_end:?}"
+            );
+            let Some(EngineEvent::Done { finish, usage, .. }) = open_end else {
+                panic!("{open_end:?}")
+            };
+            assert_eq!((finish, usage.completion_tokens), (Finish::Length, 60));
+            for h in &started {
+                assert!(matches!(ends(h), Some(EngineEvent::Done { .. })));
+            }
+            std::fs::remove_file(&e.opts.model).unwrap();
+        }
+
+        /// An answer under way whose tokens fill a window that shrank under it ends there with
+        /// Length, keeping what it gave; one with room left goes on to the window's last token.
+        #[test]
+        fn an_answer_under_way_ends_at_a_window_that_shrank() {
+            for room in [0, 5] {
+                let (mut e, h) = engine(Arch::Llama, 0, Box::<SuffixDrafter>::default(), 0, false);
+                let asked = Request {
+                    ignore_eos: true,
+                    ..Request::new((1..=20).collect(), 400)
+                };
+                let asked = h.submit(asked).unwrap();
+                let mut given = 0;
+                while given < 10 {
+                    assert!(e.turn().unwrap());
+                    given += asked.events.try_iter().count();
+                }
+                e.loaded.as_mut().unwrap().info.deployment.ctx_max = 30 + room;
+                e.hold_to_window();
+                let out = drive(&mut e, &[asked]).remove(0);
+                assert_eq!(out.ids.len(), room as usize);
+                assert_eq!(out.usage.completion_tokens, 10 + room);
+            }
+        }
+
+        /// A reload whose plan holds fewer prompt rows than the live chunk lowers the chunk with
+        /// it: a step past the rows its buffers hold is refused as InvalidArg, which would end
+        /// the engine at the next long prompt.
+        #[test]
+        fn a_reload_with_fewer_rows_lowers_the_prefill_chunk() {
+            let (mut e, h) = engine(Arch::Llama, 0, Box::<SuffixDrafter>::default(), 0, false);
+            std::fs::write(&e.opts.model, tiny::gguf(Arch::Llama, 3)).unwrap();
+            // What a load that took the loader's smaller chunk leaves; the CPU never needs to.
+            e.sh.info.write().unwrap().caps.prefill_chunk_max = 64;
+            plain_reload(&mut e);
+            assert_eq!(e.loaded.as_ref().unwrap().info.caps.prefill_chunk_max, 64);
+            assert!(e.limits().prefill_chunk_tokens <= 64);
+            let prompt = (0..300).map(|i| i % 97 + 1).collect();
+            let out = drive(&mut e, &[h.submit(Request::new(prompt, 2)).unwrap()]);
+            assert_eq!(out[0].ids.len(), 2);
+            std::fs::remove_file(&e.opts.model).unwrap();
+        }
+
+        /// A hybrid that takes no layer taps ends an activations request with NO_TAPS, as a model
+        /// without recurrent state does; the other requests of its step go on.
+        #[test]
+        fn a_hybrid_without_taps_ends_the_request_not_the_engine() {
+            let (mut e, h) = engine(Arch::Qwen4, 0, Box::new(PromptLookup), 0, false);
+            let tapped = Request {
+                activations: vec![0],
+                ..Request::new(vec![1, 2, 3], 0)
+            };
+            let tapped = h.submit(tapped).unwrap();
+            let chat = h.submit(Request::new(vec![4, 5, 6], 4)).unwrap();
+            assert_eq!(drive(&mut e, &[chat])[0].ids.len(), 4);
+            let end = tapped.events.try_iter().last();
+            assert!(
+                matches!(
+                    end,
+                    Some(EngineEvent::Error(EngineError::InvalidRequest(
+                        crate::invalid::NO_TAPS
+                    )))
+                ),
+                "{end:?}"
+            );
         }
 
         /// A pin that arrives with a restore due is seen first: the plan stays, nothing is queued

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use larch_kernels::{Buffer, DType, Device, DeviceProps, KError, Stream, Tensor};
 use larch_model::odds::{Acceptance, Label, POSITIONS, RowOdds};
+use larch_model::vision::IMAGE_TOKEN;
 use larch_model::{
     Ask, DflashDrafter, DraftCache, DraftContext, MTP_GUESSES, Model, MtpCache, MtpDrafter, Taps,
     Transformer,
@@ -726,7 +727,12 @@ impl Draft {
                     if !range.clone().eq(rows.iter().copied()) {
                         return Err(KError::InvalidArg);
                     }
-                    d.observe(t, s, &mut caches[*i], n, range, tokens)?;
+                    // The block embeds ids, and an image's rows have none: they go as token 0, as
+                    // the step packs them. That only makes the guesses near an image worse.
+                    let ids: Vec<u32> = (tokens.iter())
+                        .map(|&t| if t & IMAGE_TOKEN != 0 { 0 } else { t })
+                        .collect();
+                    d.observe(t, s, &mut caches[*i], n, range, &ids)?;
                 }
                 Ok(())
             }
