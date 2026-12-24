@@ -404,6 +404,8 @@ pub fn register(server: &AuthServer, redirect_uri: &str) -> Result<Registered, O
     };
     let body = serde_json::json!({
         "client_name": "Larch",
+        // Without it a server takes the app for a website, whose redirect may not be this computer.
+        "application_type": "native",
         "redirect_uris": [redirect_uri],
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
@@ -752,7 +754,7 @@ fn grant_from(
         // A refresh answer may leave the refresh token out: the old one stays good then.
         refresh_token: (v["refresh_token"].as_str().map(str::to_owned))
             .or_else(|| old.and_then(|g| g.refresh_token.clone())),
-        expires_at: v["expires_in"].as_u64().map(|s| now() + s),
+        expires_at: v["expires_in"].as_u64().map(|s| now().saturating_add(s)),
         scope: (v["scope"].as_str().map(str::to_owned))
             .or_else(|| old.and_then(|g| g.scope.clone())),
         endpoint: old.and_then(|g| g.endpoint.clone()),
