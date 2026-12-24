@@ -2355,34 +2355,78 @@ fn until<T>(stop: &AtomicBool, deadline: Instant, f: impl FnOnce(&AtomicBool) ->
     })
 }
 
-/// The claims of `facts` (ledger numbers) as a list, a claim and its near-duplicates (the same
-/// words, or one's words a run of the other's) one line citing them all, in the longer wording.
+/// The claims of `facts` (ledger numbers) as a list, a claim and its near-duplicates (`repeats`)
+/// one line citing them all, in the longer wording.
 fn distinct(ledger: &[Evidence], facts: &[usize]) -> String {
-    let mut kept: Vec<(String, &str, Vec<String>)> = Vec::new();
+    let mut kept: Vec<(Vec<String>, &str, Vec<String>)> = Vec::new();
     for &n in facts {
         let claim = ledger[n - 1].cited.claim.as_str();
-        let mut said = words(claim);
-        said.sort();
-        let (run, set) = (format!(" {} ", words(claim).join(" ")), said.join(" "));
-        let same = |k: &(String, &str, Vec<String>)| {
-            let mut theirs = words(k.1);
-            theirs.sort();
-            k.0.contains(&run) || run.contains(&k.0) || theirs.join(" ") == set
-        };
-        match kept.iter_mut().find(|k| same(k)) {
+        let said = words(&whole_figures(claim));
+        match kept.iter_mut().find(|k| repeats(&k.0, &said)) {
             Some(k) => {
-                if run.len() > k.0.len() {
-                    (k.0, k.1) = (run, claim);
+                if said.len() > k.0.len() {
+                    (k.0, k.1) = (said, claim);
                 }
                 k.2.push(n.to_string());
             }
-            None => kept.push((run, claim, vec![n.to_string()])),
+            None => kept.push((said, claim, vec![n.to_string()])),
         }
     }
     (kept.iter())
         .map(|(_, claim, ns)| format!("- {claim} [{}]", ns.join(", ")))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// `claim` with each figure one word for `words`: "5.2" is "5point2", "1,000" is "1000".
+fn whole_figures(claim: &str) -> String {
+    let c: Vec<char> = claim.chars().collect();
+    let digit = |i: Option<usize>| (i.and_then(|i| c.get(i))).is_some_and(char::is_ascii_digit);
+    (c.iter().enumerate())
+        .map(|(i, ch)| match ch {
+            '.' if digit(i.checked_sub(1)) && digit(Some(i + 1)) => "point".into(),
+            ',' if digit(i.checked_sub(1)) && digit(Some(i + 1)) => String::new(),
+            ch => ch.to_string(),
+        })
+        .collect()
+}
+
+/// Words that make a longer claim say another thing than the shorter one inside it.
+const TURNS: [&str; 5] = ["than", "not", "no", "never", "false"];
+
+/// Whether two claims (`words`) say one thing: one's words are a run of the other's, which adds
+/// no word of `TURNS` and does not go on right after a figure ("5%" is not "5% lower"), or they
+/// differ only in which side of an "and" two things of at most two words stand ("fasting and
+/// calorie counting"). The same words in any other order may say the opposite: "the M3 is faster
+/// than the IS F".
+fn repeats(a: &[String], b: &[String]) -> bool {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if short.is_empty() {
+        return false;
+    }
+    let inside = (0..=long.len() - short.len()).any(|i| {
+        let end = i + short.len();
+        let figure = short[short.len() - 1].ends_with(|c: char| c.is_ascii_digit());
+        long[i..end] == *short
+            && !(figure && end < long.len())
+            && !(long[..i].iter().chain(&long[end..])).any(|w| TURNS.contains(&w.as_str()))
+    });
+    let swapped = |at: usize| {
+        (at.saturating_sub(2)..at).any(|from| {
+            (at + 2..=(at + 3).min(a.len())).any(|to| {
+                [
+                    &a[..from],
+                    &a[at + 1..to],
+                    &a[at..=at],
+                    &a[from..at],
+                    &a[to..],
+                ]
+                .concat()
+                    == b
+            })
+        })
+    };
+    inside || (a.len() == b.len() && (0..a.len()).any(|i| a[i] == "and" && swapped(i)))
 }
 
 /// A fact as a ledger line: its number, claim and page.
@@ -4012,6 +4056,37 @@ mod tests {
             ("the 2008-2014 cars", "2026 BMW M3 CS review"),
         ] {
             assert!(off(assumed, title), "{assumed}: {title}");
+        }
+    }
+
+    /// Claims that share their words but not their meaning stay two lines: who is faster, a
+    /// decimal's digits, and a figure against a change of it.
+    #[test]
+    fn the_fallback_list_keeps_claims_that_differ_in_order_or_figure() {
+        let fact = |n: usize, claim: &str| -> Evidence {
+            serde_json::from_value(json!({"n": n, "url": "", "final_url": "", "title": "",
+                "fetched_at": "", "sha256": "",
+                "cited": {"claim": claim, "quote": "", "file": "", "line": 0}}))
+            .unwrap()
+        };
+        for (a, b) in [
+            (
+                "The M3 is faster than the IS F",
+                "The IS F is faster than the M3",
+            ),
+            (
+                "Revenue rose to 5.2 billion dollars",
+                "Revenue rose to 2.5 billion dollars",
+            ),
+            ("Revenue rose to 5", "Revenue rose to 5.2 billion dollars"),
+            ("Turnout was 5%", "Turnout was 5% lower than in 2020"),
+            ("The drug works", "The drug works no better than a placebo"),
+            ("Ajax beat Basel and Celtic", "Celtic and Ajax beat Basel"),
+        ] {
+            assert_eq!(
+                distinct(&[fact(1, a), fact(2, b)], &[1, 2]),
+                format!("- {a} [1]\n- {b} [2]")
+            );
         }
     }
 }
