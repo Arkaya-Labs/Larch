@@ -1006,13 +1006,45 @@ impl Ecl {
 
     /// Loads the file again in place of the edit, when it changed on disk. The edit is replaced
     /// only once the file has loaded: one that is gone, too large or no longer text leaves what
-    /// was typed in the editor, unsaved, and says why.
+    /// was typed in the editor, unsaved, and says why. Changes that are not saved are replaced
+    /// only after the user says so.
     pub fn reload_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.file.edit.as_ref().is_some_and(|e| e.saving) {
+        let Some(e) = &self.file.edit else { return };
+        let id = e.id;
+        if e.saving {
             self.file_unsaved(cx);
-        } else if let Some(id) = self.file.edit.as_ref().map(|e| e.id) {
+        } else if self.file_dirty(cx) {
+            let answer = self.ask_drop("Reload", window, cx);
+            cx.spawn_in(window, async move |this, cx| {
+                if answer.await == Ok(0) {
+                    // Loaded over the edit asked about alone, and not one a save has taken up.
+                    this.update_in(cx, |s, w, cx| s.load_editor(Some(id), w, cx))
+                        .ok();
+                }
+            })
+            .detach();
+        } else {
             self.load_editor(Some(id), window, cx);
         }
+    }
+
+    /// Asks whether to drop the edit's changes, with `verb` on the button that does (answer 0).
+    fn ask_drop(
+        &self,
+        verb: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> futures::channel::oneshot::Receiver<usize> {
+        let path = self.file.edit.as_ref().map_or("", |e| &e.path);
+        // Short, so the line fits the narrow prompt gpui draws itself off macOS.
+        let name = middle(logic::base_name(path), 20);
+        window.prompt(
+            PromptLevel::Warning,
+            &format!("{verb} without saving?"),
+            Some(&format!("{name} is not saved.")),
+            &[verb, "Keep editing"],
+            cx,
+        )
     }
 
     /// Reads the panel's file for the editor off the UI thread: to begin an edit, or over edit
@@ -1154,25 +1186,18 @@ impl Ecl {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        let (id, name) = match &self.file.edit {
+        let id = match &self.file.edit {
             Some(e) if e.saving => {
                 self.file_unsaved(cx);
                 return;
             }
-            // Short, so the line fits the narrow prompt gpui draws itself off macOS.
-            Some(e) if self.file_dirty(cx) => (e.id, middle(logic::base_name(&e.path), 20)),
+            Some(e) if self.file_dirty(cx) => e.id,
             _ => {
                 self.file.edit = None;
                 return then(self, window, cx);
             }
         };
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &format!("{verb} without saving?"),
-            Some(&format!("{name} is not saved.")),
-            &[verb, "Keep editing"],
-            cx,
-        );
+        let answer = self.ask_drop(verb, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             if answer.await == Ok(0) {
                 this.update_in(cx, |s, w, cx| {
@@ -2593,6 +2618,65 @@ mod tests {
         assert_eq!(edit.reload(load_edit(&path)), Ok("theirs\n".into()));
         assert_eq!(kept(&edit), ("theirs\n".into(), false, false));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The window with the file at `path` open and being edited: `typed` in the editor, over
+    /// `was`, and changed on disk since.
+    fn editing<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        path: &str,
+        was: &str,
+        typed: &str,
+    ) -> (Entity<Ecl>, &'a mut gpui::VisualTestContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        app.update_in(cx, |s, _, cx| {
+            s.open_file(path.into(), cx);
+            let th = editor_theme(&Theme::light(s.prefs.light));
+            let editor = cx.new(|cx| TextInput::new(cx, "", true, 1, th));
+            editor.update(cx, |i, cx| i.set_text(typed, cx));
+            s.file.editor = Some(editor);
+            s.file.edit = Some(Edit {
+                id: 1,
+                path: path.into(),
+                crlf: false,
+                was: was.into(),
+                saving: false,
+                conflict: true,
+            });
+        });
+        cx.run_until_parked();
+        (app, cx)
+    }
+
+    /// Reload asks before it replaces what was typed, and a file that can no longer be read
+    /// leaves it even after a yes.
+    #[gpui::test]
+    fn reload_asks_before_it_drops_what_was_typed(cx: &mut gpui::TestAppContext) {
+        let file = std::env::temp_dir().join(format!("larch-reload-{}.txt", std::process::id()));
+        std::fs::write(&file, "theirs\n").unwrap();
+        let (app, cx) = editing(cx, file.to_str().unwrap(), "as loaded\n", "mine\n");
+        let text = |s: &Ecl, cx: &App| s.file.editor.as_ref().unwrap().read(cx).text.clone();
+        let reload = |cx: &mut gpui::VisualTestContext, answer: &str| {
+            app.update_in(cx, |s, w, cx| s.reload_file(w, cx));
+            cx.run_until_parked();
+            assert!(cx.has_pending_prompt(), "asks first");
+            cx.simulate_prompt_answer(answer);
+            cx.run_until_parked();
+            app.update_in(cx, |s, _, cx| (text(s, cx), s.file_dirty(cx)))
+        };
+        assert_eq!(reload(cx, "Keep editing"), ("mine\n".into(), true));
+        std::fs::rename(&file, file.with_extension("gone")).unwrap();
+        assert_eq!(reload(cx, "Reload"), ("mine\n".into(), true));
+        std::fs::rename(file.with_extension("gone"), &file).unwrap();
+        assert_eq!(reload(cx, "Reload"), ("theirs\n".into(), false));
+        // With nothing typed there is nothing to ask.
+        std::fs::write(&file, "later\n").unwrap();
+        app.update_in(cx, |s, w, cx| s.reload_file(w, cx));
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(app.update_in(cx, |s, _, cx| text(s, cx)), "later\n");
+        std::fs::remove_file(&file).unwrap();
     }
 
     /// Only the newest read, for the file and chat now open, is taken when it ends.
