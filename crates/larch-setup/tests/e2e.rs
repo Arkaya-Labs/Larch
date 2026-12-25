@@ -130,8 +130,18 @@ impl Fixture {
         )
     }
     fn publish(&self, version: &str, app: &Artifact, setup: &Artifact) -> serde_json::Value {
+        self.publish_on("stable", version, app, setup)
+    }
+    fn publish_on(
+        &self,
+        channel: &str,
+        version: &str,
+        app: &Artifact,
+        setup: &Artifact,
+    ) -> serde_json::Value {
         let cli = self.artifact("cli", version);
         let mut m = serde_json::to_value(support::manifest()).unwrap();
+        m["channel"] = channel.into();
         m["version"] = version.into();
         m["flavours"] = serde_json::json!({self.target.clone():[FLAVOUR]});
         m["gated"] = serde_json::json!([FLAVOUR]);
@@ -190,6 +200,7 @@ fn install_cli_both_update_only_cli_rollback_modify_and_preserve_user_files() {
     assert_eq!(fs::read(app_file).unwrap(), app_bytes);
     f.good(&["rollback", "cli", "--yes"]);
     assert_eq!(f.receipt().components["cli"].version, "1.2.3");
+    assert_eq!(f.receipt().detect.why, asked.detect.why);
     f.good(&["modify", "--remove", "app", "--yes"]);
     assert!(!f.receipt().components.contains_key("app"));
     let a = f.root.join("cli").join("user.txt");
@@ -287,6 +298,9 @@ fn pin_downgrade_and_a_cut_download_are_safe_and_resumable() {
     f.good(&["repair", "--yes"]);
     assert_eq!(f.receipt().components["cli"].version, "1.2.4");
     assert_eq!(f.receipt().pinned.as_deref(), Some("1.2.4"));
+    // So does another flavour, which the installer window offers after a failed GPU check.
+    f.good(&["install", "--cli", "--flavour", FLAVOUR, "--yes"]);
+    assert_eq!(f.receipt().components["cli"].version, "1.2.4");
     f.good(&["unpin", "--yes"]);
     f.publish("1.2.3", &app, &setup);
     let before = fs::read(f.root.join("receipt.json")).unwrap();
@@ -302,6 +316,27 @@ fn pin_downgrade_and_a_cut_download_are_safe_and_resumable() {
         "--yes",
     ]);
     assert_eq!(f.receipt().components["cli"].version, "1.2.3");
+}
+/// A candidate's manifest has a name of its own, so that is the one a pinned candidate is read from.
+#[test]
+fn a_pinned_candidate_is_repaired_from_its_own_release() {
+    let f = Fixture::new();
+    let (app, setup) = f.initial();
+    f.publish_on("candidate", "1.2.3", &app, &setup);
+    f.good(&[
+        "install",
+        "--cli",
+        "--channel",
+        "candidate",
+        "--flavour",
+        FLAVOUR,
+        "--yes",
+    ]);
+    f.good(&["pin", "1.2.3", "--yes"]);
+    f.publish_on("candidate", "1.2.4", &app, &setup);
+    f.good(&["repair", "--yes"]);
+    assert_eq!(f.receipt().components["cli"].version, "1.2.3");
+    assert_eq!(f.receipt().channel, "candidate");
 }
 #[test]
 fn locks_refuse_without_writes_and_name_the_shared_holder() {
@@ -338,8 +373,36 @@ fn locks_refuse_without_writes_and_name_the_shared_holder() {
     assert!(text.contains("larch") && text.contains(&holder.id().to_string()));
     assert_eq!(fs::read(f.root.join("receipt.json")).unwrap(), before);
     assert_eq!(fs::read(f.root.join("setup.log")).unwrap(), log);
-    writeln!(holder.stdin.take().unwrap(), "exit").unwrap();
-    assert!(holder.wait().unwrap().success());
+    // The setup that asks runs from the installation too, and is not what holds it.
+    #[cfg(unix)]
+    {
+        let setup = installed_setup(&f);
+        let repair = |exe: &std::path::Path| {
+            let out = f
+                .command_at(exe, &["repair", "--yes", "--json"])
+                .output()
+                .unwrap();
+            lines(&out).pop().unwrap()
+        };
+        let error = repair(&setup);
+        assert_eq!(error["setup"], false, "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains(&holder.id().to_string()), "{error}");
+        assert!(!message.contains("larch-setup"), "{error}");
+        writeln!(holder.stdin.take().unwrap(), "exit").unwrap();
+        assert!(holder.wait().unwrap().success());
+        let window = f.root.join("setup/larch-installer");
+        fs::copy(&setup, &window).unwrap();
+        let _guard = Transaction::acquire(&f.root).unwrap();
+        for exe in [&setup, &window] {
+            assert_eq!(repair(exe)["setup"], true);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        writeln!(holder.stdin.take().unwrap(), "exit").unwrap();
+        assert!(holder.wait().unwrap().success());
+    }
 }
 /// The folders and files Larch writes in the data directory, which a purge deletes without naming.
 const LARCH_DIRS: [&str; 9] = [
@@ -520,6 +583,22 @@ fn a_stopped_uninstall_is_finished_by_the_next_command() {
         assert!(!f.root.exists(), "install root left behind");
     }
 
+    // An install cannot go on from there: the program it runs in is gone with the rest.
+    #[cfg(unix)]
+    {
+        let f = stopped_uninstall();
+        let out = f
+            .command_at(
+                installed_setup(&f),
+                &["install", "--cli", "--flavour", FLAVOUR, "--yes"],
+            )
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(err.contains("Download Larch again to install it"), "{err}");
+    }
+
     let f = stopped_uninstall();
     let out = f.run(&["repair", "--yes"]);
     let err = String::from_utf8_lossy(&out.stderr);
@@ -539,10 +618,15 @@ fn a_record_with_no_components_is_not_installed() {
     receipt.components.clear();
     let bytes = serde_json::to_vec(&receipt).unwrap();
     fs::write(f.root.join("receipt.json"), bytes).unwrap();
+    // The removed programs, when it stopped while it deleted them.
+    let trash = f.root.join(".trash/1-2/0");
+    fs::create_dir_all(&trash).unwrap();
+    fs::write(trash.join("larch"), "removed").unwrap();
     let status = f.good(&["status", "--json"]);
     assert_eq!(lines(&status), [serde_json::Value::Null]);
     f.good(&["recover", "--json"]);
     assert!(!f.root.join("receipt.json").exists());
+    assert!(!f.root.join(".trash").exists());
 }
 /// The data can still be deleted after an uninstall that kept it.
 #[test]

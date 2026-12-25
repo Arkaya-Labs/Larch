@@ -219,8 +219,13 @@ fn acquire(root: &Path, wait: bool) -> Result<Transaction> {
                 std::thread::sleep(Duration::from_millis(100));
             }
             Err(Error::Busy) => {
-                let holders = effects::holders(root, Os::current()?)?;
-                if holders.is_empty() || holders.iter().any(|h| h.name.starts_with("larch-setup")) {
+                let mut holders = effects::holders(root, Os::current()?)?;
+                // This very program can run from the installation, as can a setup window that waits
+                // for the user. Neither is what the user has to close.
+                holders.retain(|h| {
+                    !h.name.starts_with("larch-setup") && !h.name.starts_with("larch-installer")
+                });
+                if holders.is_empty() {
                     return Err(Error::Busy);
                 }
                 return Err(Error::InUse(
@@ -410,6 +415,14 @@ fn cleanup_install(t: &Transaction, roots: &Roots) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     }
+    // The programs an uninstall removed: it can be stopped while it deletes them.
+    let trash = t.root().join(".trash");
+    t.check_path(&trash)?;
+    if let Err(e) = fs::remove_dir_all(&trash)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        eprintln!("Left folder {}: {e}", trash.display());
+    }
     // The components' folders, and those setup worked in. The lock keeps the root itself.
     files::empty_dirs(t.root())?;
     if cfg!(target_os = "macos") {
@@ -588,6 +601,13 @@ fn change(
     if old.is_none() && !matches!(req, Request::Install { .. }) {
         return Err(Error::Refused("nothing is installed; run install".into()));
     }
+    if finished && !env::current_exe().is_ok_and(|exe| exe.exists()) {
+        return Err(Error::Refused(
+            "an uninstall that was stopped is finished now, and this program went with it. Download \
+             Larch again to install it"
+                .into(),
+        ));
+    }
     let machine = detect::detect_machine()?;
     let mut client = Client::from_env()?;
     let channel = match command {
@@ -602,9 +622,9 @@ fn change(
         None
     } else {
         let selected = match (command, &old) {
-            (Command::Install { version, .. }, _) => version.clone(),
-            // A repair, or a part added to a pinned copy, comes from the release that is installed.
-            (_, Some(r)) if r.pinned.is_some() => files::version(r)?,
+            (Command::Install { version: v, .. }, _) if v.is_some() => v.clone(),
+            // A repair, a part or another flavour of a pinned copy is of the installed release.
+            (_, Some(r)) if r.pinned.is_some() && r.channel == channel => files::version(r)?,
             _ => None,
         };
         Some(client.release(channel, selected.as_deref())?)
