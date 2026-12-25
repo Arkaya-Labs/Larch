@@ -9,8 +9,8 @@ name: backend-builds
 # `scope` job's list), or when it has the `ci:kernels` label. Adding that label starts them through
 # backend-builds-label.yml, so adding any other label never starts a run here whose skipped jobs
 # would hide this commit's results. A PR build skips the Rust tests, which ci.yml runs on the CPU
-# reference. Every push to dev that changes more than docs, every manual run and every release runs
-# everything, the tests included.
+# reference. Every push to dev that changes more than docs and every manual run runs everything, the
+# tests included. A release only builds here: its tag must have passed that push to dev (release.yml).
 on:
   pull_request:
     branches: [dev]
@@ -99,8 +99,8 @@ jobs:
     concurrency:
       group: backend-builds-cuda-windows-${{ github.ref }}${{ inputs.release && '-release' || '' }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' && !inputs.release }}
-    # A release runs the tests (~65 min) and then builds the fat-binary archives (over 55 min) on a
-    # hosted runner without the caches; 0.1.1's run hit a 120-minute limit in the archive build.
+    # A push to dev runs the tests (~65 min) and then builds. A release builds the fat-binary archives
+    # (over 55 min) without the caches; 0.1.1's run, which still ran the tests, hit a 120-minute limit.
     timeout-minutes: 300
     env:
       LARCH_BACKEND: CUDA
