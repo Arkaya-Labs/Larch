@@ -678,6 +678,26 @@ fn template_without_source_is_chatml() {
     );
 }
 
+/// `{% break %}` and `{% continue %}`, which Hugging Face's template environment and llama.cpp have:
+/// a template with either compiles and leaves its loop where they say.
+#[test]
+fn templates_break_and_continue() {
+    let (_, tok) = tokenizer(&bpe_vocab("qwen2"));
+    let m = |role: &str, content: &str| Message {
+        role: role.into(),
+        content: content.into(),
+    };
+    let messages = [m("system", "s"), m("user", "a"), m("user", "b")];
+    let render = |src: &str| {
+        let t = ChatTemplate::new(src, &tok).unwrap();
+        t.render(&messages, false).unwrap()
+    };
+    let first = "{%- for m in messages %}{% if m.role == 'user' %}{{ m.content }}{% break %}{% endif %}{% endfor %}.";
+    assert_eq!(render(first), "a.");
+    let users = "{%- for m in messages %}{% if m.role != 'user' %}{% continue %}{% endif %}{{ m.content }}{% endfor %}.";
+    assert_eq!(render(users), "ab.");
+}
+
 /// `chat-tools.json`: system, user, an assistant message with one tool call and its result, with
 /// two tools in OpenAI's function shape.
 fn tool_conversation() -> (Vec<ToolMessage>, Vec<Json>) {
