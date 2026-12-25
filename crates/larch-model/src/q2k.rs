@@ -175,8 +175,9 @@ fn write(
             "a general.alignment other than 32".into(),
         ));
     }
-    // A split model's first part holds only some of its tensors.
-    if (g.get("split.count")).is_some_and(|n| n.as_u64() != Some(1)) {
+    // A split model's first part holds only some of its tensors. gguf-split writes a count of 0 into
+    // the file it merges.
+    if (g.get("split.count")).is_some_and(|n| !matches!(n.as_u64(), Some(0 | 1))) {
         return Err(RepackError::Plan(
             "a split model; merge its parts first (llama-gguf-split --merge)".into(),
         ));

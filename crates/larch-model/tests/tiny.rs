@@ -2672,6 +2672,27 @@ fn repack_refuses_what_it_cannot_copy() {
     assert!(pool(b) >= both + (32 << 20), "{} < {both}", pool(b));
 }
 
+/// repack takes a file `gguf-split --merge` wrote, whose `split.count` is 0, and refuses a split
+/// model's part.
+#[test]
+fn repack_takes_a_merged_file() {
+    let dir = std::env::temp_dir().join(format!("larch-merged-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for count in [0, 1, 2] {
+        let file = edit(Arch::Qwen3Moe, |kv, t| {
+            kv.push(("split.no".into(), Value::U16(0)));
+            kv.push(("split.count".into(), Value::U16(count)));
+            kv.push(("split.tensors.count".into(), Value::I32(t.len() as i32)));
+        });
+        let (src, out) = (dir.join("m.gguf"), dir.join(format!("o{count}.gguf")));
+        std::fs::write(&src, file).unwrap();
+        let done = larch_model::q2k::repack(&src, &out, &[0]);
+        assert_eq!(done.is_ok(), count < 2, "split.count {count}: {done:?}");
+        assert_eq!(gguf::ModelFile::open(&out).is_ok(), count < 2);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// repack never replaces a file: an output naming its own source, or any existing file, is refused
 /// and both stay byte for byte; a source expert weight that is not finite (here an f16 NaN scale) is
 /// refused with no output, as Q2_K has no code for it.
