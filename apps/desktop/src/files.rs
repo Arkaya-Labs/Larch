@@ -34,6 +34,9 @@ use crate::ui::*;
 
 /// The most of a text file the panel reads and shows.
 pub const MAX_TEXT: usize = 2 << 20;
+/// The most characters of one line that are drawn: gpui shapes a line whole on the UI thread, which
+/// takes seconds on a line of a megabyte (a minified JSON file). The line itself is kept whole.
+const MAX_LINE: usize = 10_000;
 /// A Markdown file this long or longer shows as its source: `ui::markdown` lays a text out whole
 /// on every frame.
 const MAX_MARKDOWN: usize = 64 << 10;
@@ -173,6 +176,21 @@ pub fn lines_of(text: &str) -> (Vec<SharedString>, usize) {
         .max_by_key(|(_, l)| l.chars().count())
         .map_or(0, |(i, _)| i);
     (lines, widest)
+}
+
+/// The part of line `l` that is drawn: its first `MAX_LINE` characters.
+fn drawn(l: &str) -> &str {
+    l.char_indices().nth(MAX_LINE).map_or(l, |(i, _)| &l[..i])
+}
+
+/// A selection's end `at` (a line and a byte in what is drawn of it) as a place in the line
+/// itself: the end of a line drawn cut is the end of the whole line, so Copy and a quote take the
+/// rest too.
+fn in_line(lines: &[SharedString], at: (usize, usize)) -> (usize, usize) {
+    match lines.get(at.0) {
+        Some(l) if at.1 >= drawn(l).len() => (at.0, l.len().max(at.1)),
+        _ => at,
+    }
 }
 
 fn is_svg(p: &Path) -> bool {
@@ -1245,7 +1263,8 @@ impl Ecl {
         let ((a, i), (b, j)) = self.sel.span(select::FILE)?;
         let (lines, text) = match &shown.body {
             Body::Text { lines, .. } => {
-                let (range, text) = Quote::of_lines(lines, (a.2, i), (b.2, j));
+                let (a, b) = (in_line(lines, (a.2, i)), in_line(lines, (b.2, j)));
+                let (range, text) = Quote::of_lines(lines, a, b);
                 // A document's text has no lines of its own to name.
                 ((!shown.extracted).then_some(range), text)
             }
@@ -1507,7 +1526,10 @@ impl Ecl {
     pub fn file_copied(&self) -> Option<String> {
         let ((a, i), (b, j)) = self.sel.span(select::FILE)?;
         match &self.file.shown.as_ref()?.body {
-            Body::Text { lines, .. } => Some(picked(lines, (a.2, i), (b.2, j))),
+            Body::Text { lines, .. } => {
+                let (a, b) = (in_line(lines, (a.2, i)), in_line(lines, (b.2, j)));
+                Some(picked(lines, a, b))
+            }
             _ => None,
         }
     }
@@ -1785,9 +1807,13 @@ impl Ecl {
             }
             (None, None) => (self.file_note(th, "Reading…"), String::new(), ""),
             (None, Some(s)) => {
-                let right = match (s.cut, s.extracted) {
-                    (true, _) => "The first 2 MB is shown",
-                    (_, true) => "The text Larch read from this file",
+                let long = matches!(&s.body, Body::Text { lines, widest }
+                    if (lines.get(*widest)).is_some_and(|l| drawn(l).len() < l.len()));
+                let right = match (s.cut, long, s.extracted) {
+                    (true, true, _) => "The first 2 MB is shown, long lines cut",
+                    (true, ..) => "The first 2 MB is shown",
+                    (_, true, _) => "Long lines are cut here. Copy takes them whole.",
+                    (.., true) => "The text Larch read from this file",
                     _ => "",
                 };
                 match &s.body {
@@ -1958,7 +1984,11 @@ impl Ecl {
             range
                 .map(|n| {
                     let key: Key = (select::FILE, 0, n);
-                    let line = lines[n].clone();
+                    let line = match drawn(&lines[n]) {
+                        l if l.len() < lines[n].len() => l.to_owned().into(),
+                        _ => lines[n].clone(),
+                    };
+                    let more = line.len() < lines[n].len();
                     div()
                         .h(u(LINE))
                         .flex()
@@ -1978,6 +2008,14 @@ impl Ecl {
                             s.sel
                                 .styled(key, if line.is_empty() { " ".into() } else { line }),
                         )
+                        .when(more, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .text_color(th2.gold)
+                                    .child(" … line cut here"),
+                            )
+                        })
                         .child(div().flex_none().w(u(16.)))
                 })
                 .collect::<Vec<_>>()
@@ -2073,6 +2111,53 @@ mod tests {
         assert_eq!(lines, ["a", "", "longer"].map(SharedString::from));
         assert_eq!(widest, 2);
         assert_eq!(lines_of("").0.len(), 1);
+    }
+
+    /// Only the start of a very long line is drawn; Copy and a quote still take all of it.
+    #[test]
+    fn a_very_long_line_is_drawn_cut_and_copied_whole() {
+        let long = "é".repeat(MAX_LINE + 500);
+        let (lines, widest) = lines_of(&format!("short\n{long}\nlast\n"));
+        assert_eq!(widest, 1);
+        assert_eq!(drawn(&lines[0]), "short");
+        assert_eq!(drawn(&lines[1]).chars().count(), MAX_LINE);
+        let end = drawn(&lines[1]).len();
+        // Selected to where the drawn part ends, the line is taken to its own end.
+        let at = |at| in_line(&lines, at);
+        assert_eq!(picked(&lines, at((1, 0)), at((1, end))), long);
+        assert_eq!(Quote::of_lines(&lines, at((1, 0)), at((1, end))).1, long);
+        assert_eq!(
+            picked(&lines, at((0, 2)), at((1, end))),
+            format!("ort\n{long}")
+        );
+        // Short of that it is what was selected, and other lines are as they were.
+        assert_eq!(picked(&lines, at((1, 2)), at((1, 6))), "éé");
+        assert_eq!([at((0, 5)), at((2, 1))], [(0, 5), (2, 1)]);
+    }
+
+    /// The same in the window: the panel lays out the start alone, and the line selected there is
+    /// copied whole.
+    #[gpui::test]
+    fn the_panel_draws_the_start_of_a_very_long_line(cx: &mut gpui::TestAppContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        let file = std::env::temp_dir().join(format!("larch-long-{}.json", std::process::id()));
+        let long = "x".repeat(MAX_LINE * 3);
+        std::fs::write(&file, &long).unwrap();
+        app.update_in(cx, |s, _, cx| {
+            s.open_chat("moe".into(), cx);
+            s.open_file(file.to_str().unwrap().into(), cx);
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, _| {
+            let line = s.sel.layout((select::FILE, 0, 0)).expect("the line shows");
+            assert_eq!(line.len(), MAX_LINE);
+            let at = line.bounds().origin + gpui::point(px(2.), px(2.));
+            // A triple click takes the line.
+            assert!(s.sel.down(at, 3, false));
+            assert_eq!(s.file_copied().map(|t| t.len()), Some(long.len()));
+        });
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]
