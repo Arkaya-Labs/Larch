@@ -615,6 +615,12 @@ impl Draft {
     }
 }
 
+/// The planning a saved key gets today. Nothing revises a plan yet, so "adaptive" plans once, as
+/// "initial" does, and is shown and edited as that until something does.
+pub fn planning_now(key: &str) -> &str {
+    if key == "adaptive" { "initial" } else { key }
+}
+
 /// The most lines one paste turns into steps; a longer text is one step's material, not a list.
 pub const PASTED_STEPS: usize = 50;
 
