@@ -243,6 +243,14 @@ fn reload_rejects_invalid_values() {
             kv_pool_fraction: Some(0.96),
             ..Default::default()
         },
+        ReloadChange {
+            max_batch_seqs: Some(0),
+            ..Default::default()
+        },
+        ReloadChange {
+            max_batch_seqs: Some(65),
+            ..Default::default()
+        },
     ] {
         assert!(e.reload_with(change, loader(16)).is_err());
         assert_eq!(e.health(), health);

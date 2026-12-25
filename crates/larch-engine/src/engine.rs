@@ -1268,7 +1268,9 @@ impl StagedKv {
         } = self;
         let wrote = (|| {
             let mut w = std::io::BufWriter::new(file);
-            let mut buf = vec![0u8; 2 * blocks.len() * block];
+            // A full host refuses the copy, as a full disk does, and the conversation goes whole.
+            let mut buf = host_bytes(2 * blocks.len() * block)
+                .ok_or(std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
             let mut off = 0usize;
             for _ in 0..layers {
                 for span in &spans {
@@ -5466,10 +5468,6 @@ impl Engine {
         }
     }
 
-    /// Parks each carried sequence on the new load, most recently used first. All go as reload
-    /// reclaims unless the new load matches `key` (the same file, KV layout and state size); one
-    /// past the new `max_context`, or that the new pool, state slots or model have no room for,
-    /// goes alone. Only a device error fails the reload.
     /// The loaded context: what a carried sequence must stay under. It is not `opts.max_context`,
     /// which a load raises (a projector's) or grows (a floor's) past what the caller asked.
     fn window(&self) -> usize {
@@ -5494,6 +5492,10 @@ impl Engine {
         }
     }
 
+    /// Parks each carried sequence on the new load, most recently used first. All go as reload
+    /// reclaims unless the new load matches `key` (the same file, KV layout and state size); one
+    /// past the new `max_context`, or that the new pool, state slots or model have no room for,
+    /// goes alone. Only a device error fails the reload.
     fn carry_in(&mut self, key: Option<CarryKey>, carried: Vec<Carry>) -> Result<(), KError> {
         let same = key.is_some() && key == carry_key(self.loaded.as_ref().expect("rebuilt engine"));
         let (disk, carried): (Vec<_>, Vec<_>) =
@@ -5505,7 +5507,7 @@ impl Engine {
         let l = self.loaded.as_mut().expect("rebuilt engine");
         let (layers, block) = kv_layout(l.model.config(), l.kv_dtype);
         let (n_blocks, state_n) = (self.sched.blocks.total() as u64, l.model.state_size());
-        // The answers under way first, running as they ran; one not copied, or that the new load
+        // After the pins from disk, the answers under way, running as they ran; one not copied, or that the new load
         // has no room for, recomputes its tokens.
         let mut started = std::mem::take(&mut self.started).into_iter();
         while let Some(st) = started.next() {

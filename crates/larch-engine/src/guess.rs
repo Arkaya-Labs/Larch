@@ -1128,7 +1128,7 @@ impl Hits {
         if conf.is_empty() {
             return;
         }
-        let sum: f64 = conf.iter().map(|&p| f64::from(p).clamp(0.0, 1.0)).sum();
+        let sum: f64 = conf.iter().map(|&p| chance(p)).sum();
         self.conf = self.conf * ACCEPT_DECAY + sum;
         self.judged = self.judged * ACCEPT_DECAY + conf.len() as f64;
         self.scored = self.scored.saturating_add(1);
@@ -1292,13 +1292,19 @@ pub(crate) fn tree_labels(
         .collect()
 }
 
+/// A draft's confidence `p` as a chance; none where it is no number.
+fn chance(p: f32) -> f64 {
+    match p.is_nan() {
+        true => 0.0,
+        false => f64::from(p).clamp(0.0, 1.0),
+    }
+}
+
 /// The tokens a check of the first `k` guesses emits on average when guess i is kept with chance
 /// c_i = `scale` times its draft confidence (at most 1), given those before it were: 1 + c_0 +
 /// c_0 c_1 + ... (EAGLE-2's draft confidence as acceptance).
 pub(crate) fn chained(conf: &[f32], scale: f64, k: usize) -> f64 {
-    let c = conf[..k]
-        .iter()
-        .map(|&p| (f64::from(p).clamp(0.0, 1.0) * scale).min(1.0));
+    let c = conf[..k].iter().map(|&p| (chance(p) * scale).min(1.0));
     1.0 + c
         .scan(1.0, |run, c| {
             *run *= c;
@@ -1861,6 +1867,11 @@ mod tests {
         assert_eq!(chained(&[0.9], 1.0, 0), 1.0);
         // Scaled chances stay chances: 1 + 1 + 0.75.
         assert!((chained(&[0.8, 0.5, 0.1], 1.5, 2) - 2.75).abs() < 1e-12);
+        // A draft whose chance is no number (a drafter's logits overflowed) is no sure guess.
+        assert_eq!(chained(&[f32::NAN, 0.9], 1.0, 2), 1.0);
+        let mut h = Hits::default();
+        (0..MIN_SAMPLES).for_each(|_| h.scored(&[f32::NAN]));
+        assert!(h.calibration().is_finite());
         let cuda = Costs::fixed(|d, g| 1.0 + 0.25 * (d + g) as f64);
         let pick = |c: &[f32]| cuda.pick_by(1, 0, 0.0, |k| chained(c, 1.0, k), c.len(), false);
         assert_eq!(pick(&[0.95; 8]), 8);

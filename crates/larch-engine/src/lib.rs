@@ -1605,7 +1605,8 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         false => opts.guess_seqs(),
     };
     // `start` reads the header before it sets an MoE's startup chunk, so only a chunk set by hand
-    // is here; a reload's options carry the startup one, and its load keeps that.
+    // is here. A reload's options carry none (the engine took them at its start): its load may take
+    // the smaller chunk whoever set it, and the engine asks for the whole one again at the next.
     let chunk_set = (opts.knob_overrides.iter()).any(|&(k, _)| k == knob_id::PREFILL_CHUNK_TOKENS);
     let seqs_cap = larch_records::knob_spec(knob_id::MAX_BATCH_SEQS)
         .expect("registered")
@@ -3612,9 +3613,13 @@ impl EngineHandle {
             }
             let context = larch_records::knob_spec(knob_id::MAX_CONTEXT).expect("registered");
             let fraction = larch_records::knob_spec(knob_id::KV_POOL_FRACTION).expect("registered");
+            let seats = larch_records::knob_spec(knob_id::MAX_BATCH_SEQS).expect("registered");
             if change
                 .max_context
                 .is_some_and(|v| !(context.min..=context.max).contains(&f64::from(v)))
+                || change
+                    .max_batch_seqs
+                    .is_some_and(|v| !(seats.min..=seats.max).contains(&f64::from(v)))
                 || change
                     .kv_pool_fraction
                     .is_some_and(|v| !(fraction.min as f32..=fraction.max as f32).contains(&v))
