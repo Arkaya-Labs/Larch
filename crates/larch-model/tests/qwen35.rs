@@ -479,6 +479,23 @@ fn model_file(arch: Arch, name: &str) -> PathBuf {
     path
 }
 
+/// GPU 0, or none where this build lists no GPU it can use (below the floor, an old driver); any
+/// other error opening it fails the test, which would else pass without its GPU half.
+fn gpu() -> Option<Device> {
+    if larch_kernels::device_count().unwrap() == 0 {
+        return None;
+    }
+    match Device::open(0) {
+        Err(KError::Unsupported | KError::Driver { .. }) => None,
+        d => Some(d.unwrap()),
+    }
+}
+
+/// [`gpu`] where it is Metal's.
+fn metal() -> Option<Device> {
+    gpu().filter(|d| d.props().unwrap().backend == larch_kernels::Backend::Metal)
+}
+
 fn tokens(n: usize, seed: i32) -> Vec<i32> {
     (0..n as i32)
         .map(|i| (i * 37 + seed * 11 + 5) % tiny::VOCAB as i32)
@@ -888,8 +905,7 @@ fn the_expert_store_records_its_routing_profile() {
 #[test]
 fn fused_mix_steps_give_the_unfused_logits() {
     let path = model_file(Arch::Qwen4, "hc-fuse");
-    let gpu = Device::open(0).is_ok().then_some(0);
-    let ordinals = [CPU, CPU_COMPUTE].into_iter().chain(gpu);
+    let ordinals = [CPU, CPU_COMPUTE].into_iter().chain(gpu().map(|_| 0));
     for (ordinal, host) in ordinals.flat_map(|o| [0, 1].map(|h| (o, h))) {
         let dev = Device::open(ordinal).unwrap();
         let place = Placement {
@@ -936,13 +952,12 @@ fn fused_mix_steps_give_the_unfused_logits() {
 /// On Metal a load with host-expert layers still wraps the file: the host experts sit in the gaps
 /// between the wraps, copied from the map to the CPU device. It computes the logits of the same
 /// layers uploaded, bit for bit (a stream pool from a row count no step reaches makes the load
-/// upload, and changes no step). Skips without a Metal GPU.
+/// upload, and changes no step):
+///   cargo test -p larch-model --test qwen35 -- --ignored host_layers_keep
 #[test]
+#[ignore = "needs a Metal GPU"]
 fn host_layers_keep_the_metal_map() {
-    let dev = match Device::open(0) {
-        Ok(d) if d.props().unwrap().backend == larch_kernels::Backend::Metal => d,
-        _ => return,
-    };
+    let dev = metal().expect("a Metal GPU");
     for arch in [Arch::Qwen4, Arch::Qwen35Moe, Arch::Qwen3Moe] {
         let path = model_file(arch, &format!("metal-host-{arch:?}"));
         for host in [1, 99] {
@@ -1285,10 +1300,7 @@ fn a_copied_slot_runs_on_as_its_source() {
 /// memory read in place against a download a layer).
 #[test]
 fn a_state_reads_as_written() {
-    let metal = Device::open(0)
-        .ok()
-        .filter(|d| d.props().unwrap().backend == larch_kernels::Backend::Metal);
-    for dev in [Some(Device::open(CPU).unwrap()), metal]
+    for dev in [Some(Device::open(CPU).unwrap()), metal()]
         .into_iter()
         .flatten()
     {
@@ -1331,10 +1343,7 @@ fn a_state_reads_as_written() {
 /// On the CPU reference and a Metal GPU where there is one.
 #[test]
 fn a_queued_state_reads_as_it_stood() {
-    let metal = Device::open(0)
-        .ok()
-        .filter(|d| d.props().unwrap().backend == larch_kernels::Backend::Metal);
-    for dev in [Some(Device::open(CPU).unwrap()), metal]
+    for dev in [Some(Device::open(CPU).unwrap()), metal()]
         .into_iter()
         .flatten()
     {
@@ -1548,10 +1557,7 @@ fn qwen4_weights_after_an_odd_n_gram_table_stay_aligned() {
     let rows = [97, 101, 103, 108];
     std::fs::write(&path, tiny::qwen4_ple(7, 8, true, 32, rows)).unwrap();
     // On a Mac, run with MTL_DEBUG_LAYER=1: Metal's API validation checks every blit.
-    let metal = Device::open(0)
-        .ok()
-        .filter(|d| d.props().unwrap().backend == larch_kernels::Backend::Metal);
-    for dev in [Some(Device::open(CPU).unwrap()), metal]
+    for dev in [Some(Device::open(CPU).unwrap()), metal()]
         .into_iter()
         .flatten()
     {
@@ -1601,10 +1607,7 @@ fn odd_table_on(path: &std::path::Path, dev: &Device) {
 
 #[test]
 fn qwen4_history_pages_give_the_in_memory_logits() {
-    let metal = Device::open(0)
-        .ok()
-        .filter(|d| d.props().unwrap().backend == larch_kernels::Backend::Metal);
-    for dev in [Some(Device::open(CPU).unwrap()), metal]
+    for dev in [Some(Device::open(CPU).unwrap()), metal()]
         .into_iter()
         .flatten()
     {

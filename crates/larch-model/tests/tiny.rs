@@ -1116,16 +1116,13 @@ fn streamed_prefill_computes_what_the_cpu_path_does() {
 /// decodes, a decode row beside a prompt chunk as the same row alone, and each decode step replayed
 /// from one graph piece as it ran eagerly. Layer 0 keeps 2 of its 4 experts and layer 1 one, so
 /// every row's 2 experts in layer 1 include a cold one; the prompt rows, which keep the host path,
-/// count those cold pairs from their routed ids, and the decode rows count none. Skips without CUDA.
+/// count those cold pairs from their routed ids, and the decode rows count none:
+///   LARCH_BACKEND=CUDA cargo test -p larch-model --test tiny -- --ignored cold_experts_in_place
 #[test]
+#[ignore = "needs a CUDA GPU"]
 fn split_layers_decode_their_cold_experts_in_place() {
-    let cuda = larch_kernels::Device::open(0)
-        .ok()
-        .and_then(|d| d.props().ok())
-        .is_some_and(|p| p.backend == larch_kernels::Backend::Cuda);
-    if !cuda {
-        return;
-    }
+    let backend = Device::open(0).unwrap().props().unwrap().backend;
+    assert_eq!(backend, larch_kernels::Backend::Cuda);
     let b = tiny::gguf(Arch::Qwen3Moe, 1);
     let split = plan(&[&[0, 1], &[3]], false);
     let gpu = |name: &str, p: Option<&ExpertPlan>| {
@@ -1223,16 +1220,13 @@ fn split_layers_decode_their_cold_experts_in_place() {
 /// On CUDA (GPU 0): with `stream_rows` set, a split load's eager prompt chunk of at least that many
 /// rows reads its cold experts in place as its decode rows do, so no pair takes the host path, and
 /// gives the resident load's logits; a decode row beside the chunk keeps the bits it has alone. A
-/// chunk under the crossover keeps the host path. Skips without CUDA.
+/// chunk under the crossover keeps the host path. Run as
+/// [`split_layers_decode_their_cold_experts_in_place`].
 #[test]
+#[ignore = "needs a CUDA GPU"]
 fn a_split_prompt_chunk_reads_its_cold_experts_in_place() {
-    let cuda = larch_kernels::Device::open(0)
-        .ok()
-        .and_then(|d| d.props().ok())
-        .is_some_and(|p| p.backend == larch_kernels::Backend::Cuda);
-    if !cuda {
-        return;
-    }
+    let backend = Device::open(0).unwrap().props().unwrap().backend;
+    assert_eq!(backend, larch_kernels::Backend::Cuda);
     let b = tiny::gguf(Arch::Qwen3Moe, 1);
     let split = plan(&[&[0, 1], &[3]], false);
     let gpu = |name: &str, p: Option<&ExpertPlan>, stream_rows| {
