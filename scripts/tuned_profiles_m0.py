@@ -192,7 +192,8 @@ def smi(query):
 
 # Without nvidia-smi (Metal) no tool lists GPU clients without root, so other inference engines are found by name.
 # Our own bench process has exited whenever this is checked.
-ENGINE_PROCS = ("larch", "larch-agent", "llama-server", "llama-cli", "llama-bench", "ollama", "LM Studio", "mlx_lm")
+ENGINE_PROCS = ("larch", "larch-agent", "larch-desktop", "llama-server", "llama-cli", "llama-bench", "ollama",
+                "LM Studio", "mlx_lm")
 
 
 def ere(names):

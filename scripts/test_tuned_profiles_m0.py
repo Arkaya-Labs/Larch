@@ -639,7 +639,8 @@ class Patterns(unittest.TestCase):
         self.assertTrue(pat.fullmatch("clang++"))
         self.assertTrue(pat.fullmatch("cc1plus"))
         self.assertFalse(pat.fullmatch("clangg"))
-        self.assertTrue(re.compile(tp.ere(tp.ENGINE_PROCS)).fullmatch("LM Studio"))
+        for name in ("LM Studio", "larch-desktop"):
+            self.assertTrue(re.compile(tp.ere(tp.ENGINE_PROCS)).fullmatch(name), name)
 
 
 class Power(unittest.TestCase):

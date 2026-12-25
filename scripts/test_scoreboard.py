@@ -506,6 +506,8 @@ class CompareProblems(unittest.TestCase):
         self.assertIn("*", lines[1], lines)
         self.assertNotIn("*", lines[2])
         self.assertIn("not the first token", lines[-1])
+        self.assertEqual([line.split()[0] for line in lines[1:3]], [f.stem, "native"])  # the whole name, columns aligned
+        self.assertEqual(len(lines[0]), len(lines[1]))
         on_text = {**x, "params": {**x["params"], "ttft_on_text": True}}
         lines = sb.baseline.compare_table([str(f), "native.json"], [on_text, native])
         self.assertEqual(len(lines), 3)

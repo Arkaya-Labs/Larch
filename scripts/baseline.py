@@ -129,7 +129,7 @@ def step_models(a):
             part = path.with_suffix(".part")
             url = f"https://huggingface.co/{m['repo']}/resolve/main/{m['file']}"
             print(f"{alias}: downloading {m['size'] / 1e9:.1f} GB", flush=True)
-            with urllib.request.urlopen(url) as r, open(part, "wb") as f:
+            with urllib.request.urlopen(url, timeout=60) as r, open(part, "wb") as f:  # 60 s without a byte, not in all
                 shutil.copyfileobj(r, f, 1 << 24)
             part.rename(path)
         with open(path, "rb") as f:
@@ -631,12 +631,14 @@ def first_event_ttft(d):
 def compare_table(files, runs):
     """The compare step's table: a run whose TTFT timed the first event, text or not, is marked * with a
     note, as that is not its first token."""
-    lines = [f"{'':10}{'engine':>12}{'agg tok/s':>11}{'TTFT p50':>10}{'TTFT p99':>10}{'TPOT p50':>10}{'TPOT p99':>10}"]
-    for p, d in zip(files, runs):
+    names = [pathlib.Path(p).stem for p in files]
+    w = max(map(len, names))
+    lines = [f"{'':{w}}{'engine':>12}{'agg tok/s':>11}{'TTFT p50':>10}{'TTFT p99':>10}{'TPOT p50':>10}{'TPOT p99':>10}"]
+    for name, d in zip(names, runs):
         s = d["summary"]
         q = lambda k, p: s[k][p] if s[k] else float("nan")  # noqa: E731
         mark = "*" if first_event_ttft(d) else " "
-        lines.append(f"{pathlib.Path(p).stem[:10]:10}{d['engine']:>12}{s['agg_tok_s']:11.2f}"
+        lines.append(f"{name:{w}}{d['engine']:>12}{s['agg_tok_s']:11.2f}"
                      f"{q('ttft_ms', 'p50'):9.1f}{mark}{q('ttft_ms', 'p99'):9.1f}{mark}"
                      f"{q('tpot_ms', 'p50'):10.2f}{q('tpot_ms', 'p99'):10.2f}")
     if any(first_event_ttft(d) for d in runs):
