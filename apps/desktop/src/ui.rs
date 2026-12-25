@@ -369,6 +369,15 @@ impl Thread {
         })
     }
 
+    /// The newest step goes from `from` to `to`, if that is where it stands: a call runs, waits
+    /// for the user's OK, and runs again after it.
+    fn turn_step(&mut self, from: StepState, to: StepState) {
+        let last = self.last_steps().and_then(|s| s.last_mut());
+        if let Some(s) = last.filter(|s| s.st == from) {
+            s.st = to;
+        }
+    }
+
     fn steps(&mut self) -> &mut Vec<Step> {
         // A call straight after a step's reasoning is the agent running the calls that reasoning
         // ends with: their markup is no reasoning to read. A trailing call that never ran (words
@@ -2017,11 +2026,7 @@ impl Ecl {
                 t.tool_result(name, summary)
             }
             ChatEvent::Confirm { name, args } => {
-                if let Some(s) =
-                    (t.last_steps().and_then(|s| s.last_mut())).filter(|s| s.st == StepState::Run)
-                {
-                    s.st = StepState::Wait;
-                }
+                t.turn_step(StepState::Run, StepState::Wait);
                 t.ask = Some(Ask::Confirm { name, args });
                 ask_now = t.ask_line();
             }
@@ -2780,6 +2785,9 @@ impl Ecl {
         if matches!(ask, Ask::Packet) {
             set_decided(t, Some(yes));
         }
+        if yes {
+            t.turn_step(StepState::Wait, StepState::Run);
+        }
         let ask_now = ask.clone();
         let back = id.clone();
         // Refused: the ask comes back unanswered, so the user can answer again.
@@ -2788,6 +2796,9 @@ impl Ecl {
                 t.live = false;
                 if matches!(ask, Ask::Packet) {
                     set_decided(t, None);
+                }
+                if yes {
+                    t.turn_step(StepState::Run, StepState::Wait);
                 }
                 t.ask = Some(ask);
             }
@@ -8599,6 +8610,39 @@ mod tests {
             shown,
             [("a", "failed: a"), ("b", "failed: b"), ("c", "failed: c")]
         );
+    }
+
+    /// Allowed, a step runs and no longer says it waits for the user's OK; when the core refuses
+    /// the answer, it waits again.
+    #[gpui::test]
+    fn an_allowed_step_runs(cx: &mut gpui::TestAppContext) {
+        let (app, dir, cx) = no_model(cx, "allowed", vec![]);
+        let steps = |s: &Ecl| states(&s.threads["c"].items[1]);
+        app.update_in(cx, |s, _, cx| {
+            (s.prefs.notify, s.prefs.sound) = (false, false);
+            let mut t = Thread::new("Chat");
+            t.items = vec![asked()];
+            s.threads.insert("c".into(), t);
+            let args = serde_json::json!({"path": "/tmp/notes.md"});
+            let name = || "write_file".to_owned();
+            let call = ChatEvent::ToolCall {
+                name: name(),
+                args: args.clone(),
+            };
+            s.on_chat("c".into(), call, cx);
+            s.on_chat("c".into(), ChatEvent::Confirm { name: name(), args }, cx);
+            assert_eq!(steps(s), [StepState::Wait]);
+            s.answer("c".into(), true, None, cx);
+            assert_eq!(steps(s), [StepState::Run]);
+            assert_eq!(s.threads["c"].mood(), Mood::Work);
+        });
+        // With no model loaded the core takes no answer.
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, _| {
+            assert!(s.threads["c"].ask.is_some());
+            assert_eq!(steps(s), [StepState::Wait]);
+        });
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// A turn that ends (or is cancelled) stops its helpers still waiting or working; one that
