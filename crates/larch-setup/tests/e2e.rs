@@ -551,6 +551,69 @@ fn purge_leaves_a_symlinked_models_folders_index() {
     assert!(!f.root.exists(), "install root left behind");
 }
 
+/// Every file under `dir`, as paths relative to it.
+fn files_under(dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pending = vec![dir.to_owned()];
+    while let Some(d) = pending.pop() {
+        for e in fs::read_dir(&d).into_iter().flatten() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                pending.push(p);
+            } else {
+                out.push(p.strip_prefix(dir).unwrap().to_string_lossy().into());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+/// What a stopped install leaves: a whole unpacked copy, a finished archive, and one of a release
+/// that is gone. Each is as big as a component, and nothing else would ever delete them.
+fn stopped_install(f: &Fixture) -> String {
+    let name = format!("cli-{}-{FLAVOUR}-1.2.3.tar.zst", f.target);
+    let old = f.root.join(".staging/123-456");
+    fs::create_dir_all(old.join("cli")).unwrap();
+    fs::write(old.join("cli/larch"), "unpacked").unwrap();
+    let bytes = f.server.files.lock().unwrap()[&format!("/{name}")].clone();
+    fs::write(old.join(&name), bytes).unwrap();
+    fs::write(old.join("cli-gone-1.0.0.tar.zst"), "old").unwrap();
+    fs::create_dir_all(f.root.join(".staging/mine")).unwrap();
+    fs::write(f.root.join(".staging/mine/keep.txt"), "user").unwrap();
+    name
+}
+#[test]
+fn an_install_reuses_what_a_stopped_one_downloaded_and_deletes_the_rest() {
+    let f = Fixture::new();
+    f.initial();
+    let name = stopped_install(&f);
+    fs::create_dir_all(f.root.join(".run")).unwrap();
+    let copy = format!(
+        "larch-setup-123-456{}.larch-9-0.tmp",
+        if cfg!(windows) { ".exe" } else { "" }
+    );
+    fs::write(f.root.join(".run").join(&copy), "half a copy").unwrap();
+    f.good(&["install", "--cli", "--flavour", FLAVOUR, "--yes"]);
+    let requests = f.server.requests.lock().unwrap();
+    assert!(!requests.iter().any(|r| r.contains(&name)), "{requests:?}");
+    drop(requests);
+    let keep = PathBuf::from("mine").join("keep.txt");
+    assert_eq!(
+        files_under(&f.root.join(".staging")),
+        [keep.to_string_lossy()]
+    );
+    assert!(!f.root.join(".run").join(copy).exists());
+}
+#[test]
+fn an_uninstall_deletes_what_a_stopped_install_left() {
+    let f = Fixture::new();
+    f.initial();
+    f.good(&["install", "--cli", "--flavour", FLAVOUR, "--yes"]);
+    stopped_install(&f);
+    fs::remove_dir_all(f.root.join(".staging/mine")).unwrap();
+    f.good(&["uninstall", "--yes"]);
+    assert_eq!(files_under(&f.root), [""; 0]);
+}
 #[test]
 fn explicit_selftest_failure_restores_components_receipt_and_offline_manifest() {
     let f = Fixture::new();
@@ -588,6 +651,12 @@ fn explicit_selftest_failure_restores_components_receipt_and_offline_manifest() 
     assert_eq!(fs::read(f.root.join("manifest.json")).unwrap(), manifest);
     assert_eq!(fs::read(f.root.join("cli/version")).unwrap(), old_cli);
     assert!(!f.root.join("journal.json").exists());
+    // The refused release is not left unpacked; its archives stay for the next try.
+    let staged = files_under(&f.root.join(".staging"));
+    assert!(
+        !staged.is_empty() && staged.iter().all(|p| p.ends_with(".tar.zst")),
+        "{staged:?}"
+    );
 }
 #[test]
 fn interactive_model_failure_happens_after_commit_and_yes_keeps_data() {

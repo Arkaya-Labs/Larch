@@ -177,14 +177,19 @@ pub(super) fn clean_old(t: &Transaction) -> Result<()> {
     for entry in entries {
         let e = entry?;
         let name = e.file_name().to_string_lossy().into_owned();
-        let stem = name.strip_prefix("larch-setup-").and_then(|s| {
+        // A copy, or the temporary file of one that was never finished (txn::atomic_write).
+        let copy = name
+            .rsplit_once(".larch-")
+            .filter(|(_, rest)| rest.ends_with(".tmp"))
+            .map_or(name.as_str(), |(copy, _)| copy);
+        let stem = copy.strip_prefix("larch-setup-").and_then(|s| {
             if cfg!(windows) {
                 s.strip_suffix(".exe")
             } else {
                 Some(s)
             }
         });
-        if stem.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
+        if stem.is_some_and(files::is_txn)
             && e.file_type()?.is_file()
             && fs::canonicalize(e.path())? != current
         {
