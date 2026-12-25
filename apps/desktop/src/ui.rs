@@ -2480,7 +2480,7 @@ impl Ecl {
         }
         let chip = self.chip.take();
         // Everything the send consumes, put back whole if the core refuses it.
-        let draft = Draft {
+        let mut draft = Draft {
             typed: typed.clone(),
             chip,
             attach: std::mem::take(&mut self.attach_later),
@@ -2557,7 +2557,9 @@ impl Ecl {
             t.task = task.or(t.task);
             t.scroll.scroll_to_bottom();
             let failed = id.clone();
-            let refused = move |s: &mut Self, e: String, cx: &mut Context<Self>| {
+            let refused = move |s: &mut Self, attached, e, cx: &mut Context<Self>| {
+                // Those are the chat's now: their × there detaches them.
+                draft.attach.drain(..attached);
                 s.send_failed(&failed, draft, &refs, e, cx)
             };
             self.deliver(id, message, refused, cx);
@@ -2598,7 +2600,7 @@ impl Ecl {
                         s.page = Page::Chat;
                     }
                     let failed = id.clone();
-                    let refused = move |s: &mut Self, e: String, cx: &mut Context<Self>| {
+                    let refused = move |s: &mut Self, _, e, cx: &mut Context<Self>| {
                         s.first_send_failed(failed, retry, &refs, e, cx)
                     };
                     s.deliver(id, message, refused, cx);
@@ -2614,39 +2616,44 @@ impl Ecl {
         cx.notify();
     }
 
-    /// Sends `m` in chat `id` once a model is loaded, its files attached first; `refused` gets why
-    /// it did not go.
+    /// Sends `m` in chat `id` once a model is loaded, its files attached first; `refused` gets how
+    /// many of them attached all the same, and why it did not go.
     fn deliver(
         &mut self,
         id: String,
         m: Outgoing,
-        refused: impl FnOnce(&mut Self, String, &mut Context<Self>) + 'static,
+        refused: impl FnOnce(&mut Self, usize, String, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
         let (chat, sent) = (id.clone(), m.refs.clone());
         let go = move |s: &mut Self, ready: Res<()>, cx: &mut Context<Self>| {
             if let Err(e) = ready {
-                return refused(s, e, cx);
+                return refused(s, 0, e, cx);
             }
             let to = id.clone();
-            s.try_call(
+            s.call(
                 cx,
                 move |c| {
-                    let mut files = None;
+                    let (mut files, mut n) = (None, 0);
                     for p in &m.attach {
-                        files = Some(c.attach(&to, p)?.attached);
+                        match c.attach(&to, p) {
+                            Ok(a) => (files, n) = (Some(a.attached), n + 1),
+                            Err(e) => return Ok((files, n, Err(e))),
+                        }
                     }
-                    c.agent_send(&to, &m.text, m.repo.as_deref(), m.intent, &m.refs)?;
-                    Ok(files)
+                    let r = c.agent_send(&to, &m.text, m.repo.as_deref(), m.intent, &m.refs);
+                    Ok((files, n, r))
                 },
-                // The chat lists what this send attached, as an attach in it does.
-                move |s, files, cx| {
+                move |s, (files, n, r), cx| {
+                    // The chat lists what this send attached, as an attach in it does.
                     if let (Some(t), Some(files)) = (s.threads.get_mut(&id), files) {
                         t.files = files;
                     }
-                    s.sent(&sent, cx)
+                    match r {
+                        Ok(()) => s.sent(&sent, cx),
+                        Err(e) => refused(s, n, e, cx),
+                    }
                 },
-                refused,
             );
         };
         self.with_model(chat, Box::new(go), cx);
@@ -2660,6 +2667,9 @@ impl Ecl {
     /// Runs `then`, a message to chat `id`, once a model is loaded: now when one is, else as the
     /// load under way ends or the one this starts. A GPU that stopped is the core's to say.
     fn with_model(&mut self, id: String, then: AfterLoad, cx: &mut Context<Self>) {
+        if self.core.is_none() {
+            return then(self, Err(self.no_core()), cx);
+        }
         if self.loads == 0 && !self.empty() {
             return then(self, Ok(()), cx);
         }
@@ -9205,6 +9215,39 @@ mod tests {
             assert!(s.page == Page::Tasks);
             assert_eq!(s.tasks.current().map(|r| &*r.id), Some("desktop-7-a"));
         });
+    }
+
+    /// A send that attaches two files, the second of which fails, leaves the first attached: it
+    /// shows as the chat's own, so its × detaches it, and only the second still waits.
+    #[gpui::test]
+    fn a_failed_send_shows_what_it_attached(cx: &mut gpui::TestAppContext) {
+        let (app, dir, cx) = no_model(cx, "attach-later", vec![]);
+        let (a, b) = (dir.join("a.txt"), dir.join("gone.txt"));
+        std::fs::write(&a, "text").unwrap();
+        let name = |p: &PathBuf| p.display().to_string();
+        let id = app.update_in(cx, |s, w, cx| {
+            let id = s.core.as_ref().unwrap().new_chat(None).unwrap();
+            s.open_chat(id.clone(), cx);
+            // The core, not the wait for a model, takes this send.
+            s.st.health = Health::Ready;
+            s.attach_later = vec![name(&a), name(&b)];
+            write(s, "compare them", w, cx);
+            id
+        });
+        cx.run_until_parked();
+        let files = |s: &Ecl| -> Vec<String> {
+            let base = |f: &String| logic::base_name(f).to_owned();
+            s.threads[&id].files.iter().map(base).collect()
+        };
+        app.update_in(cx, |s, _, cx| {
+            assert_eq!(files(s), ["a.txt"]);
+            assert_eq!(s.attach_later, [name(&b)]);
+            assert_eq!(typed(s, cx), "compare them");
+            s.unattach(s.threads[&id].files[0].clone(), true, cx);
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, _| assert!(files(s).is_empty()));
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// At launch a last model that is gone gives way to one of Larch's own, which is said.
