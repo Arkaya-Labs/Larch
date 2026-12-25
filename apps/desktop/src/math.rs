@@ -219,6 +219,15 @@ impl Reader {
         out
     }
 
+    /// Whether the comma just read stands between digits, or alone in braces.
+    fn in_number(&self) -> bool {
+        let before = self.at.checked_sub(2).and_then(|i| self.s.get(i));
+        match (before, self.peek()) {
+            (Some(a), Some(b)) => a.is_ascii_digit() && b.is_ascii_digit() || (*a, b) == ('{', '}'),
+            _ => false,
+        }
+    }
+
     /// Whether a fraction command comes next.
     fn at_frac(&self) -> bool {
         ["\\frac", "\\dfrac", "\\tfrac", "\\cfrac"].iter().any(|f| {
@@ -288,6 +297,8 @@ impl Reader {
             '_' => script(&self.arg(), false),
             ' ' | '\n' | '\t' => String::new(),
             '&' | '~' => " ".into(),
+            // `1,234` and `1{,}234` are one number, not a list.
+            ',' if self.in_number() => ",".into(),
             ',' => ", ".into(),
             '*' => "∗".into(),
             '-' => "−".into(),
@@ -736,6 +747,9 @@ mod tests {
         assert_eq!(unicode(r"\lim_{x \to 0} f(x)"), "lim_(x→0) f(x)");
         assert_eq!(unicode(r"e^{i\pi} = -1"), "e^(iπ) = −1");
         assert_eq!(unicode(r"f(x, y) = \sin x"), "f(x, y) = sin x");
+        // A comma between digits groups one number, as written.
+        assert_eq!(unicode("x = 1,234,567"), "x = 1,234,567");
+        assert_eq!(unicode(r"1{,}234 + 1, 2"), "1,234 + 1, 2");
         assert_eq!(unicode(r"\hat{x}"), "x\u{302}");
         assert_eq!(unicode(r"\left( x \right)"), "(x)");
         assert_eq!(unicode(r"O(n \log n)"), "O(n log n)");
