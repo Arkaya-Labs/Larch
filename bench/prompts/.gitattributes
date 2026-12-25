@@ -1,0 +1,2 @@
+# Results name these files by sha256, and `larch bench` carries their bytes: no line-end conversion.
+*.jsonl -text

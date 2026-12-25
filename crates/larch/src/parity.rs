@@ -242,9 +242,8 @@ fn gate(
         // The CLI's policy (9.11, D2): a fault flushes the ring and exits 3, not a failed run's 1.
         opts.on_fault = OnFault::Exit;
         opts.ring_capacity = RING;
-        // ponytail: max_context = the longest prompt, so each sequence fits and the ring is not read
-        // for preemptions; on a card whose pool holds fewer than --parallel contexts, fewer run in
-        // flight than asked. Check RequestSpan.preemptions from the ring when such a card is run.
+        // max_context = the longest prompt, so each sequence fits; on a card whose pool holds fewer
+        // than --parallel contexts, fewer run in flight than asked, which `in_flight` refuses.
         opts.max_context = longest;
         // Decode's prompt is one token: a larger budget only grows the forced run's logits scratch.
         let chunk_tokens = match mode {
@@ -275,6 +274,9 @@ fn gate(
             let n = replayed(mode, graphs, &s).map_err(|e| {
                 anyhow!("{e}: {eager} decode steps ran eager on a refused capture (LARCH_FIT_DIAGNOSTICS=1 prints why)")
             })?;
+            if mode == Mode::Decode {
+                in_flight(o.parallel, &s)?;
+            }
             Ok((n, mixed(mode, companions, &s)?))
         });
         let index: Vec<usize> = rows.iter().map(|r| r.0).collect();
@@ -415,6 +417,20 @@ fn replayed(mode: Mode, graphs: bool, steps: &[EngineSample]) -> Result<usize> {
         "graphs on, but no step replayed"
     );
     Ok(n)
+}
+
+/// Not run when no step had `parallel` runs in flight: the dump has fewer prompts, or the pool holds
+/// fewer.
+fn in_flight(parallel: u32, steps: &[EngineSample]) -> Result<()> {
+    let most = (steps.iter())
+        .map(|s| u32::from(s.n_decode_seqs) + u32::from(s.n_prefill_seqs))
+        .max()
+        .unwrap_or(0);
+    ensure!(
+        most >= parallel,
+        "--parallel {parallel}, but at most {most} runs were in flight"
+    );
+    Ok(())
 }
 
 /// Steps with both prefill and decode rows. In chunked mode every step with prefill rows has a decode
@@ -997,9 +1013,14 @@ mod tests {
             "{lines:?}"
         );
         let (code, lines, err) =
-            exec(&[&base[..], &["--mode", "decode", "--parallel", "8"]].concat());
+            exec(&[&base[..], &["--mode", "decode", "--parallel", "3"]].concat());
         assert_eq!((code, lines.len()), (0, 1), "{err}");
-        assert_eq!((&lines[0]["parallel"], &lines[0]["pass"]), (&json!(8), yes));
+        assert_eq!((&lines[0]["parallel"], &lines[0]["pass"]), (&json!(3), yes));
+        // Three prompts are never eight runs in flight: not run, no pass.
+        let (code, lines, err) =
+            exec(&[&base[..], &["--mode", "decode", "--parallel", "8"]].concat());
+        assert_eq!((code, lines.len()), (2, 0), "{err}");
+        assert!(err.contains("at most 3 runs were in flight"), "{err}");
         let (code, lines, err) =
             exec(&[&base[..], &["--mode", "decode", "--graphs", "off"]].concat());
         assert_eq!((code, lines.len()), (0, 1), "{err}");
