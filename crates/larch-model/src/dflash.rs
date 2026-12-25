@@ -128,17 +128,26 @@ pub struct DraftCache {
     len: u32,
     /// Its pages are a ring over the positions (every layer sliding): position p in slot p % slots.
     ring: bool,
-    /// The furthest [`DraftCache::truncate`] cuts back and keeps its window (a ring's).
-    max_cut: u32,
+    /// A ring's positions before its length that a block's rows may read: the window from a page
+    /// boundary, and a block's rows more.
+    need: u32,
+    /// The rows of a block ([`DflashDrafter::block`]), whose K and V a propose writes past `len`.
+    block: u32,
     /// A ring's f32 `[ctx_slots, d]` ring of each position's context row (fc's output), position p
-    /// in row p % ctx_slots: a cut back past `max_cut`, a chat's next turn past the last turn's
-    /// answer, rebuilds the window's K and V from them instead of forgetting every position. With
-    /// `ring16`, f16 `[ctx_slots, d]`: each row as the K and V projections read it (fc's output
-    /// through `hidden_norm`).
+    /// in row p % ctx_slots: a cut back past what the K and V ring holds, a chat's next turn past the
+    /// last turn's answer, rebuilds the window's K and V from them instead of forgetting every
+    /// position. With `ring16`, f16 `[ctx_slots, d]`: each row as the K and V projections read it
+    /// (fc's output through `hidden_norm`).
     ctx: Option<Buffer>,
     ctx_slots: u32,
     /// `ctx` holds the normed f16 rows ([`DflashDrafter::set_ring_f16`]).
     ring16: bool,
+    /// The first position whose K and V a ring still holds, with every one after it up to `len`
+    /// (`rebuild`'s once they are rebuilt): later rows took the slots of those before it, and a cut
+    /// back returns none.
+    kv_from: u32,
+    /// The same of its context rows in `ctx`; never past `kv_from`.
+    ctx_from: u32,
     /// The positions whose K and V the next observe rebuilds from `ctx`.
     rebuild: Option<Range<u32>>,
 }
@@ -157,29 +166,31 @@ impl DraftCache {
     /// Forgets every position from `len` on (rejected rows, or a sequence cut back); a ring cut
     /// back past what it still holds forgets every position.
     pub fn truncate(&mut self, len: u32) {
-        let cut = self.len.saturating_sub(len);
-        // The rows the window before `len` needs, still in the context ring.
-        let kept = self.max_cut + self.ctx_slots.saturating_sub(self.pages * PAGE);
-        self.len = match (cut > self.max_cut, cut > kept) {
-            (false, _) => self.len.min(len),
-            (true, false) => {
-                // The window before `len` needs its last `need` positions; of them, only those
-                // whose slots the cut positions took (before old len - slots) lost their K and V.
-                let slots = self.pages * PAGE;
-                let need = slots - self.max_cut;
-                let lost = len.saturating_sub(need)..self.len.saturating_sub(slots).min(len);
-                let lost = match self.rebuild.take() {
-                    Some(r) => r.start.min(lost.start)..r.end.max(lost.end).min(len),
-                    None => lost,
-                };
-                self.rebuild = (!lost.is_empty()).then_some(lost);
-                len
-            }
-            (true, true) => {
-                self.rebuild = None;
-                0
-            }
-        };
+        if len >= self.len {
+            return;
+        }
+        let pending = self.rebuild.take();
+        if self.ctx_from > len.saturating_sub(self.need) {
+            (self.len, self.kv_from, self.ctx_from) = (0, 0, 0);
+            return;
+        }
+        // Of the positions the window before `len` needs, those whose slots later rows took lost
+        // their K and V, and an earlier cut's are not rebuilt yet.
+        let end = pending.map_or(self.kv_from, |r| r.end).min(len);
+        self.kv_from = self.kv_from.min(len.saturating_sub(self.need));
+        self.rebuild = (self.kv_from < end).then_some(self.kv_from..end);
+        self.len = len;
+    }
+
+    /// Counts `n` more observed positions, whose rows took the slots of a ring's oldest ones.
+    fn grow(&mut self, n: u32) {
+        self.len += n;
+        if self.ring {
+            // A propose's block takes the slots after them too.
+            let kv = (self.len + self.block).saturating_sub(self.pages * PAGE);
+            self.kv_from = self.kv_from.max(kv);
+            self.ctx_from = (self.ctx_from).max(self.len.saturating_sub(self.ctx_slots));
+        }
     }
 
     /// The host bytes [`Self::save`] takes from it: its context ring's, 0 without a ring.
@@ -198,6 +209,7 @@ impl DraftCache {
         s.download(ctx, 0, &mut rows)?;
         Ok(Some(DraftContext {
             len: self.len,
+            from: self.ctx_from,
             rows: Rows::Host(rows),
         }))
     }
@@ -219,6 +231,7 @@ impl DraftCache {
         s.copy(ctx, 0, &into, 0, ctx.bytes())?;
         Ok(Ok(DraftContext {
             len: self.len,
+            from: self.ctx_from,
             rows: Rows::Device(into),
         }))
     }
@@ -241,9 +254,9 @@ impl DraftCache {
             }
             Rows::Device(rows) => Some(std::mem::replace(ctx, rows)),
         };
-        self.len = saved.len;
-        let lost = saved.len.saturating_sub(self.pages * PAGE)..saved.len;
-        self.rebuild = (!lost.is_empty()).then_some(lost);
+        (self.len, self.kv_from, self.ctx_from) = (0, saved.from, saved.from);
+        self.grow(saved.len);
+        self.rebuild = (self.kv_from < self.len).then_some(self.kv_from..self.len);
         Ok(freed)
     }
 }
@@ -253,6 +266,8 @@ impl DraftCache {
 /// model dimension a context slot, or 2 for a ring of normed f16 rows), on the host or the device.
 pub struct DraftContext {
     len: u32,
+    /// The first position whose context row it holds.
+    from: u32,
     rows: Rows,
 }
 
@@ -1279,16 +1294,13 @@ impl DflashDrafter {
                     pages,
                     len: 0,
                     ring,
-                    // What a ring keeps past its window and the block a propose writes after it.
-                    max_cut: match ring {
-                        true => {
-                            (pages * PAGE).saturating_sub(self.sh.window + 2 * self.sh.block + PAGE)
-                        }
-                        false => u32::MAX,
-                    },
+                    need: self.sh.window + self.sh.block + PAGE,
+                    block: self.sh.block,
                     ctx,
                     ctx_slots,
                     ring16: self.ring16,
+                    kv_from: 0,
+                    ctx_from: 0,
                     rebuild: None,
                 })
             })
@@ -1581,7 +1593,7 @@ impl DflashDrafter {
             self.context_kv(s, &writes, &rope, &hc, &pos, &slots)?;
         }
         for &(i, rows) in parts {
-            caches[i].len += rows.len() as u32;
+            caches[i].grow(rows.len() as u32);
         }
         Ok(())
     }

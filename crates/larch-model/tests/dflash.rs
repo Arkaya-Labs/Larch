@@ -151,8 +151,9 @@ fn asked_rows() -> bool {
 /// A ring cut back past its K and V ring's own reach (a chat's next turn past the last turn's
 /// answer) rebuilds the window from its context rows: the next proposal's logits are the ones it
 /// had at that length before the cut, with fc's f32 rows in the ring or the normed f16 ones, on
-/// f16 or q8_0 K and V pages. The normed f16 rows propose what the f32 ones do, bit for bit, and so
-/// do a drafter's wide passes ([`DflashDrafter::set_observe_wide`]: 128 rows a pass, not 16).
+/// f16 or q8_0 K and V pages, after a proposal and after an earlier cut too. The normed f16 rows
+/// propose what the f32 ones do, bit for bit, and so do a drafter's wide passes
+/// ([`DflashDrafter::set_observe_wide`]: 128 rows a pass, not 16).
 #[test]
 fn a_ring_cut_past_its_reach_rebuilds_the_window() {
     for kv in [DType::F16, DType::Q8_0] {
@@ -248,6 +249,26 @@ fn ring_cut_past_its_reach(ring16: bool, kv: DType, wide: bool) -> Vec<f32> {
             want,
             "cut {cut}, f16 ring {ring16}, {kv:?} pages, wide {wide}"
         );
+    }
+    // A cut right after a proposal, whose block took slots past the length, and two cuts in a row
+    // with fewer rows between them than the first took off: later rows took slots of the window
+    // that the cache's length alone does not show.
+    let to = |c: &mut larch_model::DraftCache, len: u32| {
+        let rows: Vec<u32> = (c.len()..len).map(|p| p % n).collect();
+        drafter.observe_rows(&s, c, &taps, &rows).unwrap();
+    };
+    for (first, second) in [(0, 80), (40, 40), (100, 60)] {
+        let mut b = drafter.cache(&dev, &s, 1024).unwrap();
+        to(&mut b, base * n + first + second);
+        if first > 0 {
+            b.truncate(base * n + second - 1);
+            to(&mut b, base * n + second);
+        }
+        logits(&b);
+        b.truncate(base * n);
+        assert_eq!(b.len(), base * n, "cuts of {first} and {second}");
+        to(&mut b, base * n);
+        assert_eq!(logits(&b), want, "cuts of {first} and {second}");
     }
     // Past the context rows too, it forgets every position, as before.
     let mut c = drafter.cache(&dev, &s, 1024).unwrap();
