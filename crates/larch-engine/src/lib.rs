@@ -1332,6 +1332,7 @@ struct Shared {
     host: Mutex<lifecycle::Host>,
     inbox: Mutex<Option<Receiver<Msg>>>,
     watch: lifecycle::Watch,
+    flusher: lifecycle::Flusher,
     epoch: Instant,
     /// `EngineOptions::clock`.
     clock: Option<Arc<AtomicU64>>,

@@ -588,8 +588,12 @@ fn pdfkit(_: &Path, _: &AtomicBool) -> Option<String> {
     None
 }
 
+/// The most of a failed child's standard error its error keeps, in bytes.
+const SAID_BYTES: usize = 300;
+
 /// `cmd`'s output, at most `MAX_FILE_BYTES`, when it exits with success within `limit`; past
-/// the limit, or once `stop` is set, it is killed and this is an error.
+/// the limit, or once `stop` is set, it is killed and this is an error. One that fails says why in
+/// the first words of its standard error, or the error would hold an exit code alone.
 pub fn output_until(
     mut cmd: Command,
     limit: Duration,
@@ -598,9 +602,17 @@ pub fn output_until(
     let mut child = (cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null()))
+        .stderr(Stdio::piped()))
     .spawn()
     .map_err(|e| e.to_string())?;
+    let mut err = child.stderr.take().expect("stderr is piped");
+    let said = thread::spawn(move || {
+        let mut start = Vec::new();
+        let _ = (&mut err).take(4096).read_to_end(&mut start);
+        // The rest is read too: a full pipe would stall the child, and a closed one end it.
+        let _ = std::io::copy(&mut err, &mut std::io::sink());
+        start
+    });
     let out = child.stdout.take().expect("stdout is piped");
     // Read on a thread of its own: a full pipe would stall the child while it is waited on.
     let reader = thread::spawn(move || {
@@ -627,10 +639,17 @@ pub fn output_until(
         let _ = child.wait();
     }
     let bytes = reader.join().map_err(|_| "its reader failed".to_owned())?;
-    match ended? {
-        status if status.success() => bytes.map_err(|e| e.to_string()),
-        status => Err(format!("it failed: {status}")),
+    let said = said.join().unwrap_or_default();
+    let status = ended?;
+    if status.success() {
+        return bytes.map_err(|e| e.to_string());
     }
+    let said = String::from_utf8_lossy(&said);
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    Err(match &said[..said.floor_char_boundary(SAID_BYTES)] {
+        "" => format!("it failed: {status}"),
+        why => format!("it failed: {status}: {why}"),
+    })
 }
 
 /// A PDF's text by the built-in reader, each page followed by a form feed as pdftotext gives it.

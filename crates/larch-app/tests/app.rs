@@ -553,9 +553,15 @@ fn undo_after_a_reload_never_reverts_the_new_engines_change() {
             .unwrap()
             .value
     };
-    app.load_model(&model).unwrap();
+    // The replies other tests stopped are process-wide (`workers::wait_stopped`), and a load
+    // unloads the engine before it, which one still ending refuses: each load waits for them.
+    let load = || {
+        assert!(larch_agent::workers::wait_stopped(DEADLINE));
+        app.load_model(&model).unwrap();
+    };
+    load();
     let a = set("max_batch_seqs", 4.0);
-    app.load_model(&model).unwrap();
+    load();
     let b = set("prefill_chunk_tokens", 256.0);
     // The new engine numbers its changes afresh, so only the engine tells them apart.
     assert_eq!(a.rev, b.rev);
@@ -919,6 +925,21 @@ fn qwen4_reads_images_with_its_own_projector() {
         assert_eq!(state.vision_error, None);
         send_palette(&app).unwrap();
     }
+}
+
+/// Without its projector, Qwen 4 says how to get one, but on a Mac, which does not download it, that
+/// it would not help there.
+#[test]
+fn qwen4_without_its_projector_gives_advice_that_works_here() {
+    let (dir, app, model, _) = qwen4_beside(|d| tiny::Projector::qwen(d, 5).gguf());
+    fs::remove_file(dir.0.join("models/mmproj-F16.gguf")).unwrap();
+    app.load_model(model.to_str().unwrap()).unwrap();
+    assert!(!app.app_state().vision);
+    let why = match cfg!(target_os = "macos") {
+        true => "Tiny Qwen 4 doesn't support image uploads on Mac yet.",
+        false => larch_agent::NO_VISION,
+    };
+    assert_eq!(send_palette(&app).unwrap_err(), why);
 }
 
 /// Another model's projector left in the folder (Inkling 2's, of another width) does not pair with

@@ -310,6 +310,27 @@ fn a_pipe_is_not_a_paper_and_a_stalled_extractor_stops() {
     );
 }
 
+/// A reader that fails (pdftotext, OCR) says why on its standard error, not only with a code.
+#[test]
+#[cfg(unix)]
+fn a_failed_child_says_why_and_one_that_says_a_lot_still_ends() {
+    let sh = |script: &str| {
+        let mut sh = std::process::Command::new("sh");
+        sh.args(["-c", script]);
+        let never = std::sync::atomic::AtomicBool::new(false);
+        read_papers::output_until(sh, std::time::Duration::from_secs(60), &never)
+    };
+    let err = sh("echo 'Syntax Error:' >&2; echo '  no pages' >&2; exit 3").unwrap_err();
+    assert!(err.starts_with("it failed: "), "{err}");
+    assert!(err.ends_with(": Syntax Error: no pages"), "{err}");
+    // Two pipes' worth of warnings neither stall the child nor grow the error.
+    let warn = "i=0; while [ $i -lt 2000 ]; do echo \"a warning of sixty-odd bytes, \
+                once for each object in a damaged file\" >&2; i=$((i+1)); done";
+    assert_eq!(sh(&format!("{warn}; echo text")).unwrap(), b"text\n");
+    let err = sh(&format!("{warn}; exit 3")).unwrap_err();
+    assert!(err.len() < 400, "{} bytes: {err}", err.len());
+}
+
 #[test]
 fn readers_run_one_per_paper_up_to_the_workers_and_the_kv_pool() {
     let workers = |max_workers| Workers {

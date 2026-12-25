@@ -979,6 +979,48 @@ fn fault_flush_sees_final_records() {
     assert_eq!(records.unwrap(), (1, 1, true));
 }
 
+/// When the calling thread started, in clock ticks since boot.
+#[cfg(target_os = "linux")]
+fn started() -> u64 {
+    let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+    // The fields after the name, which may hold spaces: `starttime` is the 22nd of all.
+    let (_, rest) = stat.rsplit_once(") ").unwrap();
+    rest.split(' ').nth(19).unwrap().parse().unwrap()
+}
+
+/// The thread that runs the hook is there before the fault: one started at the fault waited past
+/// the hook's deadline for a processor on hosted Windows runners.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_flush_thread_is_started_before_the_fault() {
+    let e = start_with(
+        options(),
+        Box::new(|_, _, _| {
+            Ok(Box::new(Faulting {
+                inner: FakeModel::new(64),
+                failure: Some(KError::DeviceLost),
+                drop_wait: None,
+            }))
+        }),
+    )
+    .unwrap();
+    let (tx, rx) = sync_channel(1);
+    e.set_fault_flush(move |_, _| tx.send(started()).unwrap())
+        .unwrap();
+    // Several ticks (10 ms each) on both sides of a thread started between the engine and its fault.
+    std::thread::sleep(Duration::from_millis(100));
+    let between = std::thread::spawn(started).join().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let request = e.submit(Request::new(vec![1], 1)).unwrap();
+    assert_eq!(
+        request.events.recv_timeout(DEADLINE).unwrap(),
+        EngineEvent::Error(EngineError::DeviceLost)
+    );
+    let flush = rx.recv_timeout(DEADLINE).unwrap();
+    e.shutdown();
+    assert!(flush < between, "started at {flush}, after {between}");
+}
+
 #[test]
 fn fault_flush_is_bounded() {
     let mode = std::env::var("LARCH_RECOVERY_CHILD").unwrap_or_default();

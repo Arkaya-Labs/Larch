@@ -3752,40 +3752,57 @@ pub fn relaunch(prefs: &Prefs, models: &[ModelEntry]) -> Option<(String, String,
 
 /// The file a repo's row offers: the best-liked quant that fits in `have` bytes, single files
 /// before split sets, else the smallest. Only a repo with no file the engine `loads` offers another
-/// quant: a Q2_K that fits is no use when the engine cannot load it. A `draft` file is a
-/// speculative-decoding helper (an MTP layer or a small drafter), never the model the repo is
-/// named for, so it comes last. When every offered file says "MTP", the word names the model itself
-/// (an `…-MTP-GGUF` repo) and marks no helper, though "draft" and "dflash" still do; when every
-/// offered file reads as a helper, none is demoted.
+/// quant: a Q2_K that fits is no use when the engine cannot load it. A helper ([`helper_in`]) comes
+/// last.
 pub fn pick_file(files: &[HfFile], have: Option<u64>) -> Option<&HfFile> {
     let at = |f: &HfFile| QUANTS.iter().position(|q| q.eq_ignore_ascii_case(&f.quant));
-    let known = files.iter().any(|f| loads(&f.quant));
-    let offered = |f: &&HfFile| !known || loads(&f.quant);
-    // By name: "draft" or "dflash" anywhere, or "mtp" as a whole word of the path (an `MTP/` folder,
-    // an `mtp-` file).
-    let mtp = |f: &HfFile| {
-        (f.file.to_ascii_lowercase())
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|w| w == "mtp")
-    };
-    let all_mtp = files.iter().filter(offered).all(mtp);
-    let helper = |f: &HfFile| {
-        let name = f.file.to_ascii_lowercase();
-        name.contains("draft") || name.contains("dflash") || (!all_mtp && mtp(f))
-    };
-    let model = files.iter().filter(offered).any(|f| !helper(f));
-    let draft = |f: &HfFile| model && helper(f);
+    let draft = helper_in(files);
     let rank = |f: &HfFile| {
         (if draft(f) { 1000 } else { 0 })
             + (if f.parts.len() > 1 { 100 } else { 0 })
             + at(f).unwrap_or(99)
     };
-    let mut c: Vec<&HfFile> = files.iter().filter(offered).collect();
+    let mut c: Vec<&HfFile> = files.iter().filter(offered_in(files)).collect();
     c.sort_by_key(|f| (rank(f), f.size_bytes));
     c.iter()
         .find(|f| !draft(f) && have.is_none_or(|h| f.size_bytes + logic::GIB as u64 <= h))
         .or_else(|| c.iter().min_by_key(|f| (draft(f), f.size_bytes)))
         .copied()
+}
+
+/// The files a repo's opened list shows: all but its helpers ([`helper_in`]). A 1.1 GB drafter stood
+/// there as if it were a small quant of the model, and it answers nothing on its own.
+pub fn quants(files: &[HfFile]) -> impl Iterator<Item = &HfFile> {
+    let helper = helper_in(files);
+    files.iter().filter(move |f| !helper(f))
+}
+
+/// Whether a repo of `files` offers a file: one the engine `loads`, or any when it loads none.
+fn offered_in(files: &[HfFile]) -> impl Fn(&&HfFile) -> bool + Copy {
+    let known = files.iter().any(|f| loads(&f.quant));
+    move |f| !known || loads(&f.quant)
+}
+
+/// Whether a file of a repo of `files` is a speculative-decoding helper (an MTP layer or a small
+/// drafter), never the model the repo is named for. When every offered file says "MTP", the word
+/// names the model itself (an `…-MTP-GGUF` repo) and marks no helper, though "draft" and "dflash"
+/// still do; when every offered file reads as a helper, none is one.
+fn helper_in(files: &[HfFile]) -> impl Fn(&HfFile) -> bool + use<> {
+    let offered = offered_in(files);
+    // By name: "draft" or "dflash" anywhere, or "mtp" as a whole word of the path (an `MTP/` folder,
+    // an `mtp-` file).
+    let mtp = move |f: &HfFile| {
+        (f.file.to_ascii_lowercase())
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w == "mtp")
+    };
+    let all_mtp = files.iter().filter(offered).all(mtp);
+    let helper = move |f: &HfFile| {
+        let name = f.file.to_ascii_lowercase();
+        name.contains("draft") || name.contains("dflash") || (!all_mtp && mtp(f))
+    };
+    let model = files.iter().filter(offered).any(|f| !helper(f));
+    move |f| model && helper(f)
 }
 
 /// How a saved result starts when the user declined its call (larch-agent's `run`, in either
@@ -8478,6 +8495,8 @@ mod tests {
             file("Q4_K_M", 9., 2),
         ];
         assert_eq!(pick_file(&f, have).unwrap().size_bytes, f[2].size_bytes);
+        // Nor does its opened list, which keeps every quant of the model.
+        assert_eq!(quants(&f).collect::<Vec<_>>(), [&f[2]]);
         // "mtp" inside another word is not a helper.
         let named = [
             helper("smtp-model-Q4_K_M.gguf", "Q4_K_M"),
@@ -8505,6 +8524,7 @@ mod tests {
             pick_file(&plain, have).unwrap().quant
         );
         assert_eq!(pick_file(&all, have).unwrap().quant, "Q4_K_M");
+        assert_eq!(quants(&all).count(), 3);
         // Such a repo's dflash helper is still a helper.
         let f = [named("Q4_K_M", 21.), {
             let mut d = named("Q4_K_M", 1.1);

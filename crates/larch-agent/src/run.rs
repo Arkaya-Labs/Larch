@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     thread::{self, JoinHandle},
@@ -42,7 +42,7 @@ use crate::{
         doc::reader::{self, Followup},
         read_papers, research, web_answer,
     },
-    tool::{self, Permission, Registry, Tool, ToolError, ToolSpec},
+    tool::{self, Permission, Registry, Tool, ToolCtx, ToolError, ToolSpec},
     web::fetch::Seen,
     workers,
 };
@@ -54,6 +54,24 @@ const NOT_RUN: &str = "[agent] Not run:";
 /// The line after the results that reach `MAX_CALLS`, whose next step is shown no tools.
 const CAPPED: &str = "[agent] This turn has made all the tool calls it may. Answer the user now \
 with what the results above show.";
+
+/// What a call that opens or searches only pinned documents gets in place of a run
+/// (`Agent::only_pinned`).
+const PINNED_HINT: &str = "Not opened: its whole text is already above, in the user's documents, \
+with a mark on each page. Answer from it now.";
+
+/// The tool `.0`, whose call is answered with `.1` in place of a run: audited as the call it is.
+struct Told<'a>(&'a dyn Tool, &'static str);
+
+impl Tool for Told<'_> {
+    fn spec(&self) -> ToolSpec {
+        self.0.spec()
+    }
+
+    fn call(&self, _: &Value, _: &ToolCtx) -> Result<String, ToolError> {
+        Ok(self.1.into())
+    }
+}
 
 /// Tokens the summary step of a compaction may generate, on every family: one as long as a chat
 /// step's room (1,024 tokens for a call, plus the thinking budget) would leave the history just
@@ -2206,11 +2224,10 @@ impl<'a> Turn<'a> {
         let (tell, progress) = mpsc::channel();
         let (tell_helpers, helpers) = mpsc::channel();
         // The turn's earlier skill calls keep their helpers: this one's come after them.
-        let from = a
-            .helpers
-            .lock()
+        let earlier = (a.helpers.lock())
             .unwrap_or_else(PoisonError::into_inner)
             .len();
+        let next = Arc::new(AtomicUsize::new(earlier));
         let papers = call.name == read_papers::TOOL;
         let web = |progress| web_answer::WebTool {
             engine: Some((a.larch.clone(), a.web, workers, Arc::clone(&a.registry))),
@@ -2273,11 +2290,8 @@ impl<'a> Turn<'a> {
         let thread = thread::Builder::new()
             .name(call.name.clone())
             .spawn(move || {
-                // ponytail: each search numbers its helpers from `from`, so beside one another
-                // they share ids and the board shows the latest; number them apart if the board
-                // shows web helpers.
                 let first = || {
-                    crate::workers::telling(tell_helpers.clone(), from, || {
+                    crate::workers::telling(tell_helpers.clone(), next.clone(), || {
                         tool::run(&*tool, &args, &ctx, &audit, event.clone())
                     })
                 };
@@ -2287,10 +2301,10 @@ impl<'a> Turn<'a> {
                         let ran = thread::scope(|s| {
                             let others: Vec<_> = (more.into_iter())
                                 .map(|(tool, args)| {
-                                    let (to, ctx, audit) = (tell_helpers.clone(), &ctx, &audit);
-                                    let event = event.clone();
+                                    let (to, next) = (tell_helpers.clone(), next.clone());
+                                    let (ctx, audit, event) = (&ctx, &audit, event.clone());
                                     s.spawn(move || {
-                                        crate::workers::telling(to, from, || {
+                                        crate::workers::telling(to, next, || {
                                             tool::run(&tool, &args, ctx, audit, event)
                                         })
                                     })
@@ -2545,9 +2559,12 @@ impl<'a> Turn<'a> {
             .get(&call.name)
             .expect("a validated call names a registered tool");
         let write = tool.spec().permission == Permission::WriteLocal;
+        let held = a.only_pinned(call);
+        let told = Told(tool, PINNED_HINT);
+        let tool: &dyn Tool = if held { &told } else { tool };
         let ran = tool::run(tool, &call.args, &a.ctx, &a.audit, event);
         let mut content = self.took(call, ran, write, resolved);
-        if call.name == "read_file" && self.agent.read_by_papers(call) {
+        if call.name == "read_file" && !held && self.agent.read_by_papers(call) {
             content = format!("{content}\n\n{}", read_papers::READ_FILE_HINT);
         }
         // The misspelled call again is this call again.
@@ -2953,6 +2970,40 @@ impl Agent {
         });
         self.marks.untrusted.set(self.marks.untrusted.get() || now);
         self.marks.untrusted.get()
+    }
+
+    /// Whether `call` opens or searches only files whose whole text is in the system prompt
+    /// (`pin_documents`), each as it was read. The rules there ask for no such call, and a model
+    /// made three or four before it answered all the same (Mac, 24 Nov), each a step that brought
+    /// a part of what it had. The tools stay on the list: another file is theirs to read, and the
+    /// list is part of the pinned prefix. A text file is still opened: the prompt holds it tidied
+    /// (`source::doc`), and one written back from there would lose its indentation.
+    fn only_pinned(&self, call: &ToolCall) -> bool {
+        let Some((docs, _)) = &self.pinned else {
+            return false;
+        };
+        let path = match call.name.as_str() {
+            "read_file" => call.args["path"].as_str(),
+            // search_files' own default.
+            "search_files" => call.args["path"].as_str().or(Some(".")),
+            _ => None,
+        };
+        let Some(Ok(path)) = path.map(|p| self.ctx.resolve(p, false)) else {
+            return false;
+        };
+        let there = ToolCtx {
+            allowed: vec![path],
+            ..self.ctx.clone()
+        };
+        let files = ask_docs::documents(&there).unwrap_or_default();
+        let data = &self.ctx.data_dir;
+        let record = source::load(data, &self.chat_id).unwrap_or_default();
+        let held: Vec<PathBuf> = (docs.iter())
+            .filter(|d| call.name != "read_file" || d.rep != folio::Rep::Text)
+            .filter_map(|d| record.get(d.index).filter(|e| e.sha256 == d.sha256))
+            .filter_map(|e| source::original(data, e))
+            .collect();
+        !files.is_empty() && files.iter().all(|(_, file)| held.contains(file))
     }
 
     /// Whether `call`, a read_file, reads a file a read_papers call of this chat read while

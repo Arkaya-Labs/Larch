@@ -8,7 +8,7 @@ use std::{
     fs,
     io::Cursor,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::Duration,
 };
 
@@ -7249,6 +7249,91 @@ fn an_answer_from_the_chats_own_text_is_not_withdrawn_for_a_web_search() {
     };
     asks("Remember for now: Sarah was born in 1990.", "Noted.");
     asks("When was Sarah born?", "Sarah was born in 1990.");
+
+/// A model on a pinned document opened and searched it all the same, three or four calls a
+/// question (Mac, 24 Nov): the document's own calls give nothing it does not have.
+#[test]
+fn a_call_that_opens_a_pinned_document_is_answered_without_a_read_and_another_files_runs() {
+    let fake = Fake::new(32768);
+    let (lease, other) = (
+        fake.files().join("lease/lease.md"),
+        fake.files().join("other.md"),
+    );
+    fs::create_dir_all(lease.parent().unwrap()).unwrap();
+    fs::write(&lease, "- Terms\n  - Rent is $1,200 a month.\n").unwrap();
+    fs::write(&other, "The gate code is 4417.\n").unwrap();
+    let mut agent = fake.agent();
+    let chat = agent.chat_id().to_owned();
+    let stop = AtomicBool::new(false);
+    // The real path, as the documents' list gives it.
+    let real = fs::canonicalize(&lease).unwrap();
+    let doc = larch_agent::folio::store(&fake.data(), &chat, "lease.md", &real, &stop, None);
+    agent
+        .pin_documents(Some(vec![doc.unwrap().unwrap()]))
+        .unwrap();
+    // What the model is fed once it has made `name`'s call with `args`.
+    let mut fed = |name: &str, args: Value| {
+        let before = fake.fed_tokens();
+        fake.say(&call(name, args));
+        fake.say("$1,200.");
+        let got = events(agent.turn("What is the rent?").unwrap());
+        assert_eq!(text(&got), "$1,200.", "{got:?}");
+        fake.fed_from(before)
+    };
+    let told = "Not opened: its whole text is already above";
+    // A text file still opens: its text above is tidied, and an edit starts from the exact one.
+    let read = fed("read_file", json!({"path": "lease/lease.md"}));
+    assert!(read.contains("  - Rent is $1,200 a month."), "{read}");
+    let search = json!({"query": "rent", "path": "lease"});
+    let searched = fed("search_files", search.clone());
+    assert!(
+        searched.contains(told) && !searched.contains("lines as read"),
+        "{searched}"
+    );
+    // The other file, and a search that covers it, run as ever.
+    let read = fed("read_file", json!({"path": "other.md"}));
+    assert!(read.contains("The gate code is 4417."), "{read}");
+    let searched = fed("search_files", json!({"query": "gate code"}));
+    assert!(searched.contains("other.md:1: The gate"), "{searched}");
+    // The file as it is now is not the text above.
+    fs::write(&lease, "Rent is $1,350 a month from May.\n").unwrap();
+    let read = fed("read_file", json!({"path": "lease/lease.md"}));
+    assert!(read.contains("Rent is $1,350 a month"), "{read}");
+    let searched = fed("search_files", search);
+    assert!(searched.contains("lines as read"), "{searched}");
+    // The calls answered without a run are in the audit log as calls.
+    let calls = audit(&fake);
+    let calls = calls.iter().filter(|e| e["tool"].is_string());
+    assert_eq!(calls.count(), 6);
+}
+
+/// A PDF's text above is what `read_file` gives of it, so opening it adds nothing.
+#[test]
+fn a_read_of_a_pinned_pdf_is_answered_without_a_run() {
+    let fake = Fake::new(32768);
+    let letter = fake.files().join("letter.pdf");
+    let bench = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../bench/agent/dashboard/docs"
+    );
+    fs::copy(format!("{bench}/letter-rent-renewal-2026-10.pdf"), &letter).unwrap();
+    let mut agent = fake.agent();
+    let chat = agent.chat_id().to_owned();
+    let stop = AtomicBool::new(false);
+    let real = fs::canonicalize(&letter).unwrap();
+    let doc = larch_agent::folio::store(&fake.data(), &chat, "letter.pdf", &real, &stop, None);
+    agent
+        .pin_documents(Some(vec![doc.unwrap().unwrap()]))
+        .unwrap();
+    let before = fake.fed_tokens();
+    fake.say(&call("read_file", json!({"path": "letter.pdf"})));
+    fake.say("It goes up.");
+    events(agent.turn("What happens to the rent?").unwrap());
+    let read = fake.fed_from(before);
+    assert!(
+        read.contains("Not opened: its whole text is already above"),
+        "{read}"
+    );
 }
 
 #[test]
