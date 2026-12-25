@@ -2019,7 +2019,10 @@ fn host_available(p: &larch_kernels::DeviceProps) -> Option<u64> {
 
 /// `spec` ([`Model::page_spec`]) where a load may move history pages to the SSD: its KV in f16 on a
 /// device that runs the fetch step (CPU, Metal), and no drafter, whose own attention reads the
-/// block table with no fetch step.
+/// block table with no fetch step. None where the user keeps chats' KV off the disk
+/// ([`crate::kv_off_disk`]): the pool then holds the whole context.
+// ponytail: the page file is outside the spill budget and folder, and nothing checks the room left
+// on its disk; count it in `Scheduler::disk_held` if a long chat ever fills one.
 pub(crate) fn pages_on(
     spec: Option<PageSpec>,
     backend: KBackend,
@@ -2027,7 +2030,7 @@ pub(crate) fn pages_on(
     drafting: bool,
 ) -> Option<PageSpec> {
     let fetches = matches!(backend, KBackend::Cpu | KBackend::Metal);
-    spec.filter(|_| fetches && kv == DType::F16 && !drafting)
+    spec.filter(|_| fetches && kv == DType::F16 && !drafting && !crate::kv_off_disk())
 }
 
 /// The context a load's KV pool must hold whole: all of `max_context`, or where history pages may
@@ -19789,6 +19792,33 @@ mod tests {
             }
             let stats = h.guess_stats();
             assert!(seated >= 3 && stats.rounds > 0, "{seated} {stats:?}");
+        }
+
+        /// `LARCH_KV_SPILL_BYTES=0` keeps chats' KV off the disk, the history pages' file too; one
+        /// that is not a number says so, as the spill budget reads it, and any budget leaves them.
+        #[test]
+        fn no_spill_bytes_keep_the_history_pages_off_the_disk() {
+            use crate::engine::pages_on;
+            use larch_kernels::{Backend, DType};
+            let spec = larch_model::PageSpec {
+                first_pages: 1,
+                last_pages: 1,
+                cells_per_block: 1,
+                cache_cells: 1,
+                plane_groups: 1,
+                ghosts_per_cell: 1,
+                outside_bytes: 0,
+                outside_page_bytes: 0,
+                outside_plane_bytes: 0,
+            };
+            let on = |set: Option<&'static str>| {
+                crate::FAKE_SPILL.set(Some(set));
+                let on = pages_on(Some(spec), Backend::Metal, DType::F16, false).is_some();
+                crate::FAKE_SPILL.set(None);
+                on
+            };
+            let got = [None, Some("1000000"), Some("0"), Some(" 0 "), Some("none")].map(on);
+            assert_eq!(got, [true, true, false, false, false]);
         }
 
         /// A model without an MTP block refuses the MTP drafter at load.
