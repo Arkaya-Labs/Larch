@@ -4,13 +4,13 @@
 //! (`Hub::chat_tools`). A remote server behind OAuth is signed in to with `Hub::sign_in`.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Sender},
     },
     time::Duration,
@@ -50,7 +50,8 @@ struct Entry {
     saved: McpServer,
     live: Arc<Server>,
     state: State,
-    /// Bumped by a new sign-in, a removal or a turn-off: an older sign-in's result is dropped.
+    /// Moved ([`next_attempt`]) by a new sign-in, a sign-out, a cancel or a turn-off: an older
+    /// sign-in's result is dropped.
     attempt: u64,
     /// Where a pasted final URL goes while a sign-in waits.
     paste: Option<Sender<String>>,
@@ -70,9 +71,19 @@ struct AuthFile {
     clients: BTreeMap<String, Registered>,
 }
 
+/// A sign-in attempt's number, never given twice: a sign-in begun on a server since removed is
+/// not taken for one on the server added again under its id.
+fn next_attempt() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// The installed servers and their connections.
 pub struct Hub {
     file: PathBuf,
+    /// Every install this copy of Larch has listed: one in mcp.json that is not here was added by
+    /// another copy running on the same folder, and stays there ([`Hub::save`]).
+    listed: Mutex<BTreeSet<String>>,
     auth_file: Arc<(PathBuf, Mutex<AuthFile>)>,
     logs: PathBuf,
     emit: Emit,
@@ -98,6 +109,35 @@ fn read_saved<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
             T::default()
         }
     }
+}
+
+/// Holds `path`'s lock file until it is dropped, so two copies of Larch on one data folder change
+/// `path` in turn. Best effort: on a disk without file locks the change goes ahead.
+fn hold(path: &Path) -> Option<fs::File> {
+    let file = (fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true))
+    .open(path.with_extension("lock"))
+    .ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
+/// Makes `change` to mcp-auth.json as it is on disk now, where another copy of Larch may have
+/// saved a sign-in since this one read it, and keeps the result in memory too, saved or not.
+fn change_auth(
+    (path, held): &(PathBuf, Mutex<AuthFile>),
+    change: impl FnOnce(&mut AuthFile),
+) -> Result<(), String> {
+    let mut f = lock(held);
+    let _turn = hold(path);
+    if let Some(now) = (fs::read(path).ok()).and_then(|b| serde_json::from_slice(&b).ok()) {
+        *f = now;
+    }
+    change(&mut f);
+    let json = serde_json::to_vec_pretty(&*f).map_err(|e| e.to_string())?;
+    write_private(path, &json)
 }
 
 /// The temporary file [`write_private`] writes `path` through.
@@ -138,12 +178,9 @@ struct Trusted {
     install: String,
 }
 
-impl Tool for Trusted {
-    fn spec(&self) -> ToolSpec {
-        self.tool.spec()
-    }
-
-    fn call(&self, args: &serde_json::Value, ctx: &ToolCtx) -> Result<String, ToolError> {
+impl Trusted {
+    /// Refused once the server is off, untrusted or gone.
+    fn check(&self) -> Result<(), ToolError> {
         let entries = self.entries.upgrade();
         let live = entries.as_ref().is_some_and(|entries| {
             (lock(entries).iter()).any(|e| {
@@ -158,7 +195,28 @@ impl Tool for Trusted {
                 "this server is no longer trusted in tasks".into(),
             ));
         }
+        Ok(())
+    }
+}
+
+impl Tool for Trusted {
+    fn spec(&self) -> ToolSpec {
+        self.tool.spec()
+    }
+
+    fn call(&self, args: &serde_json::Value, ctx: &ToolCtx) -> Result<String, ToolError> {
+        self.check()?;
         self.tool.call(args, ctx)
+    }
+
+    fn call_or_stop(
+        &self,
+        args: &serde_json::Value,
+        ctx: &ToolCtx,
+        stop: &AtomicBool,
+    ) -> Result<String, ToolError> {
+        self.check()?;
+        self.tool.call_or_stop(args, ctx, stop)
     }
 
     fn prepare(
@@ -222,6 +280,7 @@ impl Hub {
             auth_file: Arc::new((auth_path, Mutex::new(auth))),
             file,
             logs: data.join("mcp-logs"),
+            listed: Mutex::default(),
             emit,
             version: Arc::new(AtomicU64::new(0)),
         };
@@ -232,12 +291,13 @@ impl Hub {
             if !persisted {
                 s.install = new_install();
             }
+            lock(&hub.listed).insert(s.install.clone());
             let live = hub.server(&s);
             lock(&hub.entries).push(Entry {
                 state: State::Off,
                 saved: s,
                 live,
-                attempt: 0,
+                attempt: next_attempt(),
                 paste: None,
                 step_up: None,
                 persisted,
@@ -277,13 +337,12 @@ impl Hub {
                 // Called by `Auth` as it commits a sign-in, a refresh or a sign-out; its error says
                 // the file still holds the old sign-in.
                 let save: oauth::SaveGrant = Box::new(move |g: Option<&Grant>| {
-                    let mut f = lock(&store.1);
-                    match g {
-                        Some(g) => f.grants.insert(id.clone(), g.clone()),
-                        None => f.grants.remove(&id),
-                    };
-                    let json = serde_json::to_vec_pretty(&*f).map_err(|e| e.to_string())?;
-                    write_private(&store.0, &json)
+                    change_auth(&store, |f| {
+                        match g {
+                            Some(g) => f.grants.insert(id.clone(), g.clone()),
+                            None => f.grants.remove(&id),
+                        };
+                    })
                 });
                 Some(Arc::new(Auth::new(grant, save)))
             }
@@ -292,16 +351,21 @@ impl Hub {
         let live = Server::with_auth(&s.id, s.transport.clone(), log, auth);
         // A call in a chat that finds the sign-in gone shows on the card. The entries are held
         // weakly: they own this server, so a strong hold would keep both alive past the hub.
-        let (entries, emit, version, id) = (
+        let (entries, emit, version, id, install) = (
             Arc::downgrade(&self.entries),
             self.emit.clone(),
             self.version.clone(),
             s.id.clone(),
+            s.install.clone(),
         );
         live.set_on_needs_auth(Arc::new(move |e: &McpError| {
             let Some(entries) = entries.upgrade() else {
                 return;
             };
+            // A removed server's late answer says nothing of the one added again under its id.
+            if !(lock(&entries).iter()).any(|x| x.saved.id == id && x.saved.install == install) {
+                return;
+            }
             needs_auth(&entries, &id, e);
             version.fetch_add(1, Ordering::Relaxed);
             emit(Event::Mcp(McpChanged { id: id.clone() }));
@@ -338,7 +402,7 @@ impl Hub {
                 saved: server.clone(),
                 live,
                 state: State::Off,
-                attempt: 0,
+                attempt: next_attempt(),
                 paste: None,
                 step_up: None,
                 persisted: false,
@@ -357,7 +421,7 @@ impl Hub {
 
     /// Uninstalls a server: its connection closes, its program stops, its sign-in is forgotten.
     pub fn remove(&self, id: &str) -> Result<(), String> {
-        let live = {
+        let (live, forgotten) = {
             let mut entries = lock(&self.entries);
             let at = (entries.iter().position(|e| e.saved.id == id)).ok_or_else(|| unknown(id))?;
             let e = entries.remove(at);
@@ -366,10 +430,12 @@ impl Hub {
                 entries.insert(at, e);
                 return Err(err);
             }
-            e.live
+            // Before the lock goes and ahead of the close, which may wait: sign-ins are saved by
+            // id, and a server added again under this one would take this sign-in, or lose its own.
+            let forgotten = e.live.auth().map_or(Ok(()), |a| a.set(None));
+            (e.live, forgotten)
         };
         live.close();
-        let forgotten = live.auth().map_or(Ok(()), |a| a.set(None));
         self.bump();
         forgotten.map_err(|e| {
             format!("the server is removed, but its saved sign-in could not be deleted ({e}): it stays in mcp-auth.json until the file can be written")
@@ -380,8 +446,15 @@ impl Hub {
     pub fn set_trusted(&self, id: &str, on: bool) -> Result<(), String> {
         let mut entries = lock(&self.entries);
         let e = (entries.iter_mut().find(|e| e.saved.id == id)).ok_or_else(|| unknown(id))?;
-        e.saved.trusted = on;
-        self.save(&mut entries)?;
+        let was = std::mem::replace(&mut e.saved.trusted, on);
+        if let Err(err) = self.save(&mut entries) {
+            // Trust that could not be saved is not given; taken back, it is gone for this session
+            // even so.
+            if let Some(e) = entries.iter_mut().find(|e| e.saved.id == id) {
+                e.saved.trusted = was && on;
+            }
+            return Err(err);
+        }
         drop(entries);
         (self.emit)(Event::Mcp(McpChanged { id: id.into() }));
         Ok(())
@@ -401,7 +474,7 @@ impl Hub {
             let e = &mut entries[at];
             if !on {
                 e.state = State::Off;
-                e.attempt += 1;
+                e.attempt = next_attempt();
                 e.paste = None;
             }
             e.live.clone()
@@ -418,23 +491,21 @@ impl Hub {
     /// Connects now (if it is not) and lists the tools.
     pub fn test(&self, id: &str) -> Result<Vec<McpToolInfo>, String> {
         let live = self.live(id)?;
-        self.set_state(id, State::Connecting);
+        self.set_state(id, &live, State::Connecting);
         let got = live.connect();
-        // Testing a server that is off does not leave it running.
-        let on = lock(&self.entries)
-            .iter()
-            .any(|e| e.saved.id == id && e.saved.enabled);
-        match &got {
-            Ok(_) if on => self.set_state(id, State::Connected),
-            Ok(_) => {
+        // Testing a server that is off leaves it neither running nor able to start again.
+        let on =
+            (lock(&self.entries).iter()).any(|e| Arc::ptr_eq(&e.live, &live) && e.saved.enabled);
+        let state = match &got {
+            _ if !on => {
                 live.close();
-                self.set_state(id, State::Off);
+                State::Off
             }
-            Err(e @ McpError::NeedsAuth { .. }) => {
-                self.set_state(id, State::NeedsAuth(e.to_string()))
-            }
-            Err(e) => self.set_state(id, State::Error(e.to_string())),
-        }
+            Ok(_) => State::Connected,
+            Err(e @ McpError::NeedsAuth { .. }) => State::NeedsAuth(e.to_string()),
+            Err(e) => State::Error(e.to_string()),
+        };
+        self.set_state(id, &live, state);
         self.bump();
         got.map(|tools| tools.iter().map(|t| info(id, t)).collect())
             .map_err(|e| e.to_string())
@@ -454,12 +525,13 @@ impl Hub {
             if own_auth(&e.saved.transport) {
                 return Err("this server uses the Authorization header you set; remove it to sign in instead".into());
             }
-            e.attempt += 1;
+            // A sign-out, a cancel or a removal from here on wins: each moves the attempt, or takes
+            // the entry, and this sign-in commits only as this attempt. One that waited is over.
+            e.attempt = next_attempt();
+            e.paste = None;
             (url.clone(), e.live.clone(), e.attempt, e.step_up.clone())
         };
         let auth = live.auth().cloned().ok_or("this server has no sign-in")?;
-        // A sign-out from here on wins: this sign-in commits only at this generation.
-        let generation = auth.generation();
         let challenge = oauth::probe(&url);
         let (resource, server) = oauth::discover(&url, &challenge).map_err(|e| e.to_string())?;
         // A registered client is reused while its loopback port is free; else register again.
@@ -475,15 +547,16 @@ impl Hub {
             None => {
                 let c = oauth::register(&server, &callback.redirect_uri())
                     .map_err(|e| e.to_string())?;
-                let mut f = lock(&self.auth_file.1);
-                f.clients.insert(server.issuer.clone(), c.clone());
-                if let Ok(json) = serde_json::to_vec_pretty(&*f) {
-                    write_private(&self.auth_file.0, &json)?;
-                }
+                change_auth(&self.auth_file, |f| {
+                    f.clients.insert(server.issuer.clone(), c.clone());
+                })?;
                 c
             }
         };
-        // The scope a call was refused for (step-up), else the server's challenge, else its metadata.
+        // The scope a call was refused for (step-up) and those the sign-in it replaces has, else the
+        // server's challenge, else its metadata.
+        let had = (lock(&self.auth_file.1).grants.get(id)).and_then(|g| g.scope.clone());
+        let step_up = step_up.map(|new| with_scopes(&new, had.as_deref().unwrap_or_default()));
         let scope = (step_up.or_else(|| challenge.scope.clone()))
             .or_else(|| (!resource.scopes.is_empty()).then(|| resource.scopes.join(" ")));
         let verifier = oauth::random_token(32);
@@ -502,7 +575,11 @@ impl Hub {
             .and_then(|u| u.host_str().map(str::to_owned))
             .unwrap_or_default();
         let (tx, pasted) = mpsc::channel();
-        if let Some(e) = lock(&self.entries).iter_mut().find(|e| e.saved.id == id) {
+        {
+            let mut entries = lock(&self.entries);
+            let e = (entries.iter_mut())
+                .find(|e| e.saved.id == id && e.attempt == attempt)
+                .ok_or("the sign-in was stopped before the browser opened")?;
             e.paste = Some(tx);
             e.state = State::NeedsAuth(format!("finish signing in at {host} in your browser"));
         }
@@ -524,6 +601,19 @@ impl Hub {
                 (callback.wait(&state, SIGN_IN_WAIT, &pasted, &|| !current())).and_then(|code| {
                     oauth::exchange(&server, &client, &code, &verifier, &resource.resource)
                 });
+            // A reused registration the sign-in service may have forgotten (a restart, an expired
+            // secret): dropped, so the next sign-in registers again rather than fail the same way
+            // until mcp-auth.json is edited by hand. After a cancel too: the service's page that
+            // says it does not know Larch is what the user cancels at.
+            if let (Err(_), Some(c)) = (&done, &reused) {
+                // Unsaved, it is gone for this session all the same, and the next sign-in's
+                // registration writes the file again.
+                let _ = change_auth(&auth_file, |f| {
+                    if (f.clients.get(&server.issuer)).is_some_and(|x| x.client_id == c.client_id) {
+                        f.clients.remove(&server.issuer);
+                    }
+                });
+            }
             if !current() {
                 return; // a newer sign-in, a removal or a turn-off took over
             }
@@ -536,11 +626,11 @@ impl Hub {
             });
             let state = match grant {
                 Ok(grant) => {
-                    // Kept only if no sign-out (or newer sign-in) came since this one began, nor a
-                    // cancel since the check above; a save that fails still leaves it signed in
-                    // for this session.
+                    // Kept only if no sign-out, cancel or newer sign-in came since this one began.
+                    // The old sign-in's refresh meanwhile does not count: this one replaces it. A
+                    // save that fails still leaves it signed in for this session.
                     let kept = commit_sign_in(&entries, &id, attempt, || {
-                        !matches!(auth.set_if(generation, Some(grant)), Ok(false))
+                        let _ = auth.set(Some(grant));
                     });
                     if !kept {
                         return;
@@ -552,25 +642,7 @@ impl Hub {
                         Err(e) => State::Error(e.to_string()),
                     }
                 }
-                Err(e) => {
-                    // A reused registration the sign-in service may have forgotten (a restart,
-                    // an expired secret): dropped, so the next sign-in registers again rather
-                    // than fail the same way until mcp-auth.json is edited by hand.
-                    if let Some(c) = &reused {
-                        let mut f = lock(&auth_file.1);
-                        if (f.clients.get(&server.issuer))
-                            .is_some_and(|x| x.client_id == c.client_id)
-                        {
-                            f.clients.remove(&server.issuer);
-                            // Unsaved, it is gone for this session all the same, and the next
-                            // sign-in's registration writes the file again.
-                            if let Ok(json) = serde_json::to_vec_pretty(&*f) {
-                                let _ = write_private(&auth_file.0, &json);
-                            }
-                        }
-                    }
-                    State::NeedsAuth(e.to_string())
-                }
+                Err(e) => State::NeedsAuth(e.to_string()),
             };
             if let Some(e) = lock(&entries)
                 .iter_mut()
@@ -613,15 +685,17 @@ impl Hub {
     /// way is dropped. `Err` when the saved sign-in could not be deleted: it is gone for this
     /// session, but would come back at the next start.
     pub fn sign_out(&self, id: &str) -> Result<(), String> {
-        let live = self.live(id)?;
-        // The attempt first: a sign-in waiting for the browser stops before it commits.
-        if let Some(e) = lock(&self.entries).iter_mut().find(|e| e.saved.id == id) {
-            e.attempt += 1;
+        let (live, forgotten) = {
+            let mut entries = lock(&self.entries);
+            let e = (entries.iter_mut().find(|e| e.saved.id == id)).ok_or_else(|| unknown(id))?;
+            // The attempt first: a sign-in waiting for the browser stops before it commits.
+            e.attempt = next_attempt();
             e.paste = None;
             e.step_up = None;
             e.state = State::NeedsAuth("signed out".into());
-        }
-        let forgotten = live.auth().map_or(Ok(()), |a| a.set(None));
+            let forgotten = e.live.auth().map_or(Ok(()), |a| a.set(None));
+            (e.live.clone(), forgotten)
+        };
         live.reconnect();
         self.bump();
         (self.emit)(Event::Mcp(McpChanged { id: id.into() }));
@@ -636,7 +710,7 @@ impl Hub {
     pub fn cancel_sign_in(&self, id: &str) -> Result<(), String> {
         let mut entries = lock(&self.entries);
         let e = (entries.iter_mut().find(|e| e.saved.id == id)).ok_or_else(|| unknown(id))?;
-        e.attempt += 1;
+        e.attempt = next_attempt();
         e.paste = None;
         drop(entries);
         self.connect_later(id);
@@ -731,8 +805,9 @@ impl Hub {
             .ok_or_else(|| unknown(id))
     }
 
-    fn set_state(&self, id: &str, state: State) {
-        if let Some(e) = lock(&self.entries).iter_mut().find(|e| e.saved.id == id) {
+    /// Shows `state` on `live`'s card, unless `live` was removed meanwhile.
+    fn set_state(&self, id: &str, live: &Arc<Server>, state: State) {
+        if let Some(e) = (lock(&self.entries).iter_mut()).find(|e| Arc::ptr_eq(&e.live, live)) {
             e.state = state;
         }
         (self.emit)(Event::Mcp(McpChanged { id: id.into() }));
@@ -742,7 +817,7 @@ impl Hub {
     /// the first time), and the UI waits on nothing.
     fn connect_later(&self, id: &str) {
         let Ok(live) = self.live(id) else { return };
-        self.set_state(id, State::Connecting);
+        self.set_state(id, &live, State::Connecting);
         let (entries, emit, version, id) = (
             self.entries.clone(),
             self.emit.clone(),
@@ -752,7 +827,7 @@ impl Hub {
         std::thread::spawn(move || {
             let got = live.connect();
             let mut list = lock(&entries);
-            match list.iter_mut().find(|e| e.saved.id == id) {
+            match list.iter_mut().find(|e| Arc::ptr_eq(&e.live, &live)) {
                 // Turned off or removed while it connected: the connection goes.
                 Some(e) if !e.saved.enabled => {
                     e.state = State::Off;
@@ -777,8 +852,23 @@ impl Hub {
         });
     }
 
+    /// Writes mcp.json: `entries`, then the servers another copy of Larch on this folder added
+    /// since, which this one lists at its next start.
+    // ponytail: a server the other copy removed comes back with this one's next save; one list
+    // shared by every copy needs the file watched, for the day two at once is a common setup.
     fn save(&self, entries: &mut [Entry]) -> Result<(), String> {
-        let saved: Vec<&McpServer> = entries.iter().map(|e| &e.saved).collect();
+        let _turn = hold(&self.file);
+        let mut listed = lock(&self.listed);
+        listed.extend(entries.iter().map(|e| e.saved.install.clone()));
+        let on_disk: Vec<McpServer> = (fs::read(&self.file).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let others = (on_disk.iter()).filter(|s| {
+            !s.install.is_empty()
+                && !listed.contains(&s.install)
+                && entries.iter().all(|e| e.saved.id != s.id)
+        });
+        let saved: Vec<&McpServer> = entries.iter().map(|e| &e.saved).chain(others).collect();
         let json = serde_json::to_vec_pretty(&saved).map_err(|e| e.to_string())?;
         write_private(&self.file, &json)?;
         entries.iter_mut().for_each(|e| e.persisted = true);
@@ -793,12 +883,25 @@ fn commit_sign_in(
     entries: &Mutex<Vec<Entry>>,
     id: &str,
     attempt: u64,
-    commit: impl FnOnce() -> bool,
+    commit: impl FnOnce(),
 ) -> bool {
     let held = lock(entries);
-    held.iter()
-        .any(|e| e.saved.id == id && e.attempt == attempt)
-        && commit()
+    let ours = (held.iter()).any(|e| e.saved.id == id && e.attempt == attempt);
+    if ours {
+        commit();
+    }
+    ours
+}
+
+/// The scopes of `new`, then those of `had` it does not name.
+fn with_scopes(new: &str, had: &str) -> String {
+    let mut all: Vec<&str> = new.split_whitespace().collect();
+    for s in had.split_whitespace() {
+        if !all.contains(&s) {
+            all.push(s);
+        }
+    }
+    all.join(" ")
 }
 
 /// A page of the MCP Registry's servers matching `query`: the latest version of each.
@@ -869,6 +972,30 @@ fn info(server: &str, t: &RemoteTool) -> McpToolInfo {
     }
 }
 
+/// `url` with its user, password and the values of its query masked: some servers take their key
+/// there. One in the path cannot be told from a name, and shows.
+fn masked_url(url: &str) -> String {
+    let Ok(mut shown) = url::Url::parse(url) else {
+        return url.to_owned();
+    };
+    let user = !shown.username().is_empty() || shown.password().is_some();
+    if !user && shown.query().is_none() {
+        return url.to_owned();
+    }
+    let query: Vec<String> = (shown.query_pairs())
+        .map(|(k, _)| format!("{k}={MASK}"))
+        .collect();
+    shown.set_query(None);
+    shown.set_fragment(None);
+    // Refused only for a URL with no host, which has no user either.
+    let _ = shown.set_username("");
+    let _ = shown.set_password(None);
+    match query.is_empty() {
+        true => shown.into(),
+        false => format!("{shown}?{}", query.join("&")),
+    }
+}
+
 fn status(e: &Entry) -> McpServerStatus {
     let mut transport = e.saved.transport.clone();
     match &mut transport {
@@ -885,7 +1012,10 @@ fn status(e: &Entry) -> McpServerStatus {
                 }
             }
         }
-        Transport::Http { headers, .. } => headers.values_mut().for_each(|v| *v = MASK.into()),
+        Transport::Http { headers, url } => {
+            headers.values_mut().for_each(|v| *v = MASK.into());
+            *url = masked_url(url);
+        }
     }
     let (state, error) = match &e.state {
         _ if !e.saved.enabled => ("off", None),
@@ -1491,7 +1621,6 @@ for line in sys.stdin:
                 commit_sign_in(entries, "r", began, || {
                     inside.send(()).unwrap();
                     wait.recv().unwrap();
-                    true
                 })
             });
             committing.recv().unwrap();
@@ -1505,5 +1634,396 @@ for line in sys.stdin:
             assert!(waited, "the cancel waits for the commit under way");
         });
         assert!(!commit_sign_in(&h.entries, "r", began, || unreachable!()));
+    }
+
+    /// Waits for `done`, at most `secs` seconds; whether it came.
+    fn within(secs: u64, done: impl Fn() -> bool) -> bool {
+        let end = std::time::Instant::now() + Duration::from_secs(secs);
+        while !done() {
+            if std::time::Instant::now() > end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    /// A server that never answers its start, for `secs` seconds.
+    fn silent(id: &str, secs: u32) -> McpServer {
+        let mut s = stdio(id, "python3", true);
+        if let Transport::Stdio { args, .. } = &mut s.transport {
+            *args = vec!["-c".into(), format!("import time; time.sleep({secs})")];
+        }
+        s
+    }
+
+    /// A remote server and its sign-in service on 127.0.0.1. Registering takes `slow`, and while
+    /// `down` is set every page is missing.
+    struct Service {
+        base: String,
+        down: Arc<AtomicBool>,
+    }
+
+    impl Service {
+        fn start(slow: Duration) -> Service {
+            use std::io::{BufRead, BufReader, Read};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let service = Service {
+                base: base.clone(),
+                down: Arc::default(),
+            };
+            let down = service.down.clone();
+            std::thread::spawn(move || {
+                for mut s in listener.incoming().flatten() {
+                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    let mut first = String::new();
+                    let _ = r.read_line(&mut first);
+                    let mut len = 0;
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        let line = line.to_ascii_lowercase();
+                        if let Some(v) = line.strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap();
+                        }
+                    }
+                    let _ = r.read_exact(&mut vec![0; len]);
+                    let path = first.split_whitespace().nth(1).unwrap_or_default();
+                    let (status, body) = match path {
+                        _ if down.load(Ordering::Relaxed) => ("404 Not Found", "{}".into()),
+                        "/.well-known/oauth-protected-resource/mcp" => (
+                            "200 OK",
+                            format!(r#"{{"resource":"{base}/mcp","authorization_servers":["{base}"]}}"#),
+                        ),
+                        "/.well-known/oauth-authorization-server" => (
+                            "200 OK",
+                            format!(
+                                r#"{{"issuer":"{base}","authorization_endpoint":"{base}/authorize","token_endpoint":"{base}/token","registration_endpoint":"{base}/register","code_challenge_methods_supported":["S256"]}}"#
+                            ),
+                        ),
+                        "/register" => {
+                            std::thread::sleep(slow);
+                            ("201 Created", r#"{"client_id":"new-client"}"#.into())
+                        }
+                        "/token" => (
+                            "200 OK",
+                            r#"{"access_token":"AT-new","refresh_token":"RT-new","token_type":"Bearer","expires_in":3600}"#
+                                .into(),
+                        ),
+                        _ => ("401 Unauthorized", "{}".into()),
+                    };
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            service
+        }
+
+        /// The service's server as the user installs it.
+        fn server(&self, id: &str, enabled: bool) -> McpServer {
+            let mut s = remote(id);
+            s.enabled = enabled;
+            s.transport = Transport::Http {
+                url: format!("{}/mcp", self.base),
+                headers: BTreeMap::new(),
+            };
+            s
+        }
+
+        fn client(&self, id: &str, redirect_uri: String) -> Registered {
+            Registered {
+                client_id: id.into(),
+                client_secret: None,
+                auth_method: "none".into(),
+                redirect_uri,
+            }
+        }
+    }
+
+    /// The page's `redirect_uri` with a code, as the browser calls it once the user agrees.
+    fn agree(page: &str) {
+        let page = url::Url::parse(page).unwrap();
+        let q: BTreeMap<String, String> = page.query_pairs().into_owned().collect();
+        let back = format!("{}?code=c&state={}", q["redirect_uri"], q["state"]);
+        ureq::get(&back).call().unwrap();
+    }
+
+    /// What a removed server's connection brings late is not shown on the one added again under
+    /// its id.
+    #[test]
+    fn a_removed_servers_late_result_leaves_its_replacement_alone() {
+        let dir = scratch("late-result");
+        let (h, _) = hub(&dir);
+        h.add(silent("notes", 2)).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        std::thread::scope(|s| {
+            s.spawn(|| h.remove("notes"));
+            assert!(within(5, || h.list().is_empty()));
+            h.add(notes_server(&dir)).unwrap();
+            connected(&h, "notes");
+        });
+        // The first one's end is in by now, or comes within the moment.
+        std::thread::sleep(Duration::from_millis(500));
+        let s = &h.list()[0];
+        assert_eq!((&*s.status, s.error.as_deref()), ("connected", None));
+        assert_eq!(h.chat_tools().len(), 1);
+    }
+
+    /// Removing a server forgets its sign-in before the id is free: one added again under it
+    /// neither takes that sign-in nor loses its own to a late delete.
+    #[test]
+    fn a_slow_removal_keeps_its_replacements_sign_in() {
+        // Accepts, and says nothing for 2 s: the removal's close waits for it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for c in listener.incoming() {
+                std::thread::spawn(move || {
+                    let _open = c;
+                    std::thread::sleep(Duration::from_secs(2));
+                });
+            }
+        });
+        let dir = scratch("slow-removal");
+        let (h, _) = hub(&dir);
+        let mut s = remote("svc");
+        s.enabled = true;
+        s.transport = Transport::Http {
+            url: format!("http://{addr}/mcp"),
+            headers: BTreeMap::new(),
+        };
+        h.add(s).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let saved = || fs::read_to_string(dir.join("mcp-auth.json")).unwrap_or_default();
+        std::thread::scope(|sc| {
+            sc.spawn(|| h.remove("svc"));
+            assert!(within(5, || h.list().is_empty()));
+            h.add(remote("svc")).unwrap();
+            let grant = Grant {
+                client: Service {
+                    base: String::new(),
+                    down: Arc::default(),
+                }
+                .client("c", String::new()),
+                token_endpoint: "https://as.example/token".into(),
+                resource: "https://svc.example/mcp".into(),
+                endpoint: None,
+                access_token: "AT".into(),
+                refresh_token: None,
+                expires_at: None,
+                scope: None,
+            };
+            let live = h.live("svc").unwrap();
+            live.auth().unwrap().set(Some(grant)).unwrap();
+            assert!(saved().contains("\"AT\""));
+        });
+        assert!(saved().contains("\"AT\""), "its sign-in is gone");
+    }
+
+    /// Stop reaches a call through the trust check: the Dashboard's Stop and a step's.
+    #[test]
+    fn a_stop_reaches_a_trusted_servers_call() {
+        let dir = scratch("trusted-stop");
+        let s = notes_server(&dir);
+        let script = dir.join("notes.py");
+        let code = fs::read_to_string(&script).unwrap();
+        let slow = code.replace(
+            "        r = {\"content\"",
+            "        import time; time.sleep(5)\n        r = {\"content\"",
+        );
+        assert_ne!(code, slow);
+        fs::write(&script, slow).unwrap();
+        let (h, _) = hub(&dir);
+        h.add(s).unwrap();
+        connected(&h, "notes");
+        h.set_trusted("notes", true).unwrap();
+        let tool = (h.dashboard_servers())("notes").unwrap().tools[0].clone();
+        let ctx = ToolCtx {
+            allowed: Vec::new(),
+            data_dir: dir.clone(),
+            source: String::new(),
+        };
+        let stop = AtomicBool::new(false);
+        let began = std::time::Instant::now();
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                stop.store(true, Ordering::Relaxed);
+            });
+            assert!(
+                tool.call_or_stop(&serde_json::json!({}), &ctx, &stop)
+                    .is_err()
+            );
+        });
+        assert!(
+            began.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            began.elapsed()
+        );
+    }
+
+    /// A sign-in stopped while it still asks the service for its page waits for no browser: the
+    /// card does not say one does.
+    #[test]
+    fn a_sign_in_stopped_as_it_starts_does_not_wait() {
+        let service = Service::start(Duration::from_millis(600));
+        let dir = scratch("stopped-sign-in");
+        let (h, _) = hub(&dir);
+        h.add(service.server("svc", true)).unwrap();
+        let got = std::thread::scope(|sc| {
+            let signing = sc.spawn(|| h.sign_in("svc"));
+            std::thread::sleep(Duration::from_millis(300));
+            h.set_enabled("svc", false).unwrap();
+            signing.join().unwrap()
+        });
+        assert!(got.is_err(), "{got:?}");
+        let s = &h.list()[0];
+        assert!(!s.signing && s.status == "off", "{s:?}");
+    }
+
+    /// A second Sign in ends the first one's wait, also when the second cannot start.
+    #[test]
+    fn a_second_sign_in_that_fails_leaves_none_waiting() {
+        let service = Service::start(Duration::ZERO);
+        let dir = scratch("second-sign-in");
+        let (h, _) = hub(&dir);
+        h.add(service.server("svc", false)).unwrap();
+        h.sign_in("svc").unwrap();
+        assert!(h.list()[0].signing);
+        service.down.store(true, Ordering::Relaxed);
+        assert!(h.sign_in("svc").is_err());
+        assert!(!h.list()[0].signing);
+    }
+
+    /// The old token's refresh while the browser is open does not drop the sign-in under way,
+    /// which the browser has told the user is done.
+    #[test]
+    fn a_refresh_during_a_sign_in_does_not_drop_it() {
+        let service = Service::start(Duration::ZERO);
+        let dir = scratch("refresh-sign-in");
+        let (h, _) = hub(&dir);
+        let old = Grant {
+            client: service.client("c", "http://127.0.0.1:1/callback".into()),
+            token_endpoint: format!("{}/token", service.base),
+            resource: format!("{}/mcp", service.base),
+            endpoint: None,
+            access_token: "AT-old".into(),
+            refresh_token: Some("RT-old".into()),
+            expires_at: None,
+            scope: Some("read".into()),
+        };
+        lock(&h.auth_file.1).grants.insert("svc".into(), old);
+        h.add(service.server("svc", false)).unwrap();
+        lock(&h.entries)[0].step_up = Some("write".into());
+        let page = h.sign_in("svc").unwrap().url;
+        // The scope a call was short of is asked for with those the old sign-in has.
+        assert!(page.contains("scope=write+read"), "{page}");
+        let auth = h.live("svc").unwrap().auth().unwrap().clone();
+        auth.refresh_after("AT-old").unwrap();
+        agree(&page);
+        assert!(within(10, || !h.list()[0].signing), "{:?}", h.list()[0]);
+        let saved = fs::read_to_string(dir.join("mcp-auth.json")).unwrap();
+        assert!(
+            saved.contains("write read"),
+            "the new sign-in is kept: {saved}"
+        );
+    }
+
+    /// A registration the service has forgotten shows as its own error page, where the user
+    /// cancels: the next sign-in registers again.
+    #[test]
+    fn a_cancelled_sign_in_drops_the_registration_it_reused() {
+        let service = Service::start(Duration::ZERO);
+        let dir = scratch("forgotten-client");
+        let (h, _) = hub(&dir);
+        h.add(service.server("svc", false)).unwrap();
+        let port = Callback::bind(None).unwrap().port();
+        let known = service.client("forgotten", format!("http://127.0.0.1:{port}/callback"));
+        (lock(&h.auth_file.1).clients).insert(service.base.clone(), known);
+        let page = h.sign_in("svc").unwrap().url;
+        assert!(page.contains("client_id=forgotten"), "{page}");
+        h.cancel_sign_in("svc").unwrap();
+        assert!(within(5, || lock(&h.auth_file.1).clients.is_empty()));
+        let page = h.sign_in("svc").unwrap().url;
+        assert!(page.contains("client_id=new-client"), "{page}");
+    }
+
+    /// Showing the tools of a server that is off, and failing, leaves it off: no later call
+    /// starts its program.
+    #[test]
+    fn a_failed_test_of_a_server_that_is_off_leaves_it_off() {
+        let dir = scratch("off-test");
+        let (h, _) = hub(&dir);
+        h.add(stdio("off", "/nonexistent/server", false)).unwrap();
+        assert!(h.test("off").is_err());
+        let live = h.live("off").unwrap();
+        let e = live.call("t", &serde_json::json!({})).unwrap_err();
+        assert!(e.to_string().contains("turned off"), "{e}");
+    }
+
+    /// Trust that could not be saved is not given.
+    #[test]
+    fn trust_that_could_not_be_saved_is_not_given() {
+        let dir = scratch("unsaved-trust");
+        let (h, _) = hub(&dir);
+        h.add(stdio("a", "/nonexistent/server", false)).unwrap();
+        fs::remove_file(dir.join("mcp.json")).unwrap();
+        fs::create_dir(dir.join("mcp.json")).unwrap();
+        assert!(h.set_trusted("a", true).is_err());
+        assert!(!h.list()[0].trusted);
+    }
+
+    /// Two copies of Larch on one data folder keep each other's servers and sign-ins, and a
+    /// server one of them removes goes.
+    #[test]
+    fn two_copies_on_one_folder_keep_each_others_servers() {
+        let dir = scratch("two-copies");
+        let ids = || -> Vec<String> {
+            let (h, _) = hub(&dir);
+            h.list().into_iter().map(|s| s.id).collect()
+        };
+        let (one, _) = hub(&dir);
+        one.add(stdio("old", "x", false)).unwrap();
+        let (two, _) = hub(&dir);
+        one.add(remote("first")).unwrap();
+        two.add(remote("second")).unwrap();
+        assert_eq!(ids(), ["old", "second", "first"]);
+        let save = |h: &Hub, id: &str| {
+            change_auth(&h.auth_file, |f| {
+                let c = Service::start(Duration::ZERO).client(id, String::new());
+                f.clients.insert(id.into(), c);
+            })
+        };
+        save(&one, "a").unwrap();
+        save(&two, "b").unwrap();
+        let saved = fs::read_to_string(dir.join("mcp-auth.json")).unwrap();
+        assert!(
+            saved.contains("\"a\"") && saved.contains("\"b\""),
+            "{saved}"
+        );
+        two.remove("old").unwrap();
+        assert_eq!(ids(), ["second", "first"]);
+    }
+
+    /// A key in a server's address stays out of its card.
+    #[test]
+    fn a_key_in_a_url_is_masked_in_the_status() {
+        for (url, shown) in [
+            ("https://a.example/mcp", "https://a.example/mcp"),
+            ("https://a.example", "https://a.example"),
+            (
+                "https://a.example/mcp?key=SECRET&x=1",
+                "https://a.example/mcp?key=••••&x=••••",
+            ),
+            ("https://me:SECRET@a.example/mcp", "https://a.example/mcp"),
+        ] {
+            assert_eq!(masked_url(url), shown);
+        }
     }
 }
