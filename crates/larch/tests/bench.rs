@@ -201,6 +201,9 @@ fn workloads_parse_as_the_driver_reads_them_and_bad_lines_are_refused() {
         r#"{"id":"x","messages":[{"role":"tool","content":"a"},{"role":"assistant","max_tokens":2}]}"#,
         // assistant first
         r#"{"id":"x","messages":[{"role":"assistant","max_tokens":2}]}"#,
+        // an id used twice
+        r#"{"id":"x","messages":[{"role":"user","content":"a"},{"role":"assistant","max_tokens":2}]}
+{"id":"x","messages":[{"role":"user","content":"b"},{"role":"assistant","max_tokens":2}]}"#,
         "",
     ] {
         assert!(
@@ -406,6 +409,8 @@ fn slices_split_the_workload_in_file_order() {
     r.unwrap();
     assert!(whole.get("slice").is_none());
     let mut seen = Vec::new();
+    // Each part holds one conversation, so one client.
+    opts.concurrency = vec![1];
     for k in 0..2 {
         opts.slice = Some((k, 2));
         let (r, v, _) = run(&opts);
@@ -608,10 +613,10 @@ fn telemetry_off_writes_no_engine_samples() {
 fn several_concurrencies_write_one_result_each() {
     let dir = Temp::new();
     let mut opts = options(&dir, Workload::Batch, CONVS);
-    opts.concurrency = vec![1, 3];
+    opts.concurrency = vec![1, 2];
     let mut out = Vec::new();
     bench::run_with(&opts, &vocab(), Some(engine(&opts)), &mut out).unwrap();
-    for n in [1, 3] {
+    for n in [1, 2] {
         let p = dir.0.join(format!("out-c{n}.json"));
         let v: Value = serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap();
         assert_eq!(v["concurrency"], n);
@@ -1671,5 +1676,99 @@ fn scripted_replay_on_a_hybrid_reuses_the_whole_history() {
         let end = bench::history_end(&tok, &tmpl, last, &prompt).unwrap();
         assert!(end > 0 && (end as usize) < prompt.len(), "{end}");
         assert_eq!(cached, u64::from(end), "{r}");
+    }
+}
+
+/// More clients than conversations run fewer at once than asked, so W4 and W5 refuse it too: a
+/// --slice part counts its own.
+#[test]
+fn more_clients_than_prompts_are_refused() {
+    let two: String = (0..2)
+        .map(|i| format!(r#"{{"id":"l{i}","messages":[{{"role":"user","content":"Go {i}"}},{{"role":"assistant","max_tokens":4}}]}}"#) + "\n")
+        .collect();
+    let dir = Temp::new();
+    let run = |concurrency, slice, duration| {
+        let mut opts = options(&dir, Workload::Longprompt, &two);
+        opts.concurrency = vec![concurrency];
+        (opts.slice, opts.duration) = (slice, duration);
+        let engine = engine(&opts);
+        bench::run_with(&opts, &vocab(), Some(engine), &mut Vec::new())
+    };
+    let e = run(4, None, None).unwrap_err().to_string();
+    assert!(e.contains("concurrency 4 needs 4"), "{e}");
+    let e = run(2, Some((0, 2)), None).unwrap_err().to_string();
+    assert!(e.contains("this --slice has 1"), "{e}");
+    run(2, None, None).unwrap();
+    // A --duration wraps around the file, so every client has work.
+    run(4, None, Some(0.05)).unwrap();
+}
+
+/// A --json path in a folder that is not there fails before the run, not after it.
+#[test]
+fn an_unwritable_json_path_fails_before_the_run() {
+    let dir = Temp::new();
+    let mut opts = options(&dir, Workload::Batch, CONVS);
+    opts.json = Some(dir.0.join("no-such-folder/out.json"));
+    let mut out = Vec::new();
+    let r = bench::run_with(&opts, &vocab(), Some(engine(&opts)), &mut out);
+    let e = r.unwrap_err().to_string();
+    assert!(e.contains("no-such-folder"), "{e}");
+    assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+}
+
+/// With the engine's own prefix cache on, W4 reuses prompts and its result says so.
+#[test]
+fn a_batch_that_reused_prompts_says_so() {
+    let long: String = (0..4)
+        .map(|i| format!(r#"{{"id":"l{i}","messages":[{{"role":"user","content":"{} {i}"}},{{"role":"assistant","max_tokens":4}}]}}"#, "word ".repeat(40)) + "\n")
+        .collect();
+    let dir = Temp::new();
+    for blocks in [0, 64] {
+        let opts = options(&dir, Workload::Batch, &long);
+        let mut e = bench::engine_options(&opts).unwrap();
+        e.ring_capacity = 4096;
+        e.prefix_cache_blocks = blocks;
+        e.prefix_cache_custom_compatible = true;
+        let e = start_with(e, Box::new(|_, _, _| Ok(Box::new(FakeModel::new(331))))).unwrap();
+        bench::run_with(&opts, &vocab(), Some(e), &mut Vec::new()).unwrap();
+        let v = result(&opts);
+        assert_eq!(v["summary"]["cached_tokens"] != 0, blocks > 0);
+        assert_eq!(v["cache_prompt"], blocks > 0, "{}", v["summary"]);
+    }
+}
+
+/// An Ollama answer whose text went out as `thinking` is timed from there; one that streamed none
+/// of its tokens has no first token, so it fails.
+#[test]
+fn an_ollama_answer_is_timed_from_its_thinking_or_refused() {
+    for (field, ok) in [("thinking", true), ("other", false)] {
+        let dir = Temp::new();
+        let mut opts = ollama(&dir, Workload::Batch);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        opts.url = Some(format!("http://{}", l.local_addr().unwrap()));
+        let server = thread::spawn(move || {
+            let (tok, _) = bench::vocab_of(&vocab()).unwrap();
+            // The warm-up, which a refused answer ends the run at, then six requests.
+            for _ in 0..if ok { 7 } else { 1 } {
+                let (mut w, _, body) = next_request(&l);
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                let n = body["options"]["num_predict"].as_u64().unwrap();
+                let prompt = tok.encode(body["prompt"].as_str().unwrap(), true).len();
+                let first = json!({"response": "", field: "x", "done": false});
+                let done = json!({"response": "", "done": true, "prompt_eval_count": prompt,
+                    "eval_count": n, "total_duration": 1});
+                write!(w, "HTTP/1.0 200 OK\r\n\r\n{first}\n{done}\n").unwrap();
+            }
+        });
+        let r = bench::run_with(&opts, &vocab(), None, &mut Vec::new());
+        server.join().unwrap();
+        if ok {
+            r.unwrap();
+            let v = result(&opts);
+            assert!(requests(&v).iter().all(|r| r["ttft_ms"].is_f64()), "{v}");
+        } else {
+            let e = format!("{:#}", r.unwrap_err());
+            assert!(e.contains("none streamed"), "{e}");
+        }
     }
 }

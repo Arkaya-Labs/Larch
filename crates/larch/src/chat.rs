@@ -32,7 +32,7 @@ pub struct Options {
     #[arg(short = 'm', long)]
     pub model: PathBuf,
     /// DFlash drafter GGUF for the model, or `mtp` for its own MTP block (speculative decoding):
-    /// the load keeps it at the most guessing chats, up to four, whose memory costs no chat, else
+    /// the load keeps it at the most guessing chats, up to eight, whose memory costs no chat, else
     /// at one, and loads without it where one would not fit on the GPU (LARCH_GUESS_CHATS sets the
     /// count by hand); LARCH_DRAFTER when unset.
     #[arg(long)]
@@ -445,7 +445,9 @@ impl Transcript {
         }
     }
 
-    /// Validates and replays every complete record, repairing only an incomplete trailing write.
+    /// Validates and replays every complete record, repairing only an incomplete trailing write: a
+    /// last line without its end, or one with NUL bytes, which JSON never holds and a power cut
+    /// leaves where the line's blocks were not written yet.
     /// Fails with a message that ends in `IN_USE` while another process holds the transcript.
     pub fn resume(path: &Path) -> Result<(Self, Snapshot)> {
         let (transcript, latest) = Self::recover(path, false)?;
@@ -459,11 +461,19 @@ impl Transcript {
         let mut transcript = Self::locked(file, path)?;
         let mut bytes = Vec::new();
         transcript.file.read_to_end(&mut bytes)?;
-        let end = match bytes.iter().rposition(|&b| b == b'\n') {
-            Some(last) => last + 1,
-            None if initialize => 0,
-            None => bail!("transcript has no complete header"),
-        };
+        let mut end = (bytes.iter().rposition(|&b| b == b'\n')).map_or(0, |last| last + 1);
+        let last = (bytes[..end.saturating_sub(1)].iter())
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |b| b + 1);
+        if bytes[last..end].contains(&0) {
+            eprintln!(
+                "larch: the last turn in {} was only partly written to disk (a crash or a power \
+                 cut) and is removed",
+                path.display()
+            );
+            end = last;
+        }
+        ensure!(end > 0 || initialize, "transcript has no complete header");
         let mut latest = None;
         for (i, line) in bytes[..end].split_inclusive(|&b| b == b'\n').enumerate() {
             let mut read = || -> Result<()> {
@@ -897,6 +907,19 @@ impl Input {
     }
 }
 
+/// The GPU `--device` names; without one, the first, or the CPU where this machine has no GPU.
+pub(crate) fn gpu(device: Option<i32>) -> Result<i32> {
+    let count = larch_kernels::device_count().with_context(|| {
+        format!(
+            "checking GPU devices and driver: {}",
+            larch_kernels::last_error()
+        )
+    })?;
+    validate_gpu(device, count, || {
+        larch_kernels::Device::open(device.unwrap_or(0)).map(drop)
+    })
+}
+
 fn validate_gpu(
     device: Option<i32>,
     count: i32,
@@ -975,6 +998,7 @@ pub fn run(
             Overflow::DropOldestExchanges
         },
     };
+    let resuming = opts.resume.is_some();
     let id = match opts.resume {
         Some(id) => id,
         None => format!(
@@ -1002,15 +1026,7 @@ pub fn run(
         );
     }
     if !opts.cpu {
-        let count = larch_kernels::device_count().with_context(|| {
-            format!(
-                "checking GPU devices and driver: {}",
-                larch_kernels::last_error()
-            )
-        })?;
-        load.device = validate_gpu(opts.device, count, || {
-            larch_kernels::Device::open(load.device).map(drop)
-        })?;
+        load.device = gpu(opts.device)?;
         if load.device == larch_kernels::CPU {
             writeln!(
                 err,
@@ -1055,15 +1071,26 @@ pub fn run(
             transcript.start(session.opts.clone(), session.history())?;
             transcript
         }
-        None => Transcript::create(&path, session.opts.clone(), session.history())?,
+        None => {
+            if resuming {
+                writeln!(
+                    err,
+                    "no transcript {id} yet: this starts a new conversation"
+                )?;
+            }
+            Transcript::create(&path, session.opts.clone(), session.history())?
+        }
     };
     writeln!(err, "{}", crate::supervise::READY_LINE)?;
     writeln!(err, "transcript {id}; /status, /knob, /ab, /reset, /quit")?;
     if opts.cpu {
         writeln!(err, "CPU reference/debug mode")?;
     }
+    // A cap the context cannot hold is no cap, as `larch serve` takes it: its room would be kept
+    // free of every message.
+    let context = larch.runtime.engine.deployment().ctx_max;
     let params = GenParams {
-        max_tokens: opts.max_tokens.unwrap_or(0),
+        max_tokens: opts.max_tokens.filter(|&n| n < context).unwrap_or(0),
         temperature: opts.temperature,
         stop: opts.stop,
         ..GenParams::default()
@@ -1119,6 +1146,14 @@ pub fn run(
         let guessed = larch.guess_stats();
         let mut stream = match session.send(user, params.clone()) {
             Ok(stream) => stream,
+            Err(crate::EngineError::PromptTooLong { tokens, limit }) => {
+                writeln!(
+                    err,
+                    "too long: the conversation with room for an answer takes {tokens} tokens, and \
+                     the context holds {limit}; send a shorter message or /reset"
+                )?;
+                continue;
+            }
             Err(error) => {
                 writeln!(err, "{error}")?;
                 continue;

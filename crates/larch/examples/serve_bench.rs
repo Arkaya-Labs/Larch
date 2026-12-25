@@ -175,6 +175,9 @@ fn serve(mut s: TcpStream, v: &Larch, context: u32, sessions: &Sessions) -> Resu
         max_tokens: req.max_tokens,
         temperature: Some(0.0),
         repeat_penalty: Some(1.0),
+        // A raw prompt's answer streams whole, as Ollama's does: withheld thinking would count as
+        // generated tokens with no first one to time.
+        hide_thinking: false,
         ..GenParams::default()
     };
     // The map lock protects only identity lookup; independent conversations generate concurrently.
@@ -582,5 +585,41 @@ mod tests {
         let mut b = body();
         b["raw"] = json!(false);
         assert!(parse(b, 2560).is_err());
+    }
+
+    /// A raw prompt's answer that thinks streams from its first token, thinking included.
+    #[test]
+    fn a_thinking_answer_streams_from_its_first_token() {
+        let context = 64;
+        // The tiny vocabulary plus `<think>` as a control token, which a thinking model's GGUF has.
+        use larch_model::gguf::{Value as V, write};
+        let mut g = Gguf::parse(&std::fs::read(tiny::TOKENIZER_GGUF).unwrap()).unwrap();
+        for (k, v) in g.kv.iter_mut() {
+            match (k.as_str(), v) {
+                ("tokenizer.ggml.tokens", V::Arr(t)) => t.push(V::Str("<think>".into())),
+                ("tokenizer.ggml.token_type", V::Arr(t)) => t.push(V::I32(3)),
+                _ => {}
+            }
+        }
+        let kv: Vec<_> = g.kv.into_iter().collect();
+        let none: &[(String, Vec<u64>, u32, Vec<u8>)] = &[];
+        let g = Gguf::parse(&write(&kv, none)).unwrap();
+        let tokenizer = Tokenizer::from_gguf(&g).unwrap();
+        let template = ChatTemplate::from_gguf(&g, &tokenizer).unwrap();
+        let mut opts = EngineOptions::new("fake".into(), CPU);
+        opts.max_context = context;
+        let engine =
+            start_with(opts, Box::new(|_, _, _| Ok(Box::new(FakeModel::new(332))))).unwrap();
+        let v = Arc::new(Larch::from_engine(engine, tokenizer, template));
+        let sessions = Arc::new(Sessions::new(HashMap::new()));
+        let meta = json!({"conversation":"c","turn":0,"last":true});
+        let (response, worker) = send(v, sessions, "a<think>\n", context, (20, meta), false);
+        worker.join().unwrap().unwrap();
+        let text = response
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|l| l["response"].as_str().is_some_and(|t| !t.is_empty()))
+            .count();
+        assert!(text > 0, "{response}");
     }
 }

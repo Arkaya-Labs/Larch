@@ -12,13 +12,13 @@ use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{self, Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use serde_json::{Value, json};
 
@@ -26,6 +26,9 @@ use crate::supervise::{ADDR_VAR, Event, tee_stderr};
 
 /// A local server answers at once; a port with nothing on it refuses at once.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a server that took the connection may load its model before it answers: `larch serve`
+/// binds its port first, and a large file on a slow disk takes minutes.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(900);
 /// Windows' `CREATE_NEW_PROCESS_GROUP` process creation flag.
 #[cfg(windows)]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -60,7 +63,7 @@ pub struct Options {
 pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
     let key = env::var("LARCH_API_KEY").ok().filter(|k| !k.is_empty());
     let mut started = None;
-    let running = served(opts.port, key.as_deref())?;
+    let running = served(opts.port, key.as_deref(), PROBE_TIMEOUT, err)?;
     if running.is_some() && (opts.seats.is_some() || opts.context.is_some()) {
         bail!(
             "a server is already running on port {}: stop it or use another port to change seats or context",
@@ -92,8 +95,10 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
             opts.port
         ),
         (None, Some(model)) => {
+            // Before the load, which can take minutes.
+            ensure!(on_path(&opts.agent), "{}", not_on_path(&opts.agent));
             started = Some(start(model, opts.port, opts.seats, opts.context, err)?);
-            served(opts.port, key.as_deref())?
+            served(opts.port, key.as_deref(), PROBE_TIMEOUT, err)?
                 .context("larch serve started but its /v1/models lists no model")?
         }
     };
@@ -108,6 +113,13 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
         )?;
     }
     let mut agent = agent_command(&opts.agent, &base, &name, context, key.as_deref());
+    let settings = match opts.agent.as_str() {
+        "claude" => Some(ClaudeSettings::write(&agent)?),
+        _ => None,
+    };
+    if let Some(settings) = &settings {
+        agent.arg("--settings").arg(&settings.0);
+    }
     agent.args(&opts.args);
     let spawned = agent.spawn();
     // npm installs Windows command shims rather than native executables. Try the explicit .cmd
@@ -130,11 +142,7 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
     let mut agent = match spawned {
         Ok(agent) => agent,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            bail!(
-                "{} is not on PATH; {}",
-                opts.agent,
-                install_hint(&opts.agent)
-            )
+            bail!(not_on_path(&opts.agent))
         }
         Err(e) => return Err(e).with_context(|| format!("running {}", opts.agent)),
     };
@@ -149,37 +157,57 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
         )?;
     }
     let status = agent.wait()?;
-    if let Some((guard, mut server)) = started {
-        // The server exits once its guard connection closes; reap it.
-        drop(guard);
-        server.wait()?;
+    if let Some(started) = started {
+        started.stop(err)?;
     }
     // A signal ending the agent is the shell's 128 + its number; one code is enough here.
     Ok(status.code().unwrap_or(1))
 }
 
 /// The model `larch serve` on 127.0.0.1:`port` lists and its context (0 when unlisted), None when
-/// nothing listens there. Something else on the port is an error, never a server to use.
-fn served(port: u16, key: Option<&str>) -> Result<Option<(String, u32)>> {
+/// nothing listens there. Something else on the port is an error, never a server to use. A server
+/// that says nothing for `patience` may still be loading its model, which `err` tells the user
+/// while this waits for it.
+fn served(
+    port: u16,
+    key: Option<&str>,
+    patience: Duration,
+    err: &mut impl Write,
+) -> Result<Option<(String, u32)>> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let Ok(mut conn) = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT) else {
         return Ok(None);
     };
-    conn.set_read_timeout(Some(PROBE_TIMEOUT))?;
+    conn.set_read_timeout(Some(patience))?;
     let auth = key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
     // One write: serve reads the whole head before it answers.
     let request = format!(
         "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Connection: close\r\n\r\n"
     );
     conn.write_all(request.as_bytes())?;
+    let quiet = matches!(conn.peek(&mut [0]), Err(e) if timed_out(&e));
+    if quiet {
+        writeln!(
+            err,
+            "larch: port {port} takes connections but does not answer yet: waiting for a larch \
+             serve that may still be loading its model (Ctrl-C stops waiting)"
+        )?;
+        conn.set_read_timeout(Some(LOAD_TIMEOUT))?;
+    }
     let mut reply = String::new();
     // Capped: whatever else listens there may never stop talking. A reset after the reply (a peer
     // that closes at once) still leaves the reply to judge; only an empty one is a failed read.
     let read = (&mut conn).take(1 << 20).read_to_string(&mut reply);
-    if let Err(e) = read
-        && reply.is_empty()
-    {
-        return Err(e).with_context(|| format!("reading the reply on port {port}"));
+    if reply.is_empty() {
+        match read {
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("nothing on port {port} answered: stop what runs there or pass --port")
+                });
+            }
+            Ok(_) if quiet => bail!("the server on port {port} stopped before it answered"),
+            Ok(_) => {}
+        }
     }
     let id = reply.split_once("\r\n\r\n").and_then(|(head, body)| {
         let json: Value = serde_json::from_str(body).ok()?;
@@ -189,7 +217,9 @@ fn served(port: u16, key: Option<&str>) -> Result<Option<(String, u32)>> {
             .and_then(|c| u32::try_from(c).ok());
         let context = context.unwrap_or(0);
         let id = model["id"].as_str().map(|id| (id.to_owned(), context));
-        id.filter(|_| head.starts_with("HTTP/1.1 200"))
+        // Other servers list their models the same way, on this port by default too.
+        let larch = model["owned_by"] == "larch" && head.starts_with("HTTP/1.1 200");
+        id.filter(|_| larch)
     });
     match id {
         Some(id) => Ok(Some(id)),
@@ -198,6 +228,14 @@ fn served(port: u16, key: Option<&str>) -> Result<Option<(String, u32)>> {
         }
         None => bail!("port {port} is in use by something other than larch serve: pass --port"),
     }
+}
+
+/// A read that ran into its timeout, as Unix and as Windows name it.
+fn timed_out(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
 }
 
 fn server_command(
@@ -223,16 +261,40 @@ fn server_command(
     cmd
 }
 
+/// The server [`start`] started.
+struct Started {
+    /// The server exits once this listener is gone.
+    guard: TcpListener,
+    server: process::Child,
+    log: PathBuf,
+}
+
+impl Started {
+    /// Stops the server and reaps it. One that had already exited took its answers from the agent
+    /// in the middle of its session, so `err` says so.
+    fn stop(mut self, err: &mut impl Write) -> Result<()> {
+        if let Some(status) = self.server.try_wait()? {
+            writeln!(
+                err,
+                "larch: larch serve stopped during the session ({status}); its log is {}",
+                self.log.display()
+            )?;
+        }
+        drop(self.guard);
+        self.server.wait()?;
+        Ok(())
+    }
+}
+
 /// Starts `larch serve -m model` on `port` and waits until it is ready, with its stderr on ours
-/// until then and in a log file after, where it does not draw over the agent's screen. The
-/// returned listener is its guard: the server exits once the listener is gone.
+/// until then and in a log file after, where it does not draw over the agent's screen.
 fn start(
     model: &Path,
     port: u16,
     seats: Option<u32>,
     context: Option<u32>,
     err: &mut impl Write,
-) -> Result<(TcpListener, std::process::Child)> {
+) -> Result<Started> {
     let guard = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     writeln!(
         err,
@@ -272,24 +334,41 @@ fn start(
         );
     }
     writeln!(err, "larch: the server's log is {}", log_path.display())?;
-    Ok((guard, server))
+    Ok(Started {
+        guard,
+        server,
+        log: log_path,
+    })
 }
 
 /// The command that runs `agent` against the server at `base` serving `name` with a `context`-token
 /// context (0: unknown). Each agent is told the context, since it cannot ask: one that assumes its
-/// own (Claude Code 1M for a name it does not know, OpenCode 200k) never compacts in time.
+/// own (Claude Code 1M for a name it does not know, OpenCode 200k) never compacts in time. What the
+/// user set up for another provider is turned off, so no prompt meant for this machine goes there.
 fn agent_command(agent: &str, base: &str, name: &str, context: u32, key: Option<&str>) -> Command {
     let mut cmd = Command::new(agent);
+    // Every agent sends http:// through the user's HTTP_PROXY otherwise, this machine's too.
+    let direct = no_proxy(["NO_PROXY", "no_proxy"].map(|k| env::var(k).ok()));
+    cmd.env("NO_PROXY", &direct).env("no_proxy", &direct);
     match agent {
         // Claude Code as an LLM gateway client, as the top of serve.rs explains:
         // code.claude.com/docs/en/llm-gateway.
         "claude" => {
             cmd.env("ANTHROPIC_BASE_URL", base)
                 .env("ANTHROPIC_AUTH_TOKEN", key.unwrap_or("larch"))
+                .env("ANTHROPIC_MODEL", name)
                 .env("ANTHROPIC_DEFAULT_OPUS_MODEL", name)
                 .env("ANTHROPIC_DEFAULT_SONNET_MODEL", name)
                 .env("ANTHROPIC_DEFAULT_HAIKU_MODEL", name)
-                .env("CLAUDE_CODE_ATTRIBUTION_HEADER", "0");
+                .env("ANTHROPIC_DEFAULT_FABLE_MODEL", name)
+                // Its own default model is one with a 1M window, which beats the size set below.
+                .env("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1")
+                .env("CLAUDE_CODE_ATTRIBUTION_HEADER", "0")
+                // Sent beside the token above, and not this server's.
+                .env_remove("ANTHROPIC_API_KEY");
+            for provider in CLAUDE_PROVIDERS {
+                cmd.env_remove(provider);
+            }
             // code.claude.com/docs/en/model-config: the window for a model ID it does not know.
             if context > 0 {
                 cmd.env("CLAUDE_CODE_MAX_CONTEXT_TOKENS", context.to_string());
@@ -305,7 +384,7 @@ fn agent_command(agent: &str, base: &str, name: &str, context: u32, key: Option<
                 let at = claude_compacts_at(context, cap);
                 if at < CLAUDE_PROMPT {
                     eprintln!(
-                        "larch: Claude Code compacts at {at} tokens of this {context}-token context, under the up to {CLAUDE_PROMPT} its own prompt and tools take, so it may compact every turn; a larger context (a smaller model, or more free memory) avoids that"
+                        "larch: Claude Code compacts at {at} tokens of this {context}-token context, under the up to {CLAUDE_PROMPT} its own prompt and tools take, so it may compact every turn; a larger context avoids that (start the server with --context N, a smaller model or more free memory)"
                     );
                 }
             }
@@ -347,6 +426,10 @@ fn agent_command(agent: &str, base: &str, name: &str, context: u32, key: Option<
             if let Some(key) = key {
                 options["apiKey"] = json!(key);
             }
+            // The user's own small_model (titles) and per-agent models would send the session, or
+            // parts of it, to their provider; with this one enabled alone, an agent set to another
+            // fails instead.
+            let larch = format!("larch/{name}");
             let config = json!({
                 "provider": { "larch": {
                     "npm": "@ai-sdk/openai-compatible",
@@ -354,12 +437,82 @@ fn agent_command(agent: &str, base: &str, name: &str, context: u32, key: Option<
                     "options": options,
                     "models": { name: model },
                 }},
-                "model": format!("larch/{name}"),
+                "model": larch,
+                "small_model": larch,
+                "agent": { "build": { "model": larch }, "plan": { "model": larch } },
+                "enabled_providers": ["larch"],
+                "disabled_providers": [],
             });
             cmd.env("OPENCODE_CONFIG_CONTENT", config.to_string());
         }
     }
     cmd
+}
+
+/// The user's `NO_PROXY` (either spelling of the variable) with this machine added.
+fn no_proxy(user: [Option<String>; 2]) -> String {
+    let mut hosts: Vec<String> = user.into_iter().flatten().collect();
+    hosts.dedup();
+    hosts.retain(|h| !h.is_empty());
+    hosts.push("127.0.0.1,localhost".into());
+    hosts.join(",")
+}
+
+/// The variables that send Claude Code to a cloud provider instead of `ANTHROPIC_BASE_URL`
+/// (code.claude.com/docs/en/env-vars; read from version 2.1.358).
+const CLAUDE_PROVIDERS: [&str; 6] = [
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+];
+
+/// A settings file for Claude Code's `--settings`, deleted with this. The `env` block of the user's
+/// own ~/.claude/settings.json, where gateways have people put their address and key, beats the
+/// process environment; the command line's beats both. A file rather than the JSON itself: other
+/// users of this machine can read a command line, and the server's key is in it.
+struct ClaudeSettings(PathBuf);
+
+impl ClaudeSettings {
+    fn write(cmd: &Command) -> Result<Self> {
+        let dir = larch_fetch::data_dir()
+            .unwrap_or_else(|_| env::temp_dir())
+            .join("launch");
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("claude-{}.json", process::id()));
+        // Left by a launch that was killed, under the same process id.
+        let _ = fs::remove_file(&path);
+        let mut options = File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = (options.open(&path)).with_context(|| path.display().to_string())?;
+        let settings = Self(path);
+        file.write_all(claude_settings(cmd).to_string().as_bytes())?;
+        Ok(settings)
+    }
+}
+
+impl Drop for ClaudeSettings {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// The settings that repeat what `cmd`'s environment says about the server and its model. A
+/// variable `cmd` removes is set empty, which turns it off. The answer cap and `NO_PROXY` stay out:
+/// the user's own win.
+fn claude_settings(cmd: &Command) -> Value {
+    let env: serde_json::Map<_, _> = (cmd.get_envs())
+        .filter(|(k, _)| *k != CLAUDE_OUTPUT && !k.eq_ignore_ascii_case("NO_PROXY"))
+        .map(|(k, v)| {
+            let value = v.unwrap_or_default().to_string_lossy();
+            (k.to_string_lossy().into_owned(), json!(value))
+        })
+        .collect();
+    json!({ "env": env, "apiKeyHelper": "" })
 }
 
 /// Claude Code's cap on one answer (code.claude.com/docs/en/env-vars).
@@ -384,6 +537,20 @@ fn claude_compacts_at(context: u32, cap: u32) -> u32 {
 
 /// The most tokens Claude Code's system prompt and tools take before a conversation starts.
 const CLAUDE_PROMPT: u32 = 20_000;
+
+/// Whether a folder on PATH holds `agent`, by the names the spawn tries.
+fn on_path(agent: &str) -> bool {
+    let names = match cfg!(windows) {
+        true => vec![format!("{agent}.exe"), format!("{agent}.cmd")],
+        false => vec![agent.to_owned()],
+    };
+    let path = env::var_os("PATH").unwrap_or_default();
+    env::split_paths(&path).any(|dir| names.iter().any(|name| dir.join(name).is_file()))
+}
+
+fn not_on_path(agent: &str) -> String {
+    format!("{agent} is not on PATH; {}", install_hint(agent))
+}
 
 /// How to install `agent`, from its own install instructions.
 fn install_hint(agent: &str) -> &'static str {
@@ -453,10 +620,13 @@ mod tests {
             "http://127.0.0.1:9"
         );
         assert_eq!(env_of(&cmd, "ANTHROPIC_AUTH_TOKEN").unwrap(), "larch");
-        for tier in ["OPUS", "SONNET", "HAIKU"] {
+        for tier in ["OPUS", "SONNET", "HAIKU", "FABLE"] {
             let var = format!("ANTHROPIC_DEFAULT_{tier}_MODEL");
             assert_eq!(env_of(&cmd, &var).unwrap(), "qwen3.5:9b");
         }
+        // Its default model is a 1M one, whatever CLAUDE_CODE_MAX_CONTEXT_TOKENS says.
+        assert_eq!(env_of(&cmd, "ANTHROPIC_MODEL").unwrap(), "qwen3.5:9b");
+        assert_eq!(env_of(&cmd, "CLAUDE_CODE_DISABLE_1M_CONTEXT").unwrap(), "1");
         assert_eq!(env_of(&cmd, "CLAUDE_CODE_ATTRIBUTION_HEADER").unwrap(), "0");
         assert_eq!(env_of(&cmd, "CLAUDE_CODE_MAX_CONTEXT_TOKENS"), None);
         let keyed = agent_command("claude", "http://127.0.0.1:9", "m", 32_768, Some("k"));
@@ -480,6 +650,58 @@ mod tests {
             claude_compacts_at(61_440, claude_output_cap(61_440)),
             33_080
         );
+    }
+
+    /// The user's own key, gateway or cloud provider, in the shell or in their settings file, never
+    /// takes the session: the process environment drops them and the settings file sets them empty.
+    #[test]
+    fn claude_keeps_the_users_other_provider_out() {
+        let cmd = agent_command("claude", "http://127.0.0.1:9", "m", 32_768, Some("k"));
+        let file = ClaudeSettings::write(&cmd).unwrap();
+        let path = file.0.clone();
+        let settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for off in [&["ANTHROPIC_API_KEY"][..], &CLAUDE_PROVIDERS].concat() {
+            let removed = cmd.get_envs().any(|(k, v)| k == off && v.is_none());
+            assert!(removed, "{off}");
+            assert_eq!(settings["env"][off], "", "{off}");
+        }
+        assert_eq!(settings["apiKeyHelper"], "");
+        let env = &settings["env"];
+        assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:9");
+        assert_eq!(env["ANTHROPIC_AUTH_TOKEN"], "k");
+        assert_eq!(env["ANTHROPIC_MODEL"], "m");
+        assert_eq!(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "32768");
+        // The user's own settings decide these.
+        assert_eq!(env[CLAUDE_OUTPUT], Value::Null);
+        assert_eq!(env["NO_PROXY"], Value::Null);
+        // The key in it is the user's alone, and goes with the launch.
+        #[cfg(unix)]
+        {
+            let mode = std::os::unix::fs::PermissionsExt::mode(
+                &fs::metadata(&path).unwrap().permissions(),
+            );
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        drop(file);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn agents_reach_this_machine_without_the_users_proxy() {
+        for agent in ["claude", "codex", "opencode"] {
+            let cmd = agent_command(agent, "http://127.0.0.1:9", "m", 0, None);
+            for var in ["NO_PROXY", "no_proxy"] {
+                let hosts = env_of(&cmd, var).unwrap();
+                assert!(hosts.ends_with("127.0.0.1,localhost"), "{agent} {hosts}");
+            }
+        }
+        let some = |s: &str| Some(s.to_owned());
+        assert_eq!(no_proxy([None, None]), "127.0.0.1,localhost");
+        assert_eq!(
+            no_proxy([some("a.b"), some("a.b")]),
+            "a.b,127.0.0.1,localhost"
+        );
+        assert_eq!(no_proxy([some(""), some("a.b")]), "a.b,127.0.0.1,localhost");
     }
 
     #[test]
@@ -526,6 +748,13 @@ mod tests {
         let config: Value =
             serde_json::from_str(&env_of(&cmd, "OPENCODE_CONFIG_CONTENT").unwrap()).unwrap();
         assert_eq!(config["model"], "larch/m");
+        // The user's own models for titles and for one agent, and their provider lists, would send
+        // the session elsewhere or refuse it.
+        assert_eq!(config["small_model"], "larch/m");
+        assert_eq!(config["agent"]["build"]["model"], "larch/m");
+        assert_eq!(config["agent"]["plan"]["model"], "larch/m");
+        assert_eq!(config["enabled_providers"], json!(["larch"]));
+        assert_eq!(config["disabled_providers"], json!([]));
         let larch = &config["provider"]["larch"];
         assert_eq!(larch["npm"], "@ai-sdk/openai-compatible");
         assert_eq!(larch["options"]["baseURL"], "http://127.0.0.1:9/v1");
@@ -548,35 +777,91 @@ mod tests {
 
     /// A one-shot server on a free port that answers every request with `reply`.
     fn answering(reply: &'static str) -> u16 {
+        answering_after(Duration::ZERO, reply)
+    }
+
+    /// [`answering`], silent for `load` first.
+    fn answering_after(load: Duration, reply: &'static str) -> u16 {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         thread::spawn(move || {
             let (mut conn, _) = listener.accept().unwrap();
             read_head(&mut conn);
+            thread::sleep(load);
             conn.write_all(reply.as_bytes()).unwrap();
         });
         port
     }
 
+    /// What `larch serve` answers GET /v1/models with.
+    const LARCH: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n\
+                         {\"object\":\"list\",\"data\":[{\"id\":\"m12\",\"object\":\"model\",\
+                         \"owned_by\":\"larch\",\"context_length\":65536}]}";
+
     #[test]
     fn a_running_server_is_found_and_anything_else_refused() {
-        let larch = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n\
-                     {\"object\":\"list\",\"data\":[{\"id\":\"m12\",\"object\":\"model\",\
-                     \"context_length\":65536}]}";
+        let served = |port| served(port, None, PROBE_TIMEOUT, &mut io::sink());
         assert_eq!(
-            served(answering(larch), None).unwrap(),
+            served(answering(LARCH)).unwrap(),
             Some(("m12".into(), 65_536))
         );
         let other = "HTTP/1.1 404 Not Found\r\n\r\nnope";
-        let e = served(answering(other), None).unwrap_err().to_string();
+        let e = served(answering(other)).unwrap_err().to_string();
+        assert!(e.contains("something other than larch serve"), "{e}");
+        // Another server's list of models, on the port llama-server takes by default as well.
+        let other = "HTTP/1.1 200 OK\r\n\r\n{\"object\":\"list\",\"data\":[{\"id\":\"m12\",\
+                     \"object\":\"model\",\"owned_by\":\"someone\"}]}";
+        let e = served(answering(other)).unwrap_err().to_string();
         assert!(e.contains("something other than larch serve"), "{e}");
         let locked = "HTTP/1.1 401 Unauthorized\r\n\r\n{}";
-        let e = served(answering(locked), None).unwrap_err().to_string();
+        let e = served(answering(locked)).unwrap_err().to_string();
         assert!(e.contains("LARCH_API_KEY"), "{e}");
         // A port nothing listens on: bound, then let go.
         let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = free.local_addr().unwrap().port();
         drop(free);
-        assert_eq!(served(port, None).unwrap(), None);
+        assert_eq!(served(port).unwrap(), None);
+    }
+    /// `larch serve` takes connections while it loads its model; a launch waits for it and says so.
+    #[test]
+    fn a_server_still_loading_is_waited_for() {
+        let mut said = Vec::new();
+        let port = answering_after(Duration::from_millis(400), LARCH);
+        let found = served(port, None, Duration::from_millis(50), &mut said);
+        assert_eq!(found.unwrap(), Some(("m12".into(), 65_536)));
+        let said = String::from_utf8(said).unwrap();
+        assert!(said.contains("still be loading its model"), "{said}");
+        // One that gives up while it loads.
+        let port = answering_after(Duration::from_millis(400), "");
+        let e = served(port, None, Duration::from_millis(50), &mut io::sink());
+        let e = e.unwrap_err().to_string();
+        assert!(e.contains("stopped before it answered"), "{e}");
+    }
+
+    /// A server that dies under the agent is named once the agent ends; one still running is only
+    /// stopped.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_died_in_the_session_is_reported() {
+        let stop = |script: &str| {
+            let mut server = Command::new("sh").args(["-c", script]).spawn().unwrap();
+            if script.starts_with("exit") {
+                server.wait().unwrap();
+            }
+            let started = Started {
+                guard: TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+                server,
+                log: "serve.log".into(),
+            };
+            let mut said = Vec::new();
+            started.stop(&mut said).unwrap();
+            String::from_utf8(said).unwrap()
+        };
+        let said = stop("exit 3");
+        assert!(
+            said.contains("exit status: 3") && said.contains("serve.log"),
+            "{said}"
+        );
+        assert_eq!(stop("sleep 0.3"), "");
     }
 }

@@ -13,6 +13,7 @@
 //! ```text
 //! export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
 //! export ANTHROPIC_AUTH_TOKEN=dummy   # or LARCH_API_KEY's value, when the server has one
+//! export ANTHROPIC_MODEL=larch CLAUDE_CODE_DISABLE_1M_CONTEXT=1   # else it assumes a 1M window
 //! export ANTHROPIC_DEFAULT_OPUS_MODEL=larch ANTHROPIC_DEFAULT_SONNET_MODEL=larch \
 //!        ANTHROPIC_DEFAULT_HAIKU_MODEL=larch   # any name: the server runs the model it loaded
 //! export CLAUDE_CODE_ATTRIBUTION_HEADER=0   # keeps the attribution block out of the prompt
@@ -25,7 +26,7 @@
 //! Code to non-Claude models through any gateway."
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     env,
     fs::File,
     hash::{DefaultHasher, Hash, Hasher},
@@ -43,7 +44,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use clap::Args;
-use larch_engine::ImageSpan;
+use larch_engine::{ImageSpan, PrefixCacheStats};
 use larch_model::{
     Arch, ModelConfig, ToolCall as HistoryCall, ToolMessage, gguf::Gguf, vision::Image,
 };
@@ -65,7 +66,7 @@ use crate::{
 /// Request heads (the request line and headers) above this size are refused.
 const MAX_HEAD: u64 = 64 << 10;
 /// Request bodies above this size are refused; an agent's long context with its tools is a few MB.
-const MAX_BODY: usize = 16 << 20;
+const MAX_BODY: usize = 32 << 20;
 /// How long a read or a write may stall: a client that stops sending its request, or stops reading
 /// its answer, would otherwise hold its thread (and its request, until `max_tokens`) forever.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -306,10 +307,10 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
         )?;
     }
     let name = served_name(&opts.model, &model, opts.name.as_deref());
-    let device = if opts.cpu {
-        larch_kernels::CPU
-    } else {
-        opts.device.unwrap_or(0)
+    let device = match opts.cpu {
+        true => larch_kernels::CPU,
+        // Named, so a machine with no GPU is told about --cpu: the CPU is too slow to serve unasked.
+        false => crate::chat::gpu(Some(opts.device.unwrap_or(0)))?,
     };
     // The facade keeps only the compiled template; the XML body is read off its source.
     let file = File::open(&model).with_context(|| model.display().to_string())?;
@@ -463,10 +464,21 @@ pub(crate) fn served_name(model: &Path, path: &Path, name: Option<&str>) -> Stri
     }
 }
 
-/// A request's tools as [`Server::tools`] settles them: the tools to render, the format their calls
-/// are read in, the grammar that holds the answer, and whether that grammar is Auto's, which
+/// A request's tools as [`Server::tools`] settles them: the tools its calls may name, how those
+/// calls are read, the grammar that holds the answer, and whether that grammar is Auto's, which
 /// [`Server::generate`] drops past the size limit.
-type Tools = (Vec<Value>, Option<Family>, Option<Grammar>, bool);
+type Tools = (Vec<Value>, Option<Calls>, Option<Grammar>, bool);
+
+/// How an answer's tool calls are read.
+#[derive(Clone, Copy)]
+struct Calls {
+    family: Family,
+    /// The model writes the XML body, whose values all come as strings ([`Server::xml`]).
+    xml: bool,
+    /// The client takes one call a turn (OpenAI's `parallel_tool_calls: false`, Anthropic's
+    /// `disable_parallel_tool_use`): the first is kept.
+    one: bool,
+}
 
 /// What every connection reads: the engine, the name `/v1/models` lists and the key requests need.
 struct Server {
@@ -511,6 +523,7 @@ impl Server {
             engine: None,
             device: None,
             reclaimed: 0,
+            cache: None,
         });
         Self {
             larch,
@@ -542,14 +555,32 @@ impl Server {
 
     /// The tools to render, the format their calls are read in (none for `tool_choice` none, `mode`
     /// None, or a JSON answer) and the grammar: the JSON answer's `schema`, the call `mode` forces,
-    /// or under Auto an XML-body call, which would otherwise come back malformed.
+    /// or under Auto an XML-body call, which would otherwise come back malformed. `one` keeps the
+    /// answer's first call only.
     fn tools(
         &self,
         tools: Vec<Value>,
         mode: Option<Mode>,
         schema: Option<&Value>,
         thinking: Option<bool>,
+        one: bool,
     ) -> Result<Tools, Fail> {
+        // Clients send null for a tool without parameters or a description, which neither the
+        // templates nor the grammar take.
+        let tools: Vec<Value> = (tools.into_iter())
+            .map(|mut t| {
+                if let Some(f) = t["function"].as_object_mut() {
+                    let null = |v: &&mut Value| v.is_null();
+                    if let Some(p) = f.get_mut("parameters").filter(null) {
+                        *p = json!({"type": "object", "properties": {}});
+                    }
+                    if let Some(d) = f.get_mut("description").filter(null) {
+                        *d = "".into();
+                    }
+                }
+                t
+            })
+            .collect();
         let forced = mode.as_ref().is_some_and(|m| *m != Mode::Auto);
         if forced && schema.is_some() {
             return Err(bad(
@@ -588,7 +619,7 @@ impl Server {
             // Auto keeps XML-body calls well-formed, and JSON-body ones under --tool-grammar, so a
             // schema without a regex leaves the request as it ran before.
             (None, Some(Mode::Auto), Some(family)) if self.xml || self.tool_grammar => {
-                match toolcall::grammar(family, &tools, self.xml, Mode::Auto) {
+                match toolcall::offered(family, &tools, self.xml) {
                     Ok(g) => Some(g),
                     Err(e) => {
                         eprintln!("serve: tool calls run without the grammar: {e}");
@@ -614,7 +645,12 @@ impl Server {
             }
             g
         });
-        Ok((tools, family.filter(|_| schema.is_none()), grammar, auto))
+        let calls = (family.filter(|_| schema.is_none())).map(|family| Calls {
+            family,
+            xml: self.xml,
+            one,
+        });
+        Ok((tools, calls, grammar, auto))
     }
 
     /// Starts `p` on the prompt in the session of the conversation it continues, so the engine
@@ -692,11 +728,20 @@ impl Server {
         }
     }
 
-    /// Whether a Responses request's reasoning items go back into the prompt, in Qwen's `<think>`
-    /// block before the assistant's text. Inkling 2's template renders that text as an answer
+    /// Whether the reasoning a client sends back goes into the prompt, in Qwen's `<think>` block
+    /// before the assistant's text ([`thought_before`]). Inkling 2's template renders that text as an answer
     /// message, as its thinking is a message of its own, so its reasoning items are dropped.
     fn replays_reasoning(&self) -> bool {
         self.thinks && self.family != Some(Family::Inkling)
+    }
+
+    /// What a request that lists `tools` reads its history against.
+    fn history<'a>(&self, tools: &'a [Value]) -> History<'a> {
+        History {
+            sees: self.larch.runtime.engine.vision().is_some(),
+            thinks: self.replays_reasoning(),
+            tools,
+        }
     }
 
     /// Whether a request rendered with `thinking` thinks, so its think blocks can stream back.
@@ -872,6 +917,7 @@ fn serve(server: &Server, listener: TcpListener) {
             loop {
                 server.poll(&mut server.watch());
                 (server.convs.lock().unwrap_or_else(PoisonError::into_inner)).prune();
+                server.poll_cache();
                 thread::sleep(Duration::from_secs(1));
             }
         });
@@ -991,8 +1037,9 @@ struct Head {
     length: usize,
     chunked: bool,
     expect: bool,
-    /// `Authorization: Bearer` (OpenAI) or `x-api-key` (Anthropic).
-    key: Option<String>,
+    /// `Authorization: Bearer` (OpenAI) and `x-api-key` (Anthropic): a client may send both, one of
+    /// them for another server.
+    keys: Vec<String>,
     /// `Host` and `Origin`, which a keyless server checks against DNS rebinding and web pages.
     host: Option<String>,
     origin: Option<String>,
@@ -1075,10 +1122,10 @@ fn read_head(r: &mut impl BufRead) -> io::Result<Option<Head>> {
                 if let Some((scheme, key)) = value.split_once(' ')
                     && scheme.eq_ignore_ascii_case("bearer")
                 {
-                    head.key = Some(key.trim().into());
+                    head.keys.push(key.trim().into());
                 }
             }
-            "x-api-key" => head.key = Some(value.into()),
+            "x-api-key" => head.keys.push(value.into()),
             "host" => head.host = Some(value.into()),
             "origin" => head.origin = Some(value.into()),
             _ => {}
@@ -1127,7 +1174,7 @@ fn handle(server: &Server, conn: TcpStream) -> io::Result<()> {
     // client without it never makes the server hold a body.
     let open = route == ("GET", "/health");
     let refused = match &server.key {
-        Some(key) if !open && !head.key.as_deref().is_some_and(|k| same(k, key)) => {
+        Some(key) if !open && !head.keys.iter().any(|k| same(k, key)) => {
             Some((401, "missing or wrong API key"))
         }
         None if !local_request(&head) => Some((
@@ -1216,6 +1263,8 @@ struct Watch {
     /// Parked blocks the engine has taken back for other requests since serve started, as the
     /// samples this reader saw count them: a ring that laps the reader drops some, so at least.
     reclaimed: u64,
+    /// The prefix cache's counters as [`Server::poll_cache`] last read them.
+    cache: Option<PrefixCacheStats>,
 }
 
 impl Watch {
@@ -1225,7 +1274,19 @@ impl Watch {
         self.reader.drain(&mut records, usize::MAX);
         for r in records {
             match r {
-                Record::RequestSpan(h, s) => self.spans.push_back((h.t_wall_ns as f64 / 1e6, s)),
+                Record::RequestSpan(h, s) => {
+                    // The engine samples only at the end of a step. A request that a cancel or a
+                    // client's stop string ends leaves between steps, and the engine may then
+                    // stay idle, so the last sample would count it until the next request. A
+                    // step writes the spans it ended before its own sample, which replaces this.
+                    if let Some(e) = &mut self.engine {
+                        match s.t_admit_ns != 0 {
+                            true => e.n_running = e.n_running.saturating_sub(1),
+                            false => e.n_waiting = e.n_waiting.saturating_sub(1),
+                        }
+                    }
+                    self.spans.push_back((h.t_wall_ns as f64 / 1e6, s));
+                }
                 Record::EngineSample(_, e) => {
                     self.reclaimed += u64::from(e.parked_reclaimed);
                     self.engine = Some(e);
@@ -1251,6 +1312,14 @@ impl Server {
         w.drain();
     }
 
+    /// Reads the prefix cache's counters. The engine answers between two steps, so this waits for
+    /// the one under way: outside the watch's lock, and not on a status request, which a monitor
+    /// gives a few seconds.
+    fn poll_cache(&self) {
+        let cache = self.larch.prefix_cache_stats();
+        self.watch().cache = cache;
+    }
+
     /// `GET /api/status`: the deployment, its health and traffic, and the knobs in force.
     fn status(&self) -> Value {
         let now = now_ms();
@@ -1271,7 +1340,16 @@ impl Server {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .started;
-        let cache = self.larch.prefix_cache_stats();
+        let cache = watch.cache;
+        // No sample before the first step: nothing has run.
+        let count = |f: fn(&EngineSample) -> u64| watch.engine.as_ref().map_or(0, f);
+        let mut traffic = bench::summary(&recent);
+        // The summary leaves out a cancelled answer's tokens but not its time, so the rate here is
+        // that of every token generated, as `throughput`'s is.
+        if let Some(wall) = traffic["wall_s"].as_f64().filter(|s| *s > 0.0) {
+            let tokens: u64 = recent.iter().map(|r| u64::from(r.gen_tokens)).sum();
+            traffic["agg_tok_s"] = json!(tokens as f64 / wall);
+        }
         json!({
             "edition": "open source",
             "version": crate::VERSION,
@@ -1288,21 +1366,26 @@ impl Server {
                 "weights_bytes": d.weights_bytes, "backend": format!("{:?}", d.backend()),
                 "device": d.device_name.as_str(), "peak_gbps": d.peak_gbps.get(),
                 "kv_blocks": d.kv_pool_blocks, "max_seqs": d.fit_max_seqs,
+                // The same number under a name that says what it is: `max_seqs` reads like the
+                // answers that run at once (the `max_batch_seqs` knob), and other tools read it.
+                "full_context_chats": d.fit_max_seqs,
             },
-            "load": watch.engine.map(|e| json!({
-                "running": e.n_running, "waiting": e.n_waiting, "parked": e.n_parked,
-                "kv_util": e.kv_util.get(), "preemptions": e.tot_preemptions,
-                "recomputed_tokens": e.tot_recomputed_tokens,
+            "load": {
+                "running": count(|e| e.n_running.into()), "waiting": count(|e| e.n_waiting.into()),
+                "parked": count(|e| e.n_parked.into()),
+                "kv_util": watch.engine.and_then(|e| e.kv_util.get()),
+                "preemptions": count(|e| e.tot_preemptions),
+                "recomputed_tokens": count(|e| e.tot_recomputed_tokens),
                 "parked_reclaimed": watch.reclaimed, "new_conversations": started,
                 "prefix_cache_hits": cache.map(|c| c.hits),
                 "prefix_cache_lookups": cache.map(|c| c.lookups),
                 "prefix_cache_reused_tokens": cache.map(|c| c.reused_prompt_tokens),
-            })),
+            },
             "gpu": watch.device.map(|g| json!({
                 "util": g.gpu_util.get(), "temp_c": g.temp_c.get(), "power_w": g.power_w.get(),
                 "vram_used": g.vram_used_bytes.get(), "vram_total": g.vram_total_bytes.get(),
             })),
-            "traffic": bench::summary(&recent),
+            "traffic": traffic,
             "throughput": {
                 "bucket_s": BUCKET_MS / 1000.0, "end_ms": now, "tok_s": throughput(&reqs, now),
             },
@@ -1424,6 +1507,7 @@ struct ChatIn {
     #[serde(default, deserialize_with = "or_default")]
     tools: Vec<Value>,
     tool_choice: Option<Value>,
+    parallel_tool_calls: Option<bool>,
     n: Option<u32>,
     #[serde(default, deserialize_with = "or_default")]
     logprobs: bool,
@@ -1458,6 +1542,9 @@ struct MessageIn {
     role: String,
     #[serde(default)]
     content: Value,
+    /// An assistant message's reasoning, under the name serve sends it by.
+    #[serde(default, deserialize_with = "or_default")]
+    reasoning_content: String,
     #[serde(default, deserialize_with = "or_default")]
     tool_calls: Vec<CallIn>,
     #[serde(default, deserialize_with = "or_default")]
@@ -1505,7 +1592,81 @@ fn content_of(content: &Value, images: &mut Vec<Arc<Image>>) -> Result<String, F
     }
 }
 
-/// [`content_of`] where no image may go: a system prompt, a tool result.
+/// What a request's history is read against.
+struct History<'a> {
+    /// The model takes images: a projector is loaded.
+    sees: bool,
+    /// [`Server::replays_reasoning`].
+    thinks: bool,
+    /// Every tool the request lists, for the results that refer to one.
+    tools: &'a [Value],
+}
+
+/// A tool result's content. What a tool returned cannot be taken back, and the client sends it
+/// again with each later request, so a part the model cannot be shown is a note in its place,
+/// where a user's own is refused ([`content_of`]): refusing one ended a coding agent's session at
+/// the first screenshot or PDF page it read.
+fn result_of(
+    content: &Value,
+    history: &History,
+    images: &mut Vec<Arc<Image>>,
+) -> Result<String, Fail> {
+    let Value::Array(parts) = content else {
+        return content_of(content, images);
+    };
+    let texts: Vec<String> = (parts.iter())
+        .map(|p| match (p["type"].as_str(), p["text"].as_str()) {
+            (Some("text" | "input_text" | "output_text"), Some(text)) => text.to_owned(),
+            (Some("image_url" | "input_image" | "image"), _) if history.sees => {
+                match inline_image(p) {
+                    Ok(image) => {
+                        images.push(image);
+                        IMAGE_MARK.to_string()
+                    }
+                    Err(Fail::Status(_, why)) => format!("[an image was left out: {why}]"),
+                    Err(Fail::Io(why)) => format!("[an image was left out: {why}]"),
+                }
+            }
+            (Some("image_url" | "input_image" | "image"), _) => {
+                "[an image was left out: this model cannot see images]".into()
+            }
+            // Claude Code's tool search answers with the tools it found, whose definitions the
+            // prompt left out until now ([`ToolIn::defer_loading`]). Written here, at the end of
+            // the chat so far, they leave the prompt before them as it was.
+            (Some("tool_reference"), _) => {
+                let name = p["tool_name"].as_str().unwrap_or_default();
+                match history.tools.iter().find(|t| t["function"]["name"] == name) {
+                    Some(tool) => format!("You can now call {name}:\n{tool}"),
+                    None => format!("[{name} is not among this request's tools]"),
+                }
+            }
+            (kind, _) => format!(
+                "[{} content was left out: larch serve takes text and images]",
+                kind.unwrap_or("untyped")
+            ),
+        })
+        .collect();
+    Ok(texts.join("\n"))
+}
+
+/// An assistant message's text with the `reasoning` it came with ahead of it, as Qwen's templates
+/// (Qwen3, Qwen 3.5) read it back: they show it for the turns since the last user message, the
+/// turns of an agent's tool loop, and drop it from the ones before.
+fn thought_before(reasoning: &str, text: &str) -> String {
+    format!("<think>\n{reasoning}\n</think>\n\n{text}")
+}
+
+/// A past call's arguments: `{}` for a call without any, which servers write as null or as empty
+/// text and templates take for neither.
+fn arguments_of(arguments: &Value) -> Value {
+    match arguments {
+        Value::Null => json!({}),
+        Value::String(text) if text.trim().is_empty() => json!({}),
+        arguments => arguments.clone(),
+    }
+}
+
+/// [`content_of`] where no image may go: a system prompt, an assistant message.
 fn text_of(content: &Value) -> Result<String, Fail> {
     let mut images = Vec::new();
     let text = content_of(content, &mut images)?;
@@ -1535,7 +1696,11 @@ fn inline_image(part: &Value) -> Result<Arc<Image>, Fail> {
 }
 
 /// One chat message; a user message's images go into `images`, in order.
-fn openai_message(m: MessageIn, images: &mut Vec<Arc<Image>>) -> Result<ToolMessage, Fail> {
+fn openai_message(
+    m: MessageIn,
+    history: &History,
+    images: &mut Vec<Arc<Image>>,
+) -> Result<ToolMessage, Fail> {
     let role = match m.role.as_str() {
         "developer" => "system",
         role @ ("system" | "user" | "assistant" | "tool") => role,
@@ -1543,6 +1708,10 @@ fn openai_message(m: MessageIn, images: &mut Vec<Arc<Image>>) -> Result<ToolMess
     };
     let content = match role {
         "user" => content_of(&m.content, images)?,
+        "tool" => result_of(&m.content, history, images)?,
+        "assistant" if history.thinks && !m.reasoning_content.is_empty() => {
+            thought_before(&m.reasoning_content, &text_of(&m.content)?)
+        }
         _ => text_of(&m.content)?,
     };
     Ok(ToolMessage {
@@ -1553,7 +1722,7 @@ fn openai_message(m: MessageIn, images: &mut Vec<Arc<Image>>) -> Result<ToolMess
             .into_iter()
             .map(|c| HistoryCall {
                 name: c.function.name,
-                arguments: c.function.arguments,
+                arguments: arguments_of(&c.function.arguments),
                 id: c.id,
             })
             .collect(),
@@ -1707,12 +1876,14 @@ fn chat(server: &Server, raw: &[u8], conn: &TcpStream, out: &mut &TcpStream) -> 
     };
     let thinking = server.thinking_for(req.thinking().or(server.thinking), schema.is_some());
     let shows = server.shows(thinking);
-    let (tools, family, grammar, auto) =
-        server.tools(req.tools, mode, schema.as_ref(), thinking)?;
+    let one = req.parallel_tool_calls == Some(false);
+    let (tools, calls, grammar, auto) =
+        server.tools(req.tools, mode, schema.as_ref(), thinking, one)?;
     let (grammar, auto) = eos_grammar(req.ignore_eos, grammar, auto)?;
     let mut images = Vec::new();
+    let history = server.history(&tools);
     let messages = (req.messages.into_iter())
-        .map(|m| openai_message(m, &mut images))
+        .map(|m| openai_message(m, &history, &mut images))
         .collect::<Result<Vec<_>, _>>()?;
     let prompt = render(server, messages, &tools, thinking, true, &images)?;
     let p = GenParams {
@@ -1740,7 +1911,7 @@ fn chat(server: &Server, raw: &[u8], conn: &TcpStream, out: &mut &TcpStream) -> 
         _ => "stop",
     };
     if !req.stream {
-        let a = drive(stream, family, &tools, |_| alive(conn))?;
+        let a = drive(stream, calls, &tools, |_| alive(conn))?;
         let content = (a.calls.is_empty() || !a.text.trim().is_empty()).then_some(&a.text);
         let mut message = json!({"role": "assistant", "content": content});
         if let Some(thought) = a.thinking.as_ref().filter(|_| shows) {
@@ -1767,7 +1938,7 @@ fn chat(server: &Server, raw: &[u8], conn: &TcpStream, out: &mut &TcpStream) -> 
         out,
         &chunk(json!({"role": "assistant", "content": ""}), None),
     )?;
-    let result = drive(stream, family, &tools, |piece| match piece {
+    let result = drive(stream, calls, &tools, |piece| match piece {
         // A closed socket takes the first write after it, so the client is asked first.
         Piece::Ping => alive(conn).and_then(|()| ping(out)),
         // Text held back as a possible call sends nothing, so the client is asked directly.
@@ -2024,6 +2195,10 @@ struct ToolIn {
     description: String,
     #[serde(default)]
     input_schema: Value,
+    /// The prompt leaves the tool out until a tool result refers to it (`tool_reference`), as
+    /// Claude Code's tool search does with its rarer tools.
+    #[serde(default, deserialize_with = "or_default")]
+    defer_loading: bool,
     /// Absent or `custom` for a client tool; anything else is one of Anthropic's server tools.
     #[serde(rename = "type")]
     kind: Option<String>,
@@ -2033,6 +2208,7 @@ struct ToolIn {
 /// text, since they answer the assistant message before it. Its images go into `images`.
 fn anthropic_message(
     m: AnthropicIn,
+    history: &History,
     into: &mut Vec<ToolMessage>,
     images: &mut Vec<Arc<Image>>,
 ) -> Result<(), Fail> {
@@ -2050,7 +2226,7 @@ fn anthropic_message(
         Value::Array(blocks) => blocks,
         _ => return Err(bad("content must be a string or an array of blocks")),
     };
-    let (mut text, mut calls) = (Vec::new(), Vec::new());
+    let (mut text, mut calls, mut thought) = (Vec::new(), Vec::new(), Vec::new());
     let field = |b: &Value, key: &str| b[key].as_str().unwrap_or_default().to_owned();
     for b in &blocks {
         match (m.role.as_str(), b["type"].as_str()) {
@@ -2061,17 +2237,18 @@ fn anthropic_message(
             }
             ("assistant", Some("tool_use")) => calls.push(HistoryCall {
                 name: field(b, "name"),
-                arguments: b["input"].clone(),
+                arguments: arguments_of(&b["input"]),
                 id: field(b, "id"),
             }),
             ("user", Some("tool_result")) => into.push(ToolMessage {
                 role: "tool".into(),
-                content: text_of(&b["content"])?,
+                content: result_of(&b["content"], history, images)?,
                 tool_call_id: field(b, "tool_use_id"),
                 ..ToolMessage::default()
             }),
-            // The model's own reasoning; templates drop it from history.
-            ("assistant", Some("thinking" | "redacted_thinking")) => {}
+            ("assistant", Some("thinking")) => thought.push(field(b, "thinking")),
+            // Another server's, which only it can read.
+            ("assistant", Some("redacted_thinking")) => {}
             (role, kind) => {
                 return Err(bad(format!(
                     "{} blocks are not supported in {role} messages",
@@ -2080,9 +2257,13 @@ fn anthropic_message(
             }
         }
     }
+    let (thought, text_only) = (thought.concat(), text.join("\n"));
     let message = |role: &str| ToolMessage {
         role: role.into(),
-        content: text.join("\n"),
+        content: match history.thinks && !thought.is_empty() {
+            true => thought_before(&thought, &text_only),
+            false => text_only,
+        },
         tool_calls: calls,
         ..ToolMessage::default()
     };
@@ -2106,17 +2287,31 @@ fn anthropic_prompt(
     let (asked, display) = req.thinking()?;
     let thinking = server.thinking_for(asked.or(server.thinking).or(Some(false)), schema.is_some());
     let shows = display && server.shows(thinking);
-    let tools = req
-        .tools
-        .into_iter()
-        .map(|t| match t.kind.as_deref() {
-            None | Some("custom") => Ok(json!({"type": "function", "function": {
-                "name": t.name, "description": t.description, "parameters": t.input_schema,
-            }})),
-            Some(kind) => Err(bad(format!("server tool {kind} is not supported"))),
-        })
-        .collect::<Result<_, _>>()?;
     let choice = req.tool_choice.unwrap_or_else(|| json!({"type": "auto"}));
+    // The tools a result has referred to so far, and those the prompt lists: a deferred one is not
+    // listed, and can be called only once it was referred to.
+    let referred: Vec<&str> = (req.messages.iter())
+        .flat_map(|m| m.content.as_array().into_iter().flatten())
+        .flat_map(|b| b["content"].as_array().into_iter().flatten())
+        .filter(|part| part["type"] == "tool_reference")
+        .filter_map(|part| part["tool_name"].as_str())
+        .collect();
+    let (mut tools, mut deferred) = (Vec::new(), Vec::new());
+    for t in req.tools {
+        if let Some(kind) = t.kind.filter(|kind| kind != "custom") {
+            return Err(bad(format!("server tool {kind} is not supported")));
+        }
+        let hidden = t.defer_loading && choice["name"] != *t.name;
+        if hidden && !referred.contains(&&*t.name) {
+            continue;
+        }
+        if hidden {
+            deferred.push(t.name.clone());
+        }
+        tools.push(json!({"type": "function", "function": {
+            "name": t.name, "description": t.description, "parameters": t.input_schema,
+        }}));
+    }
     let mode = match (choice["type"].as_str(), choice["name"].as_str()) {
         (Some("auto") | None, _) => Some(Mode::Auto),
         (Some("none"), _) => None,
@@ -2124,7 +2319,12 @@ fn anthropic_prompt(
         (Some("tool"), Some(name)) => Some(Mode::Named(name.into())),
         _ => return Err(bad(format!("tool_choice {choice} is not supported"))),
     };
-    let (tools, family, grammar, auto) = server.tools(tools, mode, schema, thinking)?;
+    let one = choice["disable_parallel_tool_use"] == true;
+    let (tools, calls, grammar, auto) = server.tools(tools, mode, schema, thinking, one)?;
+    let listed: Vec<Value> = (tools.iter())
+        .filter(|t| !deferred.iter().any(|name| t["function"]["name"] == **name))
+        .cloned()
+        .collect();
     let mut history = Vec::new();
     if let Some(system) = &req.system {
         // Claude Code sends its billing header as a system block, which the Anthropic API reads
@@ -2155,11 +2355,12 @@ fn anthropic_prompt(
         });
     }
     let mut images = Vec::new();
+    let against = server.history(&tools);
     for m in req.messages {
-        anthropic_message(m, &mut history, &mut images)?;
+        anthropic_message(m, &against, &mut history, &mut images)?;
     }
-    let prompt = render(server, history, &tools, thinking, keep, &images)?;
-    Ok((prompt, (tools, family, grammar, auto), shows))
+    let prompt = render(server, history, &listed, thinking, keep, &images)?;
+    Ok((prompt, (tools, calls, grammar, auto), shows))
 }
 
 /// Whether an Anthropic answer streams its thinking back, as a `thinking` block.
@@ -2190,7 +2391,7 @@ fn messages(
         Some(f) if f["type"] == "json_schema" => Some(&f["schema"]),
         Some(f) => return Err(bad(format!("output format {f} is not supported"))),
     };
-    let (prompt, (tools, family, grammar, auto), shows) =
+    let (prompt, (tools, calls, grammar, auto), shows) =
         anthropic_prompt(server, req.prompt, schema, true)?;
     let (grammar, auto) = eos_grammar(req.ignore_eos, grammar, auto)?;
     let prompt_tokens = prompt.tokens.len();
@@ -2223,7 +2424,7 @@ fn messages(
     };
     let tool_use = |i: usize, c: &toolcall::ToolCall, input: &Value| json!({"type": "tool_use", "id": server.call_id(request, i), "name": c.name, "input": input});
     if !req.stream {
-        let a = drive(stream, family, &tools, |_| alive(conn))?;
+        let a = drive(stream, calls, &tools, |_| alive(conn))?;
         // Larch signs nothing: a client sends the block back, and its history drops it.
         let thought = (a.thinking.as_ref().filter(|_| shows))
             .map(|t| json!({"type": "thinking", "thinking": t, "signature": ""}));
@@ -2253,7 +2454,7 @@ fn messages(
     event(out, &start)?;
     // The open block's index and whether it is the thinking one; blocks number from 0 in order.
     let mut open: Option<(usize, bool)> = None;
-    let result = drive(stream, family, &tools, |piece| {
+    let result = drive(stream, calls, &tools, |piece| {
         let (piece, thinking) = match piece {
             Piece::Ping => return alive(conn).and_then(|()| event(out, &json!({"type": "ping"}))),
             // Text held back as a possible call sends nothing, so the client is asked directly.
@@ -2360,10 +2561,12 @@ struct ResponsesIn {
     /// A string, or a list of items: messages, function calls and their outputs, reasoning.
     input: Value,
     instructions: Option<String>,
-    /// The flat function shape: `{"type": "function", "name", "description", "parameters"}`.
+    /// The flat function shape: `{"type": "function", "name", "description", "parameters"}`, or a
+    /// group of them: `{"type": "namespace", "name", "tools"}`.
     #[serde(default, deserialize_with = "or_default")]
     tools: Vec<Value>,
     tool_choice: Option<Value>,
+    parallel_tool_calls: Option<bool>,
     max_output_tokens: Option<u32>,
     temperature: Option<f32>,
     top_p: Option<f32>,
@@ -2381,13 +2584,12 @@ struct ResponsesIn {
 
 /// The Responses API's input items as chat messages, the `instructions` first; images go into
 /// `images`, from user messages and function outputs. A function call joins the assistant message
-/// before it, as chat templates take calls. With `thinks` (the template thinks), a reasoning item opens the next assistant message as a
-/// think block, which thinking templates (Qwen3, Qwen 3.5) read back as its reasoning: they show it
-/// for the turns since the last user message, the turns of an agent's tool loop.
+/// before it, as chat templates take calls. When the reasoning goes back ([`History::thinks`]), a
+/// reasoning item opens the next assistant message ([`thought_before`]).
 fn responses_input(
     input: Value,
     instructions: Option<String>,
-    thinks: bool,
+    history: &History,
     images: &mut Vec<Arc<Image>>,
 ) -> Result<Vec<ToolMessage>, Fail> {
     let message = |role: &str, content: String| ToolMessage {
@@ -2409,7 +2611,7 @@ fn responses_input(
     // The reasoning the next assistant message opens with.
     let mut thought: Option<String> = None;
     let assistant = |thought: &mut Option<String>, content: String| match thought.take() {
-        Some(t) => message("assistant", format!("<think>\n{t}\n</think>\n\n{content}")),
+        Some(t) => message("assistant", thought_before(&t, &content)),
         None => message("assistant", content),
     };
     let items = match input {
@@ -2441,9 +2643,13 @@ fn responses_input(
                 });
             }
             Some("function_call") => {
+                let name = field(&item, "name")?;
                 let call = HistoryCall {
-                    name: field(&item, "name")?,
-                    arguments: item["arguments"].clone(),
+                    name: match item["namespace"].as_str() {
+                        Some(space) => in_namespace(space, &name),
+                        None => name,
+                    },
+                    arguments: arguments_of(&item["arguments"]),
                     id: field(&item, "call_id")?,
                 };
                 match messages.last_mut() {
@@ -2457,11 +2663,11 @@ fn responses_input(
             // A function may return images (a screenshot), as `input_image` parts of its output.
             Some("function_call_output") => messages.push(ToolMessage {
                 tool_call_id: field(&item, "call_id")?,
-                ..message("tool", content_of(&item["output"], images)?)
+                ..message("tool", result_of(&item["output"], history, images)?)
             }),
             // Its `reasoning_text` content as larch sends it, else its summary; encrypted content
             // is another server's.
-            Some("reasoning") if thinks => {
+            Some("reasoning") if history.thinks => {
                 let texts = |key: &str| -> Vec<&str> {
                     (item[key].as_array().into_iter().flatten())
                         .filter_map(|part| part["text"].as_str())
@@ -2485,6 +2691,12 @@ fn responses_input(
         }
     }
     Ok(messages)
+}
+
+/// The name the model calls a namespace's function by, one flat name, as chat templates and the
+/// call formats have no other: `mcp__calc` and `add_up` are `mcp__calc__add_up`.
+fn in_namespace(space: &str, name: &str) -> String {
+    format!("{space}__{name}")
 }
 
 /// Codex CLI's endpoint (OpenAI's Responses API), on the chat path: the same render, tools,
@@ -2522,30 +2734,44 @@ fn responses(
     };
     // Codex may list built-in tools (`web_search`, `local_shell`, a freeform `custom` one) beside
     // its functions; refusing the request would fail every turn, so they drop, and the model
-    // never sees them.
+    // never sees them. Its MCP servers' tools, and some of its own, come grouped in namespaces.
     // ponytail: map `custom` to a one-string-argument function when a Codex config relies on it.
-    let tools = (req.tools.into_iter())
-        .filter_map(|t| match t["type"].as_str() {
-            Some("function") => Some(json!({"type": "function", "function": {
-                "name": t["name"], "description": t["description"].as_str().unwrap_or_default(),
-                "parameters": t["parameters"],
-            }})),
-            kind => {
-                eprintln!(
-                    "serve: /v1/responses leaves out a {} tool, which larch does not run",
-                    kind.unwrap_or("untyped")
-                );
-                None
+    let (mut tools, mut spaces) = (Vec::new(), HashMap::new());
+    let mut take = |t: &Value, space: Option<&str>| match t["type"].as_str() {
+        Some("function") => {
+            let mut name = t["name"].clone();
+            if let (Some(space), Some(own)) = (space, t["name"].as_str()) {
+                let flat = in_namespace(space, own);
+                name = flat.as_str().into();
+                spaces.insert(flat, (space.to_owned(), own.to_owned()));
             }
-        })
-        .collect::<Vec<_>>();
+            tools.push(json!({"type": "function", "function": {
+                "name": name, "description": t["description"], "parameters": t["parameters"],
+            }}));
+        }
+        kind => eprintln!(
+            "serve: /v1/responses leaves out a {} tool, which larch does not run",
+            kind.unwrap_or("untyped")
+        ),
+    };
+    for t in &req.tools {
+        match (t["type"].as_str(), t["tools"].as_array()) {
+            (Some("namespace"), Some(own)) => own.iter().for_each(|f| take(f, t["name"].as_str())),
+            _ => take(t, None),
+        }
+    }
     let mode = match &req.tool_choice {
         None => Some(Mode::Auto),
         Some(c) => match (c.as_str(), c["name"].as_str()) {
             (Some("auto"), _) => Some(Mode::Auto),
             (Some("none"), _) => None,
             (Some("required"), _) => Some(Mode::Required),
-            (None, Some(name)) if c["type"] == "function" => Some(Mode::Named(name.into())),
+            (None, Some(name)) if c["type"] == "function" => {
+                Some(Mode::Named(match c["namespace"].as_str() {
+                    Some(space) => in_namespace(space, name),
+                    None => name.into(),
+                }))
+            }
             _ => return Err(bad(format!("tool_choice {c} is not supported"))),
         },
     };
@@ -2553,13 +2779,15 @@ fn responses(
     let asked = effort.map(|e| e != "none").or(server.thinking);
     let thinking = server.thinking_for(asked, schema.is_some());
     let shows = server.shows(thinking);
-    let (tools, family, grammar, auto) = server.tools(tools, mode, schema.as_ref(), thinking)?;
+    let one = req.parallel_tool_calls == Some(false);
+    let (tools, calls, grammar, auto) =
+        server.tools(tools, mode, schema.as_ref(), thinking, one)?;
     let (grammar, auto) = eos_grammar(req.ignore_eos, grammar, auto)?;
     let mut images = Vec::new();
     let messages = responses_input(
         req.input,
         req.instructions,
-        server.replays_reasoning(),
+        &server.history(&tools),
         &mut images,
     )?;
     let prompt = render(server, messages, &tools, thinking, true, &images)?;
@@ -2586,9 +2814,17 @@ fn responses(
         json!({"type": "message", "id": item_id("msg", i), "role": "assistant", "status": status,
             "content": [{"type": "output_text", "text": text, "annotations": []}]})
     };
+    // A namespace's function goes back as it came: Codex runs it by both names, and knows no flat
+    // one.
     let call = |i: usize, n: usize, c: &toolcall::ToolCall, arguments: &str, status: &str| {
-        json!({"type": "function_call", "id": item_id("fc", i), "call_id": server.call_id(request, n),
-            "name": c.name, "arguments": arguments, "status": status})
+        let mut item = json!({"type": "function_call", "id": item_id("fc", i),
+            "call_id": server.call_id(request, n), "name": c.name, "arguments": arguments,
+            "status": status});
+        if let Some((space, name)) = spaces.get(&c.name) {
+            item["namespace"] = space.as_str().into();
+            item["name"] = name.as_str().into();
+        }
+        item
     };
     let response = |status: &str, output: &[Value], a: Option<&Answer>| {
         let length = a.is_some_and(|a| a.finish == Finish::Length && a.calls.is_empty());
@@ -2601,7 +2837,7 @@ fn responses(
         })
     };
     if !req.stream {
-        let a = drive(stream, family, &tools, |_| alive(conn))?;
+        let a = drive(stream, calls, &tools, |_| alive(conn))?;
         let mut output = Vec::new();
         if let Some(thought) = a.thinking.as_ref().filter(|t| shows && !t.is_empty()) {
             output.push(reasoning(output.len(), thought, "completed"));
@@ -2682,7 +2918,7 @@ fn responses(
         output.push(item);
         Ok(())
     };
-    let result = drive(stream, family, &tools, |piece| {
+    let result = drive(stream, calls, &tools, |piece| {
         let (piece, thinking) = match piece {
             Piece::Ping => return alive(conn).and_then(|()| ping(out)),
             // Text held back as a possible call sends nothing, so the client is asked directly.
@@ -2832,13 +3068,13 @@ enum Piece<'a> {
 }
 
 /// Runs `stream` to its end and returns the answer, handing `piece` each run of text as it becomes
-/// safe to send: with `family` set, the text before anything that may be a call, each call typed to
+/// safe to send: with `calls` set, the text before anything that may be a call, each call typed to
 /// its spec in `tools` ([`toolcall::coerce`]). A piece may be
 /// empty, so a caller that streams nothing still notices the client leave, and is `None` after
 /// [`PING`] with nothing sent, so a stream can ping; an error from `piece` cancels the request.
 fn drive(
     stream: TextStream,
-    family: Option<Family>,
+    calls: Option<Calls>,
     tools: &[Value],
     mut piece: impl FnMut(Piece) -> io::Result<()>,
 ) -> Result<Answer, Cut> {
@@ -2857,7 +3093,7 @@ fn drive(
             }
         }
     });
-    let answer = answer(&events, request, family, tools, &mut piece);
+    let answer = answer(&events, request, calls, tools, &mut piece);
     // The client runs the tools and is back with their results in seconds. The engine parks the
     // turn before it sends Done, so this mark, sent after, lands on the parked sequence.
     if answer.as_ref().is_ok_and(|a| !a.calls.is_empty()) {
@@ -2875,7 +3111,7 @@ fn drive(
 fn answer(
     events: &mpsc::Receiver<TextEvent>,
     request: u64,
-    family: Option<Family>,
+    read: Option<Calls>,
     tools: &[Value],
     piece: &mut impl FnMut(Piece) -> io::Result<()>,
 ) -> Result<Answer, Cut> {
@@ -2902,7 +3138,7 @@ fn answer(
             }
             TextEvent::Text { delta, .. } => {
                 text.push_str(&delta);
-                let safe = family.map_or(text.len(), |f| hold(f, &text, sent));
+                let safe = read.map_or(text.len(), |c| hold(c.family, &text, sent));
                 piece(Piece::Text(&text[sent..safe])).map_err(Cut::Client)?;
                 if safe > sent {
                     quiet = Instant::now();
@@ -2924,24 +3160,30 @@ fn answer(
                         timings.grammar_forced
                     );
                 }
-                let (end, mut calls) = family.map_or((text.len(), Vec::new()), |f| split(f, &text));
+                let (end, mut calls) =
+                    read.map_or((text.len(), Vec::new()), |c| split(c.family, tools, &text));
                 // m12 under Codex, after a tool result: it wrote its call inside the think block
                 // and ended there, so the turn went out empty. An answer with neither text nor a
-                // call makes the calls its reasoning ends with; a block that a call sits in and an
-                // answer follows stays as it was written.
+                // call makes the calls its reasoning ends with, by the agent's rule: one that
+                // words follow, or that `max_tokens` cut the reasoning after, was only considered.
                 let mut thinking = thinking;
                 if calls.is_empty()
                     && text.trim().is_empty()
-                    && let (Some(f), Some(thought)) = (family, &mut thinking)
+                    && finish == Finish::Eos
+                    && let (Some(c), Some(thought)) = (read, &mut thinking)
+                    && let Some((at, found)) = toolcall::terminal_calls(c.family, thought)
                 {
-                    let (at, found) = split(f, thought);
-                    if !found.is_empty() {
-                        thought.truncate(at);
-                        calls = found;
-                    }
+                    thought.truncate(at);
+                    calls = found;
+                }
+                if read.is_some_and(|c| c.one) {
+                    calls.truncate(1);
                 }
                 for c in &mut calls {
-                    toolcall::coerce(c, tools);
+                    match read.is_some_and(|r| r.xml) {
+                        true => toolcall::coerce(c, tools),
+                        false => toolcall::coerce_typed(c, tools),
+                    }
                 }
                 let end = end.max(sent);
                 piece(Piece::Text(&text[sent..end])).map_err(Cut::Client)?;
@@ -2988,15 +3230,27 @@ fn hold(family: Family, text: &str, sent: usize) -> usize {
 
 /// The byte where the answer's text ends, and its calls: none, and all of it text, when the
 /// parser finds no call or a broken one. Only a Qwen model takes several calls in one turn
-/// (`Session::set_several_tool_calls`); the others keep their first.
-fn split(family: Family, text: &str) -> (usize, Vec<toolcall::ToolCall>) {
+/// (`Session::set_several_tool_calls`); the others keep their first. A Llama or Mistral call
+/// without its marker is JSON like any other, so it is a call only when it names one of `tools`.
+fn split(family: Family, tools: &[Value], text: &str) -> (usize, Vec<toolcall::ToolCall>) {
     let parsed = toolcall::parse(family, text, false);
-    let Some(first) = parsed.call else {
+    let named = |c: &toolcall::ToolCall| {
+        !matches!(family, Family::Llama3 | Family::Mistral)
+            || text.contains(family.marker())
+            || tools.iter().any(|t| t["function"]["name"] == *c.name)
+    };
+    let Some(first) = parsed.call.filter(named) else {
         return (text.len(), Vec::new());
     };
-    // The parser trims; its text before the call starts at the answer's first visible byte (the
-    // stream withholds think blocks, so none comes first).
-    let end = text.len() - text.trim_start().len() + parsed.text_before.len();
+    let end = match family {
+        // `text_before` joins every text message, those after the call too, so the text ends
+        // where the first message opens.
+        Family::Inkling => text.find("<|message_model|>").unwrap_or(text.len()),
+        // The parser trims; its text before the call starts at the answer's first visible byte
+        // (the stream withholds think blocks, so none comes first).
+        _ => text.len() - text.trim_start().len() + parsed.text_before.len(),
+    };
+    let end = text[..end].trim_end().len();
     (end, [first].into_iter().chain(parsed.later).collect())
 }
 
@@ -3097,6 +3351,9 @@ fn event(out: &mut impl Write, v: &Value) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    mod calls;
+    mod clients;
+
     /// Explicit seats win. Long manual windows prioritize one chat; ordinary shared serving
     /// keeps the previous drafter and Qwen 4 defaults, including the environment opt-out.
     #[test]
@@ -3350,8 +3607,9 @@ mod tests {
             Self::with_tokens(key, pace, &[], edit)
         }
 
-        /// [`Fixture::with`] on a vocabulary that ends in `extra`, control tokens (`<think>`)
-        /// a script says by id: the vocabulary's size plus their place in `extra`.
+        /// [`Fixture::with`] on a vocabulary that ends in `extra`, tokens (`<think>`) a script says
+        /// by id: the vocabulary's size plus their place in `extra`. `=TAG` is a user-defined
+        /// token, whose text shows, as Qwen's `<think>` is; any other is a control token.
         fn with_tokens(
             key: Option<&str>,
             pace: Duration,
@@ -3363,10 +3621,12 @@ mod tests {
             for (k, v) in g.kv.iter_mut() {
                 match (k.as_str(), v) {
                     ("tokenizer.ggml.tokens", V::Arr(tokens)) => {
-                        tokens.extend(extra.iter().map(|t| V::Str((*t).into())));
+                        let text = |t: &&str| V::Str(t.trim_start_matches('=').into());
+                        tokens.extend(extra.iter().map(text));
                     }
                     ("tokenizer.ggml.token_type", V::Arr(types)) => {
-                        types.extend(extra.iter().map(|_| V::I32(3)));
+                        let kind = |t: &&str| V::I32(3 + i32::from(t.starts_with('=')));
+                        types.extend(extra.iter().map(kind));
                     }
                     _ => {}
                 }
@@ -3480,6 +3740,18 @@ mod tests {
     }
 
     const CALL: &str = r#"{"name": "get_weather", "parameters": {"city": "Paris"}}"#;
+    const QWEN_CALL: &str = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": \
+                             {\"city\": \"Paris\"}}\n</tool_call>";
+
+    /// The id of the first `extra` token of [`Fixture::with_tokens`].
+    fn first_extra() -> u32 {
+        let g = Gguf::parse(&std::fs::read(tiny::TOKENIZER_GGUF).unwrap()).unwrap();
+        g.get("tokenizer.ggml.tokens")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .len() as u32
+    }
 
     #[test]
     fn chat_answers_plain_and_streamed_alike() {
@@ -4347,7 +4619,7 @@ mod tests {
             });
             f.noise.store(true, Ordering::SeqCst);
             for seed in 0..20u64 {
-                f.say("<tool_call>");
+                f.say("<tool_call>\n");
                 let req = json!({"messages": [{"role": "user", "content": "go"}],
                     "tools": forced_tools(), "temperature": 1.0, "seed": seed, "max_tokens": 300});
                 let (status, body) = f.post("/v1/chat/completions", &req);
@@ -4455,7 +4727,7 @@ mod tests {
                 let thinking = s.thinking_for(asked, false);
                 assert_eq!(thinking, asked, "{mode:?} {asked:?}");
                 let Ok((_, _, grammar, _)) =
-                    s.tools(forced_tools(), Some(mode.clone()), None, thinking)
+                    s.tools(forced_tools(), Some(mode.clone()), None, thinking, false)
                 else {
                     panic!("{mode:?}: refused");
                 };
@@ -4502,7 +4774,8 @@ mod tests {
             let prompts: Vec<_> = (kinds.into_iter())
                 .map(|(mode, schema)| {
                     let thinking = s.thinking_for(asked, schema.is_some());
-                    let Ok((tools, ..)) = s.tools(forced_tools(), Some(mode), schema, thinking)
+                    let Ok((tools, ..)) =
+                        s.tools(forced_tools(), Some(mode), schema, thinking, false)
                     else {
                         panic!("{asked:?}: refused");
                     };
@@ -4908,12 +5181,15 @@ mod tests {
         // A Qwen model's several calls, and the text before them.
         let qwen = "Two.\n<tool_call>{\"name\": \"a\", \"arguments\": {}}</tool_call>\n\
                     <tool_call>{\"name\": \"b\", \"arguments\": {\"x\": 1}}</tool_call>";
-        let (end, calls) = split(Family::Qwen3, qwen);
+        let (end, calls) = split(Family::Qwen3, &[], qwen);
         assert_eq!(&qwen[..end], "Two.");
         let names: Vec<_> = calls.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["a", "b"]);
         let broken = "<tool_call>{broken";
-        assert_eq!(split(Family::Qwen3, broken), (broken.len(), Vec::new()));
+        assert_eq!(
+            split(Family::Qwen3, &[], broken),
+            (broken.len(), Vec::new())
+        );
         // A marker, or the start of one, holds the text from where it begins.
         assert_eq!(hold(Family::Qwen3, "Sure <tool", 0), 5);
         assert_eq!(hold(Family::Qwen3, "Sure <function-call>{\"na", 0), 5);
@@ -5120,7 +5396,12 @@ mod tests {
         let plan = json!({"type": "reasoning", "summary": [],
             "content": [{"type": "reasoning_text", "text": "read main.py"}]});
         let contents = |thinks, reasoning| {
-            let Ok(m) = responses_input(input(reasoning), None, thinks, &mut Vec::new()) else {
+            let against = History {
+                sees: false,
+                thinks,
+                tools: &[],
+            };
+            let Ok(m) = responses_input(input(reasoning), None, &against, &mut Vec::new()) else {
                 panic!("refused")
             };
             m.into_iter().map(|m| m.content).collect::<Vec<_>>()
@@ -5147,17 +5428,11 @@ mod tests {
     fn a_call_the_reasoning_ends_with_is_made() {
         let f = Fixture::with_tokens(None, Duration::ZERO, &["<think>", "</think>"], |s| {
             s.thinks = true;
+            s.family = Some(Family::Qwen3);
         });
-        let g = Gguf::parse(&std::fs::read(tiny::TOKENIZER_GGUF).unwrap()).unwrap();
-        let think = g
-            .get("tokenizer.ggml.tokens")
-            .unwrap()
-            .as_arr()
-            .unwrap()
-            .len() as u32;
         let tools = json!([flat_weather()]);
-        f.said.lock().unwrap().push_back(think);
-        f.say(&format!("I'll look it up.\n{CALL}"));
+        f.said.lock().unwrap().push_back(first_extra());
+        f.say(&format!("I'll look it up.\n{QWEN_CALL}"));
         let (status, body) = f.post(
             "/v1/responses",
             &json!({"input": "weather?", "tools": tools}),
@@ -5348,16 +5623,23 @@ mod tests {
             {"type": "function_call_output", "call_id": "c1", "output": output},
         ]);
         let mut images = Vec::new();
-        let Ok(m) = responses_input(input.clone(), None, false, &mut images) else {
+        let against = History {
+            sees: true,
+            thinks: false,
+            tools: &[],
+        };
+        let Ok(m) = responses_input(input.clone(), None, &against, &mut images) else {
             panic!("refused")
         };
         assert_eq!(
             (m[2].content.as_str(), images.len()),
             (&*format!("the page\n{IMAGE_MARK}"), 1)
         );
+        // Without a projector it is a note, not a refusal: the client sends it with every later
+        // request, so refusing it ended the session.
+        f.say("ok");
         let (status, body) = f.post("/v1/responses", &json!({"input": input}));
-        assert_eq!(status, 400, "{body}");
-        assert!(body.contains("no vision projector"), "{body}");
+        assert_eq!(status, 200, "{body}");
         // An image where only text goes is refused, not dropped.
         let content = json!([{"type": "image_url", "image_url": {"url": PNG}}]);
         let req = json!({"messages": [{"role": "system", "content": content}]});
@@ -5635,13 +5917,14 @@ mod tests {
         }
         let messages: Vec<MessageIn> = serde_json::from_value(body["messages"].clone()).unwrap();
         let mut images = Vec::new();
+        let tools = body["tools"].as_array().cloned().unwrap_or_default();
+        let against = server.history(&tools);
         let Ok(messages) = (messages.into_iter())
-            .map(|m| openai_message(m, &mut images))
+            .map(|m| openai_message(m, &against, &mut images))
             .collect()
         else {
             panic!("{body} reads")
         };
-        let tools = body["tools"].as_array().cloned().unwrap_or_default();
         let Ok(prompt) = render(server, messages, &tools, None, true, &images) else {
             panic!("{body} renders")
         };
