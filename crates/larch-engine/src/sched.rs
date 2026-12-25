@@ -2087,12 +2087,20 @@ impl Scheduler {
         (p.restart, p.dirty) = (true, true);
     }
 
-    /// The pages of a sequence of `blocks` and `n_kv` positions that may go to the SSD now,
-    /// oldest first: past its first pages and before its newest computed ones, in the pool and
-    /// its own. A block a restore this plan queued fills ([`Self::kv_in`]) stays until the next
-    /// plan: the engine copies the pages that leave before the restores write their blocks, so
-    /// its bytes are not there yet.
-    fn pageable<'a>(&'a self, blocks: &'a [u32], n_kv: usize) -> impl Iterator<Item = usize> + 'a {
+    /// The pages of request `r`'s sequence of `blocks` and `n_kv` positions that may go to the SSD
+    /// now, oldest first: past its first pages and before its newest computed ones, in the pool and
+    /// its own. The block a hybrid's history end is inside stays: its park cuts back into it, which
+    /// a page on the SSD refuses (its KV would end before its state). A block a restore this plan
+    /// queued fills ([`Self::kv_in`]) stays until the next plan: the engine copies the pages that
+    /// leave before the restores write their blocks, so its bytes are not there yet.
+    fn pageable<'a>(
+        &'a self,
+        r: &Req,
+        blocks: &'a [u32],
+        n_kv: usize,
+    ) -> impl Iterator<Item = usize> + 'a {
+        let cut =
+            (!r.history_end.is_multiple_of(BLOCK_TOKENS)).then_some(r.history_end / BLOCK_TOKENS);
         let spec = self.pages.as_ref().map(|p| p.spec);
         let (first, end) = spec.map_or((0, 0), |p| {
             let end = (n_kv / BLOCK_TOKENS).saturating_sub(p.last_pages as usize);
@@ -2109,7 +2117,7 @@ impl Scheduler {
                 2 => self.prefix.detachable(b),
                 _ => false,
             };
-            !self.blocks.is_ghost(b) && own && !loading.contains(&b)
+            !self.blocks.is_ghost(b) && own && Some(i) != cut && !loading.contains(&b)
         })
     }
 
@@ -2121,14 +2129,14 @@ impl Scheduler {
             + (plane as usize).saturating_sub(p.plane.len())
     }
 
-    /// Blocks paging out `seq`'s pages would free at most, its store's growth taken: what
-    /// [`Self::page_out`] gives at least, where `seq` holds the pages.
-    fn page_room(&self, blocks: &[u32], n_kv: usize) -> usize {
+    /// Blocks paging out the pages of `r`'s sequence of `blocks` would free at most, its store's
+    /// growth taken: what [`Self::page_out`] gives at least, where `r` holds the pages.
+    fn page_room(&self, r: &Req, blocks: &[u32], n_kv: usize) -> usize {
         let Some(p) = &self.pages else {
             return 0;
         };
         let n = self
-            .pageable(blocks, n_kv)
+            .pageable(r, blocks, n_kv)
             .count()
             .min(self.blocks.ghosts.len());
         // The ghosts it takes may lie past every live one: the most store they may ask.
@@ -2146,7 +2154,7 @@ impl Scheduler {
             return (self.reqs.values()).find(|r| ghost(&r.seq)).map(|r| r.id);
         }
         (self.reqs.values())
-            .map(|r| (self.pageable(&r.seq.blocks, r.seq.n_kv).count(), r.id))
+            .map(|r| (self.pageable(r, &r.seq.blocks, r.seq.n_kv).count(), r.id))
             .filter(|&(n, _)| n > 0)
             .max()
             .map(|(_, id)| id)
@@ -2163,17 +2171,17 @@ impl Scheduler {
         let ghost = |b: &[u32]| b.iter().any(|&x| self.blocks.is_ghost(x));
         let mine = match global {
             true => 0,
-            false => self.page_room(retained, reuse),
+            false => self.page_room(r, retained, reuse),
         };
         let running = (self.reqs.values()).filter(|q| q.id != r.id);
         if !self.pages_live() {
             let most = running
-                .map(|q| self.page_room(&q.seq.blocks, q.seq.n_kv))
+                .map(|q| self.page_room(q, &q.seq.blocks, q.seq.n_kv))
                 .max();
             return most.unwrap_or(0).max(mine);
         }
         if let Some(q) = running.clone().find(|q| ghost(&q.seq.blocks)) {
-            return self.page_room(&q.seq.blocks, q.seq.n_kv);
+            return self.page_room(q, &q.seq.blocks, q.seq.n_kv);
         }
         match self.parked.get(&r.session) {
             Some(p) if !global && ghost(&p.blocks) => mine,
@@ -2207,12 +2215,13 @@ impl Scheduler {
         let Some(id) = self.page_holder() else {
             return false;
         };
-        let seq = &self.reqs[&id].seq;
-        if self.blocks.free.len() + self.page_room(&seq.blocks, seq.n_kv) < free {
+        let r = &self.reqs[&id];
+        let seq = &r.seq;
+        if self.blocks.free.len() + self.page_room(r, &seq.blocks, seq.n_kv) < free {
             return false;
         }
         let mut at = self
-            .pageable(&seq.blocks, seq.n_kv)
+            .pageable(r, &seq.blocks, seq.n_kv)
             .collect::<Vec<_>>()
             .into_iter();
         let pool = self.blocks.total() as u32;
@@ -6116,8 +6125,10 @@ impl Scheduler {
             && !self.released.contains(&r.session);
         if park {
             // A recurrent state parks with its sequence: the snapshot, the sequence cut back to it,
-            // else the state at the turn's end.
-            if let Some(slot) = r.snap.take() {
+            // else the state at the turn's end. A state ahead of its KV would read the tokens between
+            // them twice next turn, with no error: no snapshot parks where the cut falls short.
+            let whole = private_reuse(&self.blocks, &r.seq, r.history_end) == r.history_end;
+            if let Some(slot) = r.snap.take_if(|_| whole) {
                 truncate(&mut self.blocks, &mut r.seq, r.history_end);
                 r.seq.state = Some(slot);
             } else {
@@ -8455,6 +8466,35 @@ mod tests {
         };
         s.enable_pages(spec, 256);
         s
+    }
+
+    /// A hybrid's turn that ends with its oldest pages on the SSD parks its KV and its state at the
+    /// same token, the history end, wherever in a block that is: a state ahead of its KV would read
+    /// the tokens between them twice.
+    #[test]
+    fn a_history_end_among_pages_on_the_ssd_parks_with_its_state() {
+        let lim = lim(Policy::DecodeFirst, 1, 256, 0.95);
+        for end in [592, 590, 577] {
+            let mut s = paged(0);
+            s.set_state_slots(2);
+            let mut t = 0;
+            let (mut r, rx, _c) = req(1, (0..600).map(|i| i % 23 + 1).collect(), 1500, 9);
+            r.history_end = end;
+            s.admit(r);
+            let mut paged = false;
+            while !s.is_idle() {
+                step(&mut s, &lim, &[30], &mut t);
+                paged |= s.pages_live();
+            }
+            assert!(matches!(
+                rx.try_iter().last(),
+                Some(EngineEvent::Done { .. })
+            ));
+            let p = &s.parked[&9];
+            let state = s.shadow[&p.state.unwrap()].len();
+            assert!(paged);
+            assert_eq!((p.n_kv, state), (end, end));
+        }
     }
 
     /// A chat past the pool moves its oldest pages to the SSD instead of stopping, its first and
