@@ -725,6 +725,8 @@ pub struct Hf {
 /// The window.
 pub struct Ecl {
     pub core: Option<Arc<larch_app::App>>,
+    /// Why there is no core; none under `--demo`, which starts none.
+    start_err: Option<String>,
     /// The Dashboard's months, sources and refresh, read from the core (dashboard.rs); empty
     /// under `--demo`.
     pub dashboard: crate::dashboard_model::Model,
@@ -1098,6 +1100,7 @@ impl Ecl {
             update_later: false,
             update_failed,
             core,
+            start_err: startup_err.clone(),
             tasks: crate::tasks_model::Model::default(),
             task_goal,
             task_steps: Vec::new(),
@@ -1564,8 +1567,18 @@ impl Ecl {
         }
     }
 
+    /// Why nothing runs, for an action taken without a core.
+    fn no_core(&self) -> String {
+        match &self.start_err {
+            Some(e) => format!("Larch did not start: {e}"),
+            None => "This is the demo, so nothing runs. Start Larch without --demo to use your \
+                     models."
+                .into(),
+        }
+    }
+
     /// Runs `f` on the core off the UI thread, then `then` with its result; an error is shown as
-    /// it is. In the demo nothing runs and a toast says so.
+    /// it is. Without a core nothing runs and a toast says why.
     pub fn call<T: Send + 'static>(
         &mut self,
         cx: &mut Context<Self>,
@@ -1584,13 +1597,8 @@ impl Ecl {
         fail: impl FnOnce(&mut Self, String, &mut Context<Self>) + 'static,
     ) {
         let Some(core) = self.core.clone() else {
-            // The demo refuses as the core would, so whatever the caller set up is put back.
-            fail(
-                self,
-                "This is the demo, so nothing runs. Start Larch without --demo to use your models."
-                    .into(),
-                cx,
-            );
+            // Refused as the core would, so whatever the caller set up is put back.
+            fail(self, self.no_core(), cx);
             cx.notify();
             return;
         };
@@ -2483,7 +2491,7 @@ impl Ecl {
         } else {
             if self.core.is_none() {
                 self.images_unsent(&refs);
-                self.say("This is the demo, so nothing runs. Start Larch without --demo to use your models.");
+                self.say(self.no_core());
                 self.redraft(None, draft, cx);
                 cx.notify();
                 return;
@@ -2903,7 +2911,7 @@ impl Ecl {
     /// Undoes a memory save; the outcome replaces the toast or the chat's receipt line.
     pub fn call_undo(&mut self, r: Receipt, cx: &mut Context<Self>) {
         let Some(core) = self.core.clone() else {
-            self.say("This is the demo, so nothing runs.");
+            self.say(self.no_core());
             return;
         };
         let slug = r.slug.clone();
@@ -8715,6 +8723,29 @@ mod tests {
         });
         let (_, stops) = cx.pending_prompt().expect("it asks");
         assert!(stops.contains("a model download"), "{stops}");
+    }
+
+    /// Only the demo says it is the demo: after a failed start an action says why Larch did not
+    /// start.
+    #[gpui::test]
+    fn a_failed_start_is_not_the_demo(cx: &mut gpui::TestAppContext) {
+        for (core, says) in [
+            (Ok(None), "This is the demo"),
+            (Err("no disk".into()), "Larch did not start: no disk"),
+        ] {
+            let (_events, rx) = futures::channel::mpsc::unbounded();
+            let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(core, false, false, rx, w, cx));
+            app.update_in(cx, |s, w, cx| {
+                s.toast = None;
+                s.load_model("a.gguf".into(), cx);
+                assert!(said(s).starts_with(says), "{}", said(s));
+                s.new_chat(w, cx);
+                s.toast = None;
+                write(s, "hello", w, cx);
+                assert!(said(s).starts_with(says), "{}", said(s));
+                assert_eq!(typed(s, cx), "hello");
+            });
+        }
     }
 
     /// An MCP tool's confirm names its server and tool; a built-in's keeps its own question.
