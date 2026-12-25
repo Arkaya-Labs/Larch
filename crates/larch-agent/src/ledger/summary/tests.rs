@@ -1001,15 +1001,15 @@ fn subscriptions_and_their_price_changes() {
     }
 }
 
-/// Each subscription's amount, cadence and last day, and each price change, of October 2026 from
-/// charges at one payee, each a named plan's (`true`) or not.
+/// A subscription's amount, cadence and last day.
+type Row = (Money, Option<Cadence>, NaiveDate);
+
+/// The subscriptions, and each price change, of October 2026 from charges at one payee, each a
+/// named plan's (`true`) or not.
 fn rows_of(
     charges: &[(bool, i64, NaiveDate)],
     month: NaiveDate,
-) -> (
-    Vec<(Money, Option<Cadence>, NaiveDate)>,
-    Vec<(Money, Money)>,
-) {
+) -> (Vec<Row>, Vec<(Money, Money)>) {
     let entries: Vec<Entry> = (charges.iter())
         .map(|&(named, minor, date)| {
             let kind = if named {
