@@ -1097,6 +1097,7 @@ fn fault_flush_is_bounded() {
 
 /// Runs `name` alone in a child process as `mode`, its stderr a pipe nobody reads, and hands it to
 /// `beside` once it runs. Its exit code (None: killed at the deadline) and what it printed.
+#[cfg(unix)]
 fn unread_child(
     name: &str,
     mode: &str,
