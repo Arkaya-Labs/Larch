@@ -142,14 +142,15 @@ impl ModelConfig {
             .and_then(|v| u32::try_from(v).ok())
             .filter(|&v| v > 0)
             .ok_or(LoadError::BadGguf(code::MISSING_TENSOR, 0))?;
-        // llama.cpp's defaults: linear when the type is absent, and the legacy factor key.
+        // llama.cpp's defaults: linear when the type is absent, the legacy factor key, and a factor
+        // or an original context of 0 as if absent.
         let scaling = get("rope.scaling.type")
             .and_then(Value::as_str)
             .unwrap_or("linear");
         let factor = get("rope.scaling.factor")
             .or_else(|| get("rope.scale_linear"))
             .and_then(Value::as_f32)
-            .filter(|&f| f > 0.0)
+            .filter(|&f| f != 0.0)
             .unwrap_or(1.0);
         let rope = RopeCfg {
             n_dims: u("rope.dimension_count")?.unwrap_or(head_dim),
@@ -159,7 +160,9 @@ impl ModelConfig {
                 .unwrap_or(10000.0),
             freq_scale: if scaling == "none" { 1.0 } else { 1.0 / factor },
             yarn: scaling == "yarn",
-            n_ctx_orig: u("rope.scaling.original_context_length")?.unwrap_or(ctx_train),
+            n_ctx_orig: u("rope.scaling.original_context_length")?
+                .filter(|&n| n > 0)
+                .unwrap_or(ctx_train),
             sections: match arch {
                 Arch::Qwen35 | Arch::Qwen35Moe | Arch::Qwen4 => get("rope.dimension_sections")
                     .map(|v| sections(v).ok_or(bad))
@@ -207,10 +210,13 @@ impl ModelConfig {
             },
         };
         let r = &cfg.rope;
+        // NaN, infinity, 0 or below in one of these is no error at any step, only wrong text.
+        let floats = [r.freq_base, r.freq_scale, cfg.rms_eps];
         // The product bounds every width the loader and the engine derive (n_kv_heads <= n_heads).
         let ok = cfg.ffn > 0
             && n_heads.is_multiple_of(n_kv_heads)
             && n_heads.checked_mul(head_dim).is_some()
+            && floats.iter().all(|&f| f > 0.0 && f.is_finite())
             && r.n_dims > 0
             && r.n_dims.is_multiple_of(2)
             && r.n_dims <= head_dim

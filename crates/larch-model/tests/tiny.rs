@@ -241,6 +241,40 @@ fn config_defaults() {
     assert_eq!((c.rope.freq_scale, c.rope.yarn), (0.25, false));
 }
 
+/// The rope's base and scale and the norms' epsilon are finite and above 0, or the file is refused:
+/// no step would fail on them, only answer wrongly. A scaling factor or an original context of 0
+/// counts as absent, as in llama.cpp, and a file whose type says "none" may hold any factor.
+#[test]
+fn config_floats_are_finite_and_positive() {
+    let cfg = |set_to: &[(&str, Value)]| {
+        let bytes = edit(Arch::Llama, |kv, _| {
+            for (k, v) in set_to {
+                set(kv, &format!("llama.{k}"), v.clone());
+            }
+        });
+        ModelConfig::from_gguf(&Gguf::parse(&bytes).unwrap())
+    };
+    let f = Value::F32;
+    let (nan, inf) = (f32::NAN, f32::INFINITY);
+    for (key, bad) in [
+        ("attention.layer_norm_rms_epsilon", [nan, inf, -1e-6, 0.0]),
+        ("rope.freq_base", [nan, inf, -1e4, 0.0]),
+        ("rope.scaling.factor", [nan, inf, -4.0, 1e-40]),
+    ] {
+        for v in bad {
+            let err = cfg(&[(key, f(v))]).err();
+            assert_eq!(err, Some(LoadError::BadGguf(code::KEY, 0)), "{key} {v}");
+        }
+    }
+    let scale = |set_to: &[(&str, Value)]| cfg(set_to).unwrap().rope.freq_scale;
+    let factor = |v: f32| ("rope.scaling.factor", f(v));
+    assert_eq!(scale(&[factor(0.0)]), 1.0);
+    let none = ("rope.scaling.type", Value::Str("none".into()));
+    assert_eq!(scale(&[none, factor(nan)]), 1.0);
+    let c = cfg(&[("rope.scaling.original_context_length", Value::U32(0))]).unwrap();
+    assert_eq!(c.rope.n_ctx_orig, c.ctx_train);
+}
+
 #[test]
 fn load_rejects_bad_files() {
     let bad_key = Some(LoadError::BadGguf(code::KEY, 0));
