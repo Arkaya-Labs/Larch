@@ -126,8 +126,33 @@ pub(crate) fn capabilities(caps: ServiceCapabilities) -> CapabilitySet {
     }
 }
 
+/// What a step says once the user has said no to its action.
+const REJECTED: &str = "You said no, so this was not done.";
+
+/// A step's result is the service's own record that the user rejected its action, not an answer.
+fn rejected(result: &str) -> bool {
+    serde_json::from_str::<std::collections::BTreeMap<String, String>>(result).is_ok_and(|v| {
+        v.len() == 2
+            && v.contains_key("request_id")
+            && v.get("decision") == Some(&"rejected".into())
+    })
+}
+
 /// A service card as the model shows it; the section is the service's, not re-derived here.
-pub(crate) fn project(card: TaskCard) -> Record {
+pub(crate) fn project(mut card: TaskCard) -> Record {
+    // The service completes a rejected step with that record as its result: shown as it is, the
+    // step read "Done" and the task's result was JSON.
+    for (step, result) in &mut card.step_results {
+        if rejected(result) {
+            *result = REJECTED.into();
+            card.completed_steps.retain(|s| s != step);
+            card.skipped_steps.push(step.clone());
+        }
+    }
+    card.result = card.result.map(|r| match rejected(&r) {
+        true => REJECTED.into(),
+        false => r,
+    });
     let nodes = card.graph.as_ref().map_or_else(Vec::new, |g| {
         g.nodes
             .iter()
