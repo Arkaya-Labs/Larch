@@ -353,6 +353,29 @@ class CutOff(unittest.TestCase):
         self.assertEqual((final["channel"], final["gated"]), ("stable", ["cpu"]))
         self.assertFalse(self.gh.release["prerelease"])
 
+    def test_the_pointer_moves_only_once_the_release_is_public_and_a_re_run_finishes(self):
+        def failing(step):
+            def api(path, token, body=None, method=None):
+                if path.startswith(step) and method in ("POST", "PATCH"):
+                    raise urllib.error.HTTPError(path, 502, "Bad Gateway", {}, None)
+                return self.gh.api(path, token, body, method)
+            return mock.patch.object(r, "api", api)
+
+        # The state each command leaves when its first and its second last step fails, and when it is done.
+        for command, pointer, before, after in ((rs.candidate, "candidate.json", (True, False), (False, True)),
+                                                (rs.publish, "stable.json", (False, True), (False, False))):
+            for step, state in (("releases/7", before), ("git/", after)):
+                with self.subTest(pointer=pointer, step=step), failing(step), self.assertRaises(urllib.error.HTTPError):
+                    command(self.args)
+                self.assertNotIn(pointer, self.gh.channels)
+                self.assertEqual((self.gh.release["draft"], self.gh.release["prerelease"]), state)
+            command(self.args)
+            self.assertEqual(json.loads(self.gh.channels[pointer])["version"], V)
+        # Once its channel names it, a release is finished; a candidate never takes a published one back.
+        for command in (rs.publish, rs.candidate):
+            with self.assertRaisesRegex(ValueError, "draft or a candidate"):
+                command(self.args)
+
     def test_a_version_is_signed_again_with_other_files_only_on_request(self):
         rs.candidate(self.args)
         rs.candidate(self.args)  # the same files: a re-run

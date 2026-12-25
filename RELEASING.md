@@ -125,8 +125,12 @@ itself (`git fetch --tags`): `release-sign` ships the tag's install scripts.
    ```
 
    This signs the manifest and `SHA256SUMS` for `stable`, uploads them with their signatures, the gate
-   record and the install scripts, commits the channel pointer and the gate record to the `channels` branch, then makes the
-   release public with install and verify notes.
+   record and the install scripts, makes the release public with install and verify notes, then commits
+   the channel pointer and the gate record to the `channels` branch.
+
+   The pointer moves last in `candidate` too, so a channel never names files that cannot be downloaded.
+   If either command stops part way (a lost connection, a GitHub error), run the same command again: it
+   checks and signs everything anew, and a published release is accepted until its channel names it.
    `candidate` and `publish` refuse two things that are usually a mistake:
 
    - A version its channel already serves, with a different manifest (the tag was moved and built
