@@ -228,6 +228,64 @@ class Shipped(unittest.TestCase):
                     rs.installers("9.9.9", out)
 
 
+    def test_a_file_that_differs_from_the_manifest_is_refused_before_signing(self):
+        archive = f"cli-x86_64-unknown-linux-gnu-cpu-{V}.tar.zst"
+        for name, change, message in ((archive, lambda gh: gh.add(archive, b"other"), "SHA-256 or size mismatch"),
+                                      (archive, lambda gh: gh.inventory.update({archive: [["extra", "0" * 64, 1]]}), "inventory differs"),
+                                      ("larch-setup", lambda gh: gh.add("larch-setup-x86_64-unknown-linux-gnu", b"other"), "bootstrap executable differs")):
+            gh = FakeGitHub()
+            change(gh)
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as temp, signing(gh):
+                key = pathlib.Path(temp) / "primary.key"
+                key.write_text("secret")
+                args = argparse.Namespace(version=V, channel="stable", replace=False, allow_older=False, gate_record=None, secret_key=key)
+                with self.assertRaisesRegex(ValueError, message):
+                    rs.candidate(args)
+                self.assertEqual((gh.channels, gh.release["draft"]), ({}, True))
+
+
+class Gates(unittest.TestCase):
+    BASE = {"cpu-m8", "clean-linux"}
+
+    def allowed(self, confirmed, edit=lambda text: text):
+        with tempfile.TemporaryDirectory() as temp:
+            path = gate_record(pathlib.Path(temp) / "gates.md", confirmed)
+            path.write_text(edit(path.read_text()))
+            return rs.gates(argparse.Namespace(version=V, channel="stable", gate_record=path), ["x86_64-unknown-linux-gnu"])[1]
+
+    def test_the_cpu_chat_and_the_clean_machine_gate_are_mandatory(self):
+        self.assertEqual(self.allowed(self.BASE), ["cpu"])
+        for gate in self.BASE:
+            with self.subTest(gate=gate), self.assertRaisesRegex(ValueError, "must pass before publication"):
+                self.allowed(self.BASE - {gate})
+
+    def test_a_gpu_flavour_needs_the_update_with_the_app_open(self):
+        with self.assertRaisesRegex(ValueError, "update-with-app-open"):
+            self.allowed(self.BASE | {"cuda-5070ti"})
+
+    def test_a_record_of_another_release_or_an_edited_one_is_refused(self):
+        for old, new, message in (("version=" + V, "version=1.2.2", "version or channel differs"), ("channel=stable", "channel=beta", "version or channel differs"),
+                                  ("- [ ] metal-m5", "- [ ] metal-m6", "unrecognized content"), ("- [x] cpu-m8: one CPU chat on m8\n", "", "exactly one recorded answer")):
+            with self.subTest(new=new), self.assertRaisesRegex(ValueError, message):
+                self.allowed(self.BASE, lambda text: text.replace(old, new))
+
+
+class CompiledKeys(unittest.TestCase):
+    def test_a_test_key_or_one_key_twice_is_refused(self):
+        source = (HERE.parent / "crates/larch-setup/src/keys.rs").read_text()
+        keys = rs.compiled_keys()
+        with tempfile.TemporaryDirectory() as temp:
+            path = pathlib.Path(temp) / "crates/larch-setup/src/keys.rs"
+            path.parent.mkdir(parents=True)
+            with mock.patch.object(r, "ROOT", pathlib.Path(temp)):
+                path.write_text(source.replace(keys[1], keys[0]))
+                with self.assertRaisesRegex(ValueError, "must be distinct"):
+                    rs.compiled_keys()
+                path.write_text(source.replace('pub const BACKUP: &str = "', 'pub const BACKUP: &str = "TEST ONLY '))
+                with self.assertRaisesRegex(ValueError, "TEST ONLY"):
+                    rs.compiled_keys()
+
+
 def mac_image(root):
     """A disk image root as a clean build mounts it: the bundle, an executable installer, volume metadata."""
     program = root / rs.MAC_SETUP / "Contents/MacOS/larch-installer"
@@ -415,8 +473,19 @@ class CutOff(unittest.TestCase):
         self.assertEqual(json.loads(self.gh.asset("manifest.json"))["channel"], "stable")
 
 
-@unittest.skipUnless(shutil.which("minisign"), "minisign is not installed")
+# CI installs minisign, so there its absence is an error, not a skip.
+@unittest.skipUnless(shutil.which("minisign") or os.environ.get("CI"), "minisign is not installed")
 class SignedSums(unittest.TestCase):
+    def test_a_signature_that_the_primary_key_does_not_verify_stops_the_release(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp = pathlib.Path(temp)
+            for name in ("primary", "other"):
+                rs.subprocess.run(["minisign", "-G", "-W", "-p", temp / (name + ".pub"), "-s", temp / (name + ".key")], check=True, capture_output=True)
+            primary = (temp / "primary.pub").read_text().splitlines()[-1]
+            (temp / "manifest.json").write_text("{}")
+            with self.assertRaises(rs.subprocess.CalledProcessError):
+                rs.sign(temp / "manifest.json", temp / "other.key", "version=" + V, primary)
+
     def test_a_replaced_archive_and_its_sum_fail_the_signature_without_the_offline_key(self):
         with tempfile.TemporaryDirectory() as temp:
             temp = pathlib.Path(temp)
