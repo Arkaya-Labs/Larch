@@ -166,10 +166,11 @@ def channel_commit(version, channel, files, token):
         r.api("git/refs", token, {"ref":"refs/heads/channels", "sha":commit["sha"]}, method="POST")
 
 
-def verified(args, temp, token):
-    """Check every archive and bootstrap of the draft or candidate against its unsigned manifest."""
+def verified(args, temp, token, unfinished=False):
+    """Check every archive and bootstrap of the draft or candidate against its unsigned manifest.
+    `unfinished` also takes a public release, whose publish stopped before its channel named it."""
     release = r.release_by_tag("v" + args.version, token)
-    if not release or not (release["draft"] or release["prerelease"]):
+    if not release or not (release["draft"] or release["prerelease"] or unfinished):
         raise ValueError("release must still be a draft or a candidate")
     manifest_path = temp / "manifest.json"
     # A publish cut off between deleting and uploading manifest.json leaves the candidate's, which lists the same files.
@@ -380,9 +381,11 @@ def candidate(args):
         files = signed(args, temp, manifest, setup, "manifest-" + CANDIDATE + ".json", "version=" + args.version + " channel=" + CANDIDATE, primary, now)
         for path in files[:2] + scripts:
             r.upload(release, path, token)
-        channel_commit(args.version, CANDIDATE, {path.name:path.read_bytes() for path in files[2:]}, token)
         # A prerelease, not a draft: installs look assets up by tag, which finds published releases only.
+        # Public first, pointer last: a pointer to a draft breaks every install of its channel, while a
+        # public release no pointer names yet harms nobody, and this command then runs again.
         r.api("releases/" + str(release["id"]), token, {"draft":False, "prerelease":True}, method="PATCH")
+        channel_commit(args.version, CANDIDATE, {path.name:path.read_bytes() for path in files[2:]}, token)
     print("Candidate signed; testers install it with --channel " + CANDIDATE + ": " + ", ".join(manifest["gated"]))
 
 
@@ -396,7 +399,7 @@ def publish(args):
     with tempfile.TemporaryDirectory() as temp:
         temp = Path(temp)
         now = served(args, args.channel, token)
-        release, manifest, setup, downloads = verified(args, temp, token)
+        release, manifest, setup, downloads = verified(args, temp, token, unfinished=not now or now["version"] != args.version)
         if manifest["channel"] != args.channel:
             raise ValueError("draft manifest identity differs")
         gate_body, gated = gates(args, manifest["flavours"])
@@ -409,9 +412,11 @@ def publish(args):
         sign(checksums, args.secret_key, comment, primary)
         for path in files + [args.gate_record, checksums, Path(str(checksums) + ".minisig")] + scripts:
             r.upload(release, path, token)
-        channel_commit(args.version, args.channel, {path.name:path.read_bytes() for path in files[2:]} | {"gates/" + args.version + ".md":gate_body}, token)
         body = notes(args.version, manifest["flavours"], manifest["gated"], primary)
+        # Public before the pointer, as in candidate(). If the pointer then fails, the channel keeps serving
+        # the previous release, install.sh of `releases/latest` included, until this command runs again.
         r.api("releases/" + str(release["id"]), token, {"draft":False, "prerelease":False, "body":body}, method="PATCH")
+        channel_commit(args.version, args.channel, {path.name:path.read_bytes() for path in files[2:]} | {"gates/" + args.version + ".md":gate_body}, token)
     print("Signed release published with gated flavours: " + ", ".join(manifest["gated"]))
 
 def main():
