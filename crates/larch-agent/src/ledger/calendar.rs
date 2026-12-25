@@ -372,9 +372,23 @@ pub(super) fn shows_sum(line: &str) -> bool {
     let number = |c: char| c.is_ascii_digit() || matches!(c, ',' | '.');
     let cents = |t: &str| {
         let t = t.trim_end_matches(['.', ',']);
-        (t.rfind([',', '.'])).is_some_and(|at| at > 0 && t.len() - at == 3) && figures(t).is_none()
+        (t.rfind([',', '.'])).is_some_and(|at| at > 0 && t.len() - at == 3) && !is_date(t)
     };
     line.contains(['$', '€', '£']) || line.split(|c: char| !number(c)).any(cents)
+}
+
+/// Whether the figures `text` are a date ("10/01/2026", "01.10.26").
+pub(super) fn is_date(text: &str) -> bool {
+    figures(text).is_some()
+}
+
+/// Whether `line` starts with a date, as a statement's row does.
+pub(super) fn starts_dated(line: &str) -> bool {
+    /// As long as a date in figures with its year.
+    const DATE: usize = 10;
+    let line = line.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let end = line.char_indices().nth(DATE).map_or(line.len(), |(i, _)| i);
+    !days(&line[..end]).is_empty()
 }
 
 /// The dates `line` writes: in words, as ask-docs reads them ("Oct 1", "1 October 2026"); and in

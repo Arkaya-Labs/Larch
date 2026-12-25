@@ -109,10 +109,18 @@ const CURRENCIES: &[(&str, u32)] = &[
 ];
 
 /// The signs a sum may be written with, and the currency each stands for alone.
-// ponytail: `$` alone is the US dollar, so a sum in another dollar must name its code ("CAD
-// 12.00"), and a sign beside another currency's code ("$12 CAD") is refused; read the other
-// dollars' signs when sources write them so
-const SIGNS: [(char, &str); 3] = [('$', "USD"), ('€', "EUR"), ('£', "GBP")];
+// ponytail: `$` alone is the US dollar, but in a document that says its sums are in another one
+// (`sums::dollar`), so any other sum in one must name its code ("CAD 12.00"), and a sign beside
+// another currency's code ("$12 CAD") is refused; read the other dollars' signs ("C$12") when
+// sources write them so
+const SIGNS: [(char, &str); 4] = [('$', "USD"), ('€', "EUR"), ('£', "GBP"), ('₹', "INR")];
+
+/// The minus signs a sum is written with: a hyphen, and the two a typesetter puts for it.
+const MINUS: [char; 3] = ['-', '\u{2212}', '\u{2013}'];
+
+/// What some countries put between thousands, beside `,` and `.`: a blank (plain, no-break,
+/// narrow or thin) as in "1 850,00 EUR", or an apostrophe as in "CHF 1'850.00".
+const APART: [char; 6] = [' ', '\u{a0}', '\u{202f}', '\u{2009}', '\'', '’'];
 
 /// The currencies whose sums write `,` between thousands and `.` before the minor digits, so one
 /// `,` before three digits is thousands: "$1,850" is $1,850.00, as leases and notices write it.
@@ -250,28 +258,36 @@ impl Money {
     ///   one to three digits.
     /// - At most the currency's minor digits after the decimal separator, padded: "$12.5" is
     ///   $12.50.
-    /// - `$`, `€` and `£` alone are USD, EUR and GBP (`SIGNS`); a sign and a code together name
-    ///   the same currency.
+    /// - A blank or an apostrophe may separate thousands (`APART`: "1 850,00 EUR", "CHF
+    ///   1'850.00"), and a `,` or `.` is then the decimal separator. Sums in rupees may be
+    ///   grouped the Indian way: "INR 1,00,000.00".
+    /// - `$`, `€`, `£` and `₹` alone are USD, EUR, GBP and INR (`SIGNS`); a sign and a code
+    ///   together name the same currency.
     /// - No leading zero, no separator first or last, no minus on zero.
     pub fn parse(text: &str) -> Result<Money, MoneyError> {
         let mut rest = text.trim();
         let mut minus = false;
-        if let Some(r) = rest.strip_prefix('-') {
+        if let Some(r) = rest.strip_prefix(MINUS) {
             minus = true;
             rest = r;
         }
         let (before, r) = mark(rest)?;
         rest = r.trim_start();
-        if let Some(r) = rest.strip_prefix('-') {
+        if let Some(r) = rest.strip_prefix(MINUS) {
             if minus {
                 return Err(MoneyError::Malformed);
             }
             minus = true;
             rest = r;
         }
+        let digit = |s: &str| s.starts_with(|c: char| c.is_ascii_digit());
         let end = rest
-            .find(|c: char| !(c.is_ascii_digit() || c == ',' || c == '.'))
-            .unwrap_or(rest.len());
+            .char_indices()
+            .find(|&(i, c)| {
+                let apart = APART.contains(&c) && digit(&rest[i + c.len_utf8()..]);
+                !(c.is_ascii_digit() || c == ',' || c == '.' || apart)
+            })
+            .map_or(rest.len(), |(i, _)| i);
         let (number, r) = rest.split_at(end);
         let (after, r) = mark(r.trim_start())?;
         if number.is_empty() || !r.is_empty() {
@@ -365,8 +381,9 @@ fn mark(s: &str) -> Result<(Option<Mark>, &str), MoneyError> {
 
 /// The one currency `text` names, by a sign or by a code with no letter beside it, if it names
 /// exactly one: a statement whose rows write bare sums ("1,850.00") names its currency elsewhere,
-/// in its header or its totals.
+/// in its header or its totals. Its `$` is the dollar it says its sums are in (`sums::dollar`).
 pub fn named_currency(text: &str) -> Option<Currency> {
+    let dollar = sums::dollar(text);
     let mut named = None;
     let mut before = None;
     for (i, c) in text.char_indices() {
@@ -374,9 +391,10 @@ pub fn named_currency(text: &str) -> Option<Currency> {
         if !before.is_some_and(char::is_alphabetic)
             && let Ok((Some(m), _)) = mark(&text[i..])
         {
+            let currency = if c == '$' { dollar? } else { m.currency };
             match named {
-                Some(n) if n != m.currency => return None,
-                _ => named = Some(m.currency),
+                Some(n) if n != currency => return None,
+                _ => named = Some(currency),
             }
         }
         before = Some(c);
@@ -384,16 +402,18 @@ pub fn named_currency(text: &str) -> Option<Currency> {
     named
 }
 
-/// The minor units of `number`, ASCII digits and separators only, in `currency`, read as
-/// `Money::parse` says.
+/// The minor units of `number`, ASCII digits and separators only (`,`, `.` and `APART`), in
+/// `currency`, read as `Money::parse` says.
 fn minor_units(number: &str, currency: Currency) -> Result<i64, MoneyError> {
     let digits = currency.digits;
     let digit = |c: char| c.is_ascii_digit();
     if !number.starts_with(digit) || !number.ends_with(digit) {
         return Err(MoneyError::Malformed);
     }
+    let apart = number.chars().find(|c| APART.contains(c));
     let (whole, cents) = match number.rfind([',', '.']) {
         None => (number, ""),
+        Some(at) if apart.is_some() => (&number[..at], &number[at + 1..]),
         Some(at) => {
             let sep = &number[at..=at];
             let other = if sep == "," { '.' } else { ',' };
@@ -422,12 +442,21 @@ fn minor_units(number: &str, currency: Currency) -> Result<i64, MoneyError> {
             }
         }
     };
-    let groups: Vec<&str> = whole.split([',', '.']).collect();
+    // One kind of blank or apostrophe between thousands, and nothing else.
+    let groups: Vec<&str> = match apart {
+        Some(sep) => whole.split(sep).collect(),
+        None => whole.split([',', '.']).collect(),
+    };
     let grouped = groups.len() > 1;
     let first = groups[0];
+    // Groups of three; in rupees, the last of three and those before it of two.
+    let of = |size: usize| {
+        let (last, before) = groups[1..].split_last().unwrap_or((&"000", &[]));
+        first.len() <= size && last.len() == 3 && before.iter().all(|g| g.len() == size)
+    };
     if first.is_empty()
-        || (grouped && first.len() > 3)
-        || groups[1..].iter().any(|g| g.len() != 3)
+        || !groups.iter().chain([&cents]).all(|g| g.chars().all(digit))
+        || (grouped && !of(3) && !(currency.code == "INR" && of(2)))
         || (first.starts_with('0') && (first.len() > 1 || grouped))
     {
         return Err(MoneyError::Malformed);

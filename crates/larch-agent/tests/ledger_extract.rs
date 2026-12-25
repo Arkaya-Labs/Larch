@@ -693,6 +693,175 @@ fn a_day_first_statement_is_read_day_first() {
     }
 }
 
+/// The sum kept of what the worker said of `text`, or why it was dropped.
+fn kept(text: &str, said: Value) -> Result<String, String> {
+    let script = Script::new(vec![vec![listing(&[said])]]);
+    let out = extract::entries(&script, &[Document::new(file("statement.txt"), text)]);
+    match out.entries.as_slice() {
+        [e] => Ok(e.amount.to_string()),
+        _ => Err(dropped(&out.coverage)[0].1.to_owned()),
+    }
+}
+
+#[test]
+fn a_credit_on_a_statement_is_not_a_purchase() {
+    for (sum, why) in [
+        (
+            "$42.00 CR",
+            "line 4 marks its sum as a credit, which is negative",
+        ),
+        ("\u{2212}$42.00", "line 4 shows money that came in"),
+        ("($42.00)", "line 4 shows money that came in"),
+        ("$42.00-", "line 4 shows money that came in"),
+    ] {
+        let text = format!(
+            "Orchardine card, October 2026\n10/03/2026 NORTHWIND POWER $82.15\n\
+             10/05/2026 STREAMLY PLUS $15.49\n10/12/2026 ACME STORE {sum}\n"
+        );
+        let said = |amount: &str| {
+            let entry = entry(4, "charge", "Acme Store", amount, "2026-10-12");
+            kept(&text, entry)
+        };
+        assert_eq!(said("-$42.00"), Ok("-$42.00".to_owned()), "{sum}");
+        assert_eq!(said("$42.00"), Err(why.to_owned()), "{sum}");
+    }
+}
+
+/// A bank's statement writes what left the account with a minus and what came in without: read as
+/// on a card's, a payment would lower the month's spending, and a refund would raise it.
+#[test]
+fn a_debit_written_with_a_minus_is_no_refund() {
+    let text = "Harrowgate Bank checking\n\
+                10/01/2026 LARKSPUR LANE RENTALS -$1,850.00\n\
+                10/05/2026 NORTHWIND POWER -$82.15\n\
+                10/09/2026 ORCHARDINE CREDIT CARD -$500.00\n\
+                10/12/2026 ACME STORE $42.00\n\
+                10/15/2026 PAYROLL ALDER WORKS $3,200.00\n";
+    let left = || Err("line 3 shows money that left".to_owned());
+    let power = |amount: &str| {
+        let entry = entry(3, "charge", "Northwind Power", amount, "2026-10-05");
+        kept(text, entry)
+    };
+    assert_eq!(power("$82.15"), Ok("$82.15".to_owned()));
+    assert_eq!(power("-$82.15"), left());
+    for (line, kind, payee, amount, date, want) in [
+        // A word on the line does not turn its minus round.
+        (4, "charge", "Orchardine", "-$500.00", "2026-10-09", None),
+        (5, "charge", "Acme Store", "$42.00", "2026-10-12", None),
+        (2, "income", "Larkspur", "$1,850.00", "2026-10-01", None),
+        (
+            6,
+            "income",
+            "Alder Works",
+            "$3,200.00",
+            "2026-10-15",
+            Some("$3,200.00"),
+        ),
+    ] {
+        let got = kept(text, entry(line, kind, payee, amount, date));
+        assert_eq!(got.ok().as_deref(), want, "line {line}: {amount}");
+    }
+
+    // One row alone does not say what its minus means, so it is neither.
+    let alone = "Harrowgate Bank\n10/05/2026 NORTHWIND POWER -$82.15\n";
+    for amount in ["$82.15", "-$82.15"] {
+        let said = entry(2, "charge", "Northwind Power", amount, "2026-10-05");
+        assert_eq!(
+            kept(alone, said),
+            Err("nothing says whether the minus on line 2 is money spent or money back".into())
+        );
+    }
+    // A mail about a refund says it in its own words.
+    let mail = "Larkspire Outfitters: your refund of 2026-10-05\nTotal: -$42.00\n";
+    let said = entry(2, "charge", "Larkspire Outfitters", "-$42.00", "2026-10-05");
+    assert_eq!(kept(mail, said), Ok("-$42.00".to_owned()));
+}
+
+#[test]
+fn a_dollar_sign_is_the_dollar_the_document_says_its_sums_are_in() {
+    let said = |header: &str, amount: &str| {
+        let text = format!("{header}\n2026-10-05 NORTHWIND POWER $82.15\n");
+        kept(
+            &text,
+            entry(2, "charge", "Northwind Power", amount, "2026-10-05"),
+        )
+    };
+    for amount in ["$82.15", "82.15", "CAD 82.15", "$82.15 CAD"] {
+        assert_eq!(
+            said("Maple bank, all sums in CAD", amount),
+            Ok("CAD 82.15".to_owned()),
+            "{amount}"
+        );
+    }
+    assert_eq!(said("Maple bank", "$82.15"), Ok("$82.15".to_owned()));
+    // A receipt says it at its total.
+    let receipt = "Maple Books, 2026-10-05\nTotal: $82.15 CAD\nPaid by card: $82.15\n";
+    for (line, amount) in [(2, "$82.15 CAD"), (2, "$82.15"), (3, "$82.15")] {
+        assert_eq!(
+            kept(
+                receipt,
+                entry(line, "charge", "Maple Books", amount, "2026-10-05")
+            ),
+            Ok("CAD 82.15".to_owned()),
+            "line {line}: {amount}"
+        );
+    }
+    assert_eq!(
+        said("Sums in CAD, and from 2027 in USD", "$82.15"),
+        Err("$82.15 may be in two currencies: the document names two whose sign is $".into())
+    );
+}
+
+#[test]
+fn a_sum_is_read_whole_and_in_its_own_currency() {
+    let said = |header: &str, sum: &str, amount: &str| {
+        let text = format!("{header}\n05/10/2026 HOTEL NORDLYS {sum}\n");
+        kept(
+            &text,
+            entry(2, "charge", "Hotel Nordlys", amount, "2026-10-05"),
+        )
+    };
+    // The way each country writes a sum over a thousand, and the end of one read as a sum.
+    for (header, sum, amount, want) in [
+        ("Relevé", "1 850,00 €", "1 850,00 €", Some("€1,850.00")),
+        ("Relevé", "1\u{a0}850,00 €", "€1850,00", Some("€1,850.00")),
+        ("Relevé", "1 850,00 €", "850,00 €", None),
+        ("Relevé", "1\u{a0}850,00 €", "850,00 €", None),
+        (
+            "Auszug",
+            "CHF 1'850.00",
+            "CHF 1'850.00",
+            Some("CHF 1,850.00"),
+        ),
+        ("Auszug", "CHF 1'850.00", "CHF 850.00", None),
+        (
+            "Kontoutdrag i SEK",
+            "1 850,00",
+            "1 850,00",
+            Some("SEK 1,850.00"),
+        ),
+    ] {
+        let got = said(header, sum, amount);
+        assert_eq!(got.as_deref().ok(), want, "{sum} read as {amount}: {got:?}");
+    }
+    // A statement in dollars with a purchase abroad.
+    let dollars = "Orchardine card, period 10/01/2026 to 10/31/2026, new balance $310.00";
+    for (sum, amount) in [
+        ("THB 1,500.00", "1,500.00"),
+        ("THB 1,500.00", "$1,500.00"),
+        ("\u{20b9}9,850.00", "$9,850.00"),
+        ("C$145.00", "$145.00"),
+        ("2850.00 Kč", "$2850.00"),
+    ] {
+        let text = format!("{dollars}\n10/05/2026 HOTEL NORDLYS {sum}\n");
+        let abroad = entry(2, "charge", "Hotel Nordlys", amount, "2026-10-05");
+        assert_eq!(
+            kept(&text, abroad),
+            Err(format!("line 2 does not show {amount}"))
+        );
+    }
+}
+
 #[test]
 fn an_opening_time_is_no_date() {
     let text = "Receipt of 2026-10-05\n24/7 Fitness monthly membership $25.00\n";

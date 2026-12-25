@@ -25,7 +25,7 @@ use super::{
     Category, Coverage, Currency, Dropped, Entry, EntryId, Extract, Kind, Money, MoneyError,
     Origin, Source, Unread,
     calendar::{Calendar, Found, due_year},
-    sums::writes,
+    sums::{self, Minus, Way, writes},
 };
 use crate::{
     parse::Family,
@@ -404,6 +404,10 @@ struct Text<'a> {
     lines: Vec<&'a str>,
     /// The one currency the text names (`named_currency`), which its bare sums are in.
     currency: Option<Currency>,
+    /// The dollar its `$` stands for, none when it names two (`sums::dollar`).
+    dollar: Option<Currency>,
+    /// What it means by a minus on a sum.
+    minus: Minus,
     /// The dates it writes.
     calendar: Calendar,
     /// Its words: runs of letters and digits, lower-cased.
@@ -417,14 +421,77 @@ impl<'a> Text<'a> {
             .map(|l| l.trim_end_matches(['\n', '\r']))
             .collect();
         let currency = super::named_currency(&doc.text);
+        let calendar = Calendar::of(&lines, currency);
         Text {
             sha256: larch::bench::hex(&larch::bench::sha256(doc.text.as_bytes())),
-            calendar: Calendar::of(&lines, currency),
+            dollar: sums::dollar(&doc.text),
+            minus: sums::minus(&lines, &calendar),
+            calendar,
             lines,
             currency,
             words: words(&doc.text).collect(),
         }
     }
+
+    /// Why an entry of `kind`, a `negative` one or not, goes another way than its line says its
+    /// sum went, if it does (`check`).
+    fn wrong_way(&self, kind: Kind, negative: bool, line: &Sign) -> Option<Wrong> {
+        let income = kind == Kind::Income;
+        if negative {
+            // A receipt or a mail has no rows to say what its minus means; its own words do.
+            let words = || REFUND_ONLY.iter().any(|w| self.words.contains(*w));
+            return match (line.way, self.minus) {
+                (Way::Minus, Minus::Spent) => Some(Wrong::Left),
+                (Way::Credit, _) | (Way::Minus, Minus::Back) => None,
+                _ if line.refund => None,
+                (Way::Minus, _) if !line.row && words() => None,
+                (Way::Minus, _) => Some(Wrong::Unclear),
+                _ => Some(Wrong::NoRefund),
+            };
+        }
+        if income {
+            return (line.way == Way::Minus && self.minus == Minus::Spent).then_some(Wrong::Left);
+        }
+        // A bill may be named in a row of the account it is paid from.
+        let row = line.row && matches!(kind, Kind::Charge | Kind::Subscription);
+        match (line.way, self.minus) {
+            _ if line.refund_only => Some(Wrong::Refund),
+            (Way::Credit, _) => Some(Wrong::Credit),
+            (Way::Minus, Minus::Spent) => None,
+            (Way::Minus, Minus::Back) => Some(Wrong::CameIn),
+            (Way::Minus, Minus::Unclear) => Some(Wrong::Unclear),
+            (Way::Plus, _) | (Way::Plain, Minus::Spent) if row => Some(Wrong::CameIn),
+            _ => None,
+        }
+    }
+}
+
+/// What a line says of the way its sum went.
+struct Sign {
+    /// By what is written at the sum.
+    way: Way,
+    /// By a word of `REFUND_WORDS`.
+    refund: bool,
+    /// By a word of `REFUND_ONLY`.
+    refund_only: bool,
+    /// Whether it writes a date, as a statement's row does.
+    row: bool,
+}
+
+/// How an entry goes another way than its line says.
+enum Wrong {
+    /// Negative, and the line shows no money back.
+    NoRefund,
+    /// Positive, and the line says it is a refund.
+    Refund,
+    /// Positive, and the line marks a credit.
+    Credit,
+    /// Spending, and the line shows money that came in or back.
+    CameIn,
+    /// Income or a refund, and the line shows money that left.
+    Left,
+    /// The line has a minus, which the document gives no meaning.
+    Unclear,
 }
 
 /// `reported` as an entry of `doc`, read by the worker of `ex`, or why it is not one:
@@ -435,12 +502,16 @@ impl<'a> Text<'a> {
 ///   the text.
 /// - Its amount reads as one sum (`Money::parse`) and the line writes that sum (`writes`): the
 ///   same currency and the same digits, thousands separators aside. In a document that names one
-///   currency, an amount or a sum on the line with no currency mark is in that one.
-/// - Its sign is the reply's, since a statement may show a debit as "-1,850.00", but a negative
-///   amount, a refund, needs a minus on the line's sum or a word of `REFUND_WORDS` on the line,
-///   and a line that says `REFUND_ONLY` gives no positive entry but income. Income needs a word
-///   of `INCOME_WORDS` on its line, or a transfer from somewhere, or the lines read to say they
-///   are a remittance (`REMITTANCE`): a purchase is no income.
+///   currency, an amount or a sum on the line with no currency mark is in that one, and its `$` is
+///   the dollar it says its sums are in.
+/// - Its sign is the reply's, and must be the one the line shows. What a minus there means is the
+///   document's (`sums::minus`): a bank account's statement shows a debit as "-1,850.00", a card's
+///   a refund. A negative amount, a refund, needs a word of `REFUND_WORDS` on the line, or a
+///   credit's mark, or a minus where that is money back; a positive one that is no income is none
+///   on a line that says `REFUND_ONLY` or marks its sum as a credit, or as money that came in, or
+///   with a minus that may be money back. Income needs a word of `INCOME_WORDS` on its line, or a
+///   transfer from somewhere, or the lines read to say they are a remittance (`REMITTANCE`): a
+///   purchase is no income.
 /// - Its date, and its due date if it has one, are days written `YYYY-MM-DD`. When the line
 ///   carries a date, the date is one of them, in the year the line writes, or the document gives
 ///   when it writes none (`Calendar::year`), whatever year the worker wrote: it may not have read
@@ -469,25 +540,45 @@ fn check(doc: &Document, text: &Text, ex: &Excerpt, reported: Reported) -> Resul
         return Err(format!("the payee {payee} is not named in the document"));
     }
     let written = &reported.amount;
-    let amount = match (Money::parse(written), text.currency) {
-        (Err(MoneyError::NoCurrency), Some(c)) => Money::parse(&format!("{written} {c}")),
+    // `$` is the document's dollar, which `Money::parse` does not know.
+    let (sum, unmarked) = match written.contains('$') {
+        true if text.dollar.is_none() => {
+            return Err(format!(
+                "{written} may be in two currencies: the document names two whose sign is $"
+            ));
+        }
+        true => (written.replace('$', ""), text.dollar),
+        false => (written.clone(), text.currency),
+    };
+    let amount = match (Money::parse(&sum), unmarked) {
+        (Err(MoneyError::NoCurrency), Some(c)) => Money::parse(&format!("{sum} {c}")),
         (read, _) => read,
     }
     .map_err(|e| format!("the amount \"{written}\" is not one sum: {e}"))?;
-    let Some(minus) = writes(quote, written, amount, text.currency) else {
+    let Some(way) = writes(quote, written, amount, text.currency, text.dollar) else {
         return Err(format!("line {n} does not show {written}"));
     };
-    // A refund is negative, and the line says so: by a minus on the sum or in words. A line
-    // that says it is a refund gives no positive spending, bill or renewal.
     let says = |words: &[&str]| {
         (quote.split(|c: char| !c.is_alphanumeric()))
             .any(|w| words.iter().any(|r| w.eq_ignore_ascii_case(r)))
     };
-    if amount.minor < 0 && !minus && !says(&REFUND_WORDS) {
-        return Err(format!("line {n} shows no refund of {written}"));
-    }
-    if amount.minor > 0 && reported.kind != Kind::Income && says(&REFUND_ONLY) {
-        return Err(format!("line {n} is a refund, which is negative"));
+    let sign = Sign {
+        way,
+        refund: says(&REFUND_WORDS),
+        refund_only: says(&REFUND_ONLY),
+        row: !text.calendar.on(n).is_empty(),
+    };
+    if let Some(why) = text.wrong_way(reported.kind, amount.minor < 0, &sign) {
+        return Err(match why {
+            Wrong::NoRefund => format!("line {n} shows no refund of {written}"),
+            Wrong::Refund => format!("line {n} is a refund, which is negative"),
+            Wrong::Credit => format!("line {n} marks its sum as a credit, which is negative"),
+            Wrong::CameIn => format!("line {n} shows money that came in"),
+            Wrong::Left => format!("line {n} shows money that left"),
+            Wrong::Unclear => {
+                format!("nothing says whether the minus on line {n} is money spent or money back")
+            }
+        });
     }
     let read =
         || (first..=last).filter_map(|k| Some((k, *text.lines.get(usize::try_from(k - 1).ok()?)?)));
@@ -595,7 +686,8 @@ fn yyyy_mm_dd(text: &str) -> Option<NaiveDate> {
     )
 }
 
-/// Words a line says a sum is money back in: a negative amount needs one of them, or a minus.
+/// Words a line says a sum is money back in: a negative amount needs one of them, or a sign on
+/// its sum that says so.
 const REFUND_WORDS: [&str; 9] = [
     "refund",
     "refunded",
