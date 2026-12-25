@@ -3825,6 +3825,35 @@ fn a_think_tag_inside_the_answer_hides_nothing() {
     assert_eq!(s.history().last().unwrap().content, text);
 }
 
+/// A model may say what it does before it thinks: a `<think>` on a line of its own opens a block
+/// there. In a code block or a tool call it is their text.
+#[test]
+fn a_think_block_opens_after_words_but_not_in_code_or_a_call() {
+    let run = |tails: &[(&str, i32)]| {
+        let (v, _) = fixture_with(tails, 512, TEMPLATE);
+        let mut s = v.session(SessionOptions::default());
+        collect(s.send("go", params(0)).unwrap()).0
+    };
+    let after = [
+        ("Reading.\n", 1),
+        ("<think>", 4),
+        ("hm", 1),
+        ("</think>", 4),
+        ("done", 1),
+    ];
+    assert_eq!(run(&after), "Reading.\ndone");
+    let code = [("As so:\n```\n", 1), ("<think>", 4), ("\nhm\n```", 1)];
+    assert_eq!(run(&code), "As so:\n```\n<think>\nhm\n```");
+    let call = [
+        ("<tool_call>", 4),
+        ("\nwrite\n", 1),
+        ("<think>", 4),
+        ("\nhm", 1),
+        ("</tool_call>", 4),
+    ];
+    assert_eq!(run(&call), "<tool_call>\nwrite\n<think>\nhm</tool_call>");
+}
+
 /// Advances the test clock (`EngineOptions::clock`) by 7 ms per forward.
 struct Ticking(FakeModel, std::sync::Arc<AtomicU64>);
 impl Model for Ticking {

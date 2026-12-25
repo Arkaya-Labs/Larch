@@ -619,7 +619,7 @@ impl Server {
             // Auto keeps XML-body calls well-formed, and JSON-body ones under --tool-grammar, so a
             // schema without a regex leaves the request as it ran before.
             (None, Some(Mode::Auto), Some(family)) if self.xml || self.tool_grammar => {
-                match toolcall::grammar(family, &tools, self.xml, Mode::Auto) {
+                match toolcall::offered(family, &tools, self.xml) {
                     Ok(g) => Some(g),
                     Err(e) => {
                         eprintln!("serve: tool calls run without the grammar: {e}");

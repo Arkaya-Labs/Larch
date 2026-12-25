@@ -123,8 +123,8 @@ pub struct TextStream {
     thinking: bool,
     /// After a block, before its first visible piece.
     closed: bool,
-    /// The answer has shown more than blank space, so a `<think>` in it is its text.
-    answered: bool,
+    /// Where the answer is, to tell a block it opens from a `<think>` it writes.
+    place: Place,
     /// The withheld blocks' text, for `Done::thinking`.
     hidden: Option<Vec<u8>>,
     /// Where in `hidden` the last block opened ([`TextStream::open_block`]).
@@ -178,6 +178,39 @@ const LOOP_COPIES: usize = 8;
 /// The copies of whole lines that are a loop in a code block or a table, where equal rows are
 /// often meant: a 10 by 10 board of zeros, a blank form, a list of empty cells.
 const LOOP_ROWS: usize = 64;
+
+/// Where an answer's last character is.
+#[derive(Default)]
+struct Place {
+    /// Its last line so far, up to what tells a fence or a tag.
+    line: Vec<u8>,
+    /// In a code block, or between a tool call's tags, which are whole tokens as the think tags are.
+    fenced: bool,
+    calling: bool,
+}
+
+impl Place {
+    fn push(&mut self, piece: &[u8]) {
+        match piece {
+            b"<tool_call>" => self.calling = true,
+            b"</tool_call>" => self.calling = false,
+            _ => {}
+        }
+        for &b in piece {
+            if b == b'\n' {
+                self.fenced ^= self.line.starts_with(b"```");
+                self.line.clear();
+            } else if self.line.len() < 8 && !(self.line.is_empty() && b.is_ascii_whitespace()) {
+                self.line.push(b);
+            }
+        }
+    }
+
+    /// Whether a `<think>` here opens a block.
+    fn opens(&self) -> bool {
+        self.line.is_empty() && !self.fenced && !self.calling
+    }
+}
 
 /// A long loop ([`looping`]): the output's last `ECHO_SPAN` bytes, up to a line's end, written
 /// `ECHO_COPIES` times before, within the last `ECHO_WINDOW` bytes.
@@ -290,7 +323,7 @@ impl TextStream {
             hide_thinking: p.hide_thinking,
             thinking: opens,
             closed: false,
-            answered: false,
+            place: Place::default(),
             hidden: (opens && p.hide_thinking).then(Vec::new),
             block: 0,
             inkling,
@@ -369,15 +402,15 @@ impl TextStream {
 
     /// Tracks think blocks; whether `id` is withheld: `hide_thinking` and part of a block, its tags,
     /// a token between them, or a blank line right after it, which templates drop with the block
-    /// when they render the answer again. A block opens before the answer or right after another
-    /// block, as the formats write them: later on, a `<think>` is a word of the answer or of a file
-    /// a tool call writes, and opening there took the rest out of both.
+    /// when they render the answer again. A block opens at the start of a line, outside a code block
+    /// and a tool call, as models write one: elsewhere a `<think>` is a word of the answer or of a
+    /// file a call writes, and opening there took the rest out of both.
     // ponytail: tags are whole tokens, as in m2's and Qwen 3.5's vocabularies. Match text when a
     // model joins bench/models.toml whose tags split into several tokens.
     fn withheld(&mut self, id: u32) -> bool {
         let piece = self.runtime.tokenizer.decode_piece(id);
         let part = match piece {
-            b"<think>" if !self.answered => {
+            b"<think>" if self.place.opens() => {
                 self.thinking = true;
                 self.closed = false;
                 if self.hide_thinking {
@@ -393,9 +426,9 @@ impl TextStream {
             _ if self.closed && piece.iter().all(|&b| b == b'\n') => true,
             _ => {
                 self.closed = false;
-                self.answered |= !self.thinking
-                    && !self.runtime.tokenizer.hidden(id)
-                    && !piece.iter().all(u8::is_ascii_whitespace);
+                if !self.thinking && !self.runtime.tokenizer.hidden(id) {
+                    self.place.push(piece);
+                }
                 // EOS and the other control tokens are no text, here as in the answer.
                 if self.thinking
                     && !self.runtime.tokenizer.hidden(id)

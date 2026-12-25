@@ -693,8 +693,7 @@ pub enum Mode {
 /// [`xml_body`]; Qwen3 only) parse as a call of one of `tools` (OpenAI function specs) whose
 /// arguments fit its `parameters`.
 ///
-/// - Auto triggers at `family.marker()` (Qwen3: with the line break the call starts after, so an
-///   answer may name the tag), and the pattern runs through the call's close: Qwen3's
+/// - Auto triggers at `family.marker()`, and the pattern runs through the call's close: Qwen3's
 ///   `</tool_call>`, Mistral's `]`, Llama3's object, after which its reply ends on a stop token
 ///   (a triggered grammar re-arms after the call rather than forcing the end). A bare Llama3
 ///   object or Mistral array, written without its marker, stays unconstrained: a `{` trigger
@@ -712,9 +711,8 @@ pub enum Mode {
 ///   `</function>`.
 ///   A tool without `parameters` takes an empty object, as llama-server reads it.
 ///
-/// An unknown `Named` tool, no tools and a tool without a name are errors, never an unconstrained
-/// grammar. So is a schema `json_schema_regex` refuses when the call is forced; under Auto that
-/// tool takes any arguments, so one such tool does not leave the others' calls unheld.
+/// An unknown `Named` tool, no tools, a tool without a name and a schema `json_schema_regex`
+/// refuses are errors, never an unconstrained grammar.
 // ponytail: under Auto with thinking on, a marker written inside the think block arms the pattern
 // too; arm only after </think> when IR-07d's real-model rows show calls forced inside thinking.
 pub fn grammar(
@@ -751,21 +749,10 @@ pub fn grammar(
             sort_properties(&mut params);
         }
         // Checked for the XML body too, so both bodies refuse the same schemas.
-        let body = json_schema_regex(&params).and_then(|args| match xml {
-            true => xml_call_regex(name, &params),
-            false => Ok(args),
-        });
-        let body = match body {
-            Err(_) if mode == Mode::Auto => match xml {
-                true => xml_call_regex(name, &json!({}))?,
-                false => json_schema_regex(&json!({"type": "object"}))?,
-            },
-            body => body?,
-        };
+        let args = json_schema_regex(&params)?;
         calls.push(match xml {
-            true => body,
+            true => xml_call_regex(name, &params)?,
             false => {
-                let args = body;
                 let name_json = escape(&json!(name).to_string());
                 if family == Family::Inkling {
                     // As the template writes it, compact. The message's name before the marker is
@@ -815,18 +802,15 @@ pub fn grammar(
             },
         });
     }
-    // Qwen's marker and call are apart by a line break. Auto waits for it too: a tag that words
-    // follow is an answer that names it, and a pattern armed there could only write a call.
-    let gap = if family == Family::Qwen3 { "\n" } else { "" };
     let pattern = match family {
-        Family::Qwen3 => format!("{call}\n</tool_call>"),
+        Family::Qwen3 => format!("{QWEN_GAP}{call}\n</tool_call>"),
         Family::Mistral => format!(r" ?\[{call}\]"),
         _ => call,
     };
-    let marker = escape(family.marker()) + gap;
+    let marker = escape(family.marker());
     Ok(match (mode, family) {
         (Mode::Auto, _) => Grammar {
-            trigger: Some(format!("{}{gap}", family.marker())),
+            trigger: Some(family.marker().into()),
             pattern,
         },
         // Qwen writes one block per call, so a reply may hold several; a forced tool takes one.
@@ -843,6 +827,35 @@ pub fn grammar(
             pattern: format!(r"\n{{0,2}}(?:{marker})?{pattern}"),
         },
     })
+}
+
+/// What Qwen writes between its marker and the call.
+const QWEN_GAP: &str = "\n";
+
+/// [`grammar`] under Auto for tools another program sent, which this one has not chosen and whose
+/// prompts may be about these formats:
+/// - a tool whose schema `json_schema_regex` refuses takes any arguments, where one such tool among
+///   a client's many would leave every other's calls unheld;
+/// - Qwen3's arms at its marker with the line break after it. A tag that words follow is an answer
+///   that names it, and a pattern armed there could only go on to write a call.
+pub fn offered(family: Family, tools: &[Value], xml: bool) -> Result<Grammar, GrammarError> {
+    let tools: Vec<Value> = (tools.iter().cloned())
+        .map(|mut tool| {
+            let one = grammar(family, std::slice::from_ref(&tool), xml, Mode::Auto);
+            if one.is_err() {
+                tool["function"]["parameters"] = json!({"type": "object"});
+            }
+            tool
+        })
+        .collect();
+    let mut g = grammar(family, &tools, xml, Mode::Auto)?;
+    if family == Family::Qwen3
+        && let (Some(trigger), Some(rest)) = (&mut g.trigger, g.pattern.strip_prefix(QWEN_GAP))
+    {
+        trigger.push_str(QWEN_GAP);
+        g.pattern = rest.into();
+    }
+    Ok(g)
 }
 
 /// `schema`'s `properties`, and those of every object nested in it, in key order.
@@ -1305,16 +1318,8 @@ mod tests {
         let behind =
             json!({"$ref": "#/$defs/a", "$defs": {"a": {"type": "object", "properties": {}}}});
         let tool = json!({"type": "function", "function": {"name": "r", "parameters": behind}});
-        let g = grammar(
-            Family::Qwen3,
-            std::slice::from_ref(&tool),
-            true,
-            Mode::Required,
-        );
+        let g = grammar(Family::Qwen3, &[tool], true, Mode::Auto);
         assert!(matches!(g, Err(GrammarError::Unsupported(_))), "{g:?}");
-        // Under Auto it takes any arguments instead.
-        let g = grammar(Family::Qwen3, &[tool], true, Mode::Auto).unwrap();
-        assert!(ok(&g, &xml(&call("r", json!({"any": "thing"})))));
     }
 
     /// Mistral's template writes the call's id after its arguments; the grammar lets it.
@@ -1603,8 +1608,7 @@ mod tests {
             Mode::Auto
         )));
         // json_schema_regex's refusals hold for both bodies, also on a string-only schema the XML
-        // body writes as free text. Under Auto the tool takes any arguments, and the others in the
-        // list keep theirs.
+        // body writes as free text.
         let all_of =
             json!({"type": "object", "properties": {"a": {"allOf": [{"type": "integer"}]}}});
         let missing =
@@ -1612,21 +1616,32 @@ mod tests {
         for params in [all_of, missing] {
             let tool = json!({"type": "function", "function": {"name": "f", "parameters": params}});
             for xml in [false, true] {
-                let g = grammar(
-                    Family::Qwen3,
-                    std::slice::from_ref(&tool),
-                    xml,
-                    Mode::Required,
-                );
+                let g = grammar(Family::Qwen3, std::slice::from_ref(&tool), xml, Mode::Auto);
                 assert!(unsupported(g), "{params} xml={xml}");
-                let both = [tool.clone(), tools[0].clone()];
-                let g = grammar(Family::Qwen3, &both, xml, Mode::Auto).unwrap();
+            }
+        }
+    }
+
+    /// Another program's tools: one with a schema that has no pattern takes any arguments, and the
+    /// others keep theirs; a tag that words follow is text.
+    #[test]
+    fn offered_tools_keep_their_grammar_beside_one_without() {
+        let all_of =
+            json!({"type": "object", "properties": {"a": {"allOf": [{"type": "integer"}]}}});
+        let behind = json!({"$ref": "#/$defs/a", "$defs": {"a": {"type": "object"}}});
+        for params in [all_of, behind] {
+            let tool = json!({"type": "function", "function": {"name": "f", "parameters": params}});
+            for xml in [false, true] {
+                let both = [tool.clone(), tools()[0].clone()];
+                let g = offered(Family::Qwen3, &both, xml).unwrap();
                 let any = call("f", json!({"x": "y"}));
                 assert!(ok(&g, &render(Family::Qwen3, xml, &any)), "{params}");
                 let bad = call("get_weather", json!({"days": "soon"}));
                 assert!(!ok(&g, &render(Family::Qwen3, xml, &bad)), "{params}");
+                assert!(ok(&g, "A call opens with <tool_call> and a line break."));
             }
         }
+        assert_eq!(offered(Family::Qwen3, &[], false), Err(GrammarError::Empty));
     }
 
     /// Inkling 2's reply as its template lays a turn out (data/inkling2.jinja in larch-model): its
