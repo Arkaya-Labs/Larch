@@ -13191,6 +13191,7 @@ mod tests {
             n > 0 && l.weights_on_device > whole.weights_on_device,
             "a split load"
         );
+        assert!(l.split && !whole.split, "its count is of split layers");
         assert_eq!(plans, 1, "one plan, one load");
     }
 
@@ -13450,6 +13451,49 @@ mod tests {
         assert_eq!(seen.first(), Some(&Guessing::Plain), "{seen:?}");
         assert!(seen.contains(&Guessing::Switchable), "{seen:?}");
         assert_eq!(seen.last(), Some(&Guessing::Keeps(8)), "{seen:?}");
+    }
+
+    /// A host layer count set by hand (LARCH_CPU_EXPERT_LAYERS) is the plain load's too, so it is
+    /// no cost of the automatic drafter's: the load keeps it.
+    #[test]
+    fn a_forced_host_layer_count_keeps_the_automatic_drafter() {
+        if std::env::var_os("LARCH_GUESS_CHATS").is_some() {
+            return; // a hand-set count plans that count only
+        }
+        let mtp = Some(PathBuf::from("mtp"));
+        let (_, _, n, l) = fake_cuda_seats(1 << 30, |_, _| 1 << 30, Some(1), None, mtp);
+        assert_eq!(n, 1);
+        let a = l.auto.expect("planned");
+        assert!(a.kept, "{a:?}");
+        assert_eq!(a.without.host_layers, 1, "{a:?}");
+    }
+
+    /// `context_floor` halves the context of a planned MoE too, once every expert layer has moved:
+    /// a card that holds the model at a smaller context is not refused.
+    #[test]
+    fn a_planned_moe_with_a_floor_halves_when_every_layer_moved() {
+        let model = tiny::gguf(Arch::Qwen3Moe, 3);
+        let load = |before, floor| {
+            TAKEN.set(Some(0));
+            let mut opts = EngineOptions::new(fake_cuda_path(before, None), CPU);
+            (opts.max_context, opts.context_floor) = (tiny::CTX, floor);
+            let (loaded, _, n, _) = fake_cuda_model(before, |_, _| 0, None, model.clone(), opts);
+            TAKEN.set(None);
+            (loaded.map(|l| l.info.deployment.ctx_max), n)
+        };
+        // The least card that takes the whole context, every layer on the host.
+        let (mut lo, mut hi) = (0u64, 1u64 << 30);
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            match load(mid, None).0 {
+                Ok(_) => hi = mid,
+                Err(_) => lo = mid,
+            }
+        }
+        assert_eq!(load(hi, None), (Ok(tiny::CTX), tiny::LAYERS));
+        let (got, n) = load(lo, Some(64));
+        assert_eq!(n, tiny::LAYERS);
+        assert!(got.is_ok_and(|c| (64..tiny::CTX).contains(&c)), "{got:?}");
     }
 
     /// A hand-set seat count re-plans only a planned hybrid with host experts, and only when the

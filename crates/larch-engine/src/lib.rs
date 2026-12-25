@@ -1095,6 +1095,9 @@ pub(crate) struct Ledger {
     /// The state slots the load holds past its seats for cut saves' row snapshots
     /// ([`sched::cut_scratch_slots`]), which never seat a chat.
     pub(crate) scratch_slots: u32,
+    /// Whether the host layers are split ones ([`ExpertPlan`]): each keeps some of its experts on
+    /// the device, so more of them are split than a whole-layer plan would move.
+    pub(crate) split: bool,
     /// An automatic drafter's plan, and whether the load kept it.
     pub(crate) auto: Option<AutoPlan>,
 }
@@ -1128,6 +1131,17 @@ impl AutoPlan {
             _ => Plain,
         }
     }
+
+    /// Puts what the load with the drafter got into [`Self::with`]: `host_layers`, and
+    /// `state_slots` of the seats, as the plan without the drafter counts them. That plan counts
+    /// whole layers, so of `split` ones the plan's own whole-layer figure stays.
+    fn got(&mut self, host_layers: u32, split: bool, state_slots: u32) {
+        let Some(with) = &mut self.with else { return };
+        if !split {
+            with.host_layers = host_layers;
+        }
+        with.state_slots = state_slots;
+    }
 }
 
 /// What a load of `rows` rows and `draft_seats` draft caches plans with: the weight bytes it
@@ -1152,6 +1166,8 @@ impl Weights {
             (Some(e), Some(_)) => e.bytes,
             _ => 0,
         };
+        // Qwen 4's n-gram table: a step reads a few of its rows, whatever the output is tied to.
+        let table = (g.tensor("per_layer_token_embd.weight")).map_or(0, |t| t.bytes);
         let mut by_type = std::collections::BTreeMap::new();
         for t in &g.tensors {
             let n: &mut u64 = by_type.entry(t.ggml_type).or_insert(0);
@@ -1203,7 +1219,9 @@ impl Weights {
         });
         Weights {
             bytes,
-            read_per_step: bytes.saturating_sub(gathered).saturating_sub(unread),
+            read_per_step: (bytes.saturating_sub(gathered))
+                .saturating_sub(table)
+                .saturating_sub(unread),
             params: g.tensors.iter().fold(0u64, |a, t| {
                 a.saturating_add(t.dims.iter().fold(1u64, |n, &d| n.saturating_mul(d)))
             }),
@@ -1656,7 +1674,8 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     // The most context a seat's chat can reach: the one this load plans, or for a context left to
     // the load or a projector's (both grow past `opts.max_context` after the weights are placed,
     // `Loaded::load`), any, so a seat keeps the full price ([`fit::seat_blocks`]).
-    let grows = opts.context_floor.is_some() || opts.mmproj.is_some();
+    let floored = opts.context_floor.is_some();
+    let grows = floored || opts.mmproj.is_some();
     let load = Box::new(move |dev: &Device, s: &Stream, rows| {
         let before = device_props(dev).map_err(|e| LoadError::Backend(e.code()))?;
         // The pool's pages as `Loaded::load` picks them after this loader, so the plan prices them.
@@ -1823,7 +1842,8 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         };
         let slots_for = |n: u32, swing: u64| slots_with(n, swing, t.get().bytes);
         // What one placement keeps on the device, its plan's terms and whether it paid for the graphs.
-        let placed = |host_bytes: u64, count: u32, planned: bool, slots: u32| {
+        // `split`: the layers counted keep some of their experts on the device.
+        let placed = |host_bytes: u64, count: u32, split: bool, planned: bool, slots: u32| {
             let (seats, t) = (seats_of(slots), t.get());
             let (graph_slots, graph_arena) =
                 fit::graph_need(&before, seats, seats != 0, held, t.checks);
@@ -1833,8 +1853,10 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             (l.scratch, l.graph_slots, l.graph_arena) = (t.scratch, graph_slots, graph_arena);
             (l.rows, l.draft_seats) = (t.rows, t.draft_seats);
             l.weights_on_device = t.bytes.saturating_sub(host_bytes);
+            l.split = split;
             l.graphs_paid = graphs_paid(planned, seats, count, experts.len());
         };
+        let drafting = drafter.is_some() || mtp;
         // A loaded model's recurrent state (before the free figure, so the fit counts it as the
         // model's), then the check after the load, with CUDA's measured free swing: the fit reads
         // free memory again, and a low reading there would cost the graphs. A load short of it
@@ -1849,6 +1871,10 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                       mut slots: u32|
          -> Result<Transformer, Refusal> {
             let (last, t) = (count as usize == experts.len(), t.get());
+            // No layer is left to move: a context left to the load halves in the fit after it
+            // ([`EngineOptions::context_floor`]), which a refusal here would keep from running. A
+            // drafter's load still refuses, for the plain one to halve instead.
+            let planned = planned && !(last && floored && !drafting);
             // As the engine's fit after the load (`weights_mapped`): on Metal, a planned map that
             // fell back to an upload (the wraps failed) keeps the owned headroom, and the
             // shortfall moves host layers instead of refusing the load after it. A planes load
@@ -1916,7 +1942,6 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         let planned = forced.is_none()
             && !experts.is_empty()
             && before.backend != larch_kernels::Backend::Cpu;
-        let drafting = drafter.is_some() || mtp;
         let small = (!chunk_set).then_some(seqs_cap + engine::PREFILL_CHUNK_SCRATCH as u32);
         // The smaller attempts at `rows` (a drafter's also at fewer draft seats), in the order the
         // loops below take them, each the first at no host layer: those that keep the most state
@@ -1968,7 +1993,11 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 t.set(x);
                 let (n, bytes) = match stored() {
                     Some(left) => (0, x.bytes.saturating_sub(left)),
-                    None => (layers_for(floor, swing), x.bytes),
+                    // A count set by hand is the plain load's too.
+                    None => match forced {
+                        Some(n) => (n.min(experts.len() as u32), x.bytes),
+                        None => (layers_for(floor, swing), x.bytes),
+                    },
                 };
                 let slots = if c.arch.hybrid() {
                     slots_with(n, swing, bytes)
@@ -2033,9 +2062,12 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 None => full,
             };
             // One switch at a time: the seat switch already serves a CUDA hybrid with host
-            // experts, and a hand-set count never switches.
+            // experts its plan moved, and a hand-set count never switches.
             let cuda = before.backend == larch_kernels::Backend::Cuda;
-            let seat_switch = cuda && c.arch.hybrid() && without.is_some_and(|w| w.host_layers > 0);
+            let seat_switch = cuda
+                && c.arch.hybrid()
+                && forced.is_none()
+                && without.is_some_and(|w| w.host_layers > 0);
             let switch = auto_seats && !seat_switch;
             let (plan, with) = match without {
                 Some(without) => {
@@ -2123,7 +2155,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 // M5, 9 Dec 2026). The store buffer comes out of it after the load (`placed`).
                 let slots = slots_with(0, swing, t.get().bytes.saturating_sub(left));
                 host.store(0, Ordering::Relaxed);
-                placed(left, 0, planned, slots);
+                placed(left, 0, false, planned, slots);
                 let (rows, host_embed) = (t.get().rows, t.get().host_embed);
                 let mut loaded = match mtp {
                     true => Transformer::load_cached_mtp(&path, dev, s, rows, &plan),
@@ -2162,6 +2194,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 placed(
                     split.saturating_sub(loaded.store_bytes()),
                     0,
+                    false,
                     planned,
                     slots,
                 );
@@ -2254,7 +2287,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 let on_host = resident.iter().zip(&experts).map(|(r, &e)| {
                     (e / u64::from(m.experts)) * (u64::from(m.experts) - r.len() as u64)
                 });
-                placed(on_host.sum(), split as u32, true, slots);
+                placed(on_host.sum(), split as u32, split > 0, true, slots);
                 let plan = ExpertPlan {
                     resident,
                     dynamic,
@@ -2327,6 +2360,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             placed(
                 experts[..layers as usize].iter().sum(),
                 layers,
+                false,
                 planned,
                 slots,
             );
@@ -2409,16 +2443,15 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         // drafter. The KV blocks stay the plan's here: `Loaded::load` checks them again after
         // its fit (`larch_guess_plan`).
         let oom = LoadError::Backend(larch_kernels::KError::Oom.code());
-        match (&loaded, &mut a.with) {
-            (Ok(m), Some(with)) => {
-                with.host_layers = host.load(Ordering::Relaxed);
-                // The seats' slots, as the plan without the drafter counts them.
-                with.state_slots = m.state_slots().saturating_sub(l.scratch_slots);
-            }
-            (Ok(_), None) => {}
-            (Err(LoadError::DoesNotFit { .. }), _) => {}
-            (Err(e), _) if *e == oom => {}
-            (Err(_), _) => return loaded,
+        match &loaded {
+            Ok(m) => a.got(
+                host.load(Ordering::Relaxed),
+                l.split,
+                m.state_slots().saturating_sub(l.scratch_slots),
+            ),
+            Err(LoadError::DoesNotFit { .. }) => {}
+            Err(e) if *e == oom => {}
+            Err(_) => return loaded,
         }
         a.plan = match &loaded {
             Ok(_) => a.recheck(a.with),
@@ -3914,6 +3947,62 @@ mod tests {
             moe.read_per_step.abs_diff(read) <= 1,
             "{}",
             moe.read_per_step
+        );
+    }
+
+    /// A load that split layers splits more than whole layers would have moved, at the same device
+    /// memory: its drafter cost the chats nothing, and stays. One that moved more whole layers
+    /// than the plan did cost them.
+    #[test]
+    fn split_layers_are_not_whole_ones_to_the_drafters_recheck() {
+        use crate::{AutoPlan, fit};
+        let chats = |host_layers| fit::Chats {
+            host_layers,
+            state_slots: 4,
+            kv_blocks: 512,
+        };
+        let plan = AutoPlan {
+            with: Some(chats(6)),
+            without: chats(6),
+            target: 128,
+            switch: false,
+            plan: fit::Guessing::Keeps(4),
+            kept: false,
+        };
+        let after = |host_layers, split| {
+            let mut a = plan;
+            a.got(host_layers, split, 4);
+            a.recheck(a.with)
+        };
+        assert_eq!(after(17, true), fit::Guessing::Keeps(4));
+        assert_eq!(after(6, false), fit::Guessing::Keeps(4));
+        assert_eq!(after(7, false), fit::Guessing::Plain);
+    }
+
+    /// Qwen 4's n-gram table is gathered from like the token embedding: a step reads a few of its
+    /// rows, never the table.
+    #[test]
+    fn weights_a_step_reads_leave_out_the_ngram_table() {
+        use larch_model::tiny;
+        let g = Gguf::parse(&tiny::qwen4_with(3, tiny::IDX_BLOCK, false)).unwrap();
+        let bytes = |name: &str| g.tensor(name).map_or(0, |t| t.bytes);
+        let table = bytes("per_layer_token_embd.weight");
+        assert!(table > 0);
+        let gathered = match bytes("output.weight") {
+            0 => 0,
+            _ => bytes("token_embd.weight"),
+        };
+        let w = Weights::of(&g);
+        let m = larch_model::MoeCfg::from_gguf(&g, larch_model::Arch::Qwen4)
+            .unwrap()
+            .unwrap();
+        let all: u64 = w.experts.iter().sum();
+        let unread = all - all * u64::from(m.used) / u64::from(m.experts);
+        let read = w.bytes - gathered - table - unread;
+        assert!(
+            w.read_per_step.abs_diff(read) <= 1,
+            "{} {read}",
+            w.read_per_step
         );
     }
 
