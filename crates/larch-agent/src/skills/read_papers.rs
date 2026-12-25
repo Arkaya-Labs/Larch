@@ -421,7 +421,9 @@ fn docx_text(file: &Path, stop: &AtomicBool) -> Result<String, String> {
             break;
         }
     }
-    Err(format!("cannot read this Word document: {last}"))
+    Err(format!(
+        "cannot read this Word document ({last}): save it as a PDF or a text file"
+    ))
 }
 
 /// The text of a Word document's body XML (`word/document.xml`): each paragraph on a line of

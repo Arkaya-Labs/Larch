@@ -564,13 +564,17 @@ impl Seen {
         }
     }
 
-    /// The URLs written in `text` that are not seen, each once, in the order written.
+    /// The URLs written in `text` that are not seen, with the mark each ends in or without, each
+    /// once, in the order written, without that mark: it is most often the sentence's.
     pub fn unseen(&self, text: &str) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for url in urls_in(text) {
-            let known = normal(&url).is_some_and(|u| self.urls.contains(&u));
-            if !known && !out.contains(&url) {
-                out.push(url);
+            let bare = url.trim_end_matches(MARKS);
+            let known = [url.as_str(), bare]
+                .into_iter()
+                .any(|u| normal(u).is_some_and(|u| self.urls.contains(&u)));
+            if !known && !out.iter().any(|u| u == bare) {
+                out.push(bare.to_owned());
             }
         }
         out

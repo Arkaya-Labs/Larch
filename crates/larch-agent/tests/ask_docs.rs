@@ -3259,7 +3259,7 @@ fn the_chat_names_the_files_ask_docs_did_not_read() {
     fs::write(fake.files().join("passport.pdf"), "%PDF-1.4\n").unwrap();
     fake.say(&ask);
     let said = common::text(&common::events(agent.turn("what is the rent?").unwrap()));
-    assert!(said.starts_with("I found no text in these PDFs"), "{said}");
+    assert!(said.starts_with("I found no text in these files"), "{said}");
     assert_eq!(said.matches(note).count(), 1, "{said}");
     // Beside an answer from the files it did read, too.
     fs::write(fake.files().join("lease.md"), "Rent: $1,850 a month.\n").unwrap();
