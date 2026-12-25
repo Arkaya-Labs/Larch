@@ -709,7 +709,8 @@ fn numbers_hold(json: &str) -> bool {
         let token = &rest[..end];
         if !token.starts_with('"')
             && !serde_json::from_str::<serde_json::Value>(token)
-                .is_ok_and(|number| number.to_string() == token)
+                .and_then(|number| serde_json::to_string(&number))
+                .is_ok_and(|written| written == token)
         {
             return false;
         }
