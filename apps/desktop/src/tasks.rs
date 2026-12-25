@@ -880,7 +880,7 @@ fn edit(
         goal: goal.into(),
         steps: steps.to_vec(),
         done_when: done_when.join("\n"),
-        planning: crate::tasks_model::planning_now(planning).into(),
+        planning: planning.into(),
         repeat: editing.is_some(),
         ..aside.clone()
     };
@@ -2527,8 +2527,7 @@ fn step_detail(s: &Ecl, record: &Record, th: &Theme, cx: &mut Context<Ecl>) -> D
     }
     let mut about = vec![format!(
         "Planning: {}",
-        policy(crate::tasks_model::planning_now(&record.planning))
-            .map_or("unknown", |p| larch_app::task::planning_label(&p))
+        policy(&record.planning).map_or("unknown", |p| larch_app::task::planning_label(&p))
     )];
     let name = |id: &str| (s.mcp.servers.iter().find(|x| x.id == id)).map(|x| x.name.clone());
     about.push(format!(
@@ -3630,6 +3629,12 @@ fn composer(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                     |s| s.task_planning = "initial".into(),
                 ))
                 .child(choice(
+                    "plan-adaptive",
+                    "Revise as it goes",
+                    s.task_planning == "adaptive",
+                    |s| s.task_planning = "adaptive".into(),
+                ))
+                .child(choice(
                     "plan-disabled",
                     "Just my steps",
                     s.task_planning == "disabled",
@@ -3968,18 +3973,6 @@ mod tests {
         assert_eq!(steps(cx), [written]);
         cx.simulate_keystrokes(&format!("{m}-shift-z {m}-z"));
         assert_eq!(steps(cx), [written]);
-    }
-
-    /// A task saved to revise its plan opens as what it does: it plans first, and saves.
-    #[gpui::test]
-    fn a_task_saved_as_adaptive_opens_as_plan_first(cx: &mut gpui::TestAppContext) {
-        let (app, cx) = app(cx);
-        app.update_in(cx, |s, _, cx| {
-            edit(s, "Find evidence", &[], "adaptive", &[], None, cx);
-            assert_eq!(composed(s, cx).unwrap().planning, "initial");
-            edit(s, "Sort it", &["sort".into()], "disabled", &[], None, cx);
-            assert_eq!(composed(s, cx).unwrap().planning, "disabled");
-        });
     }
 
     /// An edit borrows the new task's fields: what was typed there came back as the other task's
