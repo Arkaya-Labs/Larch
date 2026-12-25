@@ -21,6 +21,7 @@ use std::{
     fmt::Debug,
     fs::{self, File},
     io::{self, BufReader, Write},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
@@ -995,13 +996,10 @@ impl App {
                     .map(|p| ("Larch".to_owned(), dir.clone(), p)),
             );
         }
-        for (app, dir, depth) in self
-            .inner
-            .others
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-        {
+        // Copied out of the lock: `app_state` waits for it with the state held, and a slow or
+        // sleeping drive would hold up every command, Stop among them.
+        let others = lock(&self.inner.others).clone();
+        for (app, dir, depth) in &others {
             let mut paths = Vec::new();
             if app == "Ollama" {
                 larch_fetch::ollama_models(dir, &mut paths);
@@ -1116,14 +1114,15 @@ impl App {
         self.inner.stop_build(&file);
         larch::faster::clean(&copy);
         doomed.push(copy.clone());
-        for f in doomed {
-            match remove_model_file(&f) {
+        for f in &doomed {
+            match remove_model_file(f) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => {
                     return Err(format!("cannot delete {}: {e}", f.display()));
                 }
                 _ => {}
             }
         }
+        self.inner.unrecord(&doomed)?;
         // The model's files are gone: a lone generic projector now has no model beside it. In a
         // snapshot that means the whole snapshot, whose root projector its folders' models share.
         let mut others = Vec::new();
@@ -1144,6 +1143,7 @@ impl App {
                 }
                 _ => {}
             }
+            self.inner.unrecord(&[projector])?;
         }
         drop(st);
         Ok(())
@@ -1173,20 +1173,21 @@ impl App {
             .and_then(|()| fs::write(&probe, b""))
             .and_then(|()| fs::remove_file(&probe))
             .map_err(|e| format!("Larch cannot write to {}: {e}", dir.display()))?;
-        let mut libs = self.inner.libraries();
         let same = |d: &PathBuf| fs::canonicalize(d).ok() == fs::canonicalize(&dir).ok();
-        if libs.iter().any(same) {
+        if self.inner.libraries().iter().any(same) {
             return Err(format!("{} is already a library.", dir.display()));
         }
-        libs.push(dir);
-        self.inner.save_libraries(libs)
+        self.inner.change_libraries(|libs| {
+            if !libs.contains(&dir) {
+                libs.push(dir);
+            }
+        })
     }
 
     /// Stops listing an added library; its files stay on disk. The default one stays, and none is
     /// removed while a download runs, since it may be writing there.
     pub fn remove_library(&self, path: &str) -> Result<Vec<String>, String> {
-        let mut libs = self.inner.libraries();
-        let i = libs
+        let i = (self.inner.libraries())
             .iter()
             .position(|d| d.as_os_str() == path)
             .ok_or_else(|| format!("{path} is not a library."))?;
@@ -1198,8 +1199,8 @@ impl App {
                 "Wait for the downloads to finish, or cancel them, then remove the library.".into(),
             );
         }
-        libs.remove(i);
-        self.inner.save_libraries(libs)
+        self.inner
+            .change_libraries(|libs| libs.retain(|d| d.as_os_str() != path))
     }
 
     /// Replaces the other apps' folders list_models reads (tests point it at a temporary folder).
@@ -1267,7 +1268,19 @@ impl App {
         // The old engine shuts down before the new one takes the device, outside the state lock: its
         // prepare worker may be finishing an image, and other commands answer meanwhile.
         drop(old);
-        let loaded = self.load_engine(path);
+        // A panic (a bug) ends the load as a failure does: `loading` left set would refuse every
+        // later load until a restart.
+        let run = catch_unwind(AssertUnwindSafe(|| self.load_engine(path)));
+        let loaded = run.unwrap_or_else(|_| {
+            let mut st = self.inner.lock();
+            st.loading = false;
+            let empty = st.model.is_none();
+            drop(st);
+            if empty {
+                (self.inner.emit)(Event::Health(Health::Empty));
+            }
+            Err(format!("Cannot load {path}: Larch hit an internal error."))
+        });
         // Saved schedules run without the Tasks page ever opened: once there are tasks, a loaded
         // model hosts the service.
         let saved = larch_task::store::database_path(&self.inner.data).exists();
@@ -1830,9 +1843,14 @@ impl App {
                     // The app's state is let go before the reply's last event: whoever sees that
                     // event can drop the app and open the chat's transcript again at once.
                     let emit = inner.emit.clone();
-                    let last = inner.reply(id, stream, stop, before);
+                    let last = catch_unwind(AssertUnwindSafe(|| {
+                        inner.reply(id.clone(), stream, &stop, before)
+                    }));
+                    let last = last.map_or_else(|_| inner.panicked(&id, &stop), Some);
                     drop(inner);
-                    emit(last);
+                    if let Some(last) = last {
+                        emit(last);
+                    }
                 })
                 .map(drop)
                 .map_err(|e| e.to_string())
@@ -2054,7 +2072,16 @@ impl App {
         let turn = stop.clone();
         std::thread::Builder::new()
             .name("larch-agent".into())
-            .spawn(move || inner.agent_turn(id, agent, turn, step))
+            .spawn(move || {
+                let run = catch_unwind(AssertUnwindSafe(|| {
+                    inner.agent_turn(id.clone(), agent, &turn, step);
+                }));
+                if run.is_err()
+                    && let Some(last) = inner.panicked(&id, &turn)
+                {
+                    (inner.emit)(last);
+                }
+            })
             .map_err(|e| e.to_string())?;
         // After the thread exists: a failed spawn must not leave the chat busy for good. The state
         // lock is held, so the turn cannot end before this.
@@ -2562,12 +2589,27 @@ impl Inner {
         }
     }
 
-    /// Writes the added libraries to settings.json, then uses them.
-    fn save_libraries(&self, libs: Vec<PathBuf>) -> Result<Vec<String>, String> {
-        let mut held = self
-            .libraries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+    /// Takes `files`, just deleted, out of the record of downloads: uninstalling deletes the files
+    /// it names, and one the user puts there later under the same name is theirs.
+    fn unrecord(&self, files: &[PathBuf]) -> Result<(), String> {
+        let failed = |e| format!("the model was deleted, but not from Larch's record of it: {e:#}");
+        for e in larch_fetch::index_read(&self.data).map_err(failed)? {
+            if files.iter().any(|f| f == Path::new(&e.file)) {
+                larch_fetch::index_remove(&self.data, &e.file).map_err(failed)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Changes the libraries: writes the added ones to settings.json, then uses them. `change`
+    /// works on them as they are under the lock, so two changes at once are both kept.
+    fn change_libraries(
+        &self,
+        change: impl FnOnce(&mut Vec<PathBuf>),
+    ) -> Result<Vec<String>, String> {
+        let mut held = lock(&self.libraries);
+        let mut libs = held.clone();
+        change(&mut libs);
         self.save_settings(&libs)?;
         let shown = libs.iter().map(|d| d.display().to_string()).collect();
         *held = libs;
@@ -2869,7 +2911,7 @@ impl Inner {
 
     /// Runs one agent turn on its own thread: forwards its events and its helpers, then sends its
     /// end (`Done`, `Confirm` or `Error`). The agent saves its transcript after every step itself.
-    fn agent_turn(&self, id: String, agent: Arc<Mutex<Agent>>, stop: Arc<AtomicBool>, step: Step) {
+    fn agent_turn(&self, id: String, agent: Arc<Mutex<Agent>>, stop: &AtomicBool, step: Step) {
         let send = |event| {
             (self.emit)(Event::Chat {
                 id: id.clone(),
@@ -2886,7 +2928,7 @@ impl Inner {
                 AgentEvent::Notice(text) => send(ChatEvent::Notice { text }),
                 _ => {}
             };
-            let read = a.read_documents(&links, &stop, &mut |e| told(e), &mut || {
+            let read = a.read_documents(&links, stop, &mut |e| told(e), &mut || {
                 self.unpin_others(&id)
             });
             if let Err(e) = read {
@@ -3281,7 +3323,7 @@ impl Inner {
 
     /// Streams one reply on its own thread, saves the turn, then sends its terminal event.
     /// Streams a reply and saves it; returns its last event for the caller to emit.
-    fn reply(&self, id: String, mut stream: Seated, stop: Arc<AtomicBool>, before: usize) -> Event {
+    fn reply(&self, id: String, mut stream: Seated, stop: &AtomicBool, before: usize) -> Event {
         let mut end = None;
         // ponytail: a stop lands at the stream's next event (a token, or the end of the prefill);
         // TextStream's canceller is crate-private in larch. Stop mid-prefill once F4 exposes it.
@@ -3380,6 +3422,29 @@ impl Inner {
             };
         }
         Event::Chat { id, event }
+    }
+
+    /// Ends the turn `stop` marks in chat `id`, whose thread panicked (a bug), and returns the
+    /// error to send, or None when the turn had ended before the panic. Left as it was, the chat
+    /// would refuse every message, and the model every unload, until a restart. The chat closes
+    /// and reopens from its transcript: what it holds in memory may be half changed.
+    fn panicked(&self, id: &str, stop: &Arc<AtomicBool>) -> Option<Event> {
+        let ours = |t: &Option<Arc<AtomicBool>>| t.as_ref().is_some_and(|t| Arc::ptr_eq(t, stop));
+        let mut st = self.lock();
+        let chat = st.chats.get(id).is_some_and(|c| ours(&c.turn));
+        let agent = st.agents.get(id).is_some_and(|c| ours(&c.turn));
+        if chat {
+            st.chats.remove(id);
+        }
+        if agent {
+            st.agents.remove(id);
+        }
+        (chat || agent).then(|| Event::Chat {
+            id: id.into(),
+            event: ChatEvent::Error {
+                message: "The reply stopped on an internal error. Send the message again.".into(),
+            },
+        })
     }
 }
 

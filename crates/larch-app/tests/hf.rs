@@ -61,6 +61,8 @@ struct Route {
     cut: Option<usize>,
     /// Sends 64 KiB every 20 ms.
     slow: bool,
+    /// Sends this many bytes, then nothing for as long as the client stays connected.
+    stall: Option<usize>,
     /// Answers this many requests with 503 first.
     busy: Arc<AtomicUsize>,
 }
@@ -229,6 +231,12 @@ fn serve(mut stream: TcpStream, routes: &Mutex<HashMap<String, Route>>, log: &Lo
     }
     if let Some(cut) = route.cut.filter(|_| start == 0) {
         body = &body[..cut];
+    }
+    if let Some(stall) = route.stall {
+        let _ = stream.write_all(&body[..stall.min(body.len())]);
+        // Ends when the client hangs up.
+        let _ = reader.read_line(&mut String::new());
+        return;
     }
     // The client may hang up (a header read, a cancel); that is not an error here.
     // A slow route sends 64 KB each 20 ms, kept to a clock: where macOS throttles the process (a
@@ -1572,4 +1580,198 @@ fn no_copy_of_the_token_is_left_behind() {
     fs::write(&temp, TOKEN).unwrap();
     app.set_hf_token(None).unwrap();
     assert!(!temp.exists() && !saved.exists());
+}
+
+/// A library that holds another model under the file's name keeps it: the download is refused, not
+/// written over it. A file Larch fetched from the same repo (an older revision) is still replaced.
+#[test]
+fn a_download_never_replaces_another_model_of_its_name() {
+    let hub = Hub::start();
+    let (app, rx, dir) = app(&hub);
+    let (old, new) = (bytes(1000, 1), bytes(2000, 2));
+    let name = "model-Q8_0.gguf";
+    let list = |repo: &str, body: &[u8]| {
+        hub.tree(repo, json!([entry(name, body, Some(sha(body)))]), json!([]));
+        hub.route(&format!("/{repo}/resolve/main/{name}"), file(body.to_vec()));
+    };
+    list("org/model", &old);
+    let at = dir.0.join("models").join(name);
+    let mine = b"a model of the user's own".to_vec();
+    fs::write(&at, &mine).unwrap();
+    let id = app.download_model("org/model", name, None).unwrap();
+    let Event::DownloadFailed(f) = end(&rx, &id) else {
+        panic!("the user's file was replaced")
+    };
+    assert!(!f.cancelled && f.message.contains(name), "{}", f.message);
+    assert_eq!(fs::read(&at).unwrap(), mine);
+
+    fs::remove_file(&at).unwrap();
+    let id = app.download_model("org/model", name, None).unwrap();
+    done(&rx, &id);
+    // Another repo's file of the name is another model.
+    list("other/model", &new);
+    let id = app.download_model("other/model", name, None).unwrap();
+    assert!(matches!(end(&rx, &id), Event::DownloadFailed(_)));
+    assert_eq!(fs::read(&at).unwrap(), old);
+    // The same repo's newer revision replaces it.
+    list("org/model", &new);
+    app.hf_files("org/model").unwrap();
+    let id = app.download_model("org/model", name, None).unwrap();
+    done(&rx, &id);
+    assert_eq!(fs::read(&at).unwrap(), new);
+}
+
+/// Cancel is told within seconds on a network that went silent, where a read waits a minute, and
+/// the file downloads again once the network is back.
+#[test]
+fn cancel_is_heard_on_a_silent_network() {
+    let hub = Hub::start();
+    let (app, rx, dir) = app(&hub);
+    let a = bytes(3 << 20, 6);
+    let name = "model-Q8_0.gguf";
+    hub.tree(
+        "org/model",
+        json!([entry(name, &a, Some(sha(&a)))]),
+        json!([]),
+    );
+    let mut silent = file(a.clone());
+    silent.stall = Some(1 << 20);
+    hub.route("/org/model/resolve/main/model-Q8_0.gguf", silent);
+    let id = app.download_model("org/model", name, None).unwrap();
+    // Once what came down is written, the next read waits.
+    let part = dir.0.join("models/model-Q8_0.gguf.part");
+    let deadline = Instant::now() + DEADLINE;
+    while fs::metadata(&part).map_or(0, |m| m.len()) < 1 << 20 {
+        assert!(Instant::now() < deadline, "nothing came down");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let asked = Instant::now();
+    app.cancel_download(&id).unwrap();
+    let Event::DownloadFailed(f) = end(&rx, &id) else {
+        panic!("not failed")
+    };
+    assert!(f.cancelled);
+    assert!(
+        asked.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(app.list_downloads().unwrap()[0].state, "cancelled");
+}
+
+/// A listing the Hub has moved on from is dropped when a download finds out (the file's size is
+/// another), so the next try lists the repo again.
+#[test]
+fn a_file_of_another_size_is_listed_again() {
+    let hub = Hub::start();
+    let (app, rx, dir) = app(&hub);
+    let (old, new) = (bytes(1000, 1), bytes(2000, 2));
+    let name = "model-Q8_0.gguf";
+    let list = |body: &[u8]| {
+        hub.tree(
+            "org/model",
+            json!([entry(name, body, Some(sha(body)))]),
+            json!([]),
+        );
+        hub.route(
+            "/org/model/resolve/main/model-Q8_0.gguf",
+            file(body.to_vec()),
+        );
+    };
+    list(&old);
+    app.hf_files("org/model").unwrap();
+    list(&new);
+    let id = app.download_model("org/model", name, None).unwrap();
+    assert!(matches!(end(&rx, &id), Event::DownloadFailed(_)));
+    let id = app.download_model("org/model", name, None).unwrap();
+    done(&rx, &id);
+    assert_eq!(fs::read(dir.0.join("models").join(name)).unwrap(), new);
+}
+
+/// A split model counts as downloaded only when one snapshot of the cache holds all of it: parts
+/// spread over two are listed as no model.
+#[test]
+fn a_split_model_over_two_snapshots_is_not_downloaded() {
+    let hub = Hub::start();
+    let (app, rx, _dir, repo) = cache_app(&hub);
+    let (a, b) = (tiny::gguf(Arch::Llama, 3), bytes(500, 2));
+    let names = [
+        "model-Q8_0-00001-of-00002.gguf",
+        "model-Q8_0-00002-of-00002.gguf",
+    ];
+    hub.tree(
+        "org/model",
+        json!([
+            entry(names[0], &a, Some(sha(&a))),
+            entry(names[1], &b, Some(sha(&b))),
+        ]),
+        json!([]),
+    );
+    hub.serve("org/model", names[0], file(a.clone()));
+    hub.serve("org/model", names[1], file(b.clone()));
+    for (commit, name, body) in [("aaaa", names[0], &a), ("bbbb", names[1], &b)] {
+        let at = repo.join("snapshots").join(commit);
+        fs::create_dir_all(&at).unwrap();
+        fs::write(at.join(name), body).unwrap();
+    }
+    assert!(!app.hf_files("org/model").unwrap()[0].downloaded);
+    let id = app.download_model("org/model", names[0], None).unwrap();
+    done(&rx, &id);
+    assert!(app.hf_files("org/model").unwrap()[0].downloaded);
+}
+
+/// A deleted model leaves Larch's record of downloads too: uninstalling removes the files it names,
+/// and a file of that name put there later is the user's own.
+#[test]
+fn a_deleted_model_leaves_the_record_of_downloads() {
+    let hub = Hub::start();
+    let (app, rx, dir) = app(&hub);
+    let model = tiny::gguf(Arch::Llama, 3);
+    let name = "model-Q8_0.gguf";
+    hub.tree(
+        "org/model",
+        json!([entry(name, &model, Some(sha(&model)))]),
+        json!([]),
+    );
+    hub.route("/org/model/resolve/main/model-Q8_0.gguf", file(model));
+    let id = app.download_model("org/model", name, None).unwrap();
+    let path = done(&rx, &id).path;
+    assert_eq!(larch_fetch::index_read(&dir.0).unwrap().len(), 1);
+    app.delete_model(&path).unwrap();
+    assert_eq!(larch_fetch::index_read(&dir.0).unwrap(), []);
+}
+
+/// A file's name goes in a URL as a name: a `#`, `?`, `%` or space in it is not the URL's own.
+#[test]
+fn a_file_name_is_percent_encoded_in_its_url() {
+    let hub = Hub::start();
+    let (app, rx, dir) = app(&hub);
+    let a = bytes(1000, 1);
+    let name = "my model #2 100%-Q8_0.gguf";
+    hub.tree(
+        "org/model",
+        json!([entry(name, &a, Some(sha(&a)))]),
+        json!([]),
+    );
+    hub.route(
+        "/org/model/resolve/main/my%20model%20%232%20100%25-Q8_0.gguf",
+        file(a.clone()),
+    );
+    let id = app.download_model("org/model", name, None).unwrap();
+    done(&rx, &id);
+    assert_eq!(fs::read(dir.0.join("models").join(name)).unwrap(), a);
+}
+
+/// Folders added at the same time are all kept.
+#[test]
+fn libraries_added_at_once_are_all_kept() {
+    let hub = Hub::start();
+    let (app, _rx, dir) = app(&hub);
+    std::thread::scope(|s| {
+        for i in 0..8 {
+            let (app, at) = (&app, dir.0.join(format!("lib-{i}")));
+            s.spawn(move || app.add_library(at.to_str().unwrap()).unwrap());
+        }
+    });
+    assert_eq!(app.libraries().len(), 9);
 }

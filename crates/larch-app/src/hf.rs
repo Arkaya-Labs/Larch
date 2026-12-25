@@ -32,6 +32,10 @@ use crate::{
 };
 
 const TICK: Duration = Duration::from_millis(250);
+/// How long a cancelled download gets to end by itself, its files gone, before the window is told
+/// it is cancelled anyway: a read on a network gone silent ends only at its minute's timeout.
+const CANCEL_WAIT: Duration = Duration::from_secs(2);
+const CANCELLED: &str = "The download was cancelled.";
 const AUTH: &str = "This model needs a Hugging Face account: accept its license on huggingface.co and add your token in Settings › Advanced.";
 /// The file the Hugging Face token saved in Settings is kept in, readable by the user alone.
 const TOKEN_FILE: &str = "hf-token.json";
@@ -119,8 +123,22 @@ impl At {
     }
 
     fn resolve_url(&self, repo: &str, revision: &str, path: &str) -> String {
+        let path = encoded(path, b"/");
         format!("{}/{repo}/resolve/{revision}/{path}", self.endpoint)
     }
+}
+
+/// `text` percent-encoded for a URL: every byte but the unreserved ones and `keep`.
+fn encoded(text: &str, keep: &[u8]) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) || keep.contains(&b) {
+            out.push(b as char);
+        } else {
+            out += &format!("%{b:02X}");
+        }
+    }
+    out
 }
 
 #[derive(Clone)]
@@ -236,6 +254,9 @@ struct Job {
     stop: Arc<AtomicBool>,
     /// The file names it writes in `<data>/models`.
     names: Vec<String>,
+    /// Its thread is done with its files. One told as cancelled may still be waiting on the
+    /// network ([`App::cancel_download`]), and deletes what it fetched when it ends.
+    over: bool,
 }
 
 /// Why a download ended without the model.
@@ -659,14 +680,14 @@ fn downloaded<'a>(dir: &Path, mut parts: impl Iterator<Item = &'a Part>) -> bool
     parts.all(|p| fs::metadata(dir.join(p.name())).is_ok_and(|m| m.len() == p.size))
 }
 
-/// Every part is in a snapshot of the repo's cache folder `dir` ([`holds`]), whichever tool
-/// downloaded it.
-fn cached<'a>(dir: &Path, mut parts: impl Iterator<Item = &'a Part>) -> bool {
-    let snapshots: Vec<PathBuf> = (fs::read_dir(dir.join("snapshots")).into_iter().flatten())
-        .flatten()
-        .map(|e| e.path())
-        .collect();
-    parts.all(|p| p.caches() && snapshots.iter().any(|s| holds(&s.join(&p.path), p)))
+/// Every file of `remote` is in one snapshot of the repo's cache folder `dir` ([`holds`]),
+/// whichever tool downloaded it. Spread over two, a split model is not listed and a projector is
+/// not beside its model.
+fn cached(dir: &Path, remote: &Remote) -> bool {
+    remote.files().all(Part::caches)
+        && (fs::read_dir(dir.join("snapshots")).into_iter().flatten())
+            .flatten()
+            .any(|s| (remote.files()).all(|p| holds(&s.path().join(&p.path), p)))
 }
 
 /// The snapshot entry `f` is `p`: its size, and when it is a link (not a copy, where links could
@@ -676,6 +697,13 @@ fn holds(f: &Path, p: &Part) -> bool {
         && fs::read_link(f).map_or(true, |t| {
             t.file_name().and_then(|n| n.to_str()) == p.sha256.as_deref()
         })
+}
+
+/// The SHA-256 of the file at `path`, unless Cancel comes first: it takes seconds a GB.
+fn hash_file(path: &Path, stop: &AtomicBool) -> Result<String, Stop> {
+    larch_fetch::sha256_file_progress(path, &mut |_| !stop.load(Ordering::Relaxed))
+        .map_err(|e| Stop::Failed(format!("cannot read {}: {e}", path.display())))?
+        .ok_or(Stop::Cancelled)
 }
 
 /// Holds huggingface_hub's lock on the blob of `p` in the repo's cache folder `dir`
@@ -896,14 +924,7 @@ impl App {
         );
         if !query.trim().is_empty() {
             url += "&search=";
-            // Percent-encoding by hand: the query is the only free text in any Hub URL.
-            for b in query.trim().bytes() {
-                if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-                    url.push(b as char);
-                } else {
-                    url += &format!("%{b:02X}");
-                }
-            }
+            url += &encoded(query.trim(), b"");
         }
         #[derive(Deserialize)]
         struct Found {
@@ -1106,9 +1127,12 @@ impl App {
         let mut jobs = lock(&hub.jobs);
         let busy = jobs
             .iter()
-            .any(|j| j.info.state == "running" && j.names.iter().any(|n| names.contains(n)));
-        if busy {
-            return Err(format!("{file} is already downloading."));
+            .find(|j| !j.over && j.names.iter().any(|n| names.contains(n)));
+        if let Some(j) = busy {
+            return Err(match j.info.state.as_str() {
+                "running" => format!("{file} is already downloading."),
+                _ => format!("{file} is still being cancelled: try again in a minute."),
+            });
         }
         // The whole model, beside what the downloads already running still fetch, before a byte:
         // checked a file at a time, a split model's last part would be refused hours in. Running
@@ -1143,6 +1167,7 @@ impl App {
             },
             stop: stop.clone(),
             names,
+            over: false,
         });
         drop(jobs);
         // Before the thread exists, so a window shows the row ahead of an end that comes at once.
@@ -1185,15 +1210,50 @@ impl App {
         Ok(id)
     }
 
-    /// Stops a running download and deletes what it fetched; `download:failed` (cancelled) follows.
-    /// A download that already ended is left as it is.
+    /// Stops a running download and deletes what it fetched; `download:failed` (cancelled) follows
+    /// within [`CANCEL_WAIT`], ahead of the deleting where the network is silent and the
+    /// download's thread cannot end yet. A download that already ended is left as it is.
     pub fn cancel_download(&self, id: &str) -> Result<(), String> {
-        let jobs = lock(&self.inner.hub.jobs);
-        let job = jobs
-            .iter()
-            .find(|j| j.info.id == id)
-            .ok_or("No such download.")?;
-        job.stop.store(true, Ordering::Relaxed);
+        let info = {
+            let jobs = lock(&self.inner.hub.jobs);
+            let job = jobs
+                .iter()
+                .find(|j| j.info.id == id)
+                .ok_or("No such download.")?;
+            job.stop.store(true, Ordering::Relaxed);
+            job.info.clone()
+        };
+        if info.state != "running" {
+            return Ok(());
+        }
+        let inner = self.inner.clone();
+        let told = std::thread::Builder::new()
+            .name("larch-cancel".into())
+            .spawn(move || {
+                let until = Instant::now() + CANCEL_WAIT;
+                let running = || {
+                    (lock(&inner.hub.jobs).iter())
+                        .any(|j| j.info.id == info.id && j.info.state == "running")
+                };
+                while Instant::now() < until {
+                    if !running() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let end = DownloadFailed {
+                    id: info.id.clone(),
+                    repo: info.repo,
+                    file: info.file,
+                    message: CANCELLED.into(),
+                    cancelled: true,
+                };
+                inner.end(&info.id, "cancelled", Event::DownloadFailed(end), false);
+            });
+        // The download hears the stop all the same, and tells its end itself.
+        if let Err(e) = told {
+            eprintln!("larch: a cancelled download is told only once it ends: {e}");
+        }
         Ok(())
     }
 
@@ -1233,26 +1293,38 @@ impl Inner {
         self.libraries()
             .iter()
             .any(|d| downloaded(d, remote.files()))
-            || (self.hf_cache()).is_some_and(|c| cached(&repo_dir(&c, repo), remote.files()))
+            || (self.hf_cache()).is_some_and(|c| cached(&repo_dir(&c, repo), remote))
     }
 
-    /// Ends running download `id` as a failed download ends, with `message`. One that already
-    /// ended keeps its end.
-    fn fail(&self, id: &str, repo: &str, file: &str, message: String) {
+    /// Ends running download `id` in `state` and sends `event`; one that already ended keeps its
+    /// end, and nothing is sent. `over`: its thread is done with its files.
+    fn end(&self, id: &str, state: &str, event: Event, over: bool) {
         let mut jobs = lock(&self.hub.jobs);
-        let Some(j) = (jobs.iter_mut()).find(|j| j.info.id == id && j.info.state == "running")
-        else {
+        let Some(j) = jobs.iter_mut().find(|j| j.info.id == id) else {
             return;
         };
-        j.info.state = "failed".into();
+        j.over |= over;
+        if j.info.state != "running" {
+            return;
+        }
+        j.info.state = state.into();
+        if state == "done" {
+            j.info.received_bytes = j.info.total_bytes;
+        }
         drop(jobs);
-        (self.emit)(Event::DownloadFailed(DownloadFailed {
+        (self.emit)(event);
+    }
+
+    /// Ends download `id` as a failed download ends, with `message` ([`Inner::end`]).
+    fn fail(&self, id: &str, repo: &str, file: &str, message: String) {
+        let event = Event::DownloadFailed(DownloadFailed {
             id: id.into(),
             repo: repo.into(),
             file: file.into(),
             message,
             cancelled: false,
-        }));
+        });
+        self.end(id, "failed", event, true);
     }
 
     /// Runs one download on its own thread and sends how it ended.
@@ -1308,7 +1380,7 @@ impl Inner {
             Err(stop) => {
                 let cancelled = matches!(stop, Stop::Cancelled);
                 let message = match stop {
-                    Stop::Cancelled => "The download was cancelled.".into(),
+                    Stop::Cancelled => CANCELLED.into(),
                     Stop::Failed(m) => m,
                 };
                 let state = if cancelled { "cancelled" } else { "failed" };
@@ -1322,13 +1394,37 @@ impl Inner {
                 (state, event)
             }
         };
-        if let Some(j) = lock(&self.hub.jobs).iter_mut().find(|j| j.info.id == id) {
-            j.info.state = state.into();
-            if state == "done" {
-                j.info.received_bytes = j.info.total_bytes;
+        self.end(id, state, event, true);
+    }
+
+    /// Refuses a download that would write over another model: a file in the library under one of
+    /// `remote`'s names, of another size, that Larch's index does not say came from `repo` (an
+    /// older revision, which it replaces). A projector gives way to one of its name from any repo,
+    /// since the name pairs both with the same model.
+    fn keeps_others(&self, repo: &str, remote: &Remote, to: &Target) -> Result<(), Stop> {
+        let taken: Vec<_> = (remote.files())
+            .map(|p| (p, to.paths(p).0))
+            .filter(|(p, dest)| fs::metadata(dest).is_ok_and(|m| m.len() != p.size))
+            .collect();
+        if taken.is_empty() {
+            return Ok(());
+        }
+        let index = larch_fetch::index_read(&self.data)
+            .map_err(|e| Stop::Failed(format!("cannot read the record of downloads: {e}")))?;
+        for (p, dest) in taken {
+            let projector = remote.projector.as_ref().is_some_and(|q| q.path == p.path);
+            let ours =
+                (index.iter()).any(|e| Path::new(&e.file) == dest && (projector || e.repo == repo));
+            if !ours {
+                return Err(Stop::Failed(format!(
+                    "{} already has another model named {}. Move or delete that file, or pick \
+                     another folder, then try again.",
+                    dest.parent().unwrap_or(&dest).display(),
+                    p.name()
+                )));
             }
         }
-        (self.emit)(event);
+        Ok(())
     }
 
     /// Fetches every part not yet at `to`, and the projector; returns the first part's path.
@@ -1355,6 +1451,8 @@ impl Inner {
             fs::create_dir_all(dir.join("blobs"))
                 .and_then(|()| fs::create_dir_all(dir.join("snapshots")))
                 .map_err(|e| Stop::Failed(format!("cannot write {}: {e}", dir.display())))?;
+        } else {
+            self.keeps_others(repo, remote, to)?;
         }
         for (i, p) in remote.files().enumerate() {
             let (dest, path) = to.paths(p);
@@ -1375,12 +1473,7 @@ impl Inner {
                 fetched.push(dest.clone());
                 got
             } else {
-                // Hashing a part already there takes seconds a GB: Cancel is heard first.
-                if stop.load(Ordering::Relaxed) {
-                    return Err(Stop::Cancelled);
-                }
-                let hash =
-                    larch_fetch::sha256_file(&dest).map_err(|e| Stop::Failed(e.to_string()))?;
+                let hash = hash_file(&dest, stop)?;
                 // A part of the right size is not this listing's until its hash says so.
                 if p.sha256
                     .as_deref()
@@ -1413,6 +1506,10 @@ impl Inner {
                 },
             )
             .map_err(|e| Stop::Failed(format!("cannot record model download: {e}")))?;
+        }
+        // The window may have been told it is cancelled by now ([`CANCEL_WAIT`]).
+        if stop.load(Ordering::Relaxed) {
+            return Err(Stop::Cancelled);
         }
         if let Target::Cache(dir, commit) = to {
             // Only once every file is in place, and whole: until then `main` names the commit
@@ -1451,10 +1548,7 @@ impl Inner {
         // link) is hashed before it goes live: its name is the hash it must have.
         let whole = fs::metadata(dest).is_ok_and(|m| m.len() == p.size);
         let good = whole && {
-            if stop.load(Ordering::Relaxed) {
-                return Err(Stop::Cancelled);
-            }
-            let hash = larch_fetch::sha256_file(dest).map_err(|e| Stop::Failed(e.to_string()))?;
+            let hash = hash_file(dest, stop)?;
             p.sha256
                 .as_deref()
                 .is_some_and(|h| h.eq_ignore_ascii_case(&hash))
@@ -1543,7 +1637,18 @@ impl Inner {
                 self.progress(id, repo, remote, progress);
             }
             !stop.load(Ordering::Relaxed)
-        }).map(|hash| (hash, revision.into_inner().unwrap_or_else(PoisonError::into_inner))).map_err(|e| match e {
+        }).map(|hash| (hash, revision.into_inner().unwrap_or_else(PoisonError::into_inner))).map_err(|e| {
+            // The listing it was checked against may be an older revision's: the next try lists
+            // the repo again.
+            let moved = match &e {
+                E::Range | E::Oversize | E::Short | E::Checksum => true,
+                E::Http(e) => matches!(**e, ureq::Error::Status(404, _)),
+                _ => false,
+            };
+            if moved {
+                lock(&self.hub.trees).remove(repo);
+            }
+            match e {
             E::Cancelled => Stop::Cancelled,
             E::Http(e) => Stop::Failed(http_error(&hub, e, &what)),
             E::Write(e) => Stop::Failed(format!("cannot write {}: {e}", path.display())),
@@ -1554,18 +1659,19 @@ impl Inner {
             E::NoSpace { need, free } => Stop::Failed(format!("{} What came down so far is kept: the next try resumes it.", no_space(&what, need + progress.after, free))),
             E::Range => Stop::Failed(format!("Hugging Face sent the wrong part of {what}.")),
             E::Oversize => Stop::Failed(format!("Hugging Face sent more of {what} than its size; the download was deleted. Try again.")),
-            E::Checksum => {
-                // The hash it was checked against may be an older listing's: the next try lists again.
-                lock(&self.hub.trees).remove(repo);
-                Stop::Failed(format!("{what} does not match its checksum on Hugging Face; the download was deleted. Try again."))
+            E::Checksum => Stop::Failed(format!("{what} does not match its checksum on Hugging Face; the download was deleted. Try again.")),
             }
         })
     }
 
     fn progress(&self, id: &str, repo: &str, remote: &Remote, p: &Progress) {
         let total_bytes = remote.file.size_bytes;
-        if let Some(j) = lock(&self.hub.jobs).iter_mut().find(|j| j.info.id == id) {
-            j.info.received_bytes = p.received;
+        // None once it was told as cancelled: the window has let its row go.
+        match (lock(&self.hub.jobs).iter_mut())
+            .find(|j| j.info.id == id && j.info.state == "running")
+        {
+            Some(j) => j.info.received_bytes = p.received,
+            None => return,
         }
         (self.emit)(Event::DownloadProgress(DownloadProgress {
             id: id.into(),
