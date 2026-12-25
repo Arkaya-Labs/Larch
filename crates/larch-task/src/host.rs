@@ -765,25 +765,31 @@ fn random_hex() -> Result<String, String> {
     Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// The bound socket and the file that names it.
+/// The bound socket and the file that names it. `bind` makes the file before the socket listens,
+/// and a client that connects between the two is refused, so the file gets its name once it does.
 #[cfg(unix)]
 fn listen(
     dir: &std::path::Path,
 ) -> Result<(std::os::unix::net::UnixListener, std::path::PathBuf), String> {
     let socket_path = dir.join("service.sock");
-    if socket_path.exists() {
-        std::fs::remove_file(&socket_path).map_err(|e| e.to_string())?;
+    // As long as the socket's own name, which the OS caps with its path.
+    let staged = dir.join("service.next");
+    for left in [&socket_path, &staged] {
+        match std::fs::remove_file(left) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => {}
+        }
     }
-    let listener =
-        std::os::unix::net::UnixListener::bind(&socket_path).map_err(|e| match e.kind() {
-            // The OS caps a socket's path (about 100 bytes) and words it as "shorter than SUN_LEN".
-            std::io::ErrorKind::InvalidInput => format!(
-                "the data folder's path is too long for the task service ({}); \
+    let listener = std::os::unix::net::UnixListener::bind(&staged).map_err(|e| match e.kind() {
+        // The OS caps a socket's path (about 100 bytes) and words it as "shorter than SUN_LEN".
+        std::io::ErrorKind::InvalidInput => format!(
+            "the data folder's path is too long for the task service ({}); \
              use a home folder with a shorter path",
-                socket_path.display()
-            ),
-            _ => e.to_string(),
-        })?;
+            socket_path.display()
+        ),
+        _ => e.to_string(),
+    })?;
+    std::fs::rename(&staged, &socket_path).map_err(|e| e.to_string())?;
     Ok((listener, socket_path))
 }
 
@@ -918,5 +924,61 @@ impl DeviceLease {
         Ok(Self {
             _file: Locked(file),
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{
+        io::ErrorKind,
+        os::unix::net::UnixStream,
+        sync::atomic::{AtomicUsize, Ordering},
+        time::{Duration, Instant},
+    };
+
+    /// A client that connects the moment `service.sock` exists is never refused. Bound under that
+    /// name, the socket was there before it listened, and a client polling for it lost the race.
+    #[test]
+    fn the_socket_has_its_name_only_once_it_listens() {
+        // Not the default temp folder: on macOS its path is most of the 104 bytes a socket may have.
+        let dir = std::path::Path::new("/tmp").join(format!("larch-listen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("service.sock");
+        // Each round's socket is reached once, so none has a queue to fill, by a client already
+        // polling as it appears.
+        const ROUNDS: usize = 200;
+        let (round, reached) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let limit = Instant::now() + Duration::from_secs(60);
+        let refused = std::thread::scope(|scope| {
+            let client = scope.spawn(|| {
+                let mut refused = 0;
+                for n in 1..=ROUNDS {
+                    while round.load(Ordering::Acquire) < n - 1 && Instant::now() < limit {
+                        std::thread::yield_now();
+                    }
+                    while Instant::now() < limit {
+                        match UnixStream::connect(&socket) {
+                            Ok(_) => break,
+                            Err(e) if e.kind() == ErrorKind::NotFound => {}
+                            Err(_) => refused += 1,
+                        }
+                    }
+                    reached.store(n, Ordering::Release);
+                }
+                refused
+            });
+            for n in 1..=ROUNDS {
+                let _listener = super::listen(&dir).unwrap();
+                while reached.load(Ordering::Acquire) < n {
+                    std::thread::yield_now();
+                }
+                std::fs::remove_file(&socket).unwrap();
+                round.store(n, Ordering::Release);
+            }
+            client.join().unwrap()
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(Instant::now() < limit, "the client never met a socket");
+        assert_eq!(refused, 0, "refused before {ROUNDS} connections");
     }
 }
