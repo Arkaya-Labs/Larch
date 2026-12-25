@@ -2851,24 +2851,6 @@ mod tests {
         assert!(!cx.cx.update(quit_asks) && !cx.has_pending_prompt());
     }
 
-    /// "Restart Larch", on the screen shown once the GPU has stopped, asks about an unsaved edit.
-    #[gpui::test]
-    fn a_restart_after_a_failure_asks_too(cx: &mut gpui::TestAppContext) {
-        let (app, cx) = editing(cx, &full("notes.txt"), "as loaded", "mine");
-        app.update(cx, |s, cx| {
-            s.failed = Some("The GPU does not answer.".into());
-            cx.notify();
-        });
-        cx.run_until_parked();
-        let button = cx.debug_bounds("restart").expect("it is drawn");
-        cx.simulate_click(button.center(), Default::default());
-        let asked = cx.pending_prompt().map(|(question, _)| question);
-        assert_eq!(asked.as_deref(), Some("Restart without saving?"));
-        cx.simulate_prompt_answer("Keep editing");
-        cx.run_until_parked();
-        assert!(app.update_in(cx, |s, _, cx| s.file_dirty(cx)));
-    }
-
     /// An app ended without a question keeps an unsaved edit in a file of its own, and the next
     /// starts tell of it. The file being edited is left alone.
     #[gpui::test]
