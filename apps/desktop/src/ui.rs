@@ -1676,6 +1676,10 @@ impl Ecl {
                 }
                 s.st = st;
                 (s.models, s.own) = (models, own);
+                // Again after the event: a last sample can come behind it.
+                if s.st.health == Health::Empty {
+                    s.forget_engine();
+                }
                 s.take_chats(chats, rev, cx);
                 if loaded {
                     // Whatever loaded it, the next launch loads it again.
@@ -1713,6 +1717,14 @@ impl Ecl {
         );
     }
 
+    /// The engine is gone, and its speed, memory, settings and changes with it.
+    fn forget_engine(&mut self) {
+        self.last = None;
+        self.samples.clear();
+        self.knobs.clear();
+        self.ledger.new_engine();
+    }
+
     fn on_event(&mut self, e: Event, cx: &mut Context<Self>) {
         match e {
             Event::Chat { id, event } => self.on_chat(id, event, cx),
@@ -1744,7 +1756,7 @@ impl Ecl {
                     // timed from here, not from the click: the old engine's shutdown is no part
                     // of the next launch's load.
                     Health::Loading => {
-                        self.ledger.new_engine();
+                        self.forget_engine();
                         if let Some(l) = &mut self.loading {
                             l.1 = Instant::now();
                         }
@@ -1785,6 +1797,7 @@ impl Ecl {
                     Health::Empty => {
                         self.loading = None;
                         self.boot = None;
+                        self.forget_engine();
                     }
                 }
             }
@@ -8767,6 +8780,27 @@ mod tests {
         });
         let (_, stops) = cx.pending_prompt().expect("it asks");
         assert!(stops.contains("a model download"), "{stops}");
+    }
+
+    /// With no model loaded, This computer shows no speed, memory use or settings of the last one,
+    /// also when a sample comes after the engine's end.
+    #[gpui::test]
+    fn an_unloaded_models_numbers_go(cx: &mut gpui::TestAppContext) {
+        let (app, dir, cx) = no_model(cx, "numbers", vec![]);
+        app.update_in(cx, |s, _, cx| {
+            let sample = s.last.clone().expect("the demo has a sample");
+            assert!(!s.samples.is_empty() && !s.knobs.is_empty());
+            s.on_event(Event::Health(Health::Empty), cx);
+            assert!(s.last.is_none() && s.samples.is_empty() && s.knobs.is_empty());
+            assert!(s.ledger.changes.is_empty());
+            s.on_event(Event::Sample(sample), cx);
+            s.refresh(cx);
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, _| {
+            assert!(s.last.is_none() && s.samples.is_empty())
+        });
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// Only the demo says it is the demo: after a failed start an action says why Larch did not
