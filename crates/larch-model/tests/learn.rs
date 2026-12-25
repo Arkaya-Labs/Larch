@@ -365,6 +365,35 @@ fn training_lowers_the_loss_within_the_cap() {
     );
 }
 
+/// A cap centre that is not as long as the deltas, layer by layer, or not finite is refused, the
+/// job's own and one a parent carries: paired value by value, it would cap only part of them.
+#[test]
+fn a_cap_centre_of_another_shape_is_refused() {
+    let path = fixture("centre");
+    let suffix = Suffix::load(&path, 0).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let res = residual(TOKENS.len() * tiny::D as usize);
+    let pos: Vec<i32> = (0..TOKENS.len() as i32).collect();
+    let mask = [true; TOKENS.len()];
+    let w = window(&res, &pos, &mask);
+    let refused = Err(LearnError::Invalid("origin"));
+    let ne = tiny::EXPERTS as usize;
+    for origin in [
+        vec![vec![0.0; ne]],
+        vec![vec![0.0; 1], vec![]],
+        vec![vec![0.0; ne + 1], vec![0.0; ne]],
+        vec![vec![f32::NAN; ne], vec![0.0; ne]],
+    ] {
+        let mut j = job(vec![0, 1], Mode::Temporary, 1, 0.1, 0.25);
+        j.origin = Some(&origin);
+        assert_eq!(suffix.train(&w, &j), refused, "{origin:?}");
+    }
+    let mut parent = candidate(vec![0, 1], vec![vec![1.0; ne]; 2]);
+    parent.origin = vec![vec![]; 2];
+    let j = job(vec![0, 1], Mode::Persistent(Some(&parent)), 1, 0.1, 0.25);
+    assert_eq!(suffix.train(&w, &j), refused);
+}
+
 /// The device trainer (GPU 0 when the build has one with training ops, CUDA's, else the CPU
 /// reference device, which runs the training ops' CPU implementations; Metal and HIP have none, as
 /// the ops test's `train` cases say) against the CPU reference trainer: logits, loss and gradient

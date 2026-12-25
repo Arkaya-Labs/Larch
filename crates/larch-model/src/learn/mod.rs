@@ -217,7 +217,8 @@ pub struct Job<'a> {
     pub adapt: Option<Adapt>,
     /// With a parent, the cap bounds the distance from the parent instead of from the init.
     pub cap_from_parent: bool,
-    /// Centres the cap here (job layer order) instead, so a chain of jobs shares one ball.
+    /// Centres the cap here (job layer order, as long as the deltas) instead, so a chain of jobs
+    /// shares one ball.
     pub origin: Option<&'a [Vec<f32>]>,
 }
 
@@ -1458,6 +1459,15 @@ trait Net {
             (None, Mode::Persistent(Some(p))) if job.cap_from_parent => p.deltas.clone(),
             _ => init.clone(),
         };
+        // `dist` and `project` pair values in order: a shorter centre would cap only those it has.
+        let fits = |o: &[Vec<f32>]| {
+            o.len() == start.deltas.len()
+                && (o.iter().zip(&start.deltas))
+                    .all(|(o, v)| o.len() == v.len() && o.iter().all(|x| x.is_finite()))
+        };
+        if !fits(&init) || !fits(&origin_job) {
+            return Err(LearnError::Invalid("origin"));
+        }
         let origin: Vec<Vec<f32>> = perm.iter().map(|&i| origin_job[i].clone()).collect();
         let count: usize = anchor.iter().map(Vec::len).sum();
         // Batch `b`'s mean loss and gradient (by the windows' weights) and its first window's
