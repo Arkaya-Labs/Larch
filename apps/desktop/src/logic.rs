@@ -47,7 +47,9 @@ impl Ledger {
     pub fn last(&self, knob: &str) -> (Option<&larch_app::contract::ConfigChange>, Option<u64>) {
         let last = self.changes.iter().find(|c| c.knob == knob);
         let undo = last
-            .filter(|c| c.cause != "inverse" && !self.reverted.contains(&c.rev))
+            .filter(|c| {
+                !["inverse", "reload"].contains(&&*c.cause) && !self.reverted.contains(&c.rev)
+            })
             .map(|c| c.rev);
         (last, undo)
     }
@@ -1724,10 +1726,12 @@ pub fn spans(s: &str) -> Vec<(String, Span)> {
 }
 
 /// Whether `t`, between stars, stands between two globs or arguments and is no emphasis:
-/// `a/**/b and c/**/d`, `COUNT(*) not SUM(*)`, `f(**x) or g(**y)`.
+/// `a/**/b and c/**/d`, `COUNT(*) not SUM(*)`, `f(**x) or g(**y)`. A bold folder's name, `/etc/`,
+/// has slashes at its ends too, and no space.
 fn between_stars(t: &str) -> bool {
     let t = t.trim_matches('*');
-    t.starts_with(')') || t.ends_with('(') || t.starts_with('/') && t.ends_with('/')
+    let globs = t.starts_with('/') && t.ends_with('/') && t.contains(char::is_whitespace);
+    t.starts_with(')') || t.ends_with('(') || globs
 }
 
 /// How many backticks `s` opens with, and where the next run of just as many starts on its line:
@@ -2825,6 +2829,8 @@ mod tests {
             ("**Total: ** 5", "Total: ", Span::Bold),
             ("COUNT(*) is **not** SUM", "not", Span::Bold),
             ("**/usr/bin**", "/usr/bin", Span::Bold),
+            ("the **/etc/** folder", "/etc/", Span::Bold),
+            ("**/api/v1/** is the root", "/api/v1/", Span::Bold),
         ] {
             assert_eq!(one(s), Some((want.into(), kind)), "{s}");
         }

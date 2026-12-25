@@ -406,7 +406,7 @@ fn main() {
     let demo = args.iter().any(|a| a == "--demo");
     // Larch Setup reopens the app with `--setup-error <transaction>` after it undid an update.
     let update_failed = args.iter().any(|a| a == "--setup-error");
-    let data = larch_app::handoff::data_dir().ok();
+    let data = larch_fetch::data_dir().ok();
     let log_file = (data.as_ref()).map(|d| d.join("logs").join("desktop.log"));
     if let Some(path) = &log_file {
         log_crashes(path.clone());

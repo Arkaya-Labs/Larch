@@ -3,7 +3,7 @@
 //! pages.rs.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1709,9 +1709,7 @@ impl Ecl {
         let rev = self.chats_rev;
         self.try_call(
             cx,
-            |c| {
-                Ok((c.app_state(), c.list_models()?, c.list_chats()?))
-            },
+            |c| Ok((c.app_state(), c.list_models()?, c.list_chats()?)),
             move |s, (st, models, chats), cx| {
                 let loaded = st.model.is_some() && st.model != s.st.model;
                 if st.health == Health::Failed {
