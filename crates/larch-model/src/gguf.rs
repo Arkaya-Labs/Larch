@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::time::SystemTime;
 
 use larch_kernels::DType;
 use larch_records::LoadError;
@@ -369,10 +370,12 @@ pub struct ModelFile {
     at: u64,
 }
 
-/// A part's file and where its bytes `data..len` sit in the joined file: from `start` on.
+/// A part's file, its modified time as it was opened (None where the platform keeps none), and where
+/// its bytes `data..len` sit in the joined file: from `start` on.
 #[derive(Debug)]
 struct Part {
     file: File,
+    modified: Option<SystemTime>,
     start: u64,
     data: u64,
     len: u64,
@@ -382,25 +385,38 @@ impl Part {
     fn end(&self) -> u64 {
         self.start + self.len.saturating_sub(self.data)
     }
+
+    /// Fails once the file is not the one opened: written to in place, which its length and modified
+    /// time tell. (A file renamed over its path leaves this handle the old one.)
+    fn unchanged(&self) -> io::Result<()> {
+        let now = self.file.metadata()?;
+        match (now.len(), now.modified().ok()) == (self.len, self.modified) {
+            true => Ok(()),
+            false => Err(io::Error::other(
+                "the model file changed after it was loaded",
+            )),
+        }
+    }
 }
 
 impl ModelFile {
     /// Opens the model at `path` and reads its header: a split model's from every part, which must
     /// be its first part's path. Each part's header is checked as [`Gguf::read`] checks a file's.
     pub fn open(path: &Path) -> Result<(ModelFile, Gguf), LoadError> {
-        let open = |p: &Path| -> Result<(File, u64), LoadError> {
+        let open = |p: &Path| -> Result<Part, LoadError> {
             let file = File::open(p).map_err(|_| LoadError::Io)?;
-            let len = file.metadata().map_err(|_| LoadError::Io)?.len();
-            Ok((file, len))
+            let meta = file.metadata().map_err(|_| LoadError::Io)?;
+            Ok(Part {
+                file,
+                modified: meta.modified().ok(),
+                start: 0,
+                data: 0,
+                len: meta.len(),
+            })
         };
-        let (file, len) = open(path)?;
-        let mut g = Gguf::read(BufReader::new(&file), len)?;
-        let mut parts = vec![Part {
-            file,
-            start: 0,
-            data: 0,
-            len,
-        }];
+        let first = open(path)?;
+        let mut g = Gguf::read(BufReader::new(&first.file), first.len)?;
+        let mut parts = vec![first];
         let bad = LoadError::BadGguf(code::SPLIT, 0);
         let key = |g: &Gguf, k: &str| g.get(k).map(|v| v.as_u64().ok_or(bad));
         let n = key(&g, "split.count").transpose()?.unwrap_or(1);
@@ -412,9 +428,9 @@ impl ModelFile {
                 return Err(bad);
             }
             for i in 1..n {
-                let (file, len) =
+                let part =
                     open(&path.with_file_name(format!("{stem}-{:05}-of-{n:05}.gguf", i + 1)))?;
-                let h = Gguf::read(BufReader::new(&file), len)?;
+                let h = Gguf::read(BufReader::new(&part.file), part.len)?;
                 let agree = key(&h, "split.no").transpose()? == Some(i)
                     && key(&h, "split.count").transpose()? == Some(n);
                 if !agree {
@@ -430,10 +446,9 @@ impl ModelFile {
                     ..t
                 }));
                 parts.push(Part {
-                    file,
                     start,
                     data: h.data_offset,
-                    len,
+                    ..part
                 });
             }
             if key(&g, "split.tensors.count").transpose()? != Some(g.tensors.len() as u64) {
@@ -483,13 +498,23 @@ impl ModelFile {
     }
 
     /// Fills `buf` from byte `at` of the joined file without a cursor, so threads may read the same
-    /// `ModelFile` at once. The bytes lie in one part, as a tensor's do; `UnexpectedEof` otherwise.
+    /// `ModelFile` at once. The bytes lie in one part, as a tensor's do; `UnexpectedEof` otherwise. It
+    /// fails on a part written to since this opened it, whose bytes may be another model's: one fstat
+    /// a read, after it, as a write changes the time before the bytes.
     pub fn read_exact_at_shared(&self, at: u64, buf: &mut [u8]) -> io::Result<()> {
         let end = at.checked_add(buf.len() as u64);
         let p = (self.parts.iter())
             .find(|p| p.start <= at && end.is_some_and(|e| e <= p.end()))
             .ok_or(io::ErrorKind::UnexpectedEof)?;
-        read_exact_at(&p.file, p.data + (at - p.start), buf)
+        read_exact_at(&p.file, p.data + (at - p.start), buf)?;
+        p.unchanged()
+    }
+
+    /// Whether `other` opened these files as they were opened here: a second open for reads beside
+    /// a load's own must not find another model at the path.
+    pub(crate) fn same_as(&self, other: &ModelFile) -> bool {
+        let of = |p: &Part| (p.len, p.modified);
+        (self.parts.iter().map(of)).eq(other.parts.iter().map(of))
     }
 
     /// Reads of every part skip the page cache from now on, where the platform can (macOS's
@@ -757,5 +782,34 @@ mod tests {
             "out's length"
         );
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A read fails once its part was written to in place, though the length is as it was, and goes
+    /// on in the other part; a second open tells the two files apart.
+    #[test]
+    fn a_part_written_in_place_fails_its_reads() {
+        let dir = std::env::temp_dir().join(format!("larch-changed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |i: usize| dir.join(format!("m-{i:05}-of-00002.gguf"));
+        let parts = crate::tiny::split(&crate::tiny::gguf(crate::Arch::Llama, 1), 2);
+        let hour = std::time::Duration::from_secs(3600);
+        for (i, b) in parts.iter().enumerate() {
+            std::fs::write(file(i + 1), b).unwrap();
+            // Written long before the load: file times may be only milliseconds fine.
+            let f = File::options().write(true).open(file(i + 1)).unwrap();
+            f.set_modified(SystemTime::now() - hour).unwrap();
+        }
+        let (f, g) = ModelFile::open(&file(1)).unwrap();
+        let (first, last) = (&g.tensors[0], g.tensors.last().unwrap());
+        let read = |t: &TensorInfo| {
+            let mut b = vec![0; t.bytes as usize];
+            f.read_exact_at_shared(g.data_offset + t.offset, &mut b)
+        };
+        assert!(read(first).is_ok() && read(last).is_ok());
+        assert!(ModelFile::open(&file(1)).unwrap().0.same_as(&f));
+        std::fs::write(file(2), &parts[1]).unwrap();
+        assert!(read(first).is_ok() && read(last).is_err());
+        assert!(!ModelFile::open(&file(1)).unwrap().0.same_as(&f));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

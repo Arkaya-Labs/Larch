@@ -27,7 +27,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -497,10 +497,12 @@ struct State {
 impl Store {
     /// The store of `layout` for steps of up to `rows` rows of `m`'s routes, its buffers from `alloc`
     /// on `s`'s device, each layer's kept experts read from the model at `path`, which the store
-    /// keeps open for reads of its own.
+    /// keeps open for reads of its own. `loaded` is the load's open file: another at `path` by now
+    /// fails the load, and one written to later fails the reads.
     pub(super) fn fill(
         layout: Layout,
         path: &Path,
+        loaded: &ModelFile,
         m: MoeCfg,
         rows: u64,
         s: &Stream,
@@ -508,15 +510,24 @@ impl Store {
     ) -> Result<Store, LoadError> {
         // Its own open file, so the uncached reads leave the load's reads (and its map) as they are.
         let (file, _) = ModelFile::open(path)?;
+        if !file.same_as(loaded) {
+            return Err(LoadError::Io);
+        }
         if let Err(e) = file.skip_page_cache() {
             eprintln!("larch: the expert store's reads go through the page cache ({e})");
         }
         // A planes store repacks each expert as its read lands, on the reader thread, so every
         // write into the slots, the temporary area and a check's staging holds planes.
         let packs = layout.repacks(m.experts);
+        let told = Once::new();
         let read = move |at, buf: &mut [u8]| {
-            file.read_exact_at_shared(at, buf)?;
-            repack_read(&packs, at, buf)
+            let r = file.read_exact_at_shared(at, buf);
+            let r = r.and_then(|()| repack_read(&packs, at, buf));
+            // The step that fails on it says only that a read failed.
+            if let Err(e) = &r {
+                told.call_once(|| eprintln!("larch_expert_store_read,{e}"));
+            }
+            r
         };
         let mut reader =
             Reader::new(READERS, "larch-store", Arc::new(read)).map_err(|_| LoadError::Io)?;

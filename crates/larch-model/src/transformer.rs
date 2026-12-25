@@ -3236,7 +3236,10 @@ impl Transformer {
         // The store layers' kept experts, read from the file into their slots.
         let store = match (stored, moe) {
             (Some(layout), Some(m)) => {
-                Some(store::Store::fill(layout, path, m, r as u64, s, alloc)?)
+                let loaded = f.get_ref();
+                Some(store::Store::fill(
+                    layout, path, loaded, m, r as u64, s, alloc,
+                )?)
             }
             _ => None,
         };

@@ -715,6 +715,43 @@ fn a_failed_answer_fails_the_step_and_every_one_after() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// Runs decode steps of slot 0 from position 0 until one fails: every row's logits before it, and
+/// its error.
+fn decode_until_failed(run: &mut Run, steps: usize) -> (Vec<Vec<f32>>, Option<KError>) {
+    let mut out = Vec::new();
+    for (pos, &t) in tokens(steps, 5).iter().enumerate() {
+        let step = run.step_with(&[Part::decode(0, pos as i32, t)], true);
+        match step.and_then(|l| run.model.step_status().map(|()| l)) {
+            Ok(l) => out.extend(l),
+            Err(e) => return (out, Some(e)),
+        }
+    }
+    (out, None)
+}
+
+/// A model file written over in place while the store reads it, with another model of the same
+/// layout and length, fails the step that misses an expert, on the host steps and under the device
+/// check: its experts among the loaded weights would answer wrongly with no error.
+#[test]
+fn a_model_file_written_over_fails_the_store() {
+    let path = model_file(Arch::Qwen3Moe, "store-overwritten");
+    let dev = Device::open(CPU).unwrap();
+    for check in [false, true] {
+        std::fs::write(&path, tiny::gguf(Arch::Qwen3Moe, 7)).unwrap();
+        // Written long before the load: file times may be only milliseconds fine.
+        let hour = std::time::Duration::from_secs(3600);
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - hour)
+            .unwrap();
+        let mut run = Run::cached(&path, &dev, 2, &store_plan(&[&[0, 1], &[3, 2]]));
+        run.model.set_store_check(&dev, check).unwrap();
+        std::fs::write(&path, tiny::gguf(Arch::Qwen3Moe, 8)).unwrap();
+        let (_, failed) = decode_until_failed(&mut run, 16);
+        assert_eq!(failed, Some(KError::InvalidArg), "device check {check}");
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// An answer the device stops waiting for fails its step and every one after it, as a failed one
 /// does: with no wait, the device gives up on its first poll, before the answering thread has read
 /// the expert, so the step fails with `Timeout` (the engine's fault for it), and so does every step
