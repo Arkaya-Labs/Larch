@@ -34,7 +34,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext, Application, AssetSource, Bounds, Menu, MenuItem, SharedString,
+    App, AppContext, Application, AssetSource, Bounds, Menu, MenuItem, Pixels, SharedString, Size,
     TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
 
@@ -181,6 +181,19 @@ fn root_arrow() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The size the app opens at: 1280 by 820, or what `display` has room for. gpui centres a window
+/// without looking at the display's size, so a taller one had its title bar off the top. The room
+/// kept above and below is for the title bar and a taskbar.
+fn first_size(display: Option<Size<Pixels>>) -> Size<Pixels> {
+    let full = size(px(1280.), px(820.));
+    match display {
+        Some(d) => (full.min(&size(d.width - px(40.), d.height - px(120.))))
+            // A display that gives no size still gets a window.
+            .max(&size(px(480.), px(360.))),
+        None => full,
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["--self-test"] {
@@ -249,11 +262,12 @@ fn main() {
                 name: "Larch".into(),
                 items: vec![MenuItem::action("Quit Larch", ui::Quit)],
             }]);
-            let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+            let first = first_size(cx.primary_display().map(|d| d.bounds().size));
+            let bounds = Bounds::centered(None, first, cx);
             let opened = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(880.), px(560.))),
+                    window_min_size: Some(size(px(880.), px(560.)).min(&first)),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Larch".into()),
                         ..Default::default()
@@ -272,4 +286,24 @@ fn main() {
             cx.on_window_closed(|cx| cx.quit()).detach();
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The window, centred, leaves room for its title bar above it and a taskbar below it on the
+    /// displays laptops have, and is as designed on a larger one.
+    #[test]
+    fn the_first_window_fits_the_display_with_its_title_bar() {
+        let on = |w: f32, h: f32| first_size(Some(size(px(w), px(h))));
+        for (w, h) in [(1366., 768.), (1280., 720.), (1280., 800.), (1024., 600.)] {
+            let s = on(w, h);
+            assert!((h - f32::from(s.height)) / 2. >= 48., "{h}: {s:?}");
+            assert!(f32::from(s.width) <= w, "{w}: {s:?}");
+        }
+        assert_eq!(on(1920., 1080.), size(px(1280.), px(820.)));
+        assert_eq!(first_size(None), size(px(1280.), px(820.)));
+        assert!(first_size(Some(Size::default())).height > px(0.));
+    }
 }
