@@ -666,16 +666,11 @@ pub(crate) struct Block<'a> {
     nth: usize,
 }
 
-/// The section a line heads, lower case and without its number or its Markdown marks: "3.2
-/// Results", "RESULTS" and "## Results" head "results"; a numbered line heads one only when it is short, starts with a capital and
+/// The section a line heads, lower case and without its number: "3.2 Results" and "RESULTS"
+/// head "results"; a numbered line heads one only when it is short, starts with a capital and
 /// does not end a sentence.
 pub(crate) fn heading(line: &str) -> Option<String> {
     let line = line.trim().trim_end_matches(':');
-    let unmarked = line.trim_start_matches('#');
-    let line = match unmarked.starts_with(' ') {
-        true => unmarked.trim_start(),
-        false => line,
-    };
     if line.len() > 80 || line.split_whitespace().count() > 12 || line.ends_with(['.', ',', ';']) {
         return None;
     }
@@ -701,6 +696,16 @@ pub(crate) fn heading(line: &str) -> Option<String> {
     (numbered || SECTIONS.contains(&lower.as_str())).then_some(lower)
 }
 
+/// `line` without the marks of a Markdown heading: "Results" of "## Results", and "#1 pick" as it
+/// is. For `extract` alone: Folio's map, `blocks`' other caller, reads the marks as levels.
+fn unmarked(line: &str) -> &str {
+    let rest = line.trim_start().trim_start_matches('#');
+    match rest.starts_with(' ') {
+        true => rest,
+        false => line,
+    }
+}
+
 /// Whether a line starts a caption: "Table 2: ...", "Figure 3. ...", "Fig. 1 ...", "TABLE IV".
 fn caption(line: &str) -> bool {
     let lower = line.to_lowercase();
@@ -720,6 +725,11 @@ fn caption(line: &str) -> bool {
 
 /// `text`'s blocks: paragraphs, each heading and each caption on its own, the appendix too.
 pub(crate) fn blocks(text: &str) -> Vec<Block<'_>> {
+    blocks_as(text, |line| line)
+}
+
+/// `blocks`, each line read as a heading as `shown` gives it.
+fn blocks_as(text: &str, shown: fn(&str) -> &str) -> Vec<Block<'_>> {
     let mut out: Vec<Block> = Vec::new();
     let mut section = String::new();
     let mut nth = 0;
@@ -767,7 +777,7 @@ pub(crate) fn blocks(text: &str) -> Vec<Block<'_>> {
         let end = offset + line.len();
         if line.trim().is_empty() {
             close(text, &mut out, &mut open, offset, &section, &mut nth);
-        } else if let Some(name) = heading(line) {
+        } else if let Some(name) = heading(shown(line)) {
             close(text, &mut out, &mut open, offset, &section, &mut nth);
             headed = true;
             section = name;
@@ -805,7 +815,7 @@ pub fn extract(text: &str, tokens: u32, focus: Option<&str>) -> (String, bool) {
     if text.len() <= budget {
         return (text.to_owned(), false);
     }
-    let mut blocks = blocks(text);
+    let mut blocks = blocks_as(text, unmarked);
     // An appendix holds proofs and extra tables; a summary stops before it. One in the first half
     // is a line of the contents page, as `without_references` takes a references heading there.
     if let Some(at) = (blocks.iter()).position(|b| {

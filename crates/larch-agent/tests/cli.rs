@@ -745,7 +745,8 @@ fn ask_docs_takes_its_folders_from_the_current_one() {
         .strip_prefix(
             "The documents do not answer this question.\n\n_No .pdf, .md or .txt file was read from ",
         )
-        .and_then(|s| s.strip_suffix("._\n"))
+        .and_then(|s| s.split_once("._\n\n_scan.pdf was not read: "))
+        .map(|(shown, _)| shown)
         .unwrap_or_else(|| panic!("{stdout}"));
     // The child reads its current folder back without links (macOS: /var is /private/var).
     assert_eq!(
