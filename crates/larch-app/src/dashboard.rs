@@ -48,7 +48,7 @@ use larch_agent::{
     mcp::client::tool_name,
     parse::family_for,
     skills::ask_docs::{self, MAX_FILE_BYTES, MAX_FILES, MAX_PDFS},
-    tool::{self, Permission, Tool, ToolCtx, ToolError, plain},
+    tool::{self, Permission, Tool, ToolCtx, ToolError},
     workers::Workers,
 };
 use serde::Serialize;
@@ -558,24 +558,15 @@ fn private_dir(dir: &Path) -> Result<(), String> {
 }
 
 /// The sources the user added, none before the first; a file that does not read is an error, and
-/// stays as it is. A path v0.1.5 kept in Windows' canonical form (`\\?\C:\…`) reads as the plain one
-/// a source is added by now, with that one's id.
+/// stays as it is.
 fn read_added(data: &Path) -> Result<Vec<DashboardSource>, String> {
     let file = dir(data).join(ADDED);
-    let mut list: Vec<DashboardSource> = match fs::read(&file) {
+    match fs::read(&file) {
         Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|e| format!("{} does not read: {e}", file.display()))?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(format!("cannot read {}: {e}", file.display())),
-    };
-    for s in &mut list {
-        let path = plain(PathBuf::from(&s.path));
-        if path != Path::new(&s.path) {
-            s.path = path.to_string_lossy().into_owned();
-            s.id = source_id(s.kind, &s.path);
-        }
+            .map_err(|e| format!("{} does not read: {e}", file.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("cannot read {}: {e}", file.display())),
     }
-    Ok(list)
 }
 
 /// Where the text of the source `id`'s PDFs is cached: beside the store and not with the texts
@@ -709,7 +700,7 @@ impl App {
     /// that cannot be listed is not added. Its `.pdf`, `.md` and `.txt` files are read at the
     /// next refresh. The sources, the new one last; a folder added before is not added twice.
     pub fn dashboard_add_folder(&self, path: &str) -> Result<Vec<DashboardSource>, String> {
-        let real = plain(fs::canonicalize(path).map_err(|e| format!("cannot add {path}: {e}"))?);
+        let real = fs::canonicalize(path).map_err(|e| format!("cannot add {path}: {e}"))?;
         if !real.is_dir() {
             return Err(format!("{path} is not a folder"));
         }
@@ -727,7 +718,7 @@ impl App {
     /// path, after opening it: a file that is no mail file or cannot be read is not added. Its
     /// messages are read at the next refresh. The sources, as `dashboard_add_folder`.
     pub fn dashboard_add_mail(&self, path: &str) -> Result<Vec<DashboardSource>, String> {
-        let real = plain(fs::canonicalize(path).map_err(|e| format!("cannot add {path}: {e}"))?);
+        let real = fs::canonicalize(path).map_err(|e| format!("cannot add {path}: {e}"))?;
         mail::messages(&real, None).map_err(|e| format!("cannot add {path}: {e}"))?;
         self.add_source(
             DashboardSourceKind::Mail,
@@ -1255,17 +1246,14 @@ impl Pass<'_> {
             }
         };
         let (mut errors, mut broken, mut whole) = (Vec::new(), 0, true);
-        let (mut attached, mut cut) = (0, false);
+        let mut cut = false;
         for message in messages {
             if self.stop.load(Ordering::Relaxed) {
                 return Err(Ended::Cancelled);
             }
             cut = matches!(message, Err(MailError::Truncated { .. }));
             match message {
-                Ok(m) => {
-                    attached += m.attachments;
-                    self.see(Doc::Text(Document::new(m.origin, m.text)))?;
-                }
+                Ok(m) => self.see(Doc::Text(Document::new(m.origin, m.text)))?,
                 Err(e) => {
                     // These end the reading: the messages after them were not seen.
                     if matches!(
@@ -1293,12 +1281,6 @@ impl Pass<'_> {
                  gives stays."
                     .into(),
             );
-        }
-        if attached > 0 {
-            self.problem(format!(
-                "Attachments and forwarded messages are not read ({attached} here): an amount that \
-                 only one of them shows is not counted."
-            ));
         }
         if broken > 0 {
             let more = broken - errors.len();
@@ -1737,25 +1719,6 @@ mod tests {
         assert!(owns(&app, &item) && !owns(&app, &message));
         let other = source(DashboardSourceKind::Connection, "t");
         assert!(!owns(&other, &item));
-    }
-
-    #[test]
-    fn a_path_kept_in_windows_canonical_form_reads_as_the_plain_one() {
-        let data =
-            std::env::temp_dir().join(format!("larch-dashboard-added-{}", std::process::id()));
-        let kept = DashboardSource {
-            id: "1234".into(),
-            kind: DashboardSourceKind::Folder,
-            path: r"\\?\C:\Users\a\Bills".into(),
-            connection: None,
-        };
-        save_added(&data, &[kept]).unwrap();
-        let read = read_added(&data);
-        fs::remove_dir_all(&data).unwrap();
-        let read = read.unwrap();
-        assert_eq!(read[0].path, r"C:\Users\a\Bills");
-        // Adding the folder again finds it.
-        assert_eq!(read[0].id, source_id(read[0].kind, &read[0].path));
     }
 
     #[test]

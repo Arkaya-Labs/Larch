@@ -19,7 +19,7 @@ use chrono::NaiveDate;
 use larch_agent::{
     ledger::{Category, Money, Origin, Summary, store},
     mcp::client::tool_name,
-    tool::{Permission, Tool, ToolCtx, ToolError, ToolSpec, plain},
+    tool::{Permission, Tool, ToolCtx, ToolError, ToolSpec},
 };
 use larch_app::{
     App, CONNECTION_ITEMS, ConnectedServer, ConnectedServers, Event,
@@ -226,10 +226,7 @@ fn sources_are_added_once_kept_and_removed() {
     let list = app.dashboard_add_folder(folder.to_str().unwrap()).unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].kind, DashboardSourceKind::Folder);
-    assert_eq!(
-        Path::new(&list[0].path),
-        plain(folder.canonicalize().unwrap())
-    );
+    assert_eq!(Path::new(&list[0].path), folder.canonicalize().unwrap());
     // The same folder by another spelling is the same source.
     let again = format!("{}/../bills", folder.display());
     assert_eq!(app.dashboard_add_folder(&again).unwrap(), list);
@@ -1317,26 +1314,6 @@ fn a_mailbox_cut_short_keeps_what_its_messages_gave() {
     app.dashboard_refresh_with(script_free()).unwrap();
     ended(&rx);
     assert_eq!(november(&app).coverage.kept, 2);
-}
-
-#[test]
-fn an_attachment_that_was_not_read_is_said() {
-    let dir = Temp::new();
-    let eml = dir.0.join("invoice.eml");
-    fs::write(
-        &eml,
-        "From: a@example.invalid\r\nMessage-ID: <i@example.invalid>\r\n\
-         Content-Type: multipart/mixed; boundary=b\r\n\r\n\
-         --b\r\nContent-Type: text/plain\r\n\r\nYour invoice is attached.\r\n\
-         --b\r\nContent-Type: application/pdf; name=invoice.pdf\r\n\
-         Content-Disposition: attachment\r\n\r\n%PDF\r\n--b--\r\n",
-    )
-    .unwrap();
-    let (app, rx) = app(&dir.0);
-    app.dashboard_add_mail(eml.to_str().unwrap()).unwrap();
-    app.dashboard_refresh_with(script_free()).unwrap();
-    let (_, problems) = ended(&rx);
-    assert!(problems[0].1.contains("(1 here)"), "{problems:?}");
 }
 
 #[test]
