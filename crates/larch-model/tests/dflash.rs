@@ -270,11 +270,20 @@ fn ring_cut_past_its_reach(ring16: bool, kv: DType, wide: bool) -> Vec<f32> {
         to(&mut b, base * n);
         assert_eq!(logits(&b), want, "cuts of {first} and {second}");
     }
-    // Past the context rows too, it forgets every position, as before.
+    // Past the context rows too, it forgets every position, as before, and `keeps` says from where:
+    // rows the cut positions took stay gone after a cut that kept its own, and in a save of it.
     let mut c = drafter.cache(&dev, &s, 1024).unwrap();
     feed(&mut c, base + 2000u32.div_ceil(n));
-    c.truncate(base * n);
-    assert_eq!(c.len(), 0);
+    let least = (1..c.len()).find(|&len| c.keeps(len)).unwrap();
+    c.truncate(least);
+    assert_eq!(c.len(), least);
+    let mut b = drafter.cache(&dev, &s, 1024).unwrap();
+    b.restore(&s, c.save(&s).unwrap().unwrap()).unwrap();
+    for mut c in [b, c] {
+        assert!(c.keeps(least) && !c.keeps(least - 1) && !c.keeps(base * n));
+        c.truncate(base * n);
+        assert_eq!(c.len(), 0);
+    }
     want
 }
 

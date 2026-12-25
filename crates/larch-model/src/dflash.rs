@@ -163,14 +163,21 @@ impl DraftCache {
         self.len == 0
     }
 
+    /// Whether [`Self::truncate`] to `len` keeps every position before `len`. False only for a ring
+    /// that no longer holds the context rows the window before `len` needs: that cut forgets every
+    /// position.
+    pub fn keeps(&self, len: u32) -> bool {
+        len >= self.len || self.ctx_from <= len.saturating_sub(self.need)
+    }
+
     /// Forgets every position from `len` on (rejected rows, or a sequence cut back); a ring cut
-    /// back past what it still holds forgets every position.
+    /// back past what it still holds ([`Self::keeps`]) forgets every position.
     pub fn truncate(&mut self, len: u32) {
         if len >= self.len {
             return;
         }
         let pending = self.rebuild.take();
-        if self.ctx_from > len.saturating_sub(self.need) {
+        if !self.keeps(len) {
             (self.len, self.kv_from, self.ctx_from) = (0, 0, 0);
             return;
         }
