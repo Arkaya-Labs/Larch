@@ -421,6 +421,7 @@ static void rmsnorm() {
                                      {2, 4100, 1e-5f},  // d % 4 == 0 past one 1024 x 4 pass: the vector path's tail
                                      {3, 4098, 1e-6f},  // d % 4 != 0, rows not 16-byte aligned: the scalar path
                                      {3, 1, 1e-6f},
+                                     {9, 640, 0.5f},  // an eps that outweighs the small rows' mean squares
                                      {0, 64, 1e-6f}}) {
     const std::string name = "rmsnorm [" + std::to_string(rows) + ", " + std::to_string(d) + "]";
     rng g = seeded(name);
@@ -451,6 +452,13 @@ static void rmsnorm() {
           run(1e-6f));
 }
 
+// The YaRN settings a model file may set beside its scale, at llama.cpp's defaults; OWN_YARN has none of them.
+struct yarn {
+  uint32_t ctx_orig = 4096;
+  float attn_factor = 1, beta_fast = 32, beta_slow = 1;
+};
+static const yarn OWN_YARN = {1024, 1.25f, 24, 2};
+
 // ggml_rope_multi's three modes at the shapes their models use, positions differing per plane.
 static void rope_multi() {
   struct grid {
@@ -459,12 +467,15 @@ static void rope_multi() {
     uint32_t nd, mode, s[4];
     float base, freq_scale, ext;
     bool ff;
+    yarn y = {};
   };
   const grid cases[] = {
       {"qwen3.5 text, imrope", 6, 8, 256, 64, LARCH_ROPE_IMROPE, {11, 11, 10, 0}, 1e7f, 1, 0, false},
       {"imrope, sections wrap", 3, 2, 128, 64, LARCH_ROPE_IMROPE, {4, 4, 4, 0}, 1e6f, 1, 0, false},
       {"imrope, yarn scale 4", 4, 2, 128, 64, LARCH_ROPE_IMROPE, {11, 11, 10, 0}, 1e6f, 0.25f, 1, false},
       {"qwen2-vl, mrope, rope_freqs", 3, 4, 128, 128, LARCH_ROPE_MROPE, {16, 24, 24, 0}, 1e6f, 1, 0, true},
+      {"imrope, yarn, its own settings, rope_freqs", 5, 2, 128, 128, LARCH_ROPE_IMROPE, {24, 20, 20, 0}, 1e4f, 0.25f, 1,
+       true, OWN_YARN},
       {"mrope, an extra section", 2, 2, 64, 64, LARCH_ROPE_MROPE, {8, 8, 8, 8}, 1e4f, 1, 0, false},
       {"qwen-vl encoder, vision", 7, 12, 64, 32, LARCH_ROPE_VISION, {16, 16, 16, 16}, 1e4f, 1, 0, false},
       {"vision, head 72", 5, 3, 72, 36, LARCH_ROPE_VISION, {18, 18, 18, 18}, 1e4f, 1, 0, false},
@@ -480,7 +491,8 @@ static void rope_multi() {
     const int64_t pairs = c.mode == LARCH_ROPE_VISION ? c.nd : c.nd / 2;
     std::vector<float> ff(static_cast<size_t>(pairs));
     for (size_t i = 0; i < ff.size(); ++i) ff[i] = i < ff.size() / 4 ? 1.0f : i < ff.size() / 2 ? 2.5f : 8.0f;
-    const larch_rope_multi_params p = {{c.nd, 0, 4096, c.base, c.freq_scale, c.ext, 1.0f, 32.0f, 1.0f, nullptr},
+    const larch_rope_multi_params p = {{c.nd, 0, c.y.ctx_orig, c.base, c.freq_scale, c.ext, c.y.attn_factor,
+                                         c.y.beta_fast, c.y.beta_slow, nullptr},
                                         {c.s[0], c.s[1], c.s[2], c.s[3]},
                                         c.mode};
     std::vector<arg> args = {
@@ -522,12 +534,15 @@ static void rope() {
     float base, freq_scale, ext;
     bool ff;
     std::vector<int32_t> pos;  // empty: random in [0, 8192)
+    yarn y = {};
   };
   const grid cases[] = {
       {"llama3, normal, rope_freqs", 5, 8, 128, 128, 0, 500000, 1, 0, true, {0, 1, 4095, 777, 2048}},
       {"qwen2, neox", 3, 14, 64, 64, 1, 1e6f, 1, 0, false, {0, 100, 4000}},
       {"partial rotary", 2, 2, 64, 32, 1, 1e4f, 1, 0, false, {3, 1000}},
       {"yarn, scale 4", 4, 4, 64, 64, 0, 1e4f, 0.25f, 1, false, {0, 5000, 12000, 16383}},
+      {"yarn, its own settings, rope_freqs", 4, 4, 128, 128, 0, 1e4f, 0.25f, 1, true, {1, 500, 2000, 4095}, OWN_YARN},
+      {"attention factor alone", 3, 2, 64, 64, 1, 1e4f, 1, 0, false, {0, 7, 4000}, {4096, 1.25f, 32, 1}},
       {"k, one head", 7, 1, 128, 128, 1, 1e6f, 1, 0, false, {}},
       {"absolute positions to 131071", 4, 8, 128, 128, 0, 500000, 1, 0, true, {131071, 65536, 100000, 32768}},
       {"wide head, more pairs than a block's threads", 2, 2, 1024, 1024, 0, 1e4f, 1, 0, false, {5, 77}},
@@ -544,7 +559,8 @@ static void rope() {
     std::vector<float> ff(c.nd / 2);
     for (size_t i = 0; i < ff.size(); ++i)
       ff[i] = i < ff.size() / 4 ? 1.0f : i < ff.size() / 2 ? 2.5f : 8.0f;  // Llama 3's shape
-    const larch_rope_params p = {c.nd, c.neox, 4096, c.base, c.freq_scale, c.ext, 1.0f, 32.0f, 1.0f, nullptr};
+    const larch_rope_params p = {c.nd,  c.neox,          c.y.ctx_orig,  c.base,        c.freq_scale,
+                                 c.ext, c.y.attn_factor, c.y.beta_fast, c.y.beta_slow, nullptr};
     std::vector<arg> args = {
         out("rope", LARCH_F16, {c.rows, c.heads, c.hd}, halves(size_t(c.rows * c.heads * c.hd), g)),
         in(LARCH_I32, {c.rows}, raw(pos))};
@@ -573,7 +589,10 @@ static void rope() {
 }
 
 static void qk_norm() {
-  const auto run = [](larch_stream* s, const larch_tensor* t) { return larch_qk_norm(s, &t[0], &t[1], 1e-6f); };
+  const auto with = [](float eps) {
+    return [eps](larch_stream* s, const larch_tensor* t) { return larch_qk_norm(s, &t[0], &t[1], eps); };
+  };
+  const auto run = with(1e-6f);
   // head_dim 10 is 20 bytes, not a multiple of the f16 vector width: the scalar path. From 16 rows a GPU may put
   // several heads in one threadgroup, and 12 heads leave a part-filled last one.
   for (const auto& [rows, heads, hd] :
@@ -586,6 +605,14 @@ static void qk_norm() {
               {out("qk_norm", LARCH_F16, {rows, heads, hd}, halves(size_t(rows * heads * hd), g)),
                in(LARCH_F32, {hd}, floats(size_t(hd), g, -2, 2))},
               run});
+  }
+  for (const int64_t rows : {3, 16}) {  // an eps the size of the mean squares, on each side of 16 rows
+    const std::string name = "qk_norm [" + std::to_string(rows) + ", 4, 64], eps 0.5";
+    rng g = seeded(name);
+    add_test({name,
+              {out("qk_norm", LARCH_F16, {rows, 4, 64}, halves(size_t(rows * 4 * 64), g)),
+               in(LARCH_F32, {64}, floats(64, g, -2, 2))},
+              with(0.5f)});
   }
   rng g = seeded("qk_norm invalid");
   invalid("qk_norm, 0 heads", {in(LARCH_F16, {2, 0, 128}, {}), in(LARCH_F32, {128}, floats(128, g, 0, 1))}, run);
@@ -1474,6 +1501,13 @@ static void layernorm() {
                 return larch_layernorm(s, &t[0], &t[1], bias ? &t[2] : nullptr, 1e-6f, &t[3]);
               }});
   }
+  rng ge = seeded("layernorm eps");
+  add_test({"layernorm [4, 640], eps 0.5",  // more than the variance, 1/3
+            {in(LARCH_F32, {4, 640}, floats(4 * 640, ge, 2, 4)), in(LARCH_F32, {640}, floats(640, ge, -1, 1)),
+             in(LARCH_F32, {640}, floats(640, ge, -1, 1)), out("layernorm", LARCH_F16, {4, 640})},
+            [](larch_stream* s, const larch_tensor* t) {
+              return larch_layernorm(s, &t[0], &t[1], &t[2], 0.5f, &t[3]);
+            }});
   rng g = seeded("layernorm padded rows");
   std::vector<arg> args = {in(LARCH_F32, {6, 1024}, floats(6 * 1024, g, -4, 4)), in(LARCH_F32, {1024}, floats(1024, g, -1, 1)),
                            in(LARCH_F32, {1024}, floats(1024, g, -1, 1)), out("layernorm", LARCH_F16, {6, 1024})};
@@ -1854,28 +1888,32 @@ static void train() {
                 return larch_gemm_ex(s, &t[0], &t[1], &t[2], c.ta, c.tb, c.alpha, c.beta);
               }});
   }
-  for (const auto& [rows, d] : {std::pair<int64_t, int64_t>{7, 896}, {2, 4100}, {3, 4098}, {0, 64}}) {
+  for (const auto& [rows, d, eps] : {std::tuple<int64_t, int64_t, float>{7, 896, 1e-6f},
+                                     {2, 4100, 1e-6f}, {3, 4098, 1e-6f}, {0, 64, 1e-6f}, {5, 640, 4.0f}}) {
     const std::string dims = " [" + std::to_string(rows) + ", " + std::to_string(d) + "]";
     rng g = seeded("rmsnorm_f32" + dims);
     const size_t n = size_t(rows * d);
     const bytes x = floats(n, g, -4, 4), w = floats(size_t(d), g, -2, 2);
     add_test({"rmsnorm_f32" + dims,
               {in(LARCH_F32, {rows, d}, x), in(LARCH_F32, {d}, w), out("rmsnorm_f32", LARCH_F32, {rows, d})},
-              [](larch_stream* s, const larch_tensor* t) { return larch_rmsnorm_f32(s, &t[0], &t[1], 1e-6f, &t[2]); }});
+              [eps](larch_stream* s, const larch_tensor* t) { return larch_rmsnorm_f32(s, &t[0], &t[1], eps, &t[2]); }});
     for (const uint32_t acc : {0u, 1u})
       add_test({"rmsnorm_backward" + dims + ", accumulate " + std::to_string(acc),
                 {in(LARCH_F32, {rows, d}, x), in(LARCH_F32, {d}, w), in(LARCH_F32, {rows, d}, floats(n, g, -1, 1)),
                  out("rmsnorm_backward", LARCH_F32, {rows, d}, acc ? floats(n, g, -1, 1) : bytes{})},
-                [acc](larch_stream* s, const larch_tensor* t) {
-                  return larch_rmsnorm_backward(s, &t[0], &t[1], &t[2], 1e-6f, &t[3], acc);
+                [acc, eps](larch_stream* s, const larch_tensor* t) {
+                  return larch_rmsnorm_backward(s, &t[0], &t[1], &t[2], eps, &t[3], acc);
                 }});
   }
   // Negative positions are the inverse rotation, the backward pass.
-  for (const auto& [neox, ext] : {std::pair<uint32_t, float>{0, 0}, {1, 0}, {0, 1}}) {
-    const std::string name = "rope_f32, neox " + std::to_string(neox) + ", ext " + std::to_string(ext);
+  for (const auto& [neox, ext, y] :
+       {std::tuple<uint32_t, float, yarn>{0, 0, {}}, {1, 0, {}}, {0, 1, {}}, {1, 1, OWN_YARN}}) {
+    const std::string name = "rope_f32, neox " + std::to_string(neox) + ", ext " + std::to_string(ext) +
+                             (y.ctx_orig == 4096 ? "" : ", its own yarn settings");
     rng g = seeded(name);
     const std::vector<int32_t> pos = {0, 5, -5, 4095, -4095, 131071, -131071};
-    const larch_rope_params p = {64, neox, 4096, 1e6f, ext != 0 ? 0.25f : 1.0f, ext, 1.0f, 32.0f, 1.0f, nullptr};
+    const larch_rope_params p = {64,  neox,          y.ctx_orig,  1e6f,        ext != 0 ? 0.25f : 1.0f,
+                                 ext, y.attn_factor, y.beta_fast, y.beta_slow, nullptr};
     test t = {name,
               {out("rope_f32", LARCH_F32, {7, 4, 128}, floats(7 * 4 * 128, g, -2, 2)), in(LARCH_I32, {7}, raw(pos))},
               [p](larch_stream* s, const larch_tensor* x) { return larch_rope_f32(s, &x[0], &x[1], &p); }};
@@ -1955,6 +1993,23 @@ static void train() {
   invalid("softmax_backward, dp f16",
           {in(LARCH_F32, {2, 8}, floats(16, g, 0, 1)), in(LARCH_F16, {2, 8}, halves(16, g)), poison(LARCH_F32, {2, 8})},
           [](larch_stream* s, const larch_tensor* t) { return larch_softmax_backward(s, &t[0], &t[1], 1, &t[2]); });
+}
+
+// Every valid case so far of the ops whose grids are packed, again with a gap after each row of every tensor (each
+// element of a 1-D one), as larch.h allows: a kernel that strides by the dense width passes the packed cases.
+static void padded_rows() {
+  for (const std::string op : {"add", "gemm", "gemm_ex", "kv_write", "moe_route", "qk_norm", "rmsnorm",
+                               "rmsnorm_backward", "rmsnorm_f32", "rope", "rope_f32", "rope_multi", "sample_prep",
+                               "silu_mul", "silu_mul_backward", "silu_mul_f32", "softmax", "softmax_backward"})
+    for (size_t i = 0, n = tests.size(); i < n; ++i) {
+      test c = tests[i];
+      const bool ours = c.name.compare(0, op.size(), op) == 0 && (c.name[op.size()] == ' ' || c.name[op.size()] == ',');
+      if (!ours || c.want != LARCH_OK || c.args[0].shape[0] < 2) continue;
+      c.name += ", padded rows";
+      for (arg& a : c.args)
+        if (!a.pool) pad_rows(a, a.out ? 3 : 1);
+      add_test(std::move(c));
+    }
 }
 
 static bool pick(int32_t gpus, int32_t* ordinal) {
@@ -2859,6 +2914,7 @@ int main() {
     train();
   else
     std::printf("ops: training ops not on this backend (%s): NOT RUN\n", props.name);
+  padded_rows();
   // A GPU backend may lack Q3_K or IQ quant kernels (vv_ops::no_weights) and refuse their valid calls UNSUPPORTED;
   // those cases are dropped and counted as not run. Malformed calls still must be INVALID_ARG. CUDA has them, so a
   // refusal there is a failure, not a skip.

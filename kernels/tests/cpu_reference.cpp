@@ -196,6 +196,30 @@ static void quant_known_answers() {
   CHECK(std::strstr(larch_last_error(dev), "16 rows") != nullptr);
 }
 
+// The tables quant_known_answers's random blocks only sample, whole, against gguf-py (quant_answers.py's last two
+// lines): each of IQ3_S's 512 grid points once, and each of NVFP4's 256 scale bytes once.
+static void quant_tables() {
+  std::vector<uint8_t> iq3(8 * 110), nv(64 * 36);
+  for (size_t b = 0; b < 8; ++b) {
+    uint8_t* blk = &iq3[110 * b];
+    blk[1] = 0x3c;  // d = 1
+    for (size_t i = 0; i < 64; ++i) blk[2 + i] = uint8_t(64 * b + i);
+    if (b >= 4) std::fill(blk + 66, blk + 74, uint8_t(0xff));
+  }
+  for (size_t b = 0; b < 64; ++b) {
+    for (size_t i = 0; i < 4; ++i) nv[36 * b + i] = uint8_t(4 * b + i);
+    for (size_t i = 0; i < 32; ++i) nv[36 * b + 4 + i] = uint8_t((32 * b + i) * 37);
+  }
+  const auto table = [](larch_dtype t, int64_t n, const std::vector<uint8_t>& raw) {
+    const larch_tensor w = tensor(t, {1, n}, raw.data(), raw.size()), id = i32({1}, {0}), y = out(LARCH_F32, {1, n});
+    OK(larch_embed(st, &w, &id, &y));
+    const std::vector<float> v = read<float>(y, size_t(n));
+    return fnv(v.data(), 4 * v.size());
+  };
+  CHECK(table(LARCH_IQ3_S, 8 * 256, iq3) == 0x0ae8de7c1f3091e5u);
+  CHECK(table(LARCH_NVFP4, 64 * 64, nv) == 0x5dafb17bbbf2cf7du);
+}
+
 // By hand: a = [[1, 2], [3, 4]], b_t = [[1, 0], [1, -1], [0.5, 2]], bias = [0.25, 0, -1] and alpha = 2
 // give c = [[2.25, -2, 8], [6.25, -2, 18]] over a c that starts as NaN (beta = 0 must not read it);
 // then beta = 0.5 over that c gives [[3.375, -3, 12], [9.375, -3, 27]].
@@ -1141,6 +1165,7 @@ int main() {
   OK(larch_stream_create(dev, &st));
   f16_conversion();
   quant_known_answers();
+  quant_tables();
   gemm_by_hand();
   rope_positions();
   rope_multi_positions();

@@ -36,3 +36,16 @@ for name, qt, seed, block, nbytes, scales in TYPES:
     scale_list = ", ".join(map(str, scales))
     print(f"      {{LARCH_{name}, {nbytes}, {{{scale_list}}}, 0x{fnv(y.tobytes()):016x}u, "
           f"0x{fnv(y.astype('<f2').tobytes()):016x}u, {y.flat[0]:.9g}f, {y.flat[777]:.9g}f}},")
+
+# Then the tables the random blocks above only sample, whole (quant_tables() there): each of IQ3_S's 512 grid points
+# once, qs counting up through 8 blocks and qh all 0, then all 1; and each of NVFP4's 256 scale bytes once.
+iq3 = np.zeros((8, 110), np.uint8)
+iq3[:, 1] = 0x3c  # d = 1
+iq3[:, 2:66] = np.arange(512).reshape(8, 64) & 255
+iq3[4:, 66:74] = 255
+nv = np.zeros((64, 36), np.uint8)
+nv[:, :4] = np.arange(256).reshape(64, 4)
+nv[:, 4:] = np.arange(64 * 32).reshape(64, 32) * 37 & 255
+for name, qt, blocks in (("IQ3_S", T.IQ3_S, iq3), ("NVFP4", T.NVFP4, nv)):
+    y = quants.dequantize(blocks.reshape(1, -1), qt).astype("<f4")
+    print(f"{name} table: 0x{fnv(y.tobytes()):016x}u")
