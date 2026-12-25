@@ -1073,7 +1073,7 @@ fn read(
 
 /// A text file's `bytes` as text: UTF-16 when they start with its mark, as an export or Notepad's
 /// "Unicode" does, else UTF-8 (lossy).
-fn decoded(bytes: &[u8]) -> String {
+pub(crate) fn decoded(bytes: &[u8]) -> String {
     match encoding_rs::Encoding::for_bom(bytes) {
         Some((utf_16, mark)) if utf_16 != encoding_rs::UTF_8 => {
             let (text, _) = utf_16.decode_without_bom_handling(&bytes[mark..]);
@@ -2498,6 +2498,7 @@ impl AskDocs {
             excerpts,
             origin,
             chosen,
+            ..
         } = self.extract(
             larch,
             ctx,
@@ -2846,7 +2847,7 @@ impl AskDocs {
         let (mut facts, mut turns) = (Facts::default(), Vec::new());
         // A debugging switch: the documents' text stays out of the log unless it is asked for.
         let log_replies = std::env::var_os(LOG_REPLIES).is_some_and(|v| v == "1");
-        let (mut retried, mut failed) = (0, None);
+        let (mut retried, mut failed, mut unread) = (0, None, Vec::new());
         // The excerpt each fact of `facts.cited` came from.
         let mut origin = Vec::new();
         for (k, ((chunk, ex), (answers, error))) in
@@ -2900,6 +2901,7 @@ impl AskDocs {
             };
             // The turns that came are logged before the run fails.
             if let Some(e) = error {
+                unread.push(chosen[k].0);
                 failed.get_or_insert(e);
                 continue;
             }
@@ -2955,6 +2957,7 @@ impl AskDocs {
             excerpts,
             origin,
             chosen,
+            unread,
         })
     }
 }
@@ -2993,6 +2996,8 @@ pub(crate) struct Extracted {
     pub origin: Vec<usize>,
     /// The chunks the workers read, best first.
     pub chosen: Vec<(usize, Option<f64>)>,
+    /// Those of `chosen` whose worker the cut stopped before it gave its list.
+    pub unread: Vec<usize>,
 }
 
 /// What `AskDocs::answer` gives back.
