@@ -5,8 +5,8 @@ use larch_task::{
     },
     store::SqliteStore,
     types::{
-        Attempt, Command, CommandEnvelope, PlanningPolicy, RunStatus, SCHEMA_VERSION,
-        WorkflowDefinition,
+        Attempt, ChildWait, Command, CommandEnvelope, PlanningPolicy, RunState, RunStatus,
+        SCHEMA_VERSION, WorkflowDefinition,
     },
 };
 use std::collections::BTreeMap;
@@ -18,6 +18,33 @@ fn path() -> std::path::PathBuf {
 }
 fn anchor() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap()
+}
+/// Starts the occurrence and stops it with `end`: a failed step, or one the service died in.
+fn stop(s: &mut SqliteStore, at: DateTime<Utc>, end: Command) {
+    start(s, at).unwrap();
+    control(s, at, end);
+    assert_eq!(s.get(&run(at)).unwrap().unwrap().status, RunStatus::Waiting);
+}
+fn failed(at: DateTime<Utc>) -> Command {
+    Command::FailAttempt {
+        attempt_id: format!("attempt-{}", run(at)),
+        epoch: 1,
+        reason: "no network".into(),
+    }
+}
+/// Changes a run's stored state, for one that takes a whole plan to reach.
+fn rewrite(file: &std::path::Path, id: &str, change: impl FnOnce(&mut RunState)) {
+    let db = rusqlite::Connection::open(file).unwrap();
+    let state: String = db
+        .query_row("SELECT state FROM runs WHERE id=?1", [id], |r| r.get(0))
+        .unwrap();
+    let mut state: RunState = serde_json::from_str(&state).unwrap();
+    change(&mut state);
+    db.execute(
+        "UPDATE runs SET state=?1 WHERE id=?2",
+        (serde_json::to_string(&state).unwrap(), id),
+    )
+    .unwrap();
 }
 /// An hourly schedule with this overlap, already enabled.
 fn store(overlap: Overlap) -> (SqliteStore, std::path::PathBuf) {
@@ -543,4 +570,153 @@ fn a_scheduled_run_names_its_schedule_and_occurrence() {
     for other in ["desktop-1-0", "schedule:9:s:x", "schedule:x:s:2024", ""] {
         assert_eq!(run_origin(other), None, "{other}");
     }
+}
+
+/// Under the policy the app saves: a daily task whose one run failed a step, or was cut off when
+/// the service ended, runs again the next day.
+#[test]
+fn a_run_parked_by_a_failed_or_cut_off_step_does_not_stop_its_schedule() {
+    for end in [failed(hour(0)), Command::Recover] {
+        let (mut s, file) = store_with(
+            Schedule::Interval {
+                anchor: anchor(),
+                seconds: 3600,
+            },
+            Policy::default(),
+        );
+        assert_eq!(pumped(&mut s, hour(0)), vec![hour(0)]);
+        stop(&mut s, hour(0), end);
+        for n in 1..=3 {
+            assert_eq!(pumped(&mut s, hour(n)), vec![hour(n)]);
+            finish(&mut s, hour(n));
+        }
+        assert!(missed(&s).is_empty());
+        // It still waits for the user, who retries it whenever they like.
+        control(&mut s, hour(0), Command::Resume);
+        assert!(pumped(&mut s, hour(4)).is_empty(), "it runs again");
+        drop(s);
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+/// What is still going on, or waits for a yes or no, or was paused by the user, does hold it.
+#[test]
+fn a_run_waiting_for_approval_or_a_helper_or_paused_holds_its_schedule() {
+    let wait = |s: &mut SqliteStore, file: &std::path::Path, helper: RunStatus| {
+        start(s, hour(0)).unwrap();
+        let mut child = RunState::new("helper".into(), definition()).unwrap();
+        s.create(&child).unwrap();
+        child.status = helper;
+        rewrite(file, "helper", |state| *state = child);
+        rewrite(file, &run(hour(0)), |state| {
+            state.attempt = None;
+            state.status = RunStatus::Waiting;
+            state.waiting_child = Some(ChildWait {
+                child_id: "helper".into(),
+                node_id: "ask".into(),
+                graph_revision: 0,
+                origin_attempt_id: None,
+                origin_epoch: None,
+            });
+        });
+    };
+    for case in ["approval", "paused", "helper", "helper cut off"] {
+        let (mut s, file) = store(Overlap::Skip);
+        assert_eq!(pumped(&mut s, hour(0)), vec![hour(0)]);
+        match case {
+            "approval" => {
+                start(&mut s, hour(0)).unwrap();
+                control(
+                    &mut s,
+                    hour(0),
+                    Command::RequestDecision {
+                        attempt_id: format!("attempt-{}", run(hour(0))),
+                        epoch: 1,
+                        request_id: "send".into(),
+                        action_digest: "sha256:abc".into(),
+                        scope: "send the letter".into(),
+                        expires_at: u64::MAX,
+                    },
+                );
+            }
+            "paused" => control(&mut s, hour(0), Command::Pause),
+            "helper" => wait(&mut s, &file, RunStatus::Ready),
+            _ => wait(&mut s, &file, RunStatus::Waiting),
+        }
+        let next = pumped(&mut s, hour(1));
+        // A helper cut off in its step leaves its run waiting for the user, not for work.
+        assert_eq!(next.is_empty(), case != "helper cut off", "{case}");
+        drop(s);
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+#[test]
+fn a_parked_run_lets_the_queue_go_on_and_is_retried_only_in_between() {
+    for overlap in [Overlap::Queue { max_queued: 2 }, Overlap::BufferLatest] {
+        let (mut s, file) = store(overlap);
+        assert_eq!(pumped(&mut s, hour(0)), vec![hour(0)]);
+        stop(&mut s, hour(0), failed(hour(0)));
+        assert_eq!(pumped(&mut s, hour(1)), vec![hour(1)]);
+        start(&mut s, hour(1)).expect("the parked run lost its turn");
+        // The next run is under way: a retry now would run beside it.
+        let retry = CommandEnvelope {
+            id: "retry".into(),
+            expected_revision: 2,
+            command: Command::Resume,
+        };
+        let refused = s.execute(&run(hour(0)), &retry).unwrap_err();
+        assert!(refused.contains("retry this one when"), "{refused}");
+        assert_eq!(pumped(&mut s, hour(2)), vec![hour(2)]);
+        finish(&mut s, hour(1));
+        // Nothing is under way: the retried run goes first, and the queue waits for it.
+        s.execute(&run(hour(0)), &retry).unwrap();
+        assert!(start(&mut s, hour(2)).is_err(), "beside the retried run");
+        finish(&mut s, hour(0));
+        start(&mut s, hour(2)).unwrap();
+        drop(s);
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+/// The clock ran ahead and a run started; the correct time then makes an earlier occurrence due.
+/// The one under way goes on, and neither blocks the other for good.
+#[test]
+fn a_run_under_way_goes_before_an_earlier_occurrence_a_clock_change_added() {
+    let (mut s, file) = store(Overlap::Queue { max_queued: 1 });
+    assert_eq!(pumped(&mut s, hour(100)), vec![hour(76), hour(77)]);
+    finish(&mut s, hour(77));
+    start(&mut s, hour(76)).unwrap();
+    let results = s.pump_due(hour(1), 100).unwrap();
+    assert_eq!(
+        results[0].outcome.as_ref().unwrap()[0].scheduled_at,
+        hour(1)
+    );
+    // The run under way ends one attempt and begins the next.
+    control(
+        &mut s,
+        hour(76),
+        Command::FinishAttempt {
+            attempt_id: format!("attempt-{}", run(hour(76))),
+            epoch: 1,
+            result: "planned".into(),
+        },
+    );
+    assert!(start(&mut s, hour(1)).is_err(), "beside the one under way");
+    control(
+        &mut s,
+        hour(76),
+        Command::StartAttempt {
+            attempt: Attempt {
+                iteration: None,
+                id: "second".into(),
+                node_id: "__planning__".into(),
+                epoch: 2,
+            },
+        },
+    );
+    finish(&mut s, hour(76));
+    start(&mut s, hour(1)).unwrap();
+    drop(s);
+    let _ = std::fs::remove_file(file);
 }

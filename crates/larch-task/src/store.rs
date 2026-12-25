@@ -1026,7 +1026,7 @@ impl SqliteStore {
             return Err("only a root can revoke grants".into());
         }
         if let Some((grant, generation)) = guard {
-            let root = match root_id {
+            let root = match &root_id {
                 Some(id) => {
                     let json: String = tx
                         .query_row("SELECT state FROM runs WHERE id=?1", [id], |r| r.get(0))
@@ -1188,6 +1188,13 @@ impl SqliteStore {
         // Every start, planning included, waits its occurrence's turn, not only the outbox claim.
         if matches!(&command.command, Command::StartAttempt { .. }) {
             crate::schedule::ensure_occurrence_turn(&tx, run_id)?;
+        }
+        // A helper goes on in the turn of the occurrence that waits for it.
+        if matches!(
+            &command.command,
+            Command::Resume | Command::RetryChild { .. }
+        ) {
+            crate::schedule::ensure_retry_turn(&tx, root_id.as_deref().unwrap_or(run_id))?;
         }
         if matches!(&command.command, Command::CompleteRun { .. }) {
             let children: Vec<String> = {
