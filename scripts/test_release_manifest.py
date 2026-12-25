@@ -249,7 +249,8 @@ class DevCi(unittest.TestCase):
         self.diff = {"status": "ahead", "files": [{"filename": "README.md"}, {"filename": "docs/install.md"}]}
         self.assertIn("only docs changed", rm.dev_ci(V, "t")[1])
         for extra in ({"filename": "crates/larch/src/main.rs"}, {"filename": "crates/larch/README.md"},
-                      {"filename": "docs/build.rs", "previous_filename": "crates/larch/build.rs"}):
+                      {"filename": "docs/build.rs", "previous_filename": "crates/larch/build.rs"},
+                      {"filename": "crates/larch/build.rs", "previous_filename": "docs/build.rs"}):
             self.diff["files"][1:] = [extra]
             with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "no green run"):
                 rm.dev_ci(V, "t")
@@ -316,6 +317,50 @@ class Draft(unittest.TestCase):
             with self.subTest(target=target), self.assertRaisesRegex(ValueError, "missing installer window"):
                 self.assemble()
             raw.write_bytes(whole)
+
+
+    def test_a_bootstrap_that_is_missing_or_not_the_audited_packages_copy_is_refused(self):
+        raw = self.dist / "larch-setup-x86_64-pc-windows-msvc.exe"
+        raw.write_bytes(b"other")
+        with self.assertRaisesRegex(ValueError, "bootstrap executable differs"):
+            self.assemble()
+        raw.unlink()
+        with self.assertRaisesRegex(ValueError, "missing bootstrap"):
+            self.assemble()
+
+    def test_a_declared_package_that_was_not_built_is_refused(self):
+        for name, message in ((f"app-x86_64-pc-windows-msvc-cuda-{V}.tar.zst", "component flavour"),
+                              (f"rocm-gfx1201-x86_64-unknown-linux-gnu-hip-{V}.tar.zst", "runtime flavour"),
+                              (f"setup-aarch64-apple-darwin-cpu-{V}.tar.zst", "setup package")):
+            path = self.dist / name
+            body = path.read_bytes()
+            path.unlink()
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "missing .*" + message):
+                self.assemble()
+            path.write_bytes(body)
+
+    def test_an_archive_of_another_version_is_refused(self):
+        self.archive("cli-x86_64-unknown-linux-gnu-cpu-1.2.2.tar.zst")
+        self.report()
+        with self.assertRaisesRegex(ValueError, "archive version differs"):
+            self.assemble()
+
+    def test_only_the_bytes_the_audit_saw_are_accepted(self):
+        name = f"cli-x86_64-unknown-linux-gnu-cpu-{V}.tar.zst"
+        self.report(**{name: "0" * 64})
+        with self.assertRaisesRegex(ValueError, "no matching native audit report: " + name):
+            self.assemble()
+        # Two platforms' reports that saw different bytes under one name.
+        (self.dist / "reports/audit-Windows.json").write_text(json.dumps({"packages": {name: "1" * 64}, "features": ["a"], "floors": RULES["floors"]}))
+        with self.assertRaisesRegex(ValueError, "conflicting package audit"):
+            self.assemble()
+
+
+class Redirect(unittest.TestCase):
+    def test_the_token_does_not_follow_a_redirect(self):
+        sent = urllib.request.Request("https://api.github.com/a", headers={"Authorization": "Bearer t", "Accept": "x"})
+        next_one = rm.NoRedirectAuth().redirect_request(sent, None, 302, "Found", {}, "https://api.github.com/b")
+        self.assertEqual((next_one.full_url, next_one.has_header("Authorization"), next_one.has_header("Accept")), ("https://api.github.com/b", False, True))
 
 
 class Workflow(unittest.TestCase):
