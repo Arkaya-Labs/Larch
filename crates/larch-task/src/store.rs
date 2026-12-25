@@ -13,6 +13,9 @@ pub fn database_path(data_dir: impl AsRef<Path>) -> PathBuf {
 type Result<T> = std::result::Result<T, String>;
 /// The newest schema this build reads; a newer database fails clearly instead of emptying.
 pub(crate) const STORE_VERSION: u32 = 9;
+/// The runs a worker can move on: not finished, and not parked by a failed or cut-off step until
+/// the user retries them. One text for the index and its query, or SQLite would not use it.
+const ACTIVE: &str = "json_extract(state,'$.status') NOT IN ('succeeded','failed','cancelled') AND NOT (json_extract(state,'$.status')='waiting' AND json_extract(state,'$.waiting_decision') IS NULL AND (json_extract(state,'$.waiting_child') IS NULL OR json_extract(state,'$.child_failure') IS NOT NULL))";
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -292,6 +295,12 @@ impl SqliteStore {
         migrate_v7(&mut connection)?;
         migrate_v8(&mut connection)?;
         migrate_v9(&mut connection)?;
+        // No new store version: a build without the index opens the file and keeps it up to date.
+        connection
+            .execute_batch(&format!(
+                "CREATE INDEX IF NOT EXISTS runs_active ON runs(id) WHERE {ACTIVE};"
+            ))
+            .map_err(err)?;
         Ok(Self { connection })
     }
     pub fn create(&mut self, state: &RunState) -> Result<()> {
@@ -847,16 +856,39 @@ impl SqliteStore {
         Ok((root.grant_generation, grants))
     }
     pub fn list(&self) -> Result<Vec<RunState>> {
-        self.runs("SELECT state FROM runs ORDER BY id")
+        self.runs("SELECT state FROM runs ORDER BY id", [])
     }
-    /// Runs that are not terminal, without decoding the finished ones.
-    // ponytail: scans every row's JSON in SQLite; add an indexed status column past ~10k runs
+    /// Up to `limit` runs by id: those after the run `after`, or from the `offset`-th without it.
+    pub fn list_page(
+        &self,
+        after: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<RunState>> {
+        let offset = if after.is_some() { 0 } else { offset };
+        // No run has an empty id.
+        self.runs(
+            "SELECT state FROM runs WHERE id>?1 ORDER BY id LIMIT ?2 OFFSET ?3",
+            params![
+                after.unwrap_or_default(),
+                i64::try_from(limit).map_err(err)?,
+                i64::try_from(offset).map_err(err)?
+            ],
+        )
+    }
+    /// The runs a worker can move on ([`ACTIVE`]), found without reading any other: it asks ten
+    /// times a second, however long the history.
     pub fn list_active(&self) -> Result<Vec<RunState>> {
-        self.runs("SELECT state FROM runs WHERE json_extract(state,'$.status') NOT IN ('succeeded','failed','cancelled') ORDER BY id")
+        self.runs(
+            &format!("SELECT state FROM runs WHERE {ACTIVE} ORDER BY id"),
+            [],
+        )
     }
-    fn runs(&self, sql: &str) -> Result<Vec<RunState>> {
+    fn runs(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<RunState>> {
         let mut stmt = self.connection.prepare(sql).map_err(err)?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(err)?;
+        let rows = stmt
+            .query_map(params, |r| r.get::<_, String>(0))
+            .map_err(err)?;
         rows.map(|r| decode_state(&r.map_err(err)?)).collect()
     }
     pub fn events_after(&self, run_id: &str, cursor: u64, limit: u32) -> Result<Vec<Event>> {
@@ -1026,7 +1058,7 @@ impl SqliteStore {
             return Err("only a root can revoke grants".into());
         }
         if let Some((grant, generation)) = guard {
-            let root = match root_id {
+            let root = match &root_id {
                 Some(id) => {
                     let json: String = tx
                         .query_row("SELECT state FROM runs WHERE id=?1", [id], |r| r.get(0))
@@ -1165,19 +1197,13 @@ impl SqliteStore {
             }
             _ => {}
         }
-        if matches!(
-            &command.command,
-            Command::Resume | Command::StartAttempt { .. }
-        ) {
-            let prefix = format!("dispatch:{}:{}:", run_id.len(), run_id);
-            let unresolved: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM admission_permits WHERE substr(id,1,length(?1))=?1)",
-                [&prefix],
-                |r| r.get(0),
-            ).map_err(err)?;
-            if unresolved {
-                return Err("unresolved usage reservation".into());
-            }
+        if matches!(&command.command, Command::Resume) {
+            crate::admission::charge_unknown_usage(&tx, run_id)?;
+        }
+        if matches!(&command.command, Command::StartAttempt { .. })
+            && has_attempt_permit(&tx, run_id)?
+        {
+            return Err("unresolved usage reservation".into());
         }
         if matches!(
             &command.command,
@@ -1188,6 +1214,13 @@ impl SqliteStore {
         // Every start, planning included, waits its occurrence's turn, not only the outbox claim.
         if matches!(&command.command, Command::StartAttempt { .. }) {
             crate::schedule::ensure_occurrence_turn(&tx, run_id)?;
+        }
+        // A helper goes on in the turn of the occurrence that waits for it.
+        if matches!(
+            &command.command,
+            Command::Resume | Command::RetryChild { .. }
+        ) {
+            crate::schedule::ensure_retry_turn(&tx, root_id.as_deref().unwrap_or(run_id))?;
         }
         if matches!(&command.command, Command::CompleteRun { .. }) {
             let children: Vec<String> = {
@@ -1694,5 +1727,82 @@ impl SqliteStore {
     }
     pub fn restore_bundle(bundle: &Path, destination: &Path) -> Result<()> {
         Self::restore_root(bundle, destination)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The worker asks for the active runs ten times a second: an index answers, whatever the
+    /// history holds, and a build from before the index still opens the file.
+    #[test]
+    fn active_runs_are_found_without_reading_the_others() {
+        let store = SqliteStore::open(":memory:").unwrap();
+        let plan: String = store
+            .connection
+            .query_row(
+                &format!("EXPLAIN QUERY PLAN SELECT state FROM runs WHERE {ACTIVE} ORDER BY id"),
+                [],
+                |r| r.get("detail"),
+            )
+            .unwrap();
+        assert_eq!(plan, "SCAN runs USING INDEX runs_active");
+        let run = |id: &str, change: fn(&mut RunState)| {
+            let mut run = RunState::new(
+                id.into(),
+                crate::types::WorkflowDefinition {
+                    version: crate::types::SCHEMA_VERSION,
+                    goal: "goal".into(),
+                    initial_graph: None,
+                    planning_policy: crate::types::PlanningPolicy::Initial,
+                    grants: vec![],
+                    budgets: Default::default(),
+                    acceptance: vec![],
+                },
+            )
+            .unwrap();
+            change(&mut run);
+            run
+        };
+        for state in [
+            run("approval", |r| {
+                r.status = RunStatus::Waiting;
+                r.waiting_decision = Some("d".into());
+            }),
+            run("done", |r| r.status = RunStatus::Succeeded),
+            run("parked", |r| r.status = RunStatus::Waiting),
+            run("paused", |r| r.status = RunStatus::Paused),
+            run("ready", |_| {}),
+        ] {
+            store
+                .connection
+                .execute(
+                    "INSERT INTO runs(id,revision,state) VALUES(?1,0,?2)",
+                    params![state.id, serde_json::to_string(&state).unwrap()],
+                )
+                .unwrap();
+        }
+        let active: Vec<String> = store
+            .list_active()
+            .unwrap()
+            .into_iter()
+            .map(|run| run.id)
+            .collect();
+        assert_eq!(active, ["approval", "paused", "ready"]);
+        // Finishing a run takes it out of the index.
+        store
+            .connection
+            .execute(
+                "UPDATE runs SET state=json_set(state,'$.status','succeeded') WHERE id='ready'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(store.list_active().unwrap().len(), 2);
+        let version: u32 = store
+            .connection
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 9);
     }
 }

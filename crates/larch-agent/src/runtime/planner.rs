@@ -381,13 +381,27 @@ pub fn parse_initial_execution(
     let inline =
         serde_json::from_str::<serde_json::Value>(response).is_ok_and(|v| v.get("nodes").is_some());
     let invalid = |e: serde_json::Error| format!("invalid planning response: {e}");
-    let proposal: ProposedExecution = if inline {
+    let mut proposal: ProposedExecution = if inline {
         serde_json::from_str::<InlineExecution>(response)
             .map_err(invalid)?
             .try_into()?
     } else {
         serde_json::from_str(response).map_err(invalid)?
     };
+    // A tool step's arguments name the steps whose results they take (`{{id}}`), and a step gets
+    // only those it depends on: with one the planner left out, the braces themselves were sent.
+    let ids: BTreeSet<String> = (proposal.graph.nodes.iter().map(|n| n.id.clone())).collect();
+    for node in &mut proposal.graph.nodes {
+        let activity = (proposal.activities.get(&node.id)).filter(|a| a.kind == TOOL_STEP);
+        if let Some(arguments) = activity.and_then(|a| a.payload.get("arguments")) {
+            super::driver::filled(arguments.clone(), &mut |id| {
+                if ids.contains(id) && !node.depends_on.iter().any(|d| d == id) {
+                    node.depends_on.push(id.into());
+                }
+                None
+            });
+        }
+    }
     let graph = initial(definition, proposal.graph, max_nodes)?;
     if graph
         .nodes
@@ -492,7 +506,7 @@ pub fn generate_initial_execution<A: crate::runtime::inference::Admission>(
             "planner requires finite limits, activity kinds, and no unmanaged tools".into(),
         );
     }
-    let system = &execution_system(allowed_kinds, max_nodes, &[], &[]);
+    let system = &super::driver::dated(&execution_system(allowed_kinds, max_nodes, &[], &[]));
     let params = constrained(params, allowed_kinds, max_nodes, &[])?;
     let kinds = serde_json::to_string(allowed_kinds).map_err(|e| e.to_string())?;
     let packet = super::context::ContextPacket::fit_for_session(
@@ -674,7 +688,12 @@ impl LarchPlanner {
             }
         }
         let tools: Vec<String> = by_grant.values().flatten().cloned().collect();
-        let system = &execution_system(&self.allowed_kinds, self.max_nodes, &tools, &writes);
+        let system = &super::driver::dated(&execution_system(
+            &self.allowed_kinds,
+            self.max_nodes,
+            &tools,
+            &writes,
+        ));
         let params = constrained(
             self.params.clone(),
             &self.allowed_kinds,
@@ -795,13 +814,14 @@ impl LarchPlanner {
         let answer = match answer {
             Ok(answer) => answer,
             Err(error) => {
-                actor.execute(
-                    run_id.into(),
-                    CommandEnvelope {
-                        id: format!("recover:{attempt_id}"),
-                        expected_revision: current.revision,
-                        command: Command::Recover,
-                    },
+                drop_attempt(
+                    actor,
+                    run_id,
+                    &attempt_id,
+                    epoch,
+                    current.revision,
+                    &error,
+                    budgeted || self.stop.load(Ordering::Acquire),
                 )?;
                 return Err(error);
             }
@@ -860,13 +880,28 @@ impl InitialPlanner for LarchPlanner {
     fn plan(&self, actor: &larch_task::runtime::ActorHandle, run_id: &str) -> Result<(), String> {
         use larch_task::types::{Attempt, Command, CommandEnvelope, RunStatus};
         let before = actor.get(run_id.into())?.ok_or("unknown run")?;
-        let Err(reason) = self.attempt(actor, run_id) else {
+        let planned = larch_task::execution::caught(|| self.attempt(actor, run_id));
+        let Err(reason) = planned.and_then(|planned| planned) else {
             return Ok(());
         };
         // A failure that committed nothing (a goal over the context, a saved answer that no
         // longer installs) would repeat on every worker tick, unseen. Record it on a planning
         // attempt instead, so the run waits with its reason and a resume plans afresh.
         let after = actor.get(run_id.into())?.ok_or("unknown run")?;
+        // A panic left its attempt live, and the run with it Running until the next start.
+        if let Some(live) = (after.attempt.as_ref()).filter(|a| a.epoch > before.last_epoch) {
+            let budgeted = !after.definition.budgets.is_empty();
+            drop_attempt(
+                actor,
+                run_id,
+                &live.id,
+                live.epoch,
+                after.revision,
+                &reason,
+                budgeted,
+            )?;
+            return Err(reason);
+        }
         if self.stop.load(std::sync::atomic::Ordering::Acquire)
             || after.revision != before.revision
             || after.status != RunStatus::Ready
@@ -913,6 +948,29 @@ impl InitialPlanner for LarchPlanner {
         )?;
         Err(reason)
     }
+}
+
+/// End a live planning attempt that gave no answer, for `reason`; `recover` when it was budgeted,
+/// as only `Recover` settles a spend nobody knows, or cut off by a shutdown, which is no failure.
+fn drop_attempt(
+    actor: &larch_task::runtime::ActorHandle,
+    run_id: &str,
+    attempt_id: &str,
+    epoch: u64,
+    revision: u64,
+    reason: &str,
+    recover: bool,
+) -> Result<(), String> {
+    use larch_task::types::{Command, CommandEnvelope};
+    if !recover {
+        return fail_attempt(actor, run_id, attempt_id, epoch, revision, reason, false);
+    }
+    let recover = CommandEnvelope {
+        id: format!("recover:{attempt_id}"),
+        expected_revision: revision,
+        command: Command::Recover,
+    };
+    actor.execute(run_id.into(), recover).map(drop)
 }
 
 /// Fail the run's live attempt with `reason`, from `revision`. A revocation between the start

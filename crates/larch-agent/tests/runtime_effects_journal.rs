@@ -12,8 +12,11 @@ use larch_task::{
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+
+/// A stop nobody sets.
+static NEVER: AtomicBool = AtomicBool::new(false);
 
 struct Counter {
     calls: AtomicUsize,
@@ -119,6 +122,7 @@ fn durable_receipt_replays_without_call_and_conflicting_arguments_fail() {
             &json!({"value":"a"}),
             &ctx(),
             "effect",
+            &NEVER,
         )
         .unwrap()
     };
@@ -140,7 +144,8 @@ fn durable_receipt_replays_without_call_and_conflicting_arguments_fail() {
             &Decl,
             &json!({"value":"a"}),
             &ctx(),
-            "effect"
+            "effect",
+            &NEVER
         )
         .unwrap(),
         first
@@ -154,7 +159,8 @@ fn durable_receipt_replays_without_call_and_conflicting_arguments_fail() {
             &Decl,
             &json!({"value":"b"}),
             &ctx(),
-            "effect"
+            "effect",
+            &NEVER
         ),
         Err(DispatchError::Conflict)
     );
@@ -184,7 +190,8 @@ fn revoked_or_invalid_calls_never_execute_and_an_error_is_not_replayed() {
             &Decl,
             &json!({"value":7}),
             &ctx(),
-            "invalid"
+            "invalid",
+            &NEVER
         ),
         Err(DispatchError::Rejected(_))
     ));
@@ -198,13 +205,14 @@ fn revoked_or_invalid_calls_never_execute_and_an_error_is_not_replayed() {
             &Decl,
             &json!({"value":"a"}),
             &ctx(),
-            "revoked"
+            "revoked",
+            &NEVER
         ),
         Err(DispatchError::Rejected(_))
     ));
     grants.replace(scope()).unwrap();
     for _ in 0..2 {
-        assert_eq!(
+        assert!(matches!(
             dispatch(
                 &mut journal,
                 &grants,
@@ -213,10 +221,11 @@ fn revoked_or_invalid_calls_never_execute_and_an_error_is_not_replayed() {
                 &Decl,
                 &json!({"value":"a"}),
                 &ctx(),
-                "effect"
+                "effect",
+                &NEVER
             ),
-            Err(DispatchError::Uncertain)
-        );
+            Err(DispatchError::Uncertain(_))
+        ));
     }
     assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
 }
@@ -309,7 +318,8 @@ fn durable_revocation_blocks_effect_even_when_process_grants_are_stale() {
             &Decl,
             &json!({"value":"a"}),
             &ctx(),
-            "e"
+            "e",
+            &NEVER
         )
         .is_err()
     );
@@ -358,7 +368,8 @@ fn only_a_read_only_tool_may_declare_itself_replay_safe() {
             &PureDecl,
             &json!({"value":"a"}),
             &ctx(),
-            "e"
+            "e",
+            &NEVER
         ),
         Err(DispatchError::Rejected(_))
     ));

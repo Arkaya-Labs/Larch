@@ -249,7 +249,7 @@ fn invalid_plan_and_overrun_charge_actual_usage_without_publishing_child() {
 }
 
 #[test]
-fn missing_receipt_keeps_unknown_permit_and_blocks_resume() {
+fn missing_receipt_keeps_unknown_permit_and_resume_charges_it_in_full() {
     let dir = TestDirectory::new();
     let path = dir.database();
     let (actor, executor) = setup(&path, Mode::MissingReceipt);
@@ -259,15 +259,9 @@ fn missing_receipt_keeps_unknown_permit_and_blocks_resume() {
     assert!(parent.attempt.is_none());
     assert!(actor.get("child".into()).unwrap().is_none());
     assert_eq!(ledger(&path), (0, 20, 1, 0));
-    assert!(
-        actor
-            .execute(
-                "parent".into(),
-                command("resume", parent.revision, Command::Resume)
-            )
-            .is_err()
-    );
-    assert_eq!(ledger(&path), (0, 20, 1, 0));
+    let resume = command("resume", parent.revision, Command::Resume);
+    actor.execute("parent".into(), resume).unwrap();
+    assert_eq!(ledger(&path), (20, 0, 0, 1));
     actor.shutdown().unwrap();
 }
 
