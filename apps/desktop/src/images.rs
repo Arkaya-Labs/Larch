@@ -90,12 +90,24 @@ pub fn preview(format: ImageFormat, bytes: Vec<u8>) -> Result<Arc<Image>, String
     Ok(Arc::new(Image::from_bytes(ImageFormat::Png, png)))
 }
 
-/// Whether a dropped or picked file is an image by its name: one [`readable`] may take.
+/// Whether a dropped or picked file is an image by its name: one [`readable`] may take, or a
+/// phone's photo (HEIC, AVIF), which it refuses with [`TYPES`] rather than let it be attached as
+/// a document no one can read.
 pub fn image_path(p: &Path) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         matches!(
             e.to_ascii_lowercase().as_str(),
-            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff"
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "gif"
+                | "bmp"
+                | "tif"
+                | "tiff"
+                | "heic"
+                | "heif"
+                | "avif"
         )
     })
 }
@@ -322,6 +334,14 @@ mod tests {
         assert!(image_path(Path::new("c.jpeg")));
         assert!(image_path(Path::new("scan.tiff")));
         assert!(!image_path(Path::new("paper.pdf")));
+        // A phone's photo is an image larch cannot read: refused in words, not attached.
+        for photo in ["IMG_1.HEIC", "b.heif", "c.avif"] {
+            assert!(image_path(Path::new(photo)), "{photo}");
+        }
+        for brand in [b"heic", b"mif1", b"avif"] {
+            let head = [&[0, 0, 0, 24][..], b"ftyp", brand, &[0; 12]].concat();
+            assert_eq!(readable(head).unwrap_err(), TYPES);
+        }
         assert!(!image_path(Path::new("folder")));
     }
 }
