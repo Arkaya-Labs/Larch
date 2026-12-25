@@ -511,9 +511,9 @@ enum Wrong {
 ///   a refund. A negative amount, a refund, needs a word of `REFUND_WORDS` on the line, or a
 ///   credit's mark, or a minus where that is money back, or none where that is money spent; a
 ///   positive one that is no income is none on a line that says `REFUND_ONLY` or marks its sum as
-///   a credit, or as money that came in, or with a minus that may be money back. Income needs a word of `INCOME_WORDS` on its line, or a
-///   transfer from somewhere, or the lines read to say they are a remittance (`REMITTANCE`): a
-///   purchase is no income.
+///   a credit, or as money that came in, or with a minus that may be money back. Income needs a
+///   word of `INCOME_WORDS` on its line, or a transfer from somewhere, or the lines read to say
+///   they are a remittance (`REMITTANCE`): a purchase is no income.
 /// - Its date, and its due date if it has one, are days written `YYYY-MM-DD`. When the line
 ///   carries a date, the date is one of them, in the year the line writes, or the document gives
 ///   when it writes none (`Calendar::year`), whatever year the worker wrote: it may not have read
