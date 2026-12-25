@@ -290,6 +290,14 @@ fn release_script_produces_a_manifest_accepted_by_rust_and_never_gates_unsigned_
     assert!(!catalog.is_empty());
     let displays: Vec<&str> = manifest.models.iter().map(|m| m.display.as_str()).collect();
     assert_eq!(displays, catalog);
+    // The graphics memory each is recommended at goes with them, for the first model's pick.
+    let first = |gib: u64| {
+        larch_setup::manifest::first_model(&manifest.models, gib << 30).map(|m| m.gpu_gb.unwrap())
+    };
+    assert!(manifest.models.iter().all(|m| m.gpu_gb.is_some()));
+    assert_eq!(first(4), Some(0.));
+    assert_eq!(first(16), Some(10.));
+    assert_eq!(first(24), Some(18.));
     let a = &manifest.components["cli"]["x86_64-unknown-linux-gnu-cpu"];
     assert_eq!(a.sha256, larch_fetch::sha256_bytes(&bytes));
     assert_eq!(a.size, bytes.len() as u64);

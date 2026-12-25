@@ -203,3 +203,39 @@ fn compiled_anchors_are_the_release_owners_public_keys() {
     }
     assert_ne!(keys.primary, keys.backup);
 }
+
+/// The first model suits the graphics memory, not only the computer's: 32 GB of memory with a 4 GB
+/// card does not get a model made for 18 GB.
+#[test]
+fn the_first_model_is_the_largest_the_graphics_memory_holds() {
+    let model = |file: &str, gpu_gb: Option<f64>, min_mem_gb: u64| CatalogModel {
+        display: file.into(),
+        repo: "org/repo".into(),
+        file: file.into(),
+        revision: "a".repeat(40),
+        sha256: "b".repeat(64),
+        size: 1,
+        min_mem_gb,
+        gpu_gb,
+        license_url: "https://example.invalid".into(),
+    };
+    let models = [
+        model("any", Some(0.), 7),
+        model("any-too", Some(0.), 7),
+        model("large", Some(18.), 23),
+        model("middle", Some(10.), 15),
+    ];
+    let first = |gpu: u64| first_model(&models, gpu).map(|m| m.file.as_str());
+    // The processor build, or a card whose memory was not read.
+    assert_eq!(first(0), Some("any"));
+    assert_eq!(first(4 << 30), Some("any"));
+    assert_eq!(first(16 << 30), Some("middle"));
+    assert_eq!(first(24 << 30), Some("large"));
+    // Releases up to 0.1.5 do not say, so the computer's memory they name counts for it.
+    let old = [model("small", None, 7), model("large", None, 23)];
+    assert_eq!(first_model(&old, 0).map(|m| m.file.as_str()), None);
+    assert_eq!(
+        first_model(&old, 16 << 30).map(|m| m.file.as_str()),
+        Some("small")
+    );
+}

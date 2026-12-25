@@ -488,19 +488,27 @@ fn review(
             )
         })
         .collect();
+    let order: Vec<_> = plan.downloads.iter().map(|(name, _)| name).collect();
+    let fitting = models::fitting(manifest, machine.memory);
+    let graphics = models::graphics_memory(choice, machine);
+    let first = manifest::first_model(fitting.iter().copied(), graphics);
     Ok(serde_json::json!({
         "version": manifest.version,
         "flavour": choice.flavour,
         "gpu": choice.gpu,
         "why": choice.why,
+        "gpu_memory": graphics,
         "components": components,
+        // `components` is sorted by name; this is the order they download in.
+        "order": order,
         "download": plan.download_size,
         "required": plan.required_space()?,
         "free": free_space(root, paths, plan)?,
         "root": root,
         "data": roots.data_dir(),
         "data_size": models::data_size(roots)?,
-        "models": models::fitting(manifest, machine.memory),
+        "models": fitting,
+        "first_model": first.map(|m| &m.file),
     }))
 }
 fn mutate(
@@ -755,7 +763,11 @@ fn change(
         return Ok(());
     }
     let model = if interactive {
-        models::pick(&manifest, machine.memory)?
+        models::pick(
+            &manifest,
+            machine.memory,
+            models::graphics_memory(&choice, &machine),
+        )?
     } else {
         None
     };

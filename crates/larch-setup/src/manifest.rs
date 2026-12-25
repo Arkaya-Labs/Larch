@@ -135,10 +135,31 @@ pub struct CatalogModel {
     pub size: u64,
     /// The minimum machine memory recommended by the catalog.
     pub min_mem_gb: u64,
+    /// The least graphics memory, in GB, it is recommended at; 0 for any computer. None in releases
+    /// up to 0.1.5.
+    #[serde(default)]
+    pub gpu_gb: Option<f64>,
     /// The license the user must acknowledge before downloading.
     pub license_url: String,
 }
 
+/// The model to offer first on a computer with `gpu_memory` bytes for models on its graphics (0 on the
+/// processor): the largest recommended there, by the rule of the app's Discover card. The memory of
+/// the whole computer says little: 32 GB of it beside a 4 GB card is no place for an 18 GB model.
+pub fn first_model<'a>(
+    models: impl IntoIterator<Item = &'a CatalogModel>,
+    gpu_memory: u64,
+) -> Option<&'a CatalogModel> {
+    let needs = |m: &CatalogModel| m.gpu_gb.unwrap_or(m.min_mem_gb as f64);
+    let mut first: Option<&CatalogModel> = None;
+    for m in models {
+        // The catalog's own order decides between models of one size.
+        if needs(m) <= gpu_memory as f64 / 1e9 && first.is_none_or(|f| needs(m) > needs(f)) {
+            first = Some(m);
+        }
+    }
+    first
+}
 /// A signed release's artifacts, gates, compatibility rules and optional models.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Manifest {
