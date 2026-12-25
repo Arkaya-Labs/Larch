@@ -146,6 +146,41 @@ fn a_split_file_reads_as_the_whole() {
     }
 }
 
+/// Two tensors or two keys of one name are refused, as llama.cpp refuses them, and so are parts of a
+/// split model that hold a tensor each of one name. The parts' own keys may repeat.
+#[test]
+fn a_name_given_twice_is_refused() {
+    let tensor = edit(Arch::Llama, |_, t| t.push(t[0].clone()));
+    let key = edit(Arch::Llama, |kv, _| {
+        kv.push(("llama.context_length".into(), Value::U32(7)))
+    });
+    let refusal = |b: &[u8]| match Gguf::parse(b) {
+        Err(LoadError::BadGguf(c, _)) => Some(c),
+        _ => None,
+    };
+    assert_eq!(refusal(&tensor), Some(code::TENSOR));
+    assert_eq!(refusal(&key), Some(code::KEY));
+    let mut parts = tiny::split(&tiny::gguf(Arch::Llama, 1), 2);
+    let open = |parts: &[Vec<u8>]| {
+        let first = write_split(parts, "twice");
+        let g = gguf::ModelFile::open(&first).map(|_| ());
+        std::fs::remove_dir_all(first.parent().unwrap()).unwrap();
+        g
+    };
+    let shared = ("general.name".to_string(), Value::Str("tiny".into()));
+    for p in &mut parts {
+        *p = edit_bytes(p, |kv, _| kv.push(shared.clone()));
+    }
+    assert_eq!(open(&parts), Ok(()));
+    // The second part's first tensor takes the first part's first one's name.
+    parts[1] = edit_bytes(&parts[1], |_, t| t[0].0 = "token_embd.weight".into());
+    let err = open(&parts).err();
+    assert!(
+        matches!(err, Some(LoadError::BadGguf(code::TENSOR, _))),
+        "{err:?}"
+    );
+}
+
 /// Loads `bytes` onto the CPU reference, with room beyond the largest mmvq crossover.
 fn load(bytes: &[u8], name: &str) -> Result<(Stream, Transformer), LoadError> {
     load_placed(bytes, name, Placement::default())
