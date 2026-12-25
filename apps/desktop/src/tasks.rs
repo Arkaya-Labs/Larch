@@ -2,7 +2,8 @@
 use crate::input::{Submitted, TextInput};
 use crate::tasks_model::{
     Attempt, BlockState, CalView, CapabilitySet, Category, ChildRecovery, Control, Decision, Draft,
-    Host, PendingSubmission, Record, ScheduledRecord, Start, StepNode, StepState, Tab, duration,
+    Edit, Host, NewTask, PendingSubmission, Record, ScheduledRecord, Start, StepNode, StepState,
+    Tab, duration,
 };
 use crate::theme::{Theme, fade};
 use crate::tree::{Mood, Tree, tree};
@@ -594,10 +595,7 @@ fn submit(s: &mut Ecl, cx: &mut Context<Ecl>) {
                 s.tasks.composing = false;
                 // A second click would save a second run; text edited since the save stays.
                 if composed(s, cx).as_ref() == Ok(&saved) {
-                    for i in [&s.task_goal, &s.task_done] {
-                        i.update(cx, |i, cx| i.set_text("", cx));
-                    }
-                    s.task_steps.clear();
+                    empty_composer(s, cx);
                 }
             }
             refresh(s, cx);
@@ -777,17 +775,18 @@ fn save_schedule(s: &mut Ecl, draft: Draft, cx: &mut Context<Ecl>) {
             } else {
                 "Schedule saved, off. Turn it on when you're ready."
             });
+            // An edit is over once saved; a new schedule's text edited since the save stays.
+            let over = if edited {
+                s.task_editing.as_ref().is_some_and(|e| e.id == selected)
+            } else {
+                composed(s, cx).as_ref() == Ok(&saved)
+            };
+            if over {
+                empty_composer(s, cx);
+            }
             s.tasks.tab = Tab::Scheduled;
             s.tasks.selected = Some(selected);
             s.tasks.composing = false;
-            s.task_editing = None;
-            // Text edited since the save stays.
-            if composed(s, cx).as_ref() == Ok(&saved) {
-                for i in [&s.task_goal, &s.task_done] {
-                    i.update(cx, |i, cx| i.set_text("", cx));
-                }
-                s.task_steps.clear();
-            }
             refresh(s, cx);
         },
         move |s, error, cx| {
@@ -848,25 +847,91 @@ fn edit(
     editing: Option<ScheduledRecord>,
     cx: &mut Context<Ecl>,
 ) {
-    s.task_goal.update(cx, |i, cx| i.set_text(goal, cx));
-    let th = s.theme();
-    s.task_steps = steps.iter().map(|t| step_field(th, t, cx)).collect();
-    s.task_done
-        .update(cx, |i, cx| i.set_text(&done_when.join("\n"), cx));
-    s.task_planning = planning.to_owned();
+    let aside = match &s.tasks.edit {
+        Some(edit) => edit.aside.clone(),
+        None => fields(s, cx),
+    };
+    let mut opened = NewTask {
+        goal: goal.into(),
+        steps: steps.to_vec(),
+        done_when: done_when.join("\n"),
+        planning: planning.into(),
+        repeat: editing.is_some(),
+        ..aside.clone()
+    };
     if let Some(Schedule::Calendar { time, days, .. }) = editing
         .as_ref()
         .and_then(|e| s.task_rules.get(&e.id))
         .map(|(rule, _)| rule)
     {
-        let text = clock(*time);
-        s.task_time.update(cx, |i, cx| i.set_text(&text, cx));
-        s.task_days = *days;
+        opened.time = clock(*time);
+        opened.days = *days;
     }
-    s.task_repeat = editing.is_some();
-    s.task_editing = editing;
     s.tasks.composing = true;
     cx.notify();
+    // Left by a click on another task and opened again: what was typed is still there.
+    let id = |e: &Option<ScheduledRecord>| e.as_ref().map(|e| e.id.clone());
+    if s.tasks.edit.as_ref().is_some_and(|e| e.opened == opened)
+        && id(&s.task_editing) == id(&editing)
+    {
+        return;
+    }
+    fill(s, opened.clone(), cx);
+    s.task_editing = editing;
+    s.tasks.edit = Some(Edit { opened, aside });
+}
+
+/// What the composer's fields hold now.
+fn fields(s: &Ecl, cx: &Context<Ecl>) -> NewTask {
+    NewTask {
+        goal: s.task_goal.read(cx).text.clone(),
+        steps: (s.task_steps.iter())
+            .map(|i| i.read(cx).text.clone())
+            .collect(),
+        done_when: s.task_done.read(cx).text.clone(),
+        planning: s.task_planning.clone(),
+        repeat: s.task_repeat,
+        days: s.task_days,
+        time: s.task_time.read(cx).text.clone(),
+    }
+}
+
+/// Put `task` in the composer's fields.
+fn fill(s: &mut Ecl, task: NewTask, cx: &mut Context<Ecl>) {
+    let th = s.theme();
+    s.task_steps = (task.steps.iter()).map(|t| step_field(th, t, cx)).collect();
+    for (field, text) in [
+        (&s.task_goal, &task.goal),
+        (&s.task_done, &task.done_when),
+        (&s.task_time, &task.time),
+    ] {
+        field.update(cx, |i, cx| i.set_text(text, cx));
+    }
+    s.task_planning = task.planning;
+    s.task_repeat = task.repeat;
+    s.task_days = task.days;
+}
+
+/// End an edit, if one is open, and put back the new task whose fields it borrowed.
+fn close_edit(s: &mut Ecl, cx: &mut Context<Ecl>) {
+    s.task_editing = None;
+    if let Some(edit) = s.tasks.edit.take() {
+        fill(s, edit.aside, cx);
+    }
+}
+
+/// The composer's text is saved: end the edit it was, or empty the new task's fields.
+fn empty_composer(s: &mut Ecl, cx: &mut Context<Ecl>) {
+    if s.tasks.edit.is_none() {
+        let blank = NewTask {
+            goal: String::new(),
+            steps: Vec::new(),
+            done_when: String::new(),
+            ..fields(s, cx)
+        };
+        fill(s, blank, cx);
+    }
+    close_edit(s, cx);
 }
 
 /// Open the run's goal and results as a chat, to ask about it or carry it on.
@@ -1556,8 +1621,8 @@ fn list(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
             .cursor_pointer()
             .hover(move |d| d.bg(fade(th2.accent, 0.9)))
             .on_click(cx.listener(|s, _, _, cx| {
+                close_edit(s, cx);
                 s.tasks.composing = true;
-                s.task_editing = None;
                 cx.notify();
             }))
             .child("+ New task"),
@@ -3608,8 +3673,8 @@ fn composer(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                     "Cancel",
                     Btn::Ghost,
                     cx.listener(|s, _, _, cx| {
+                        close_edit(s, cx);
                         s.tasks.composing = false;
-                        s.task_editing = None;
                         cx.notify();
                     }),
                 ))
@@ -3836,6 +3901,92 @@ mod tests {
                 "Send it"
             ]
         );
+    }
+
+    /// An edit borrows the new task's fields: what was typed there came back as the other task's
+    /// text, and an edit left by a click on another task was lost.
+    #[gpui::test]
+    fn an_edit_gives_the_new_task_back_its_fields(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = app(cx);
+        app.update_in(cx, |s, _, cx| {
+            let typed = NewTask {
+                goal: "Plan a trip".into(),
+                steps: vec!["Find flights".into(), "Find a hotel".into()],
+                done_when: "names a price".into(),
+                planning: "disabled".into(),
+                repeat: false,
+                days: 0b000_0011,
+                time: "6 pm".into(),
+            };
+            fill(s, typed.clone(), cx);
+            let daily = ScheduledRecord {
+                id: "daily".into(),
+                revision: 2,
+                goal: "Find evidence".into(),
+                steps: vec!["collect".into()],
+                planning: "initial".into(),
+                scope: vec![],
+                acceptance: vec!["cites each paper".into()],
+                schedule: String::new(),
+                next_due: None,
+                enabled: true,
+                catch_up: String::new(),
+                overlap: String::new(),
+            };
+            let rule = (saved("UTC", 7, 45), Policy::default());
+            s.task_rules = [("daily".to_owned(), rule)].into();
+            let open = |s: &mut Ecl, item: &ScheduledRecord, cx: &mut Context<Ecl>| {
+                let item = item.clone();
+                edit(
+                    s,
+                    &item.goal,
+                    &item.steps,
+                    &item.planning,
+                    &item.acceptance,
+                    Some(item.clone()),
+                    cx,
+                )
+            };
+            open(s, &daily, cx);
+            let shown = fields(s, cx);
+            assert_eq!(
+                (shown.goal.as_str(), shown.time.as_str(), shown.repeat),
+                ("Find evidence", "7:45 am", true)
+            );
+            // Left for another view, and opened again after a run moved the schedule on.
+            s.task_goal
+                .update(cx, |i, cx| i.set_text("Find more evidence", cx));
+            s.tasks.composing = false;
+            let ran = ScheduledRecord {
+                revision: 3,
+                ..daily.clone()
+            };
+            open(s, &ran, cx);
+            assert_eq!(fields(s, cx).goal, "Find more evidence");
+            assert!(s.tasks.composing);
+            // Another task's edit takes the fields, and still knows the new task.
+            edit(s, "Tidy up", &["sort".into()], "initial", &[], None, cx);
+            assert_eq!(
+                (fields(s, cx).goal.as_str(), fields(s, cx).repeat),
+                ("Tidy up", false)
+            );
+            assert!(s.task_editing.is_none());
+            close_edit(s, cx);
+            assert_eq!(fields(s, cx), typed, "closed");
+            open(s, &daily, cx);
+            empty_composer(s, cx);
+            assert_eq!(fields(s, cx), typed, "saved");
+            assert!(s.task_editing.is_none());
+            // With no edit open, a save empties the new task and keeps its day and time.
+            empty_composer(s, cx);
+            let empty = NewTask {
+                goal: String::new(),
+                steps: vec![],
+                done_when: String::new(),
+                ..typed
+            };
+            assert_eq!(fields(s, cx), empty);
+        });
     }
 
     /// A run whose steps and tool calls move its revision `moves` times, once after each read,

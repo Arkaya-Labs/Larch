@@ -740,6 +740,29 @@ pub fn retry_child_request(
     })
 }
 
+/// What the composer's fields hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewTask {
+    pub goal: String,
+    pub steps: Vec<String>,
+    /// One criterion per line, as typed.
+    pub done_when: String,
+    pub planning: String,
+    pub repeat: bool,
+    /// The weekdays it repeats on: bit 0 is Monday.
+    pub days: u8,
+    pub time: String,
+}
+
+/// An edit of a saved task or schedule, which borrows the new task's fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edit {
+    /// What it opened on: opened on the same again, it goes on where the user left it.
+    pub opened: NewTask,
+    /// The new task the fields held before, put back when the edit closes.
+    pub aside: NewTask,
+}
+
 pub trait Host {
     fn snapshot(&self) -> Result<Vec<Record>, String>;
 }
@@ -768,6 +791,8 @@ pub struct Model {
     pub step: Option<String>,
     /// The new-task composer is open in the center.
     pub composing: bool,
+    /// Set while the composer's fields hold an edit, also behind another view.
+    pub edit: Option<Edit>,
     /// The week the calendar shows, in weeks from this one.
     pub week: i32,
     /// The day the Day view shows, in days from today.
@@ -860,6 +885,7 @@ impl Model {
             selected: self.selected.take(),
             step: self.step.take(),
             composing: self.composing,
+            edit: self.edit.take(),
             week: self.week,
             day: self.day,
             view: self.view,
