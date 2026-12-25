@@ -242,11 +242,34 @@ fn every(seconds: u32) -> String {
     }
 }
 
+/// This computer's time zone, where the scheduler knows it.
+fn here() -> Option<chrono_tz::Tz> {
+    iana_time_zone::get_timezone().ok()?.parse().ok()
+}
+
+/// The time zone a rule's time is in, when that is not `here`: saved on a computer that has moved
+/// since, "7:45 am" alone reads as this computer's.
+fn other_zone(rule: &Schedule, here: Option<chrono_tz::Tz>) -> Option<chrono_tz::Tz> {
+    match rule {
+        Schedule::Calendar { timezone, .. } if Some(*timezone) != here => Some(*timezone),
+        _ => None,
+    }
+}
+
 /// A rule in a few words, for the list.
 pub(crate) fn rule_label(rule: &Schedule) -> String {
+    label_from(rule, here())
+}
+
+/// [`rule_label`] on a computer in time zone `here`.
+fn label_from(rule: &Schedule, here: Option<chrono_tz::Tz>) -> String {
     match rule {
         Schedule::Calendar { time, days, .. } => {
-            format!("{} · {}", larch_app::task::weekdays(*days), clock(*time))
+            let label = format!("{} · {}", larch_app::task::weekdays(*days), clock(*time));
+            match other_zone(rule, here) {
+                Some(zone) => format!("{label} ({zone})"),
+                None => label,
+            }
         }
         Schedule::Interval { anchor, seconds } => format!(
             "{} · from {}",
@@ -686,14 +709,11 @@ fn save_schedule(s: &mut Ecl, draft: Draft, cx: &mut Context<Ecl>) {
                     return;
                 }
             };
-            let here = iana_time_zone::get_timezone()
-                .ok()
-                .and_then(|tz| tz.parse::<chrono_tz::Tz>().ok());
             let Some(time) = NaiveTime::from_hms_opt(h, m, 0) else {
                 return;
             };
             let rule = kept.as_ref().map(|(rule, _)| rule);
-            match calendar_rule(rule, here, Utc::now(), time, s.task_days) {
+            match calendar_rule(rule, here(), Utc::now(), time, s.task_days) {
                 Some(rule) => rule,
                 None => {
                     s.say("This computer's time zone is not one the scheduler knows, so a time of day cannot be saved.");
@@ -3370,13 +3390,14 @@ fn composer(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
     };
     let can_author = crate::tasks_model::can_author(s.tasks.capabilities);
     let editing = s.task_editing.is_some();
-    // A schedule the composer cannot set (an interval, a one-off) keeps its own rule.
-    let fixed = s
-        .task_editing
-        .as_ref()
+    let edited = (s.task_editing.as_ref())
         .and_then(|e| s.task_rules.get(&e.id))
-        .map(|(rule, _)| rule)
-        .filter(|rule| !matches!(rule, Schedule::Calendar { .. }));
+        .map(|(rule, _)| rule);
+    // A schedule the composer cannot set (an interval, a one-off) keeps its own rule.
+    let fixed = edited.filter(|rule| !matches!(rule, Schedule::Calendar { .. }));
+    // The edit keeps the rule's zone, so the time typed is that zone's.
+    let zone = (edited.and_then(|rule| other_zone(rule, here())))
+        .map(|z| div().text_color(th.ink2).child(format!("{z} time")));
     let field = |label: &str, input: AnyElement| {
         div()
             .flex()
@@ -3443,6 +3464,7 @@ fn composer(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                         .when(s.task_repeat, |d| {
                             d.child(div().text_color(th.ink2).child("at"))
                                 .child(div().w(u(120.)).child(boxed(th, s.task_time.clone())))
+                                .children(zone)
                         }),
                 )
                 .when(s.task_repeat, |d| {
@@ -4084,6 +4106,21 @@ mod tests {
             matches!(calendar_rule(None, angeles, now, at(8, 0), 1), Some(Schedule::Calendar { timezone, .. }) if Some(timezone) == angeles)
         );
         assert_eq!(calendar_rule(None, None, now, at(8, 0), 1), None);
+    }
+
+    /// The list and the editor name a schedule's zone once the computer is in another one.
+    #[test]
+    fn a_schedule_from_another_time_zone_names_it() {
+        let rule = saved("America/New_York", 7, 45);
+        let zone = |name: &str| name.parse::<chrono_tz::Tz>().ok();
+        assert_eq!(
+            label_from(&rule, zone("America/Los_Angeles")),
+            "Every day · 7:45 am (America/New_York)"
+        );
+        let home = zone("America/New_York");
+        assert_eq!(label_from(&rule, home), "Every day · 7:45 am");
+        assert_eq!(other_zone(&rule, home), None);
+        assert_eq!(other_zone(&rule, None), home, "an unknown zone says so");
     }
 
     /// The service runs only a rule that names the zone rules it was built with, so an edit must
