@@ -855,6 +855,11 @@ pub struct Panel {
     boxing: bool,
     /// The number of the newest read begun; only that read's result is taken (`takes`).
     reads: u64,
+    /// The file and the chat of that read while it runs: a second one of the same waits for it,
+    /// since on a drive that does not answer each would hold another worker thread for good.
+    reading: Option<(String, Option<String>)>,
+    /// A read was asked for meanwhile, so the file is read once more when this one ends.
+    again: bool,
 }
 
 impl Panel {
@@ -914,6 +919,12 @@ impl Ecl {
     fn read_file(&mut self, path: String, if_stale: bool, cx: &mut Context<Self>) {
         let was = (self.file.shown.clone()).filter(|s| if_stale && s.path == path);
         let (core, chat) = (self.core.clone(), self.open.clone());
+        let this_file = Some((path.clone(), chat.clone()));
+        if self.file.reading == this_file {
+            self.file.again = true;
+            return;
+        }
+        (self.file.reading, self.file.again) = (this_file, false);
         self.file.reads += 1;
         let (number, of, beside) = (self.file.reads, path.clone(), chat.clone());
         let task = cx.background_spawn(async move {
@@ -937,10 +948,14 @@ impl Ecl {
             Some(shown)
         });
         cx.spawn(async move |this, cx| {
-            let Some(shown) = task.await else { return };
+            let shown = task.await;
             this.update(cx, |s, cx| {
                 // Another file, chat or read may have come while this one was read.
-                if s.file.takes(number, &of, &beside, &s.open) {
+                let ours = s.file.takes(number, &of, &beside, &s.open);
+                if ours {
+                    s.file.reading = None;
+                }
+                if let (true, Some(shown)) = (ours, shown) {
                     // A selection was in the lines this replaces.
                     if s.sel.holds(select::FILE) {
                         s.sel.clear();
@@ -949,6 +964,9 @@ impl Ecl {
                     (s.file.boxed, s.file.boxing) = (None, false);
                     s.file.shown = Some(shown);
                     cx.notify();
+                }
+                if ours && s.file.again {
+                    s.read_file(of, false, cx);
                 }
             })
             .ok();
@@ -2676,6 +2694,36 @@ mod tests {
         cx.run_until_parked();
         assert!(!cx.has_pending_prompt());
         assert_eq!(app.update_in(cx, |s, _, cx| text(s, cx)), "later\n");
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// Coming back to the window while the file is still being read starts no second read beside
+    /// the first: one more follows it, for what may have changed meanwhile.
+    #[gpui::test]
+    fn a_file_still_being_read_is_not_read_beside_itself(cx: &mut gpui::TestAppContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        let file = std::env::temp_dir().join(format!("larch-again-{}.txt", std::process::id()));
+        std::fs::write(&file, "ours\n").unwrap();
+        let path = file.to_str().unwrap().to_owned();
+        app.update_in(cx, |s, _, cx| {
+            let before = s.file.reads;
+            s.open_file(path.clone(), cx);
+            for _ in 0..5 {
+                s.refresh_file(cx);
+            }
+            s.open_file(path.clone(), cx);
+            assert_eq!(s.file.reads, before + 1);
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, cx| {
+            assert_eq!(s.file.reads, 2, "one read more, after the first");
+            assert!(s.file.reading.is_none() && s.file.shown.is_some());
+            // Another file does not wait for this one, and a read that has ended holds nothing.
+            s.refresh_file(cx);
+            s.open_file(full("larch-no-such-file"), cx);
+            assert_eq!(s.file.reads, 4);
+        });
         std::fs::remove_file(&file).unwrap();
     }
 
