@@ -692,6 +692,9 @@ fn serve_inner(
         Some(factory) => Some(factory(actor.0.clone(), stop.clone())?),
         None => None,
     };
+    if let Some((driver, _)) = &components {
+        settle_reads(&actor.0, &**driver)?;
+    }
     // Only now, since a factory may load a model for minutes: a client that connected meanwhile
     // would give up on its request, which then ran all the same.
     let (mut listener, endpoint_path) = listen(&dir)?;
@@ -882,6 +885,40 @@ fn reply_bytes(reply: &Response) -> serde_json::Result<Vec<u8>> {
 }
 
 /// 32 random bytes as hex: the service token, and on Windows the pipe's unguessable name.
+/// Settles, as one that did not happen, each effect an earlier start left unresolved that `driver`
+/// says only read. A run with an unresolved effect can be neither resumed nor deleted, and nobody
+/// can look up whether a page was read. Its run stays as it was: the user retries it.
+fn settle_reads(
+    actor: &ActorHandle,
+    driver: &dyn crate::execution::Driver,
+) -> Result<(), String> {
+    use crate::types::{EffectStatus, RunStatus};
+    for run in actor.list()? {
+        // The states `ReconcileEffect` takes; no attempt is live yet.
+        if !matches!(
+            run.status,
+            RunStatus::Waiting | RunStatus::Paused | RunStatus::Cancelled
+        ) {
+            continue;
+        }
+        let reads = (run.effects.iter())
+            .filter(|(_, e)| e.status == EffectStatus::Uncertain && driver.read_only_effect(e));
+        for (revision, (effect_id, _)) in (run.revision..).zip(reads) {
+            actor.execute(
+                run.id.clone(),
+                CommandEnvelope {
+                    id: format!("service.settle-read:{revision}"),
+                    expected_revision: revision,
+                    command: Command::ReconcileEffect {
+                        effect_id: effect_id.clone(),
+                        receipt: None,
+                    },
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
 fn random_hex() -> Result<String, String> {
     let mut random = [0u8; 32];
     getrandom::fill(&mut random).map_err(|e| e.to_string())?;
