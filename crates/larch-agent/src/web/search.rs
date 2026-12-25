@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use crate::{
     config,
     memory::dates,
+    run,
     skills::web_answer,
     tool::{Builtin, Tool, ToolCtx, ToolError, str_arg, whole_arg},
 };
@@ -170,7 +171,8 @@ fn call_at(
 /// with some: the keyed ones, then the free ones, each tried once. One provider's "no results"
 /// moves on to the next, and is never cached, so it cannot hide a page for a day. `url` gives a
 /// provider's address. With `recent`, each provider is asked for the past week's results only,
-/// and the result is cached for `RECENT_FOR`; Mojeek, which has no such filter, is skipped. Each search leaves a line in `log.jsonl`.
+/// and the result is cached for `RECENT_FOR`, as one for a query about now is (`moves`); Mojeek,
+/// which has no such filter, is skipped. Each search leaves a line in `log.jsonl`.
 /// With `web_answer::race`, the providers no cache answers are asked two at a time (`chain`).
 fn search(
     dir: &Path,
@@ -182,7 +184,6 @@ fn search(
     chain(dir, query, keys, recent, url, web_answer::race())
 }
 
-/// `search`, with `race` given rather than read from the environment.
 /// Starts loading the OS's trusted certificates on a thread of its own, once per process. ureq
 /// loads them the first time any HTTP agent is built, and every other request waits for that
 /// load: on macOS, which reads them from the keychain, it took 3.5-5 s on the M5 CI runner
@@ -197,6 +198,7 @@ pub fn warm() {
     });
 }
 
+/// `search`, with `race` given rather than read from the environment.
 fn chain(
     dir: &Path,
     query: &str,
@@ -223,7 +225,10 @@ fn chain(
     if recent {
         same.push_str("\0week");
     }
-    let age = if recent { RECENT_FOR } else { CACHE_FOR };
+    let age = match recent || moves(query) {
+        true => RECENT_FOR,
+        false => CACHE_FOR,
+    };
     let order = keyed.iter().chain(&free[turn..]).chain(&free[..turn]);
     // With `race`, the providers left after the cache reads are asked two at a time.
     let mut ready = Vec::new();
@@ -340,6 +345,15 @@ fn chain(
     }))
 }
 
+/// Whether the answer to `query` changes by the hour: it asks for the newest, for now, or for days
+/// that today is one of ("the score tonight").
+fn moves(query: &str) -> bool {
+    let today = dates::iso(&run::today()).unwrap_or(i64::MAX);
+    web_answer::asks_latest(query)
+        || dates::relative(query, today).is_some_and(|(_, last)| last >= today)
+        || (query.split(|c: char| !c.is_alphanumeric())).any(|w| w.eq_ignore_ascii_case("now"))
+}
+
 /// Whether `p`'s results may be cached: Brave's API terms (3(b)(i)) allow only transient storage.
 fn keeps(p: Provider) -> bool {
     p != Provider::Brave
@@ -362,7 +376,9 @@ fn settle(
     let name = format!("{p:?}");
     match got {
         Ok(hits) if hits.is_empty() => {
-            **empty = true;
+            // Mojeek's own index is small: a page it lacks may well be on the web, which the
+            // providers that failed could not say.
+            **empty |= p != Provider::Mojeek;
             reasons.push(format!("{name}: no results"));
         }
         Ok(hits) => {
@@ -371,10 +387,15 @@ fn settle(
                 fs::create_dir_all(dir.join("cache")).map_err(io("cache"))?;
                 let json = serde_json::to_string(&hits).expect("strings serialize");
                 fs::write(&cached, json).map_err(io("cache"))?;
-                for old in fs::read_dir(dir.join("cache")).map_err(io("cache"))? {
-                    let old = old.map_err(io("cache"))?.path();
-                    if fresh(&old, CACHE_FOR).is_none() {
-                        fs::remove_file(old).map_err(io("cache"))?;
+                // Another search at once removes the same files, so one that is gone already, or
+                // that stays (Windows, while it is read), fails nothing: the next search tries it.
+                for old in fs::read_dir(dir.join("cache"))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
+                    if fresh(&old.path(), CACHE_FOR).is_none() {
+                        let _ = fs::remove_file(old.path());
                     }
                 }
             }
@@ -403,7 +424,7 @@ fn week_ago() -> String {
 }
 
 /// Why a provider gave no results: `Down` marks it down for `DOWN_FOR`; `Skip` fails this call
-/// only, as no connection or a refused key may be fixed before the next.
+/// only, as no connection, a refused key or a refused query may be fixed before the next.
 enum Fail {
     Down(String),
     Skip(String),
@@ -443,7 +464,8 @@ fn fetch(
         Provider::Exa => (
             agent.post(url).set("x-api-key", key),
             Some(json!({"query": query, "numResults": MAX_N,
-                "contents": {"text": {"maxCharacters": SNIPPET}}})),
+                // Past what `cut` keeps, which cuts it at a space.
+                "contents": {"text": {"maxCharacters": 2 * SNIPPET}}})),
         ),
         Provider::DuckDuckGoHtml | Provider::DuckDuckGoLite | Provider::Mojeek => {
             (agent.get(url).query("q", query), None)
@@ -478,6 +500,10 @@ fn fetch(
         // A free provider's 403 is its bot block: a key is the way past it too.
         Err(ureq::Error::Status(code @ (403 | 429), _)) => {
             Err(Fail::Down(format!("rate-limited (HTTP {code})")))
+        }
+        // It refuses this query, one too long for it, and may take the next.
+        Err(ureq::Error::Status(code @ (400 | 413 | 414 | 422), _)) => {
+            Err(Fail::Skip(format!("HTTP {code}")))
         }
         Err(ureq::Error::Status(code, _)) => Err(Fail::Down(format!("HTTP {code}"))),
         Err(ureq::Error::Transport(e)) => Err(Fail::Skip(e.kind().to_string())),
@@ -634,40 +660,27 @@ fn parse(p: Provider, body: &str) -> Result<Vec<Hit>, String> {
         .collect())
 }
 
-/// `html` as text, cut to `SNIPPET` bytes.
+/// `html` as text of at most `SNIPPET` bytes, cut at a space: half a number reads as another one.
 fn cut(html: &str) -> String {
-    let mut text = text(html);
-    text.truncate(text.floor_char_boundary(SNIPPET));
-    text
+    let text = text(html);
+    if text.len() <= SNIPPET {
+        return text;
+    }
+    let more = " \u{2026}";
+    let end = text.floor_char_boundary(SNIPPET - more.len());
+    let end = match text[end..].starts_with(' ') {
+        true => end,
+        false => text[..end].rfind(' ').unwrap_or(end),
+    };
+    format!("{}{more}", &text[..end])
 }
 
 /// HTML as plain text: tags dropped, entities decoded, runs of white space one space.
 fn text(html: &str) -> String {
-    static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]*>").expect("valid"));
-    static ENTITY: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"&(#[xX][0-9a-fA-F]+|#[0-9]+|[a-z]+);").expect("valid"));
-    let plain = TAG.replace_all(html, "");
-    let decoded = ENTITY.replace_all(&plain, |c: &regex::Captures| {
-        let name = &c[1];
-        let code = match name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => name.strip_prefix('#').and_then(|d| d.parse().ok()),
-        };
-        let named = match name {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            "nbsp" => Some(' '),
-            "rsaquo" => Some('\u{203a}'),
-            _ => None,
-        };
-        match named.or(code.and_then(char::from_u32)) {
-            Some(c) => c.to_string(),
-            None => c[0].to_owned(),
-        }
-    });
+    // A provider's plain text can hold a "<" that starts no tag.
+    static TAG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"</?[A-Za-z!][^>]*>").expect("valid"));
+    let decoded = super::extract::decode(&TAG.replace_all(html, ""));
     decoded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -1532,6 +1545,99 @@ mod tests {
         let server = serve(vec![(200, fixture("duckduckgo_html.html"))]);
         search(dir.path(), "x", &[], false, server.url()).unwrap();
         assert!(!stale.exists() && young.exists());
+    }
+
+    #[test]
+    fn searches_at_once_that_clear_the_same_stale_files_all_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let old = SystemTime::now() - CACHE_FOR - Duration::from_secs(60);
+        for i in 0..400 {
+            let file = fs::File::create(cache.join(format!("{i}.json"))).unwrap();
+            file.set_modified(old).unwrap();
+        }
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for i in 0..4 {
+                let (dir, start) = (dir.path(), &start);
+                s.spawn(move || {
+                    let query = format!("q{i}");
+                    let hit = parse(Provider::DuckDuckGoHtml, &fixture("duckduckgo_html.html"));
+                    start.wait();
+                    let got = settle(
+                        dir,
+                        (&query, &query, false),
+                        Provider::DuckDuckGoHtml,
+                        hit.map_err(Fail::Down),
+                        &mut (&mut Vec::new(), &mut false),
+                    );
+                    assert_eq!(got.expect("a list was found").unwrap().len(), 3);
+                });
+            }
+        });
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn a_query_a_provider_refuses_does_not_rest_it() {
+        // Brave answers 422 to a query over 400 characters, Tavily 400: the next one is fine.
+        let dir = tempfile::tempdir().unwrap();
+        let keys = [(Provider::Brave, Key("k".into()))];
+        let server = serve(vec![
+            (422, "{}".into()),
+            (200, fixture("duckduckgo_html.html")),
+            (200, fixture("brave.json")),
+        ]);
+        search(dir.path(), "x", &keys, false, server.url()).unwrap();
+        assert!(!dir.path().join("down/Brave").exists());
+        search(dir.path(), "m8", &keys, false, server.url()).unwrap();
+        assert_eq!(server.paths(), ["Brave", "DuckDuckGoHtml", "Brave"]);
+    }
+
+    #[test]
+    fn no_results_from_one_provider_while_the_others_are_blocked_is_a_failure() {
+        // The web may well have pages: the providers that could say so were rate-limited.
+        let dir = tempfile::tempdir().unwrap();
+        let server = serve(vec![
+            (429, String::new()),
+            (429, String::new()),
+            (200, "No pages found".into()),
+        ]);
+        let e = search(dir.path(), "x", &[], false, server.url()).unwrap_err();
+        assert!(e.to_string().contains("search is rate-limited"), "{e}");
+    }
+
+    #[test]
+    fn a_snippet_is_plain_text_cut_between_words() {
+        assert_eq!(
+            text("5 &lt; 7 &eacute; &pound;3 &ndash; &#150;"),
+            "5 < 7 é £3 – –"
+        );
+        // A provider's plain text holds signs that are no tags.
+        assert_eq!(
+            text("if x < 5 and y > 3, <b>stop</b>"),
+            "if x < 5 and y > 3, stop"
+        );
+        let long = format!("{} costs $1,299 today", "w".repeat(SNIPPET - 16));
+        let cut = cut(&long);
+        assert!(cut.ends_with("costs …") && cut.len() <= SNIPPET, "{cut}");
+    }
+
+    #[test]
+    fn a_search_about_right_now_is_not_answered_from_this_mornings_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = serve(vec![(200, fixture("duckduckgo_html.html")); 4]);
+        for (query, sent) in [("who won tonight", 2), ("rust book", 3)] {
+            search(dir.path(), query, &[], false, server.url()).unwrap();
+            let two_hours = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+            for file in fs::read_dir(dir.path().join("cache")).unwrap() {
+                let file = fs::File::options().write(true).open(file.unwrap().path());
+                file.unwrap().set_modified(two_hours).unwrap();
+            }
+            search(dir.path(), query, &[], false, server.url()).unwrap();
+            assert_eq!(server.paths().len(), sent, "{query}");
+        }
     }
 
     #[test]
