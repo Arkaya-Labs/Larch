@@ -2611,6 +2611,9 @@ thread_local! {
     /// Stands a value in for LARCH_EXPERT_STORE (`Some(None)`: unset).
     static FAKE_STORE: std::cell::Cell<Option<Option<&'static str>>> =
         const { std::cell::Cell::new(None) };
+    /// Stands a value in for LARCH_KV_SPILL_BYTES (`Some(None)`: unset).
+    static FAKE_SPILL: std::cell::Cell<Option<Option<&'static str>>> =
+        const { std::cell::Cell::new(None) };
     static FAKE_PROFILE: std::cell::RefCell<Option<(u64, Vec<u8>)>> =
         const { std::cell::RefCell::new(None) };
     /// Stands in for [`first_charge`]: the tiny fixture's experts are far under the real one.
@@ -2628,6 +2631,18 @@ fn cache_env() -> Option<String> {
         return v.map(str::to_owned);
     }
     std::env::var("LARCH_EXPERT_CACHE").ok()
+}
+
+/// Whether LARCH_KV_SPILL_BYTES keeps chats' KV off the disk: set to 0, or to no number, which the
+/// spill budget (`larch::set_kv_spill`) reads as 0 too. Unset, a load's history pages may still go to
+/// their file where [`EngineOptions::kv_spill_bytes`] is 0 (its default, which `larch chat` keeps).
+fn kv_off_disk() -> bool {
+    let bytes = |v: &str| v.trim().parse().unwrap_or(0usize);
+    #[cfg(test)]
+    if let Some(v) = FAKE_SPILL.get() {
+        return v.is_some_and(|v| bytes(v) == 0);
+    }
+    std::env::var_os("LARCH_KV_SPILL_BYTES").is_some_and(|v| v.to_str().map_or(0, bytes) == 0)
 }
 
 /// LARCH_EXPERT_STORE, as the loader reads it.
