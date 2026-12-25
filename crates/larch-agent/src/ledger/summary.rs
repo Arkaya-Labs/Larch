@@ -3,22 +3,27 @@
 //! docs describe them:
 //!
 //! - **One text read twice.** Entries of the same line of the same text (two copies of one
-//!   file) are one, counted once.
-//! - **One charge seen twice.** Two entries are one, counted once, when one comes from a text
-//!   that gave several entries (a statement) and the other from a text that gave one (a receipt,
-//!   a bill, a pay slip), are of one class (spending: a charge or a subscription; income; a bill
-//!   due; a renewal), name the same payee (`same_payee`: by `payee_key`, letters and digits, case
-//!   aside, one name being the other or the other with words after it, as a bank line's
-//!   "Tallowbrook Analytics" and the pay slip's "TALLOWBROOK ANALYTICS INC."), have the same
-//!   amount and the same date, and each is the other's only such match (copies of one line
-//!   count as one). Two receipts of one shop on one day for one sum are two payments, and so are
-//!   two lines of statements. A group is dated, categorized and named by its first entry (the
-//!   statement's line, for one seen twice), and every figure it is in carries the ids of all its
-//!   entries.
-//! - **Maybe seen twice.** A statement line and a single-sum text that match but for a date at
-//!   most `SAME_WITHIN_DAYS` days off, or that match more than one other, are counted apart, and
-//!   when neither was counted as one with another, the month of either lists the pair
-//!   (`Coverage::maybe_same`): nothing in the texts tells one payment seen twice from two.
+//!   file) are one, counted once, whatever kind each copy was read as.
+//! - **One account's days in two statements.** Lines of two texts that each gave several entries
+//!   (a month's statement, and an export of the last 90 days) are one, counted once, when they are
+//!   of one class (spending: a charge or a subscription; income; a bill due; a renewal), name the
+//!   same payee (`same_payee`: by `payee_key`, letters and digits, case aside, one name being the
+//!   other or the other with words after it, as a bank line's "Tallowbrook Analytics" and the pay
+//!   slip's "TALLOWBROOK ANALYTICS INC.") and have the same amount and date, and the two texts are
+//!   of one account (`Lines::one_account`): most lines of the days both cover agree so. Two such
+//!   lines of one text are two payments.
+//! - **One charge seen twice.** Two entries are one, counted once, when one comes from a statement
+//!   and the other from a text that gave one entry (a receipt, a bill, a pay slip), they are
+//!   alike in the same way, and each is the other's only such match (lines counted once count as
+//!   one). Two receipts of one shop on one day for one sum are two payments. A group is dated,
+//!   categorized and named by its first entry (the statement's line, for one seen twice), and
+//!   every figure it is in carries the ids of all its entries.
+//! - **Maybe seen twice.** What matches but for that is counted apart, and the month of either
+//!   lists the pair (`Coverage::maybe_same`), as nothing in the texts tells one payment seen twice
+//!   from two: lines of two statements not known to be of one account; a statement line and a
+//!   single-sum text at most `SAME_WITHIN_DAYS` days apart, or that match more than one other, when
+//!   neither was counted as one with another; and two single-sum texts of one day that no
+//!   statement line matches (an order's confirmation and its receipt).
 //! - **Spent** is the month's spending groups (dated from its first day to its last) by
 //!   category, and **income** its income groups. A refund, a negative charge, lowers its sum.
 //! - **Currencies** are never added together: a figure has one sum per currency. A group that
@@ -44,7 +49,10 @@
 //!   or overdue, is not listed.
 //! - **Renewals** from `today` to `RENEWALS_WITHIN_DAYS` days after it, the same way.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, HashMap, HashSet},
+};
 
 use chrono::{Datelike, Days, Months, NaiveDate};
 
@@ -56,6 +64,10 @@ use super::{
 /// Days apart a statement line and a receipt that match may be dated and be listed as maybe one
 /// charge: a statement may post a day or two after the receipt.
 pub const SAME_WITHIN_DAYS: u64 = 2;
+
+/// Different sums that lines two statements share must have, at the least, for the two to be of
+/// one account.
+const ACCOUNT_SUMS: usize = 2;
 
 /// Days after today that `Summary::renewals` reaches.
 pub const RENEWALS_WITHIN_DAYS: u64 = 60;
@@ -107,8 +119,8 @@ fn class(kind: Kind) -> Class {
 /// Entries counted as one: one charge as each source that shows it, the first the earliest.
 #[derive(Debug)]
 struct Group<'a> {
-    /// The entries: copies of one line by date, and after them those of the one text matched with
-    /// it (`groups`).
+    /// The entries: those of the statement lines that show it, copies of one line by date, and
+    /// after them those of the one text matched with it (`groups`).
     members: Vec<&'a Entry>,
     /// The first entry's `payee_key`.
     key: String,
@@ -168,89 +180,241 @@ pub fn payee_key(payee: &str) -> String {
     lowered.join(" ")
 }
 
+/// Entries by date, those of a day in the order of their ids.
+fn by_date(a: &&Entry, b: &&Entry) -> Ordering {
+    (a.date, &a.id).cmp(&(b.date, &b.id))
+}
+
+/// Two entries that may be one payment, the earlier first.
+fn pair<'a>(a: &'a Entry, b: &'a Entry) -> [&'a Entry; 2] {
+    match by_date(&a, &b).is_le() {
+        true => [a, b],
+        false => [b, a],
+    }
+}
+
+/// The lines the entries stand on, by date.
+struct Lines<'a> {
+    /// Each line's entries: one for each copy of its text, by date.
+    copies: Vec<Vec<&'a Entry>>,
+    /// Each line's `payee_key`.
+    keys: Vec<String>,
+    /// The lines of each text, by its SHA-256: a statement gives several, a receipt one.
+    texts: HashMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> Lines<'a> {
+    fn of(entries: &'a [Entry]) -> Lines<'a> {
+        // Copies of one line of one text, each by date, whatever kind each was read as.
+        let mut copies: HashMap<(&str, u32), Vec<&Entry>> = HashMap::new();
+        for e in entries {
+            let line = (e.source.sha256.as_str(), e.source.line);
+            copies.entry(line).or_default().push(e);
+        }
+        let mut copies: Vec<Vec<&Entry>> = (copies.into_values())
+            .map(|mut c| {
+                c.sort_by(by_date);
+                c
+            })
+            .collect();
+        copies.sort_by(|a, b| by_date(&a[0], &b[0]));
+        let mut texts: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, c) in copies.iter().enumerate() {
+            (texts.entry(c[0].source.sha256.as_str()).or_default()).push(i);
+        }
+        Lines {
+            keys: copies.iter().map(|c| payee_key(&c[0].payee)).collect(),
+            copies,
+            texts,
+        }
+    }
+
+    /// Line `i`'s first entry.
+    fn first(&self, i: usize) -> &'a Entry {
+        self.copies[i][0]
+    }
+
+    /// The text line `i` is of.
+    fn text(&self, i: usize) -> &'a str {
+        self.first(i).source.sha256.as_str()
+    }
+
+    /// Whether line `i` is of a text of several, a statement.
+    fn several(&self, i: usize) -> bool {
+        self.texts[self.text(i)].len() > 1
+    }
+
+    /// What lines that show one payment have in common, but for the payee and the day.
+    fn paid(&self, i: usize) -> (Class, Money) {
+        let e = self.first(i);
+        (class(e.kind), e.amount)
+    }
+
+    /// The lines of two statements that show one payee, sum and day, in pairs, by the two texts:
+    /// each line in at most one pair of two texts, so two like purchases of a day stay two.
+    fn shared(&self) -> BTreeMap<(&'a str, &'a str), Vec<(usize, usize)>> {
+        let mut alike: HashMap<_, BTreeMap<&str, Vec<usize>>> = HashMap::new();
+        for i in (0..self.copies.len()).filter(|&i| self.several(i)) {
+            let of_text = alike.entry((self.first(i).date, self.paid(i))).or_default();
+            of_text.entry(self.text(i)).or_default().push(i);
+        }
+        let mut shared: BTreeMap<(&str, &str), Vec<(usize, usize)>> = BTreeMap::new();
+        for of_text in alike.into_values() {
+            let texts: Vec<(&str, Vec<usize>)> = of_text.into_iter().collect();
+            for (n, (a, in_a)) in texts.iter().enumerate() {
+                for (b, in_b) in &texts[n + 1..] {
+                    let mut left = in_b.clone();
+                    for &i in in_a {
+                        let like = |&j: &usize| same_payee(&self.keys[i], &self.keys[j]);
+                        if let Some(at) = left.iter().position(like) {
+                            let pair = (i, left.remove(at));
+                            shared.entry((*a, *b)).or_default().push(pair);
+                        }
+                    }
+                }
+            }
+        }
+        shared.values_mut().for_each(|pairs| pairs.sort_unstable());
+        shared
+    }
+
+    /// Whether the lines that two statements share, `pairs`, say that both are of one account:
+    /// they are of at least `ACCOUNT_SUMS` sums, and two thirds of those either has in the days
+    /// both cover. Two cards that pay one fare on the same days are two.
+    fn one_account(&self, a: &str, b: &str, pairs: &[(usize, usize)]) -> bool {
+        // A text's lines are by date, as all lines are.
+        let day = |i: usize| self.first(i).date;
+        let days = |lines: &[usize]| (day(lines[0]), day(lines[lines.len() - 1]));
+        let (a, b) = (&self.texts[a], &self.texts[b]);
+        let ((a0, a1), (b0, b1)) = (days(a), days(b));
+        let both = a0.max(b0)..=a1.min(b1);
+        let inside = |lines: &[usize]| lines.iter().filter(|&&i| both.contains(&day(i))).count();
+        let sums: HashSet<Money> = pairs.iter().map(|&(i, _)| self.paid(i).1).collect();
+        sums.len() >= ACCOUNT_SUMS && pairs.len() * 3 >= inside(a).max(inside(b)) * 2
+    }
+
+    /// The lines in sets, each of one payment as the statements of one account show it, the sets
+    /// by their first lines; and the pairs of lines of two statements that may be one payment.
+    fn statements_joined(&self) -> (Vec<Vec<usize>>, Vec<(usize, usize)>) {
+        let mut sets: Vec<Vec<usize>> = (0..self.copies.len()).map(|i| vec![i]).collect();
+        // The set each line is in.
+        let mut of: Vec<usize> = (0..self.copies.len()).collect();
+        let mut unsure = Vec::new();
+        for ((a, b), pairs) in self.shared() {
+            if !self.one_account(a, b, &pairs) {
+                unsure.extend(pairs);
+                continue;
+            }
+            for (i, j) in pairs {
+                let (to, from) = (of[i].min(of[j]), of[i].max(of[j]));
+                // A payment has one line in each text, through whatever third statement.
+                let twice = (sets[from].iter())
+                    .any(|&k| sets[to].iter().any(|&m| self.text(k) == self.text(m)));
+                if to != from && !twice {
+                    let joined = std::mem::take(&mut sets[from]);
+                    joined.iter().for_each(|&k| of[k] = to);
+                    sets[to].extend(joined);
+                }
+            }
+        }
+        unsure.retain(|&(i, j)| of[i] != of[j]);
+        sets.retain(|s| !s.is_empty());
+        (sets, unsure)
+    }
+}
+
 /// The groups of `entries`, by date, and the pairs maybe seen twice, the earlier first: see the
-/// module's first three rules.
+/// module's first four rules.
 fn groups(entries: &[Entry]) -> (Vec<Group<'_>>, Vec<[&Entry; 2]>) {
-    // Copies of one line of one text, each by date.
-    let mut copies: HashMap<(&str, u32, Kind), Vec<&Entry>> = HashMap::new();
-    for e in entries {
-        let line = (e.source.sha256.as_str(), e.source.line, e.kind);
-        copies.entry(line).or_default().push(e);
-    }
-    let by_date = |a: &&Entry, b: &&Entry| (a.date, &a.id).cmp(&(b.date, &b.id));
-    let mut lines: Vec<Vec<&Entry>> = (copies.into_values())
-        .map(|mut c| {
-            c.sort_by(by_date);
-            c
-        })
+    let lines = Lines::of(entries);
+    let (sets, unsure) = lines.statements_joined();
+    let mut maybe: Vec<[&Entry; 2]> = (unsure.into_iter())
+        .map(|(i, j)| pair(lines.first(i), lines.first(j)))
         .collect();
-    lines.sort_by(|a, b| by_date(&a[0], &b[0]));
-    let firsts: Vec<&Entry> = lines.iter().map(|c| c[0]).collect();
-    let keys: Vec<String> = firsts.iter().map(|e| payee_key(&e.payee)).collect();
-    // The lines each text gave entries on: a statement gives several, a receipt one.
-    let mut per_text: HashMap<&str, HashSet<u32>> = HashMap::new();
-    for e in &firsts {
-        (per_text.entry(e.source.sha256.as_str()).or_default()).insert(e.source.line);
-    }
-    let several = |e: &Entry| per_text[e.source.sha256.as_str()].len() > 1;
+    let first = |s: usize| lines.first(sets[s][0]);
     let mut statement: HashMap<(Class, Money), Vec<usize>> = HashMap::new();
-    for (i, e) in firsts.iter().enumerate().filter(|(_, e)| several(e)) {
-        statement
-            .entry((class(e.kind), e.amount))
-            .or_default()
-            .push(i);
+    let mut alone: HashMap<(Class, Money), Vec<usize>> = HashMap::new();
+    for (s, set) in sets.iter().enumerate() {
+        let by_paid = match lines.several(set[0]) {
+            true => &mut statement,
+            false => &mut alone,
+        };
+        by_paid.entry(lines.paid(set[0])).or_default().push(s);
     }
+    let same = |s: usize, t: usize| {
+        (sets[s].iter())
+            .any(|&i| (sets[t].iter()).any(|&j| same_payee(&lines.keys[i], &lines.keys[j])))
+    };
     // Each single-sum line and the statement lines it matches within the days, and how many
-    // same-day matches each line has.
+    // same-day matches each has.
     let mut near: Vec<(usize, usize)> = Vec::new();
     let mut same_day: HashMap<usize, usize> = HashMap::new();
-    for (i, e) in firsts.iter().enumerate().filter(|(_, e)| !several(e)) {
-        for &j in statement
-            .get(&(class(e.kind), e.amount))
-            .into_iter()
-            .flatten()
-        {
-            let days = (e.date - firsts[j].date).num_days().unsigned_abs();
-            if same_payee(&keys[i], &keys[j]) && days <= SAME_WITHIN_DAYS {
-                near.push((i, j));
-                if days == 0 {
-                    *same_day.entry(i).or_default() += 1;
-                    *same_day.entry(j).or_default() += 1;
+    for (paid, singles) in &alone {
+        for &i in singles {
+            for &j in statement.get(paid).into_iter().flatten() {
+                let days = (first(i).date - first(j).date).num_days().unsigned_abs();
+                if days <= SAME_WITHIN_DAYS && same(i, j) {
+                    near.push((i, j));
+                    if days == 0 {
+                        *same_day.entry(i).or_default() += 1;
+                        *same_day.entry(j).or_default() += 1;
+                    }
                 }
             }
         }
     }
+    near.sort_unstable();
     let only = |k: usize| same_day.get(&k) == Some(&1);
     let mut partner: HashMap<usize, usize> = HashMap::new();
     for &(i, j) in &near {
-        if firsts[i].date == firsts[j].date && only(i) && only(j) {
+        if first(i).date == first(j).date && only(i) && only(j) {
             partner.insert(i, j);
             partner.insert(j, i);
         }
     }
-    let maybe = (near.iter())
-        .filter(|(i, j)| !partner.contains_key(i) && !partner.contains_key(j))
-        .map(|&(i, j)| {
-            let (a, b) = (firsts[i], firsts[j]);
-            match by_date(&a, &b).is_le() {
-                true => [a, b],
-                false => [b, a],
-            }
-        })
-        .collect();
-    let mut joined = vec![false; lines.len()];
-    let mut groups = Vec::new();
-    for (i, line) in lines.iter().enumerate() {
-        if joined[i] {
+    maybe.extend(
+        (near.iter())
+            .filter(|(i, j)| !partner.contains_key(i) && !partner.contains_key(j))
+            .map(|&(i, j)| pair(first(i), first(j))),
+    );
+    // Two texts of one sum each, of one day, that no statement shows: an order's confirmation
+    // and its receipt, or two purchases.
+    let shown: HashSet<usize> = near.iter().map(|&(i, _)| i).collect();
+    for ((class, _), singles) in &alone {
+        if !matches!(class, Class::Spending | Class::Income) {
             continue;
         }
-        let mut members = line.clone();
-        if let Some(&j) = partner.get(&i) {
-            joined[j] = true;
-            // The statement's line first, of their one day: it names what the account shows.
-            let (s, r) = if several(firsts[i]) { (i, j) } else { (j, i) };
-            members = lines[s].iter().chain(&lines[r]).copied().collect();
+        let left: Vec<usize> = (singles.iter().copied())
+            .filter(|i| !shown.contains(i))
+            .collect();
+        for (n, &i) in left.iter().enumerate() {
+            let next =
+                (left[n + 1..].iter()).find(|&&j| first(i).date == first(j).date && same(i, j));
+            maybe.extend(next.map(|&j| pair(first(i), first(j))));
         }
+    }
+    maybe.sort_by(|a, b| by_date(&a[0], &b[0]).then(by_date(&a[1], &b[1])));
+    let mut joined = vec![false; sets.len()];
+    let mut groups = Vec::new();
+    for s in 0..sets.len() {
+        if joined[s] {
+            continue;
+        }
+        let mut shown = sets[s].clone();
+        if let Some(&t) = partner.get(&s) {
+            joined[t] = true;
+            // The statement's lines first, of their one day: they name what the account shows.
+            let (a, b) = if lines.several(sets[s][0]) {
+                (s, t)
+            } else {
+                (t, s)
+            };
+            shown = sets[a].iter().chain(&sets[b]).copied().collect();
+        }
+        let members: Vec<&Entry> = shown
+            .iter()
+            .flat_map(|&i| lines.copies[i].clone())
+            .collect();
         groups.push(Group {
             key: payee_key(&members[0].payee),
             members,

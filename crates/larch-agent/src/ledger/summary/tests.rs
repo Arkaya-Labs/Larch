@@ -519,6 +519,131 @@ fn maybe_seen_twice() {
     );
 }
 
+/// What October 2026 shows spent, and the pairs of files it lists as maybe one payment.
+fn october(entries: &[Entry]) -> (Vec<Money>, Vec<[String; 2]>) {
+    let s = summarize(entries, day(2026, 10, 1), day(2026, 10, 31));
+    let spent = s.spent.values().flat_map(|t| t.amounts.clone()).collect();
+    let file = |e: &Entry| match &e.source.origin {
+        Origin::File { path } => path.display().to_string(),
+        other => format!("{other:?}"),
+    };
+    let mut maybe: Vec<[String; 2]> = (s.coverage.maybe_same.iter())
+        .map(|[a, b]| {
+            let mut files = [file(a), file(b)];
+            files.sort();
+            files
+        })
+        .collect();
+    maybe.sort();
+    (spent, maybe)
+}
+
+#[test]
+fn statements_that_cover_the_same_days_count_them_once() {
+    let line = |file: &str, payee: &str, minor, d| {
+        entry(file, Kind::Charge, payee, usd(minor), day(2026, 10, d))
+    };
+    // A month's statement and a 90-day export of one account, which holds that month too and
+    // names one shop with its branch; two coffees of one day are two in each.
+    let month = |file: &str, grocer: &str| {
+        [
+            line(file, "Larkspur Lane Rentals", 185_000, 1),
+            line(file, "Cafe Aurora", 450, 7),
+            line(file, "Cafe Aurora", 450, 7),
+            line(file, grocer, 6_210, 9),
+        ]
+    };
+    let mut entries = month("october.txt", "Corner Grocer").to_vec();
+    entries.extend(month("last-90-days.txt", "CORNER GROCER 0042"));
+    entries.push(entry(
+        "last-90-days.txt",
+        Kind::Charge,
+        "Cafe Aurora",
+        usd(450),
+        day(2026, 8, 7),
+    ));
+    assert_eq!(october(&entries), (vec![usd(192_110)], vec![]));
+    // A third export of the same days, and a receipt of one of its lines: still one month, and
+    // every source of a figure stays on it.
+    entries.extend(month("last-30-days.txt", "Corner Grocer"));
+    entries.push(line("receipt.txt", "Corner Grocer", 6_210, 9));
+    assert_eq!(october(&entries), (vec![usd(192_110)], vec![]));
+    let s = summarize(&entries, day(2026, 10, 1), day(2026, 10, 31));
+    assert_eq!(s.spent[&Category::Other].entries.len(), 13);
+}
+
+#[test]
+fn statements_of_two_accounts_are_not_one() {
+    let line = |file: &str, payee: &str, minor, d| {
+        entry(file, Kind::Charge, payee, usd(minor), day(2026, 10, d))
+    };
+    // Two cards of one household pay the same fare on two days: both count, and are listed.
+    let mut entries = Vec::new();
+    for (card, shop) in [("a.txt", "Corner Grocer"), ("b.txt", "Quillnest Books")] {
+        entries.extend([
+            line(card, "City Metro", 275, 5),
+            line(card, "City Metro", 275, 6),
+            line(card, shop, 1_000, 5),
+            line(card, shop, 1_100, 6),
+        ]);
+    }
+    let pair = ["a.txt".to_owned(), "b.txt".to_owned()];
+    let listed = vec![pair.clone(), pair.clone()];
+    assert_eq!(october(&entries), (vec![usd(5_300)], listed));
+    // Two cards that hold nothing but the fare are no more one account.
+    let fares: Vec<Entry> = (entries.iter())
+        .filter(|e| e.payee == "City Metro")
+        .cloned()
+        .collect();
+    let listed = vec![pair.clone(), pair.clone()];
+    assert_eq!(october(&fares), (vec![usd(1_100)], listed));
+    // One line alike is no overlap, however short the two are.
+    let entries = [
+        line("a.txt", "City Metro", 275, 5),
+        line("a.txt", "Corner Grocer", 1_000, 1),
+        line("b.txt", "City Metro", 275, 5),
+        line("b.txt", "Quillnest Books", 1_100, 9),
+    ];
+    assert_eq!(october(&entries), (vec![usd(2_650)], vec![pair]));
+}
+
+#[test]
+fn a_confirmation_and_a_receipt_of_one_day_are_listed() {
+    let one = |file: &str, d| {
+        let (payee, date) = ("Quillnest Books", day(2026, 10, d));
+        entry(file, Kind::Charge, payee, usd(6_420), date)
+    };
+    let pair = ["order.eml".to_owned(), "receipt.pdf".to_owned()];
+    let entries = [one("order.eml", 7), one("receipt.pdf", 7)];
+    assert_eq!(october(&entries), (vec![usd(12_840)], vec![pair]));
+    let entries = [one("order.eml", 7), one("receipt.pdf", 8)];
+    assert_eq!(october(&entries), (vec![usd(12_840)], vec![]));
+}
+
+#[test]
+fn a_file_saved_twice_counts_once_whatever_kind_each_read_gave() {
+    let line = entry(
+        "a/october.txt",
+        Kind::Charge,
+        "Streamly",
+        usd(1_549),
+        day(2026, 10, 5),
+    );
+    let source = Source {
+        origin: Origin::File {
+            path: "b/october.txt".into(),
+        },
+        ..line.source.clone()
+    };
+    let copy = Entry {
+        id: EntryId::of(&source, Kind::Subscription),
+        kind: Kind::Subscription,
+        source,
+        ..line.clone()
+    };
+    assert_eq!(october(&[line, copy]), (vec![usd(1_549)], vec![]));
+}
+
 #[test]
 fn subscriptions_and_their_price_changes() {
     struct Case {
