@@ -2394,7 +2394,7 @@ impl Scheduler {
         if let (Some(state), Some(&last)) = (checkpoint, blocks.last())
             && blocks.len() == n
         {
-            self.prefix.keep_checkpoint(last, state);
+            self.prefix.place_checkpoint(last, state);
         }
         if self.state_slots > 0
             && !blocks
@@ -3536,7 +3536,8 @@ impl Scheduler {
     }
 
     /// [`Self::reclaimable`], counting the pinned chains too when `pins`: what the pool could give
-    /// once every pin went cold.
+    /// once every pin went cold. Without `pins` a parked sequence's blocks on a pinned chain stay
+    /// out: letting the sequence go frees none of them.
     fn reclaimable_with(&self, excluded: &HashSet<u32>, pins: bool) -> usize {
         let mut live: HashSet<_> = self
             .reqs
@@ -3550,6 +3551,7 @@ impl Scheduler {
             .flat_map(|s| s.blocks.iter().copied())
             .chain(self.prefix.unpinned())
             .chain(self.prefix.blocks().filter(|_| pins))
+            .filter(|&b| pins || !self.prefix.is_pinned(b))
             .filter(|&b| !self.blocks.is_ghost(b))
             .filter(|b| !live.contains(b) && !excluded.contains(b))
             .collect::<HashSet<_>>()
@@ -9043,6 +9045,84 @@ mod tests {
         ));
         assert_eq!((s.take_cold(), s.prefix.pinned()), (vec![1], 0));
         s.check();
+    }
+
+    /// The blocks of a pinned document that a parked chat read are not room the chat would give: a
+    /// start that counted them found the pool short once it took them.
+    #[test]
+    fn a_start_beside_a_chat_parked_on_a_pinned_document_takes_the_pin() {
+        let lim = lim(Policy::DecodeFirst, 4, 512, 0.95);
+        let mut s = Scheduler::new(64);
+        s.configure_prefix_cache(usize::MAX);
+        s.prefix.turn_blocks = 16;
+        let mut t = 0;
+        let mut run = |s: &mut Scheduler, r| {
+            s.admit(r);
+            run_all(s, &lim, &[90], &mut t);
+        };
+        // A 40-block document, and a chat that asked about it and parked.
+        let doc: Vec<u32> = (0..640).map(|i| i % 190 + 1).collect();
+        s.prefix.pin(1, 0, doc.clone());
+        run(&mut s, req(1, doc.clone(), 1, 0).0);
+        let (r, rx, _) = req(2, [&doc[..], &[5; 20]].concat(), 1, 7);
+        run(&mut s, r);
+        assert_eq!((s.prefix.pinned(), cached(&rx)), (40, 640));
+        // One chat answers on 20 of the 24 blocks left, and another needs 7.
+        s.admit(req(3, (0..310).map(|i| 300 + i % 90).collect(), 60, 0).0);
+        step(&mut s, &lim, &[90], &mut 0);
+        let (r, rx, _) = req(4, (0..100).map(|i| 500 + i).collect(), 1, 0);
+        run(&mut s, r);
+        assert!(matches!(
+            rx.try_iter().last(),
+            Some(EngineEvent::Done { .. })
+        ));
+        assert_eq!(s.prefix.pinned(), 0, "the pin went cold");
+    }
+
+    /// Chats' checkpoints keep the budget full, each evicting only what it needs; a saved document's
+    /// import evicts them too, or it would be read from its start each time.
+    #[test]
+    fn a_hybrid_import_makes_room_for_its_checkpoint() {
+        let lim = lim(Policy::DecodeFirst, 4, 512, 0.95);
+        let mut s = Scheduler::new(256);
+        s.set_state_slots(4);
+        s.configure_prefix_cache(usize::MAX);
+        s.prefix.turn_blocks = 16;
+        // A fake state is 4 bytes a token, so two of these chats' 256-byte checkpoints fit.
+        s.prefix.state_budget = 700;
+        for id in 1..=3u32 {
+            s.admit(req(id.into(), (0..65).map(|i| id * 100 + i).collect(), 1, 0).0);
+            run_all(&mut s, &lim, &[90], &mut 0);
+        }
+        let held = |b: &u32| s.prefix.has_checkpoint(*b);
+        assert_eq!(s.prefix.blocks().filter(held).count(), 2, "full");
+        let doc: Vec<u32> = (0..64).collect();
+        s.prefix.pin(10, 0, doc.clone());
+        let blocks = s.alloc_pin(4).unwrap();
+        let state: Vec<u8> = doc.iter().flat_map(|t| t.to_le_bytes()).collect();
+        assert_eq!(
+            s.publish_pin(10, 0, &doc, blocks, Some(state.into())).len(),
+            4
+        );
+    }
+
+    /// A chat that read a pinned document in again published it; closing that chat is not the pin's
+    /// end.
+    #[test]
+    fn a_session_release_leaves_a_pinned_chain() {
+        let lim = lim(Policy::DecodeFirst, 4, 512, 0.95);
+        let mut s = Scheduler::new(128);
+        s.configure_prefix_cache(usize::MAX);
+        s.prefix.turn_blocks = 8;
+        let doc: Vec<u32> = (0..320).map(|i| i % 200 + 1).collect();
+        s.prefix.pin(1, 0, doc.clone());
+        let turn = [&doc[..], &[9; 21]].concat();
+        s.admit(req(2, turn.clone(), 1, 7).0);
+        run_all(&mut s, &lim, &[90], &mut 0);
+        assert_eq!((s.prefix.pinned(), s.prefix.len()), (20, 21));
+        s.release_session(7);
+        assert_eq!(s.prefix.pinned(), 20, "the document");
+        assert_eq!(s.prefix.len(), 20, "and nothing of the chat's own");
     }
 
     /// A pin goes cold only when that makes the room: a request short of blocks that a live
