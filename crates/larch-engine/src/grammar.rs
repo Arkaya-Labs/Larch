@@ -26,13 +26,17 @@ const DFA_LIMIT: usize = 64 << 20;
 /// Whitespace between JSON tokens: one space, or one newline and at most 16 spaces of indent, so
 /// a model cannot loop on whitespace.
 const WS: &str = r"(?: |\n {0,16})?";
+// Half a surrogate pair (`\ud83d` alone) passes, and serde_json then refuses the text. Asking for the
+// other half more than doubles the DFA of a list of string properties (20 optional ones: 4.8 to
+// 10.8 MB), so tools that compile today would be refused; models write emoji as they are.
 const STRING: &str = r#""(?:[^"\\\x00-\x1f]|\\["\\/bfnrt]|\\u[0-9a-fA-F]{4})*""#;
 // Bounded so serde_json reads every value as its type: an integer fits an i64 (and is not -0,
 // which it reads as a float), a number an f64
 // (a fraction of at most 17 digits, an exponent of two); unbounded digits would also let a model
-// loop forever, as whitespace would.
-const INTEGER: &str = r"(?:0|-?[1-9][0-9]{0,17})";
-const NUMBER: &str = r"-?(?:0|[1-9][0-9]{0,17})(?:\.[0-9]{1,17})?(?:[eE][+-]?[0-9]{1,2})?";
+// loop forever, as whitespace would. 19 digits, for the ids and nanosecond times that have as many;
+// an integer's up to 8999999999999999999, short of an i64's end.
+const INTEGER: &str = r"(?:0|-?(?:[1-9][0-9]{0,17}|[1-8][0-9]{18}))";
+const NUMBER: &str = r"-?(?:0|[1-9][0-9]{0,18})(?:\.[0-9]{1,17})?(?:[eE][+-]?[0-9]{1,2})?";
 /// How deep an untyped value nests: a regex cannot recurse.
 const ANY_DEPTH: u32 = 3;
 
@@ -126,35 +130,53 @@ pub fn between(pattern: &str, open: &str, close: &str) -> String {
 
 /// The JSON a schema describes, as a [`Grammar::pattern`]: `type` (and type lists), `properties`
 /// in schema order with `required` (optional ones skippable), `enum`, `const`, `items`,
-/// `anyOf`/`oneOf` and local `$ref`. `additionalProperties` is always false: no other key is
-/// written. Keywords that only narrow a value (`pattern`, `minLength`, `minimum`, ...) are
-/// ignored and the type still holds; an untyped value is any JSON value nested at most
-/// three deep. Whitespace between tokens and the digits of numbers are bounded (see `WS`,
-/// `INTEGER`, `NUMBER`).
+/// `anyOf`/`oneOf` (each alternative with the keywords beside them) and local `$ref`. An object with
+/// `properties` gets no other key, whatever `additionalProperties` says; without any, its keys are
+/// free and `additionalProperties` types their values. Keywords that only narrow a value (`pattern`,
+/// `minLength`, `minimum`, ...) are ignored and the type still holds; an untyped value is any JSON
+/// value nested at most three deep. Whitespace between tokens and the digits of numbers are bounded
+/// (see `WS`, `INTEGER`, `NUMBER`).
 pub fn json_schema_regex(schema: &Value) -> Result<String, GrammarError> {
-    value(schema, schema, &mut Vec::new())
+    value(schema, &[], schema, &mut Vec::new())
 }
 
 fn unsupported(what: impl fmt::Display) -> GrammarError {
     GrammarError::Unsupported(what.to_string())
 }
 
-fn value(s: &Value, root: &Value, refs: &mut Vec<String>) -> Result<String, GrammarError> {
+/// A schema and the ones it is an alternative or the `$ref` target of, itself first: all of them
+/// hold for the value.
+type Layers<'a> = [&'a Map<String, Value>];
+
+/// The first layer's `key`.
+fn get<'a>(o: &Layers<'a>, key: &str) -> Option<&'a Value> {
+    o.iter().find_map(|o| o.get(key))
+}
+
+/// The pattern of `s`, a value the schemas `beside` hold for too.
+fn value(
+    s: &Value,
+    beside: &Layers,
+    root: &Value,
+    refs: &mut Vec<String>,
+) -> Result<String, GrammarError> {
+    let empty = Map::new();
     let o = match s {
-        Value::Bool(true) => return Ok(any(ANY_DEPTH)),
+        Value::Bool(true) => &empty,
         Value::Object(o) => o,
         other => return Err(unsupported(format!("schema {other}"))),
     };
+    let layers = [&[o], beside].concat();
     if let Some(r) = o.get("$ref") {
         let r = r.as_str().ok_or_else(|| unsupported("non-string $ref"))?;
         if refs.iter().any(|x| x == r) {
             return Err(unsupported(format!("recursive $ref {r}")));
         }
         let target = (r.strip_prefix('#'))
-            .and_then(|p| root.pointer(p))
+            .and_then(|p| root.pointer(p).or_else(|| root.pointer(&unescape(p)?)))
             .ok_or_else(|| unsupported(format!("$ref {r}")))?;
         refs.push(r.into());
-        let out = value(target, root, refs);
+        let out = value(target, &layers, root, refs);
         refs.pop();
         return out;
     }
@@ -171,25 +193,36 @@ fn value(s: &Value, root: &Value, refs: &mut Vec<String>) -> Result<String, Gram
     for key in ["anyOf", "oneOf"] {
         if let Some(v) = o.get(key) {
             let v = v.as_array().ok_or_else(|| unsupported(key))?;
-            return alt(v.iter().map(|v| value(v, root, refs)));
+            return alt(v.iter().map(|v| value(v, &layers, root, refs)));
         }
     }
-    match o.get("type") {
-        Some(Value::String(t)) => typed(t, o, root, refs),
+    match get(&layers, "type") {
+        Some(Value::String(t)) => typed(t, &layers, root, refs),
         Some(Value::Array(ts)) => alt(ts.iter().map(|t| match t {
-            Value::String(t) => typed(t, o, root, refs),
+            Value::String(t) => typed(t, &layers, root, refs),
             other => Err(unsupported(format!("type {other}"))),
         })),
-        None if o.contains_key("properties") => typed("object", o, root, refs),
-        None if o.contains_key("items") => typed("array", o, root, refs),
+        None if get(&layers, "properties").is_some() => typed("object", &layers, root, refs),
+        None if get(&layers, "items").is_some() => typed("array", &layers, root, refs),
         None => Ok(any(ANY_DEPTH)),
         Some(other) => Err(unsupported(format!("type {other}"))),
     }
 }
 
+/// A `$ref`'s fragment without its percent escapes (`#/$defs/A%20B`); None where one is broken.
+fn unescape(pointer: &str) -> Option<String> {
+    let mut parts = pointer.split('%');
+    let mut out = parts.next()?.as_bytes().to_vec();
+    for part in parts {
+        out.push(u8::from_str_radix(part.get(..2)?, 16).ok()?);
+        out.extend(part[2..].bytes());
+    }
+    String::from_utf8(out).ok()
+}
+
 fn typed(
     t: &str,
-    o: &Map<String, Value>,
+    o: &Layers,
     root: &Value,
     refs: &mut Vec<String>,
 ) -> Result<String, GrammarError> {
@@ -199,32 +232,49 @@ fn typed(
         "integer" => INTEGER.into(),
         "boolean" => "(?:true|false)".into(),
         "null" => "null".into(),
-        "array" => array(&match o.get("items") {
-            Some(items) => value(items, root, refs)?,
+        "array" => array(&match get(o, "items") {
+            Some(items) => value(items, &[], root, refs)?,
             None => any(ANY_DEPTH - 1),
         }),
-        "object" => match o.get("properties") {
-            Some(Value::Object(props)) => {
-                let required: Vec<&str> = (o.get("required").and_then(Value::as_array))
-                    .map_or(Vec::new(), |r| r.iter().filter_map(Value::as_str).collect());
-                if let Some(k) = required.iter().find(|k| !props.contains_key(**k)) {
-                    return Err(unsupported(format!("required {k} has no property")));
-                }
-                let items = (props.iter())
-                    .map(|(k, v)| {
-                        let item = format!(
-                            "{}{WS}:{WS}{}",
-                            literal(&Value::String(k.clone())),
-                            value(v, root, refs)?
-                        );
-                        Ok((item, required.contains(&k.as_str())))
-                    })
-                    .collect::<Result<Vec<_>, GrammarError>>()?;
-                format!(r"\{{{WS}{}{WS}\}}", members(&items, 0, false))
+        "object" => {
+            // The outer schemas' first, and of one named twice the inner schema's.
+            let mut props: Vec<(&String, &Value)> = Vec::new();
+            for p in o.iter().rev().filter_map(|o| o.get("properties")) {
+                let p = (p.as_object()).ok_or_else(|| unsupported(format!("properties {p}")))?;
+                props.retain(|(k, _)| !p.contains_key(*k));
+                props.extend(p);
             }
-            Some(other) => return Err(unsupported(format!("properties {other}"))),
-            None => object(&any(ANY_DEPTH - 1)),
-        },
+            let required: HashSet<&str> = (o.iter().filter_map(|o| o.get("required")?.as_array()))
+                .flat_map(|r| r.iter().filter_map(Value::as_str))
+                .collect();
+            let listed = get(o, "properties").is_some();
+            let missing = |k: &&&str| !props.iter().any(|p| p.0 == **k);
+            if let Some(k) = required.iter().filter(|_| listed).find(missing) {
+                return Err(unsupported(format!("required {k} has no property")));
+            }
+            if props.is_empty() {
+                return Ok(match get(o, "additionalProperties") {
+                    Some(Value::Bool(false)) => format!(r"\{{{WS}\}}"),
+                    // The usual schema of a tool without arguments.
+                    None if listed => format!(r"\{{{WS}\}}"),
+                    Some(v) if !matches!(v, Value::Bool(true)) => {
+                        object(&value(v, &[], root, refs)?)
+                    }
+                    _ => object(&any(ANY_DEPTH - 1)),
+                });
+            }
+            let items = (props.iter())
+                .map(|(k, v)| {
+                    let item = format!(
+                        "{}{WS}:{WS}{}",
+                        literal(&Value::String((*k).clone())),
+                        value(v, &[], root, refs)?
+                    );
+                    Ok((item, required.contains(k.as_str())))
+                })
+                .collect::<Result<Vec<_>, GrammarError>>()?;
+            format!(r"\{{{WS}{}{WS}\}}", members(&items, 0, false))
+        }
         other => return Err(unsupported(format!("type {other}"))),
     })
 }
@@ -773,8 +823,9 @@ mod tests {
         );
         schema_ok(
             json!({"type": "integer"}),
-            &["0", "-12", "7"],
-            &["01", "1.5", "+1", "", "1234567890123456789", "-0"],
+            // The longest: ids of 64 bits and times in nanoseconds have 19 digits.
+            &["0", "-12", "7", "1234567890123456789"],
+            &["01", "1.5", "+1", "", "9223372036854775808", "-0"],
         );
         schema_ok(
             json!({"type": "number"}),
@@ -842,6 +893,73 @@ mod tests {
         }
     }
 
+    /// An alternative narrows the schema around it, it does not replace it.
+    #[test]
+    fn alternatives_keep_the_schema_around_them() {
+        let props = json!({"x": {"type": "string"}, "y": {"type": "integer"}});
+        for key in ["anyOf", "oneOf"] {
+            schema_ok(
+                json!({"type": "object", "properties": props,
+                       key: [{"required": ["x"]}, {"required": ["y"]}]}),
+                &[r#"{"x":"a"}"#, r#"{"y":1}"#, r#"{"x":"a","y":1}"#],
+                &["{}", "3", r#"{"y":"no"}"#, r#"{"z":[]}"#],
+            );
+            schema_ok(
+                json!({"properties": {"x": {"type": "string"}}, "required": ["x"],
+                       key: [{"properties": {"x": {"const": "a"}, "y": {"type": "null"}}}, true]}),
+                &[r#"{"x":"a","y":null}"#, r#"{"x":"b"}"#],
+                &[r#"{"x":"b","y":null}"#, "{}"],
+            );
+        }
+        schema_ok(
+            json!({"type": "string", "anyOf": [{"minLength": 1}, {"format": "uri"}]}),
+            &[r#""a""#],
+            &["null"],
+        );
+        schema_ok(
+            json!({"$defs": {"o": {"type": "object", "properties": props}},
+                   "$ref": "#/$defs/o", "required": ["y"]}),
+            &[r#"{"y":1}"#],
+            &["{}"],
+        );
+    }
+
+    /// An object with no properties of its own: a map typed by `additionalProperties`, a free one,
+    /// or the empty one of a tool without arguments.
+    #[test]
+    fn objects_without_properties() {
+        let (empty, one, text) = ("{}", r#"{"a":1}"#, r#"{"a":"b"}"#);
+        for (schema, texts, refused) in [
+            (json!({}), &[empty, one, text][..], &[][..]),
+            (
+                json!({"additionalProperties": true}),
+                &[empty, one, text],
+                &[],
+            ),
+            (json!({"additionalProperties": false}), &[empty], &[one]),
+            (
+                json!({"additionalProperties": {"type": "integer"}}),
+                &[empty, one],
+                &[text],
+            ),
+            (json!({"properties": {}}), &[empty], &[one]),
+            (
+                json!({"properties": {}, "additionalProperties": true}),
+                &[empty, one, text],
+                &[],
+            ),
+            (
+                json!({"properties": {}, "additionalProperties": {"type": "string"}}),
+                &[empty, text],
+                &[one],
+            ),
+        ] {
+            let mut schema = schema;
+            schema["type"] = json!("object");
+            schema_ok(schema, texts, refused);
+        }
+    }
+
     #[test]
     fn local_refs_and_recursion() {
         schema_ok(
@@ -850,6 +968,15 @@ mod tests {
             &[r#"{"x": 4}"#],
             &[r#"{"x": "4"}"#],
         );
+        // A name with a character a URI cannot hold comes escaped.
+        schema_ok(
+            json!({"$defs": {"List<é>": {"type": "integer"}, "50%": {"type": "null"}},
+                   "type": "array",
+                   "items": {"anyOf": [{"$ref": "#/$defs/List%3C%C3%A9%3E"}, {"$ref": "#/$defs/50%"}]}}),
+            &["[1,null]"],
+            &["[true]"],
+        );
+        assert!(json_schema_regex(&json!({"$ref": "#/a%zz"})).is_err());
         let recursive = json!({"$defs": {"t": {"type": "object",
             "properties": {"kids": {"type": "array", "items": {"$ref": "#/$defs/t"}}}}},
             "$ref": "#/$defs/t"});
