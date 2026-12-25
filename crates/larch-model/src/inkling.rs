@@ -1,9 +1,10 @@
 //! Inkling 2 Mini (`inkling2_loop`), as llama.cpp b12723 builds it (`src/models/inkling2.cpp` and
-//! `inkling2-loop.cpp`), through larch.h's ops on any device that has them (the CPU devices have all):
+//! `inkling2-loop.cpp`), through larch.h's ops on a device that has them (Metal and the CPU devices):
 //! - The loop: the prelude's layers, the core's run [`InklingCfg::passes`] times over shared weights,
-//!   then the coda's; each visit keeps its own K and V (KV layer = visit) and short-convolution state.
-//!   Passes after the first restart from the prelude's output and mix the previous pass in through
-//!   rank-`gate_rank` controllers on the Q, K, V and FFN inputs (`loop_gate`).
+//!   then the coda's; each visit keeps its own K and V (a full visit's in a layer of the KV pool, a
+//!   window visit's in its slot's ring) and short-convolution state. Passes after the first
+//!   restart from the prelude's output and mix the previous pass in through rank-`gate_rank`
+//!   controllers on the Q, K, V and FFN inputs (`loop_gate`).
 //! - Depth mixing: a layer's attention and FFN inputs, and the head's, are a softmax mix of the
 //!   finished blocks (`block` layers each) and the current state by learned queries (`depth_mix`);
 //!   the first layer of a block starts a new residual stream.
@@ -357,7 +358,8 @@ struct LoopW {
     forget: [W; CTRLS],
 }
 
-/// One layer visit: its physical layer and pass; its KV and state layer is its index.
+/// One layer visit: its physical layer and pass. Its state layer is its index, its layer in the KV
+/// pool or the ring [`Inkling`]'s `kv_at`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Visit {
     layer: u32,
@@ -1057,8 +1059,8 @@ impl Inkling {
         ops::loop_gate(s, x, msg, &gain, &forget, out)
     }
 
-    /// One visit of physical layer `vis.layer` at KV and state layer `v`: `blocks` (stack slots) and
-    /// `cur` as llama.cpp's `build_layer` updates them; `bank` the previous pass's states (stack
+    /// Visit `v` (its state layer), of physical layer `vis.layer`: `blocks` (stack slots) and `cur` as
+    /// llama.cpp's `build_layer` updates them; `bank` the previous pass's states (stack
     /// slots, contiguous) on a looped visit.
     #[allow(clippy::too_many_arguments)]
     fn layer(
