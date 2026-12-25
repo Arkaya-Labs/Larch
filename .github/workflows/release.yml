@@ -19,7 +19,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: release-${{ inputs.tag || github.ref }}
+  # The tag's name either way: a tag push's github.ref is refs/tags/vX.Y.Z, a dispatch passes vX.Y.Z.
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 env:
   CARGO_TERM_COLOR: always
@@ -183,7 +184,11 @@ jobs:
           python scripts/release-manifest.py --version "$VERSION" --stage dist/setup-*.tar.zst dist/larch-setup-* dist/larch-installer-*
   runtimes:
     needs: [version, cpu, setup, backends, metal]
-    if: ${{ !failure() && !cancelled() && (!inputs.from || inputs.from == 'build' || inputs.from == 'runtimes') && needs.version.outputs.runtimes != '[]' }}
+    # The stages from here on also run when the jobs before them were skipped (a resume from a later
+    # stage), but not after a failed or cancelled one. cancelled() covers the whole run only, not one
+    # job that never got a runner, and a cancelled job makes the next stage skipped, not cancelled:
+    # so each stage names every job before it and looks at their results.
+    if: ${{ !failure() && !cancelled() && !contains(needs.*.result, 'cancelled') && (!inputs.from || inputs.from == 'build' || inputs.from == 'runtimes') && needs.version.outputs.runtimes != '[]' }}
     strategy:
       fail-fast: false
       matrix:
@@ -241,8 +246,8 @@ jobs:
           fi
           python scripts/release-manifest.py --version "$VERSION" --stage "${files[@]}"
   audit:
-    needs: [version, runtimes]
-    if: ${{ !failure() && !cancelled() && inputs.from != 'draft' }}
+    needs: [version, cpu, setup, backends, metal, runtimes]
+    if: ${{ !failure() && !cancelled() && !contains(needs.*.result, 'cancelled') && inputs.from != 'draft' }}
     strategy:
       fail-fast: false
       matrix:
@@ -297,8 +302,8 @@ jobs:
           shopt -s failglob
           python scripts/release-manifest.py --version "$VERSION" --stage dist/reports/*.json
   draft:
-    needs: [version, audit]
-    if: ${{ !failure() && !cancelled() }}
+    needs: [version, cpu, setup, backends, metal, runtimes, audit]
+    if: ${{ !failure() && !cancelled() && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
