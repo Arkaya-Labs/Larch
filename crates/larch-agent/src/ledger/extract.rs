@@ -25,6 +25,7 @@ use super::{
     Category, Coverage, Currency, Dropped, Entry, EntryId, Extract, Kind, Money, MoneyError,
     Origin, Source, Unread,
     calendar::{Calendar, Found, due_year},
+    sums::writes,
 };
 use crate::{
     parse::Family,
@@ -655,76 +656,6 @@ fn payee_words(payee: &str) -> impl Iterator<Item = String> {
         .collect();
     let long = all.iter().any(|w| w.chars().count() >= 3);
     (all.into_iter()).filter(move |w| !long || w.chars().count() >= 3)
-}
-
-/// Characters around a number in which `writes` looks for its currency, a minus and blanks.
-const AROUND: usize = 16;
-
-/// Whether `line` writes `amount`, and with a minus, which the worker wrote as `written`: some
-/// run of digits and
-/// separators on the line, with a currency mark and blanks around it (no letter or digit just
-/// outside), reads with `Money::parse` as a sum in `amount`'s currency and of its size, and has
-/// `written`'s digits in their order, so "$1850.00" is on "$1,850.00" and "$12.5" is not on
-/// "$12.50". A minus on either side is the kind's business, not the digits'. When `bare`, the
-/// one currency the document names, is `amount`'s, a run with no mark is read in it if it writes
-/// the currency's minor digits, as a statement's rows do ("1,850.00"), so an account or reference
-/// number is never taken for a sum. None when it does not.
-fn writes(line: &str, written: &str, amount: Money, bare: Option<Currency>) -> Option<bool> {
-    let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
-    let want = digits(written);
-    let number = |c: char| c.is_ascii_digit() || c == ',' || c == '.';
-    // A character boundary at a letter or digit cuts a word or a number: no span starts or ends
-    // there.
-    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-    let mut at = 0;
-    while let Some(start) = line[at..]
-        .find(|c: char| c.is_ascii_digit())
-        .map(|s| at + s)
-    {
-        let end = (line[start..].find(|c: char| !number(c))).map_or(line.len(), |e| start + e);
-        let end = start + line[start..end].trim_end_matches([',', '.']).len();
-        at = end.max(start + 1);
-        if digits(&line[start..end]) != want {
-            continue;
-        }
-        let befores: Vec<usize> = iter::once(start)
-            .chain(line[..start].char_indices().rev().map(|(i, _)| i))
-            .take(AROUND + 1)
-            .filter(|&s| !word(line[..s].chars().next_back()))
-            .collect();
-        let afters: Vec<usize> = iter::once(end)
-            .chain(line[end..].char_indices().skip(1).map(|(i, _)| end + i))
-            .chain(iter::once(line.len()))
-            .take(AROUND + 1)
-            .filter(|&e| !word(line[e..].chars().next()))
-            .collect();
-        let same = |m: Money| {
-            m.currency == amount.currency && m.minor.unsigned_abs() == amount.minor.unsigned_abs()
-        };
-        // Whether the line writes it, and with a minus: a refund's.
-        let found = (befores.iter())
-            .flat_map(|&s| afters.iter().map(move |&e| (s, e)))
-            .filter_map(|(s, e)| Money::parse(&line[s..e]).ok().filter(|m| same(*m)))
-            .map(|m| m.minor < 0)
-            .max();
-        let run = &line[start..end];
-        let cents = amount.currency.minor_digits() as usize;
-        let alone = !word(line[..start].chars().next_back()) && !word(line[end..].chars().next());
-        let unmarked = bare == Some(amount.currency)
-            && alone
-            && cents > 0
-            && run
-                .rfind([',', '.'])
-                .is_some_and(|at| run.len() - at - 1 == cents)
-            && Money::parse(&format!("{run} {}", amount.currency)).is_ok_and(same);
-        if found.is_some() {
-            return found;
-        }
-        if unmarked {
-            return Some(line[..start].trim_end().ends_with('-'));
-        }
-    }
-    None
 }
 
 /// The ledger's workers on an engine: the real [`Extract`]. Each call is one `Workers` run of

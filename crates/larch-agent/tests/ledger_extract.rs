@@ -10,6 +10,7 @@ use larch_agent::{
     ledger::{
         Category, Coverage, EntryId, Extract, Kind, Money, Origin, Unread,
         extract::{self, Document, OnWorkers, SYSTEM},
+        mail,
     },
     skills::ask_docs::gather,
     tool::ToolCtx,
@@ -637,6 +638,46 @@ fn a_sum_without_a_date_takes_only_a_day_its_document_writes() {
     for p in &prompts[1..] {
         let head = "# order.txt\n2: Date: Mon, 04 Mar 2024 09:15:00 +0000\n";
         assert!(p.starts_with(head), "{p}");
+    }
+}
+
+#[test]
+fn a_mails_raised_cents_are_not_a_hundred_times_the_sum() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plan.eml");
+    for (price, kept) in [
+        ("<span>$49</span><sup>99</sup>", Some("$49.99")),
+        // Set apart by its style alone: the text cannot say how, so neither number is a sum.
+        ("<b>$49</b><i class=cents>99</i>", None),
+    ] {
+        fs::write(
+            &path,
+            format!(
+                "From: Larkvale Mobile <bills@larkvale.invalid>\r\n\
+                 Date: Tue, 03 Nov 2026 09:15:00 +0000\r\nMessage-ID: <a@larkvale.invalid>\r\n\
+                 Content-Type: text/html; charset=utf-8\r\n\r\n\
+                 <p>Paid to Larkvale Mobile: {price}</p>\r\n"
+            ),
+        )
+        .unwrap();
+        let mail = (mail::messages(&path, None).unwrap().next().unwrap()).unwrap();
+        // The worker copies the sum as the line shows it, as the prompt asks.
+        let worker = |_: &str, prompts: &[String]| {
+            let shown = prompts[0].lines().find(|l| l.contains("Paid to")).unwrap();
+            let (line, text) = shown.split_once(": ").unwrap();
+            let sum = text[text.find('$').unwrap()..].split(' ').next().unwrap();
+            let line = line.parse().unwrap();
+            vec![listing(&[entry(
+                line,
+                "charge",
+                "Larkvale Mobile",
+                sum,
+                "2026-11-03",
+            )])]
+        };
+        let out = extract::entries(&worker, &[Document::new(mail.origin, mail.text)]);
+        let got: Vec<_> = out.entries.iter().map(|e| e.amount.to_string()).collect();
+        assert_eq!(got.first().map(String::as_str), kept, "{price}");
     }
 }
 
