@@ -85,8 +85,9 @@ fn chunk_likely(picks: u64, prior: u64, total: u64) -> bool {
 // ponytail: picked, not measured; set it from the Mac's longest answer (`ask_max_ns`) under swap.
 pub(super) const STORE_WAIT: Duration = Duration::from_secs(1);
 
-/// The polls the check times to measure the device's poll rate ([`spin_for`]): about 14 ms at
-/// the M5's fastest system-scope load (220 ns, Splash's figure), well past a call's own cost.
+/// The polls the check times to measure the device's poll rate ([`spin_for`]): about 14 ms, three
+/// times, at the M5's fastest system-scope load (220 ns, Splash's figure), well past a call's own
+/// cost.
 const CALIBRATE: u32 = 1 << 16;
 
 /// How long the answering thread spins on calls in flight that make no progress before it polls
@@ -1076,8 +1077,8 @@ impl Store {
 }
 
 /// The polls of its answer a route on `dev` makes in `wait`, at least 1: the rate of one call on a
-/// link of its own whose ask nobody answers, timed over [`CALIBRATE`] polls after a first call that
-/// readies the route (a Metal device compiles it then). `slots` only stands in for the slots the
+/// link of its own whose ask nobody answers, timed three times over [`CALIBRATE`] polls ([`polls_in`])
+/// after a first call that readies the route (a Metal device compiles it then). `slots` only stands in for the slots the
 /// call never writes. Fails as the route does where `dev` has none.
 pub(super) fn spin_for(dev: &Device, slots: &Buffer, wait: Duration) -> Result<u32, KError> {
     if wait.is_zero() {
@@ -1113,9 +1114,21 @@ pub(super) fn spin_for(dev: &Device, slots: &Buffer, wait: Duration) -> Result<u
         Ok(begun.elapsed())
     };
     call(256, 1)?;
-    let took = call(512, CALIBRATE)?.as_secs_f64().max(1e-9);
-    let polls = wait.as_secs_f64() * f64::from(CALIBRATE) / took;
-    Ok(polls.clamp(1.0, f64::from(u32::MAX)) as u32)
+    let took = [
+        call(512, CALIBRATE)?,
+        call(768, CALIBRATE)?,
+        call(1024, CALIBRATE)?,
+    ];
+    Ok(polls_in(wait, took))
+}
+
+/// The polls a device makes in `wait`, by the shortest of the times it `took` over [`CALIBRATE`] of
+/// them: other work on the device (another app's, as the model loads) only makes a call longer, and
+/// polls counted by a long one would end the wait early once that work is done.
+fn polls_in(wait: Duration, took: [Duration; 3]) -> u32 {
+    let shortest = took.into_iter().min().unwrap_or(wait);
+    let polls = wait.as_secs_f64() * f64::from(CALIBRATE) / shortest.as_secs_f64().max(1e-9);
+    polls.clamp(1.0, f64::from(u32::MAX)) as u32
 }
 
 /// The file pieces (offset, bytes) of the (expert, place) pairs `experts`, each one's gate, up and
@@ -2107,6 +2120,18 @@ mod tests {
         let short = spin_for(&dev, &slots, Duration::from_millis(1)).unwrap();
         let long = spin_for(&dev, &slots, Duration::from_secs(10)).unwrap();
         assert!(long > short && short >= 1, "{short} {long}");
+    }
+
+    /// Calls that waited behind another app's work do not shorten the wait: the shortest one gives
+    /// the device's rate.
+    #[test]
+    fn a_busy_device_does_not_shorten_the_wait() {
+        let ms = Duration::from_millis;
+        let quiet = polls_in(STORE_WAIT, [ms(20); 3]);
+        assert_eq!(quiet, 50 * CALIBRATE);
+        assert_eq!(polls_in(STORE_WAIT, [ms(900), ms(20), ms(350)]), quiet);
+        let slow = Duration::from_secs(90);
+        assert_eq!(polls_in(ms(1), [slow; 3]), 1, "at least one poll");
     }
 
     /// A pick in memory keeps its slot, a missing one takes the coldest slot the step leaves, and
