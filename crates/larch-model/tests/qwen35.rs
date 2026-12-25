@@ -752,6 +752,35 @@ fn a_model_file_written_over_fails_the_store() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// A host step whose read fails leaves the store failed: the slot it moved never got its expert, so
+/// no later step may run on it, not even once the file reads again. Nor does a new device check
+/// clear a failure, whose tables would name that slot as good.
+#[test]
+fn a_failed_read_fails_every_step_after_it() {
+    let path = model_file(Arch::Qwen3Moe, "store-read-fails");
+    let dev = Device::open(CPU).unwrap();
+    let whole = std::fs::read(&path).unwrap();
+    let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+    for check in [false, true] {
+        let mut run = Run::cached(&path, &dev, 2, &store_plan(&[&[0, 1], &[3, 2]]));
+        run.model.set_store_check(&dev, check).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(0).unwrap();
+        let (_, failed) = decode_until_failed(&mut run, 16);
+        assert_eq!(failed, Some(KError::InvalidArg), "device check {check}");
+        std::fs::write(&path, &whole).unwrap();
+        file.set_modified(written).unwrap();
+        assert_eq!(run.model.step_status(), Err(KError::InvalidArg));
+        let again = run.step_with(&[Part::decode(0, 0, tokens(1, 5)[0])], true);
+        assert_eq!(again.err(), Some(KError::InvalidArg), "after it");
+        let prompt = run.step_with(&[Part::prefill(1, 0, &tokens(8, 2))], true);
+        assert_eq!(prompt.err(), Some(KError::InvalidArg), "a prompt after it");
+        let anew = run.model.set_store_check(&dev, true);
+        assert_eq!(anew, Err(KError::InvalidArg), "a new check");
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// An answer the device stops waiting for fails its step and every one after it, as a failed one
 /// does: with no wait, the device gives up on its first poll, before the answering thread has read
 /// the expert, so the step fails with `Timeout` (the engine's fault for it), and so does every step

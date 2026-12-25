@@ -462,6 +462,9 @@ pub(super) struct Store {
     ahead: bool,
     /// A long chunk's read-ahead ([`Transformer::set_store_chunk_ahead`]).
     chunk_ahead: bool,
+    /// Set while a host step moves experts, until their reads have landed, so it stays once one of
+    /// them failed ([`Store::status`]).
+    failed: Cell<Option<KError>>,
     /// The device check ([`Transformer::set_store_check`]), whose answering thread shares the state.
     check: Option<Check>,
     /// How long its route waits for an answer ([`STORE_WAIT`]).
@@ -557,6 +560,7 @@ impl Store {
             ahead: false,
             // LARCH_STORE_CHUNK_AHEAD=0 turns a long chunk's read-ahead off, for A/B runs.
             chunk_ahead: std::env::var("LARCH_STORE_CHUNK_AHEAD").as_deref() != Ok("0"),
+            failed: Cell::new(None),
             check: None,
             wait: STORE_WAIT,
             experts: m.experts,
@@ -922,6 +926,17 @@ impl Answerer {
 }
 
 impl Store {
+    /// The first failure of the store's reads, on a host step or in the device check. It stays, so
+    /// every step after one fails: a slot whose read never landed holds another expert's bytes than
+    /// its layer's tables say.
+    fn status(&self) -> Result<(), KError> {
+        match (&self.check, self.failed.get()) {
+            (_, Some(e)) => Err(e),
+            (Some(c), None) => c.status(),
+            (None, None) => Ok(()),
+        }
+    }
+
     /// The device check is on.
     fn checking(&self) -> bool {
         self.check.as_ref().is_some_and(|c| c.on.get())
@@ -942,7 +957,7 @@ impl Store {
         let Some(Some((off, table))) = c.at.get(layer).copied() else {
             return Err(KError::InvalidArg);
         };
-        c.status()?;
+        self.status()?;
         let last = &c.shared.last[layer];
         let prev = last.load(Ordering::Relaxed);
         let value = next_value(prev);
@@ -1168,12 +1183,13 @@ impl Transformer {
     /// for an expert not in memory and otherwise runs on, in place of the host step that stops the
     /// device at every store layer. Read-ahead is off while it is on. `Unsupported` where `dev` has
     /// no link memory (CUDA, HIP) or a slot's bytes are not whole 16-byte units; a Metal device
-    /// whose compiler refuses the route turns it off at the first step. No-op without a store. A
-    /// graph captured before keeps the choice it was captured with: set it before any capture.
+    /// whose compiler refuses the route turns it off at the first step. No-op without a store; the
+    /// store's failure where it has one, which no new check clears. A graph captured before keeps the choice it was captured with: set it before any capture.
     pub fn set_store_check(&mut self, dev: &Device, on: bool) -> Result<(), KError> {
         let (Some(st), Some(m)) = (&mut self.store, self.moe) else {
             return Ok(());
         };
+        st.status()?;
         st.check = None;
         if on {
             st.check = Some(st.start_check(dev, m.used)?);
@@ -1181,13 +1197,10 @@ impl Transformer {
         Ok(())
     }
 
-    /// After a step's results reach the host: a failure of the store's device check in it or
+    /// After a step's results reach the host: a failure of the store ([`Store::status`]) in it or
     /// before it, which its results must not be used past ([`crate::Model::step_status`]).
     pub(super) fn store_status(&self) -> Result<(), KError> {
-        match self.store.as_ref().and_then(|st| st.check.as_ref()) {
-            Some(c) => c.status(),
-            None => Ok(()),
-        }
+        self.store.as_ref().map_or(Ok(()), Store::status)
     }
 
     /// The store layer whose experts a step of `rows` rows on store layer `layer`'s slots reads
@@ -1324,12 +1337,14 @@ impl Transformer {
         if st.checking() {
             return Err(KError::InvalidArg);
         }
+        st.status()?;
         let next = self.store_ahead(layer, rows);
         let begun = Instant::now();
         let [mut v, g] = self.store_picks(s, ids, next.is_some())?;
         let n = (live * k) as usize;
         let mut state = st.state();
         let t = Instant::now();
+        st.failed.set(Some(KError::InvalidArg));
         state.drop_chunk_ahead()?;
         state.land(s, &st.buf, layer)?;
         state.note(layer, m.experts, &v[..n]);
@@ -1385,6 +1400,7 @@ impl Transformer {
             pending[next] = Some((reader.start(&pieces, true), to));
         }
         reader.finish(needed, |i, b| s.upload(&st.buf, to[i], b))?;
+        st.failed.set(None);
         stats.read_ns += t.elapsed().as_nanos() as u64;
         stats.step_ns += begun.elapsed().as_nanos() as u64;
         s.upload(&st.ids, 0, &v)
@@ -1413,10 +1429,12 @@ impl Transformer {
         if ids.shape()[1] != i64::from(m.used) || ids.dtype() != DType::I32 {
             return Err(KError::InvalidArg);
         }
+        st.status()?;
         let begun = Instant::now();
         let [v, _] = self.store_picks(s, ids, false)?;
         let mut state = st.state();
         let t = Instant::now();
+        st.failed.set(Some(KError::InvalidArg));
         state.land(s, &st.buf, layer)?;
         state.note(layer, m.experts, &v);
         let (table, reads) = (state.layers.get(layer))
@@ -1442,6 +1460,7 @@ impl Transformer {
         let (regions, temp, slots) = (l.regions, *temp, l.slots() as u64);
         let (pieces, to) = file_pieces(&regions, &rest, |p, r, j| temp[p] + j * r.slice);
         reader.read(&pieces, |i, b| s.upload(&st.buf, to[i], b))?;
+        st.failed.set(None);
         stats.bytes += pieces.iter().map(|p| p.1).sum::<u64>();
         // A long chunk reads every expert the next store layer keeps in the file ahead, behind
         // this layer's reads, while the device runs this layer's experts and the next layer up to
