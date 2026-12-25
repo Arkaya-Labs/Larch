@@ -1818,7 +1818,7 @@ fn mcp_server_row(s: &Ecl, th: &Theme, srv: &McpServerStatus, cx: &mut Context<E
         McpTransport::Stdio { env, .. } => env.keys().cloned().collect(),
         McpTransport::Http { headers, .. } => headers.keys().cloned().collect(),
     };
-    let what = crate::mcp::describe(&srv.transport, &secrets);
+    let what = crate::mcp::describe(&srv.source, &srv.transport, &secrets);
     // A program's start may wait minutes (npx and uvx install it first): said, so "Connecting…"
     // does not read as stuck.
     let installs = (busy || srv.status == "connecting")
@@ -2253,7 +2253,7 @@ fn mcp_result(s: &Ecl, th: &Theme, i: usize, c: &crate::mcp::Card, cx: &mut Cont
             .map(|x| x.name.clone())
             .collect();
         let what = match crate::mcp::plan(c, o, &answers, &[]) {
-            Ok(server) => crate::mcp::describe(&server.transport, &secrets),
+            Ok(server) => crate::mcp::describe(&server.source, &server.transport, &secrets),
             Err(e) => e.join(" "),
         };
         for (inp, (_, f)) in o.inputs.iter().zip(&s.mcp.answers) {

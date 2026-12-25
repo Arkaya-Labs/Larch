@@ -609,7 +609,9 @@ pub fn custom(name: &str, target: &str, taken: &[String]) -> Result<McpServer, V
             command: command.clone(),
             args: args.to_vec(),
             env,
-            secret_args: Vec::new(),
+            secret_args: (0..args.len())
+                .filter(|&at| shown_arg(args, at) == HIDDEN)
+                .collect(),
         }
     };
     Ok(McpServer {
@@ -661,13 +663,104 @@ fn assignment(word: &str) -> Option<(String, String)> {
     ok.then(|| (name.to_owned(), value.to_owned()))
 }
 
-/// What an install will do, with the values of `secrets` (input names) hidden.
-pub fn describe(transport: &McpTransport, secrets: &[String]) -> String {
+/// What a value that may be a key is shown as.
+const HIDDEN: &str = "••••";
+
+/// Whether a flag, a variable or a field called `name` holds a key, going by its last word.
+fn names_a_key(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let last = lower.rsplit(['-', '_', '.']).next().unwrap_or_default();
+    let one = last.strip_suffix('s').unwrap_or(last);
+    name == "-H"
+        || matches!(lower.as_str(), "--header" | "--pass")
+        || ["auth", "bearer", "credential", "pat", "pwd"].contains(&one)
+        || ["key", "token", "secret", "password", "passphrase"]
+            .iter()
+            .any(|k| one.ends_with(k))
+}
+
+/// The word at `at` of a command's `args`, as typed by the user, with what may be a key hidden:
+/// the word after a key's flag (`--api-key x`, `--header x`) or after its `=`, one in a URL, and
+/// an object of settings (`--config '{"apiKey": ..}'`). The words around it stay, so the line can
+/// still be checked. A key given bare, as the program's plain argument, shows.
+fn shown_arg(args: &[String], at: usize) -> String {
+    let word = args[at].as_str();
+    let flag = at.checked_sub(1).map(|before| args[before].as_str());
+    let after_key = flag.is_some_and(|f| f.starts_with('-') && !f.contains('=') && names_a_key(f));
+    // A flag after a flag is one more flag, not the first one's value.
+    if after_key && !word.starts_with('-') {
+        return HIDDEN.into();
+    }
+    match word.split_once('=') {
+        Some((name, _)) if names_a_key(name) && !name.contains("://") => {
+            format!("{name}={HIDDEN}")
+        }
+        _ if word.starts_with('{') => format!("{{{HIDDEN}}}"),
+        _ => shown_url(word),
+    }
+}
+
+/// `text` with what may be a key in its URL hidden: the user name and password, the query's
+/// values, what follows `#`, and a long part of the path that holds letters and digits.
+fn shown_url(text: &str) -> String {
+    let Some((scheme, rest)) = text.split_once("://") else {
+        return text.to_owned();
+    };
+    let (rest, fragment) = match rest.split_once('#') {
+        Some((rest, _)) => (rest, format!("#{HIDDEN}")),
+        None => (rest, String::new()),
+    };
+    let (place, query) = match rest.split_once('?') {
+        Some((place, query)) => (place, Some(query)),
+        None => (rest, None),
+    };
+    // A database's password may hold a `/`; in a web address an `@` after one is the path's.
+    let login = if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        place.split('/').next().unwrap_or_default()
+    } else {
+        place
+    };
+    let (login, place) = match login.rfind('@') {
+        Some(at) => (HIDDEN, &place[at..]),
+        None => ("", place),
+    };
+    let place: Vec<&str> = (place.split('/').enumerate())
+        .map(|(i, part)| {
+            let has = |f: fn(&char) -> bool| part.chars().any(|c| f(&c));
+            let key =
+                part.len() >= 20 && has(char::is_ascii_digit) && has(char::is_ascii_alphabetic);
+            if i > 0 && key { HIDDEN } else { part }
+        })
+        .collect();
+    let query = query.map_or_else(String::new, |q| {
+        let values: Vec<String> = (q.split('&'))
+            .map(|pair| match pair.split_once('=') {
+                Some((name, _)) => format!("{name}={HIDDEN}"),
+                None => HIDDEN.into(),
+            })
+            .collect();
+        format!("?{}", values.join("&"))
+    });
+    format!("{scheme}://{login}{}{query}{fragment}", place.join("/"))
+}
+
+/// What an install will do, with the values of `secrets` (input names) hidden. In a line the user
+/// typed (`source` is `custom`) what may be a key is hidden too; one from the registry shows whole,
+/// as the user decides on it before it runs.
+pub fn describe(source: &str, transport: &McpTransport, secrets: &[String]) -> String {
+    let typed = source == "custom";
+    let address = |url: &str| match typed {
+        true => shown_url(url),
+        false => url.to_owned(),
+    };
     match transport {
-        McpTransport::Http { url, headers } if headers.is_empty() => format!("Connects to {url}"),
+        McpTransport::Http { url, headers } if headers.is_empty() => {
+            format!("Connects to {}", address(url))
+        }
         McpTransport::Http { url, headers } => {
             format!(
-                "Connects to {url} with headers {}",
+                "Connects to {} with headers {}",
+                address(url),
                 headers.keys().cloned().collect::<Vec<_>>().join(", ")
             )
         }
@@ -689,7 +782,7 @@ pub fn describe(transport: &McpTransport, secrets: &[String]) -> String {
                     format!(
                         "{k}={}",
                         if secrets.contains(k) {
-                            "••••".into()
+                            HIDDEN.into()
                         } else {
                             quote(v)
                         }
@@ -697,14 +790,11 @@ pub fn describe(transport: &McpTransport, secrets: &[String]) -> String {
                 })
                 .collect();
             let cmd: Vec<String> = std::iter::once(quote(command))
-                .chain(
-                    args.iter()
-                        .enumerate()
-                        .map(|(at, a)| match secret_args.contains(&at) {
-                            true => "••••".to_owned(),
-                            false => quote(a),
-                        }),
-                )
+                .chain((0..args.len()).map(|at| match secret_args.contains(&at) {
+                    true => HIDDEN.to_owned(),
+                    false if typed => quote(&shown_arg(args, at)),
+                    false => quote(&args[at]),
+                }))
                 .collect();
             let env = if env.is_empty() {
                 String::new()
@@ -857,7 +947,7 @@ mod tests {
         );
         assert_eq!(secret_args.len(), 1);
         assert_eq!(args[secret_args[0]], "sk-synthetic");
-        let shown = describe(&s.transport, &[]);
+        let shown = describe(&s.source, &s.transport, &[]);
         assert!(!shown.contains("sk-synthetic"), "{shown}");
         assert!(
             shown.contains("--api-key ••••") && shown.contains("--transport stdio"),
@@ -950,7 +1040,7 @@ mod tests {
                 panic!("http");
             };
             assert_eq!(headers["Authorization"], "Bearer KEY123", "typed {typed:?}");
-            assert!(!describe(&s.transport, &[]).contains("KEY123"));
+            assert!(!describe(&s.source, &s.transport, &[]).contains("KEY123"));
         }
         // The prefix alone is no key, and a key may start with the same letters.
         assert_eq!(o.inputs[0].fill("Bearer "), "");
@@ -970,6 +1060,93 @@ mod tests {
             c.options[0].why.contains("{tenant}"),
             "{}",
             c.options[0].why
+        );
+    }
+
+    /// A key typed in a custom command or URL is never shown, whichever way it is given, while the
+    /// rest of the line is; the program still gets it.
+    #[test]
+    fn a_key_in_a_custom_command_or_url_is_hidden() {
+        let shown =
+            |line: &str| describe("custom", &custom("N", line, &[]).unwrap().transport, &[]);
+        for line in [
+            "npx -y notes-mcp --api-key sk-live-123 --port 80",
+            "npx -y notes-mcp --api-key sk-live-123== --port 80",
+            "npx -y notes-mcp --api_key=sk-live-123 --port 80",
+            "npx -y notes-mcp --token sk-live-123 --port 80",
+            "npx -y notes-mcp --header 'Authorization: Bearer sk-live-123' --port 80",
+            "docker run -i -e NOTES_TOKEN=sk-live-123 notes-mcp --port 80",
+            "npx notes-mcp https://notes.example/mcp?apiKey=sk-live-123 --port 80",
+            "npx notes-mcp postgresql://sam:sk-live-123@localhost/notes --port 80",
+            "npx notes-mcp postgresql://sam:pa/sk-live-123@localhost/notes --port 80",
+            "npx notes-mcp --auth sk-live-123 --port 80",
+            "npx notes-mcp --api-keys sk-live-123 --port 80",
+            "docker run -i -e NOTES_PAT=sk-live-123 notes-mcp --port 80",
+            "npx notes-mcp --config '{\"apiKey\": \"sk-live-123\"}' --port 80",
+            "npx notes-mcp https://notes.example/#key=sk-live-123 --port 80",
+        ] {
+            let d = shown(line);
+            assert!(!d.contains("sk-live-123"), "{d}");
+            assert!(d.contains("notes-mcp") && d.ends_with("--port 80"), "{d}");
+        }
+        assert_eq!(
+            shown("https://notes.example/mcp?apiKey=sk-live-123&team=a"),
+            "Connects to https://notes.example/mcp?apiKey=••••&team=••••"
+        );
+        assert_eq!(
+            shown("https://notes.example/api/v2/ZmFrZSBrZXkgZm9yIGEgdGVzdDEy/mcp"),
+            "Connects to https://notes.example/api/v2/••••/mcp"
+        );
+        // Words that only look like a key's, and a flag after a key's flag, stay.
+        let plain = "npx notes-mcp --keyboard us --compat 2 --path a/b --use-token --port 80";
+        assert_eq!(shown(plain), format!("Runs on this computer: {plain}"));
+        // Added before Larch marked such words: hidden all the same.
+        let McpTransport::Stdio {
+            command,
+            args,
+            env,
+            secret_args,
+        } = custom("N", "npx notes-mcp --api-key sk-live-123", &[])
+            .unwrap()
+            .transport
+        else {
+            panic!("stdio");
+        };
+        assert_eq!(args[2], "sk-live-123");
+        assert_eq!(secret_args, [2]);
+        let older = McpTransport::Stdio {
+            command,
+            args,
+            env,
+            secret_args: Vec::new(),
+        };
+        assert!(!describe("custom", &older, &[]).contains("sk-live-123"));
+    }
+
+    /// A registry server's line shows whole but for the user's own secrets: they read it before
+    /// they let it run.
+    #[test]
+    fn a_registry_servers_line_shows_whole() {
+        let run = McpTransport::Stdio {
+            command: "docker".into(),
+            args: ["run", "--label", "key", "--token", "acme/notes:1.0", "k1"]
+                .map(String::from)
+                .into(),
+            env: BTreeMap::new(),
+            secret_args: vec![5],
+        };
+        assert_eq!(
+            describe("com.acme/notes", &run, &[]),
+            "Runs on this computer: docker run --label key --token acme/notes:1.0 ••••"
+        );
+        let url = "https://notes.example/mcp?tools=all";
+        let remote = McpTransport::Http {
+            url: url.into(),
+            headers: BTreeMap::new(),
+        };
+        assert_eq!(
+            describe("com.acme/notes", &remote, &[]),
+            format!("Connects to {url}")
         );
     }
 
@@ -1004,7 +1181,7 @@ mod tests {
         );
         assert_eq!(env.len(), 3);
         assert_eq!(s.source, "com.pulsemcp/remote-filesystem");
-        let d = describe(&s.transport, &["GCS_PRIVATE_KEY".into()]);
+        let d = describe(&s.source, &s.transport, &["GCS_PRIVATE_KEY".into()]);
         assert!(
             d.contains("GCS_PRIVATE_KEY=••••")
                 && d.ends_with("npx -y remote-filesystem-mcp-server@0.1.2"),
@@ -1031,7 +1208,7 @@ mod tests {
         let r = card(&remote());
         let s = plan(&r, r.option().unwrap(), &no_answers(), &[]).unwrap();
         assert_eq!(
-            describe(&s.transport, &[]),
+            describe(&s.source, &s.transport, &[]),
             "Connects to https://time.b77.ai/mcp"
         );
     }
@@ -1192,7 +1369,7 @@ mod tests {
             ("notes-2", "io.example/notes")
         );
         assert!(s.enabled && !s.trusted);
-        let shown = describe(&s.transport, &[]);
+        let shown = describe(&s.source, &s.transport, &[]);
         assert_eq!(
             shown,
             "Connects to https://notes.example/mcp with headers X-Notes-Key"
