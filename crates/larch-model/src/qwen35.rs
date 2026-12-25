@@ -1808,7 +1808,8 @@ impl Transformer {
     /// chunk in `into`, a slot of its own outside that step (the snapshot table every Gated
     /// DeltaNet op takes, as a check's first row or a moved slot's return home does). The step
     /// refuses it (`InvalidArg`) where `slot` does not run, its chunk is shorter, `into` runs or
-    /// lives in a spare, or a check is begun.
+    /// lives in a spare, a check is begun, or another snapshot takes that row (the table holds one
+    /// slot a row) or `into`.
     pub(super) fn snapshot_row(&mut self, slot: u32, row: u32, into: u32) -> Result<(), KError> {
         if !self.row_snapshots() {
             return Err(KError::Unsupported);
@@ -1928,17 +1929,20 @@ impl Transformer {
             return Err(KError::InvalidArg);
         }
         // Row snapshots name a sequence of this step, a row of its chunk and a slot that lives
-        // home, outside the step's own slots; in a step that checks, only a prompt chunk's.
+        // home, outside the step's own slots; in a step that checks, only a prompt chunk's. The
+        // table holds one slot a row, so no two name one row, nor one slot.
         let row_snaps = std::mem::take(&mut st.row_snaps);
-        let snap_ok = |&(slot, row, into): &(u32, u32, u32)| {
+        let snap_ok = |(k, &(slot, row, into)): (usize, &(u32, u32, u32))| {
             let at = slots.iter().position(|&s| s == slot as i32);
+            let twice = |r: &(u32, u32, u32)| (r.0, r.1) == (slot, row) || r.2 == into;
             at.is_some_and(|i| (row as i64) < i64::from(lens[i]))
                 && into < st.slots
                 && st.map[into as usize] == into
                 && !slots.contains(&(into as i32))
                 && (st.checks.is_empty() || at.is_some_and(|i| i >= seqs))
+                && !row_snaps[..k].iter().any(twice)
         };
-        if !row_snaps.iter().all(snap_ok) {
+        if !row_snaps.iter().enumerate().all(snap_ok) {
             return Err(KError::InvalidArg);
         }
         // A late-folding check step runs the folds of the sequences it checks again itself; a step
@@ -2817,7 +2821,8 @@ mod tests {
 
     /// A row snapshot writes its slot into the snapshot table at its sequence's row, on a folding
     /// load too (whose plain steps route nothing else), once; one that names a slot of the step,
-    /// a row past its chunk, a sequence not in it, or comes beside a begun check is refused.
+    /// a row past its chunk, a sequence not in it, another's row or slot, or comes beside a begun
+    /// check is refused.
     #[test]
     fn a_row_snapshot_routes_its_row() {
         for fold in [false, true] {
@@ -2833,6 +2838,16 @@ mod tests {
                 m.snapshot_row(slot, row, into).unwrap();
                 let r = m.route_rows(&s, vec![0, 1], &[1, 5], false, 0);
                 assert_eq!(r, Err(KError::InvalidArg), "{fold} {slot} {row} {into}");
+            }
+            for (row, into) in [(2, 2), (1, 3)] {
+                m.snapshot_row(1, 2, 3).unwrap();
+                m.snapshot_row(1, row, into).unwrap();
+                let r = m.route_rows(&s, vec![0, 1], &[1, 5], false, 0);
+                assert_eq!(
+                    r,
+                    Err(KError::InvalidArg),
+                    "{fold}: one row or one slot, twice"
+                );
             }
             assert_eq!(m.snapshot_row(1, 0, 1), Err(KError::InvalidArg));
             m.check_begin(0, 1).unwrap();
