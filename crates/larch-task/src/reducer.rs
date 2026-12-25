@@ -680,9 +680,42 @@ pub(crate) fn map_items(
         _ => Err("map input is not a JSON array".into()),
     }
 }
-/// A result as JSON: parsed when it is JSON, otherwise the text itself.
-fn as_json(result: &str) -> serde_json::Value {
-    serde_json::from_str(result).unwrap_or_else(|_| serde_json::Value::String(result.into()))
+/// A result as JSON, for the step that takes it: parsed when it is JSON that reads back with
+/// every number as written, otherwise the text itself. A 22-digit tracking number would else
+/// reach the next step as `9.4001118992231e21`, and version 3.10 as 3.1.
+pub fn as_json(result: &str) -> serde_json::Value {
+    match serde_json::from_str(result) {
+        Ok(value) if numbers_hold(result) => value,
+        _ => serde_json::Value::String(result.into()),
+    }
+}
+/// Whether each number of `json`, which parses, is written as `serde_json` writes it.
+fn numbers_hold(json: &str) -> bool {
+    let mut rest = json;
+    while let Some(at) = rest.find(|c: char| c == '"' || c == '-' || c.is_ascii_digit()) {
+        rest = &rest[at..];
+        let end = if let Some(string) = rest.strip_prefix('"') {
+            let mut escaped = false;
+            let close = string.find(|c| {
+                let ends = c == '"' && !escaped;
+                escaped = c == '\\' && !escaped;
+                ends
+            });
+            close.map_or(rest.len(), |close| close + 2)
+        } else {
+            rest.find(|c: char| !(c.is_ascii_digit() || "+-.eE".contains(c)))
+                .unwrap_or(rest.len())
+        };
+        let token = &rest[..end];
+        if !token.starts_with('"')
+            && !serde_json::from_str::<serde_json::Value>(token)
+                .is_ok_and(|number| number.to_string() == token)
+        {
+            return false;
+        }
+        rest = &rest[end..];
+    }
+    true
 }
 fn complete(state: &mut RunState, node: &str, result: String) {
     state.partials.remove(node);
