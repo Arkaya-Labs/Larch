@@ -58,6 +58,8 @@ fn roles(agent: &Agent) -> Vec<&'static str> {
 fn names(events: &[AgentEvent]) -> Vec<&'static str> {
     let mut names: Vec<&'static str> = events
         .iter()
+        // A step that shows nothing for a tick says so with an empty text.
+        .filter(|e| !matches!(e, AgentEvent::Text(t) if t.is_empty()))
         .map(|e| match e {
             AgentEvent::Text(_) => "text",
             AgentEvent::ToolCall { .. } => "call",
@@ -1373,8 +1375,13 @@ fn a_turn_dropped_mid_answer_saves_what_was_said_and_the_chat_goes_on() {
     // A line ends first: a chat with tools shows a reply once it is prose.
     fake.say("Once upon a time.\nThere was a long story.");
     let mut turn = agent.turn("tell me a story").unwrap();
-    let Some(AgentEvent::Text(first)) = turn.next() else {
-        panic!("text first")
+    let first = loop {
+        match turn.next() {
+            // A slow step's tick.
+            Some(AgentEvent::Text(t)) if t.is_empty() => {}
+            Some(AgentEvent::Text(t)) => break t,
+            other => panic!("text first, not {other:?}"),
+        }
     };
     // Everything is said before the drop, so nothing of this answer is left for the next turn.
     fake.wait_said();

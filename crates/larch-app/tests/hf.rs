@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 const DEADLINE: Duration = Duration::from_secs(30);
 const AUTH: &str = "This model needs a Hugging Face account: accept its license on huggingface.co and add your token in Settings › Advanced.";
 static NEXT: AtomicU64 = AtomicU64::new(0);
-/// The tiny models' vision projector: Inkling 2's, the one kind the app runs on every platform and
+/// The vision projector of [`tiny::inkling_gguf`]: the one kind the app runs on every platform and
 /// so downloads on each (`runs`).
 fn projector() -> Vec<u8> {
     tiny::Projector::inkling(tiny::D as u32, 9).gguf()
@@ -719,7 +719,7 @@ fn a_big_download_fetches_pieces_in_parallel_from_the_cdn() {
 fn a_vision_model_downloads_with_its_projector() {
     let hub = Hub::start();
     let (app, rx, dir) = app(&hub);
-    let model = tiny::gguf(Arch::Llama, 3);
+    let model = tiny::inkling_gguf(3);
     let projector = projector();
     // ggml-org's naming: a projector whose name does not start as the model's; a bf16 one the loader
     // would refuse is passed over.
@@ -1383,7 +1383,7 @@ fn a_download_the_cache_cannot_take_goes_to_the_library() {
 fn a_vision_model_in_the_cache_finds_its_projector() {
     let hub = Hub::start();
     let (app, rx, _dir, repo) = cache_app(&hub);
-    let model = tiny::gguf(Arch::Llama, 3);
+    let model = tiny::inkling_gguf(3);
     let projector = projector();
     hub.tree(
         "org/model",
@@ -1427,7 +1427,7 @@ fn a_vision_model_in_the_cache_finds_its_projector() {
 fn a_split_vision_model_in_a_snapshot_folder_finds_the_root_projector() {
     let hub = Hub::start();
     let (app, rx, _dir, repo) = cache_app(&hub);
-    let (one, two) = (tiny::gguf(Arch::Llama, 3), bytes(1000, 4));
+    let (one, two) = (tiny::inkling_gguf(3), bytes(1000, 4));
     let projector = projector();
     let first = "Q4_K_M/gemma-3-4b-it-Q4_K_M-00001-of-00002.gguf";
     let second = "Q4_K_M/gemma-3-4b-it-Q4_K_M-00002-of-00002.gguf";
