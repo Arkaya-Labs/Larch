@@ -1,7 +1,9 @@
 """Tests for scripts/dflash_convert.py's config refusals and Q4_K blocks: python3 -m unittest scripts/test_dflash_convert.py -v"""
 
 import importlib.util
+import json
 import pathlib
+import tempfile
 import unittest
 
 import numpy as np
@@ -36,6 +38,33 @@ class Refusals(unittest.TestCase):
         ):
             with self.assertRaises(SystemExit, msg=bad):
                 conv.config_kv(bad)
+
+    def test_rope_parameters_flat_or_per_layer_type(self):
+        base = lambda **kw: conv.config_kv(cfg(**kw))["dflash.rope.freq_base"]  # noqa: E731
+        one = {"rope_type": "default", "rope_theta": 1e6}
+        self.assertEqual(base(), 10000.0)
+        self.assertEqual(base(rope_theta=1e6), 1e6)
+        self.assertEqual(base(rope_parameters=one), 1e6)
+        # One set per layer type (transformers 5): the layers' own, when they agree.
+        self.assertEqual(base(rope_parameters={"full_attention": one, "sliding_attention": one}), 1e6)
+        self.assertEqual(base(rope_parameters={"full_attention": one}, layer_types=["full_attention"] * 2), 1e6)
+        for bad in ({"full_attention": one, "sliding_attention": {**one, "rope_theta": 1e4}},
+                    {"full_attention": one, "sliding_attention": {"rope_type": "default"}},
+                    {"full_attention": one, "sliding_attention": {**one, "rope_type": "linear", "factor": 8}},
+                    {"full_attention": one}):
+            with self.assertRaises(SystemExit, msg=bad):
+                base(rope_parameters=bad)
+        with self.assertRaises(SystemExit):
+            base(rope_theta=1e4, rope_parameters=one)
+
+    def test_a_folder_without_tensors_refuses(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = pathlib.Path(d)
+            (src / "config.json").write_text(json.dumps(CFG))
+            with self.assertRaises(SystemExit) as e:
+                conv.convert(src, src / "out.gguf")
+            self.assertIn("no drafter tensors", str(e.exception.code))
+            self.assertFalse((src / "out.gguf").exists())
 
     def test_dflash_causal_on_sliding_layers_converts(self):
         conv.config_kv(cfg(dflash_config={"causal": True}, layer_types=["sliding_attention"] * 2))

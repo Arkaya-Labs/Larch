@@ -12,7 +12,7 @@ included) adds each layer's two dynamic convs, the candidate selector and its co
 last: larch keeps them on the host) and the mask embedding; its block rows see each other in every
 layer. Refuses what larch's drafter does not run: causal full or bidirectional sliding DFlash
 layers (is_causal, dflash_config.causal), a causal DFlash2, use_swa, swa_window_size, rope scaling,
-logit softcap or scales.
+a rope_theta per layer type, logit softcap or scales.
 """
 
 import argparse
@@ -230,8 +230,15 @@ def config_kv(cfg):
     if "sliding_attention" in types and window < 1:
         sys.exit("sliding layers need a sliding_window")
     rope = cfg.get("rope_parameters") or cfg.get("rope_scaling") or {}
-    if rope.get("rope_type", rope.get("type", "default")) != "default":
+    # transformers 5 can nest one set per layer type; the GGUF has one freq_base for every layer.
+    ropes = [rope.get(t) for t in sorted(set(types))] if rope.keys() & {"full_attention", "sliding_attention"} else [rope]
+    if any(r is None or r.get("rope_type", r.get("type", "default")) != "default" for r in ropes):
         sys.exit(f"rope scaling {rope} is not supported")
+    top = cfg.get("rope_theta")
+    thetas = {r.get("rope_theta", top) for r in ropes} | ({top} if top is not None else set())
+    if len(thetas) > 1:
+        sys.exit(f"one rope_theta for every layer is supported, not rope_theta {top} with {rope}")
+    theta = thetas.pop()
     for key, default in (("input_embedding_scale", 1.0), ("output_multiplier", 1.0)):
         if float(dflash.get(key, default)) != default:
             sys.exit(f"{key} is not supported")
@@ -247,7 +254,7 @@ def config_kv(cfg):
         "dflash.attention.head_count_kv": cfg["num_key_value_heads"],
         "dflash.attention.key_length": cfg.get("head_dim") or cfg["hidden_size"] // heads,
         "dflash.attention.layer_norm_rms_epsilon": float(cfg["rms_norm_eps"]),
-        "dflash.rope.freq_base": float(cfg.get("rope_theta", rope.get("rope_theta", 10000.0))),
+        "dflash.rope.freq_base": 10000.0 if theta is None else float(theta),
         "dflash.vocab_size": cfg["vocab_size"],
         "dflash.block_size": int(dflash.get("block_size", cfg.get("block_size", 16))),
         "dflash.mask_token_id": int(dflash.get("mask_token_id", cfg.get("mask_token_id"))),
@@ -273,6 +280,8 @@ def convert(src, out, quant="q8_0"):
             g = gguf_name(name)
             if g is not None:
                 found[g] = (shape, load)
+    if not found:
+        sys.exit(f"no drafter tensors in {src}/*.safetensors")
     tensors, kept = [], []
     for g in sorted(found, key=lambda g: (g in LAST, g)):
         shape, load = found[g]
