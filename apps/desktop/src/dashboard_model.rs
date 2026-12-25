@@ -30,6 +30,11 @@ pub const PAYEE_MAX: usize = 40;
 /// The months the page reads from the ledger: this one and the ones before it, a year in all.
 pub const MONTHS: u32 = 12;
 
+/// What the page says where the month has no spending or no income. The ledger does not say which
+/// month a document covers, so an empty month may be one nothing was read for: never "Nothing
+/// spent".
+pub const NONE_FOUND: &str = "Nothing found yet";
+
 /// What the page says before any source is added: what it does, and where it all stays.
 pub const FIRST_RUN: &str = "Larch reads your statements, bills and receipts into a month-by-month \
                              view of your spending, with the line every number came from, and \
@@ -153,8 +158,6 @@ pub struct Panel {
 pub struct View {
     /// The month, as its first day.
     pub month: NaiveDate,
-    /// "Made Nov 28, 2026".
-    pub as_of: String,
     /// Spent, income, subscriptions, bills, in that order.
     pub tiles: Vec<Tile>,
     /// Payees whose recurring amount changed, by payee.
@@ -283,7 +286,7 @@ impl View {
         let spent = Tile {
             figure: Figure::Tile(TileKind::Spent),
             label: format!("Spent in {month_name}"),
-            values: sums(spent, "Nothing spent"),
+            values: sums(spent, NONE_FOUND),
             note: (!summary.spent.is_empty())
                 .then(|| count(summary.spent.len(), "category", "categories")),
         };
@@ -295,7 +298,7 @@ impl View {
         let income = Tile {
             figure: Figure::Tile(TileKind::Income),
             label: format!("Income in {month_name}"),
-            values: total_values(&summary.income, "Nothing received"),
+            values: total_values(&summary.income, NONE_FOUND),
             note: None,
         };
 
@@ -394,7 +397,6 @@ impl View {
 
         View {
             month: summary.month,
-            as_of: format!("Made {}", summary.as_of.format("%b %-d, %Y")),
             tiles: vec![spent, income, subs, bills_tile],
             price_changes,
             bills,
@@ -424,6 +426,15 @@ impl View {
             && self.bills.is_empty()
             && self.price_changes.is_empty()
             && self.renewals.is_empty()
+    }
+
+    /// Something kept is dated in the month: spending or income. Its bills, renewals and
+    /// subscriptions do not say so, as they are counted from today or over a year, nor does its
+    /// coverage, which counts every document read.
+    fn has_own(&self) -> bool {
+        [TileKind::Spent, TileKind::Income]
+            .iter()
+            .any(|k| self.ids(Figure::Tile(*k)).is_some_and(|v| !v.is_empty()))
     }
 
     /// Every figure, in the page's order: the tiles, the price changes and bills, the
@@ -696,6 +707,8 @@ pub struct Model {
     months: BTreeMap<NaiveDate, Month>,
     /// The month shown.
     shown: Option<NaiveDate>,
+    /// The user switched to it; one shown by itself gives way to a month with figures.
+    chosen: bool,
     /// Where the keyboard is.
     cursor: Option<Stop>,
     /// The figure whose source panel is open.
@@ -739,6 +752,7 @@ impl Model {
             return false;
         }
         self.shown = Some(month);
+        self.chosen = true;
         self.cursor = None;
         self.open = None;
         true
@@ -763,28 +777,33 @@ impl Model {
     }
 
     /// Sets the shown month and the ones around it from the core's `summaries`, read just now
-    /// for this month and those before it. A month with nothing read in it is left out, unless
-    /// it is the newest; the month shown stays shown when it is still there, and otherwise the
-    /// newest with figures (or the newest) is. The open panel closes, as the figures may have
+    /// for this month and those before it. A month with nothing dated in it is left out, unless
+    /// it is the newest. The month shown stays shown when it is still there and has figures of its
+    /// own or the user switched to it; otherwise the newest with figures (or the newest) is shown,
+    /// also while this month was only waited for. The open panel closes, as the figures may have
     /// moved; the keyboard stays where it was if the month shown still has that stop (a link from
     /// Home's card put it there just before the page read the months).
     pub fn read(&mut self, summaries: &[LedgerSummary]) {
         let newest = summaries.iter().map(|s| first_day(s.month)).max();
         let was = self.shown;
+        let kept = was.filter(|m| match self.months.get(m) {
+            Some(Month::Ready(v)) => self.chosen || v.has_own(),
+            _ => false,
+        });
         let cursor = self.cursor;
         self.months.clear();
         self.shown = None;
         self.forget_figures();
         for s in summaries {
-            let c = &s.coverage;
             let view = View::of(s, &[]);
-            let anything = !view.is_empty() || c.read > 0 || !c.failed.is_empty();
-            if anything || Some(view.month) == newest {
+            if view.has_own() || Some(view.month) == newest {
                 self.months.insert(view.month, Month::Ready(Box::new(view)));
             }
         }
-        let figures = |m: &&NaiveDate| matches!(&self.months[*m], Month::Ready(v) if !v.is_empty());
-        self.shown = (was.filter(|m| self.months.contains_key(m)))
+        let figures = |m: &&NaiveDate| matches!(&self.months[*m], Month::Ready(v) if v.has_own());
+        let kept = kept.filter(|m| self.months.contains_key(m));
+        self.chosen &= kept.is_some();
+        self.shown = kept
             .or_else(|| self.months.keys().rev().find(figures).copied())
             .or(newest);
         self.cursor = cursor.filter(|c| was == self.shown && self.stops().contains(c));
@@ -850,9 +869,9 @@ impl Model {
                 )
             }
             (Some(_), Some(month)) => (
-                format!("Nothing in {month}."),
-                "No spending, income, subscriptions or bills were found in what was read for \
-                 this month.",
+                format!("Nothing found for {month} yet."),
+                "No spending or income dated in this month was found in what was read. Add its \
+                 statements, bills or receipts below and press Refresh.",
             ),
             _ => (
                 "No months to show yet.".into(),

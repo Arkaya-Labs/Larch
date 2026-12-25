@@ -225,7 +225,6 @@ fn the_tiles_say_a_month_in_words() {
     let (summary, entries) = november();
     let view = View::of(&summary, &entries);
     assert_eq!(super::title(view.month), "November 2026");
-    assert_eq!(view.as_of, "Made Nov 28, 2026");
     let spent = tile(&view, TileKind::Spent);
     assert_eq!(spent.label, "Spent in November");
     // Rent, groceries and both subscriptions charged in November.
@@ -943,14 +942,17 @@ fn before_any_source_the_page_says_what_it_does_and_where_it_stays() {
     let (head, body) = model.empty_words(view);
     assert_eq!(head, "Nothing read for November 2026 yet.");
     assert!(body.starts_with("Refresh reads the sources below"));
-    // Read and empty.
+    // Read, and nothing found for the month.
     let mut quiet = empty_month();
     quiet.coverage.read = 2;
     model.read(&[quiet]);
     let State::Empty(view) = model.state() else {
         panic!("a month with nothing found is empty")
     };
-    assert_eq!(model.empty_words(view).0, "Nothing in November 2026.");
+    assert_eq!(
+        model.empty_words(view).0,
+        "Nothing found for November 2026 yet."
+    );
     // Every source removed, but the ledger still holds a month: it is shown, not the first run.
     model.set_sources(vec![]);
     model.read(&[november().0]);
@@ -962,16 +964,18 @@ fn before_any_source_the_page_says_what_it_does_and_where_it_stays() {
 fn the_months_read_from_the_core_keep_those_with_something_in_them() {
     let mut model = Model::default();
     let (november, _) = november();
-    let mut december = empty_month();
-    december.month = d(2026, 12, 1);
-    let mut october = empty_month();
-    october.month = d(2026, 10, 1);
-    let mut september = empty_month();
-    september.month = d(2026, 9, 1);
-    september.coverage.read = 2;
-    let read = [december, november, october, september];
+    // The store counts the same documents read in every month.
+    let empty = |month: u32| {
+        let mut m = empty_month();
+        m.month = d(2026, month, 1);
+        m.coverage.read = november.coverage.read;
+        m
+    };
+    let mut september = empty(9);
+    september.spent = november.spent.clone();
+    let read = [empty(12), november.clone(), empty(10), september];
     model.read(&read);
-    // December is the newest, kept though empty; October had nothing read, so is left out.
+    // December is the newest, kept though empty; October has nothing dated in it, so is left out.
     assert_eq!(model.title().as_deref(), Some("November 2026"));
     assert_eq!(model.later(), Some(d(2026, 12, 1)));
     assert_eq!(model.earlier(), Some(d(2026, 9, 1)));
@@ -985,10 +989,100 @@ fn the_months_read_from_the_core_keep_those_with_something_in_them() {
     model.read(&read);
     assert_eq!(model.open(), None);
     assert_eq!(model.cursor(), Some(Stop::Figure(Figure::Bill(0))));
-    // November gone, the read shows the newest, October (kept though empty), with no stop yet.
-    model.read(&read[2..]);
+    // Only October read, it is the newest, so it is kept and shown though empty, with no stop yet.
+    model.read(&read[2..3]);
     assert_eq!(model.title().as_deref(), Some("October 2026"));
     assert_eq!(model.cursor(), None);
+}
+
+/// The year of months to Dec 8, 2026 as the core gives them, from a real store that has read
+/// `entries`' documents.
+fn stored(name: &str, entries: &[LedgerEntry]) -> Vec<LedgerSummary> {
+    let dir = std::env::temp_dir().join(format!("larch-dash-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // A source has one text, so one hash; the tests' entries have one a line.
+    let mut entries = entries.to_vec();
+    for i in 0..entries.len() {
+        let origin = &entries[i].source.origin;
+        let first = entries.iter().position(|e| e.source.origin == *origin);
+        entries[i].source.sha256 = format!("{:064x}", first.unwrap());
+    }
+    let store = larch_agent::ledger::store::with_entries(&dir, &entries).unwrap();
+    let months: Vec<NaiveDate> = (0..super::MONTHS)
+        .filter_map(|k| d(2026, 12, 1).checked_sub_months(chrono::Months::new(k)))
+        .collect();
+    let summaries = store.summaries(&months, d(2026, 12, 8));
+    std::fs::remove_dir_all(&dir).unwrap();
+    summaries
+}
+
+/// Two of November's payments, read on Dec 8: every other month has nothing dated in it, which the
+/// page must not call "Nothing spent", as nothing says that it was read.
+#[test]
+fn a_month_with_nothing_dated_in_it_is_not_said_to_have_nothing_spent() {
+    let (_, entries) = november();
+    let rent_and_food = &entries[..2];
+    let summaries = stored("empty", rent_and_food);
+    assert!(summaries.iter().all(|s| s.coverage.read == 2));
+    // As the page reads them: this month is loading, then the core answers.
+    let mut model = Model::default();
+    model.set_sources(two_sources());
+    model.set(d(2026, 12, 1), Month::Loading);
+    model.read(&summaries);
+    // It opens on the newest month with figures, and offers this month and no other empty one.
+    assert_eq!(model.title().as_deref(), Some("November 2026"));
+    assert_eq!(model.later(), Some(d(2026, 12, 1)));
+    assert_eq!(model.earlier(), None);
+    let h = model.headline(d(2026, 12, 8)).unwrap();
+    assert_eq!(h.eyebrow, "This month");
+    assert_eq!(said(&h)[0], ("Spent", "Nothing found yet"));
+    model.show(d(2026, 12, 1));
+    let State::Empty(view) = model.state() else {
+        panic!("nothing is dated in December")
+    };
+    assert_eq!(
+        model.empty_words(view).0,
+        "Nothing found for December 2026 yet."
+    );
+
+    // A bill due soon and the subscriptions show in every month, and make none of them read.
+    let summaries = stored("bill", &entries);
+    model = Model::default();
+    model.set_sources(two_sources());
+    model.set(d(2026, 12, 1), Month::Loading);
+    model.read(&summaries);
+    assert_eq!(model.title().as_deref(), Some("November 2026"));
+    assert_eq!(model.earlier(), Some(d(2026, 10, 1)));
+    model.show(d(2026, 10, 1));
+    assert_eq!(model.earlier(), None);
+    model.show(d(2026, 12, 1));
+    let State::Ready(view) = model.state() else {
+        panic!("December shows the subscriptions")
+    };
+    assert_eq!(view.tiles[0].values, ["Nothing found yet"]);
+    assert_eq!(view.tiles[1].values, ["Nothing found yet"]);
+}
+
+/// An empty month the page opened on by itself gives way when a refresh finds figures; one the
+/// user chose, or one with figures, stays.
+#[test]
+fn an_empty_month_nobody_chose_gives_way_after_a_refresh() {
+    let (_, entries) = november();
+    let (before, after) = (stored("before", &[]), stored("after", &entries));
+    let mut model = Model::default();
+    model.set(d(2026, 12, 1), Month::Loading);
+    model.read(&before);
+    assert_eq!(model.title().as_deref(), Some("December 2026"));
+    model.read(&after);
+    assert_eq!(model.title().as_deref(), Some("November 2026"));
+    model.show(d(2026, 12, 1));
+    model.read(&after);
+    assert_eq!(model.title().as_deref(), Some("December 2026"));
+    // A read that failed is no choice, though the page shows why on this month.
+    model.set(d(2026, 12, 1), Month::Failed("locked".into()));
+    model.show(d(2026, 12, 1));
+    model.read(&after);
+    assert_eq!(model.title().as_deref(), Some("November 2026"));
 }
 
 #[test]
@@ -1134,7 +1228,7 @@ fn homes_month_card_says_spend_bills_and_price_changes_for_none_one_and_many() {
         [
             HomeLine {
                 label: "Spent",
-                text: "Nothing spent".into(),
+                text: "Nothing found yet".into(),
                 to: Some(Stop::Figure(Figure::Tile(TileKind::Spent))),
             },
             HomeLine {

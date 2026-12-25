@@ -19,7 +19,7 @@ use gpui::{
 use larch_app::contract::Health;
 
 use crate::dashboard_model::{
-    FIRST_RUN, Figure, MONTHS, Month, Panel, Row, SourceRow, State, Status, Stop, View,
+    FIRST_RUN, Figure, MONTHS, Month, NONE_FOUND, Panel, Row, SourceRow, State, Status, Stop, View,
 };
 use crate::theme::{Theme, fade};
 use crate::ui::{Btn, Ecl, Page, bar, button, card, eyebrow, mono, serif, shadow, tag, u};
@@ -194,8 +194,7 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
         .children(panel)
 }
 
-/// The month's name, when it was made, and the switcher; under them, once the sources are known,
-/// the refresh.
+/// The month's name and the switcher; under them, once the sources are known, the refresh.
 fn header(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
     div()
         .flex()
@@ -205,7 +204,8 @@ fn header(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
         .when(s.dashboard.has_sources(), |d| d.child(controls(s, th, cx)))
 }
 
-/// The month's name, when it was made, and the switcher.
+/// The month's name and the switcher. No date: the ledger's figures are added up as the page opens,
+/// and the page is not told when the documents behind them were read.
 fn title(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
     let m = &s.dashboard;
     let switch = |stop: Stop, to: Option<chrono::NaiveDate>, cx: &mut Context<Ecl>| {
@@ -244,8 +244,6 @@ fn title(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
         .when(on, |d| d.child(ring(th, 9.)))
         .into_any_element()
     };
-    // No date before a document was read for the month: nothing was made yet.
-    let made = (m.view().filter(|v| v.read > 0)).map(|v| v.as_of.clone());
     div()
         .flex()
         .flex_wrap()
@@ -259,8 +257,7 @@ fn title(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                 .flex_col()
                 .gap(u(6.))
                 .child(eyebrow(th, "Money"))
-                .child(serif(m.title().unwrap_or_else(|| "Dashboard".into()), 36.))
-                .children(made.map(|t| div().text_size(u(13.)).text_color(th.ink3).child(t))),
+                .child(serif(m.title().unwrap_or_else(|| "Dashboard".into()), 36.)),
         )
         .child(
             div()
@@ -428,7 +425,7 @@ fn categories(s: &Ecl, v: &View, th: &Theme, cx: &mut Context<Ecl>) -> Div {
             ))
         })
         .when(v.categories.is_empty(), |d| {
-            d.child(quiet(th, "Nothing spent."))
+            d.child(quiet(th, &format!("{NONE_FOUND}.")))
         })
         .children(v.categories.iter().map(|c| {
             let el = div()
@@ -493,6 +490,10 @@ fn sources(s: &Ecl, v: &View, th: &Theme, cx: &mut Context<Ecl>) -> Div {
         .gap(u(4.))
         .child(eyebrow(th, "Sources").pb(u(6.)))
         .child(figure(s, th, Figure::Coverage, 10., line, cx))
+        .child(quiet(
+            th,
+            &format!("The Dashboard shows the last {MONTHS} months. Older figures are kept but not shown."),
+        ))
         .children(v.left_out.iter().map(|r| {
             div()
                 .px(u(14.))
