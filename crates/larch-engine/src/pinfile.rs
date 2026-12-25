@@ -7,11 +7,11 @@
 //!
 //! | section | bytes |
 //! |---|---|
-//! | header | magic `LARCHPN`, version u32, GGUF file id u64, projector file id u64 (0: no image rows), kernel ABI u32, build id (16: the sha256 of the engine version and source commit), KV layers u32, block bytes u64, KV dtype u32, tokens per block u32, state bytes u64, segment tokens u32, then the sha256 of all of that (32) |
+//! | header | magic `LARCH_PN`, version u32, GGUF file id u64, projector file id u64 (0: no image rows), kernel ABI u32, build id (16: the sha256 of the engine version and source commit), KV layers u32, block bytes u64, KV dtype u32, tokens per block u32, state bytes u64, segment tokens u32, then the sha256 of all of that (32) |
 //! | record | token count n u32, the n ids as u32, per layer each block's K then V, then the sha256 of the whole record (32) |
 //!
 //! The recurrent state sits in a small sidecar, replaced whole (temp file and rename) when it
-//! moves: magic `LARCHST`, version u32, the header's sha256 (32), tokens covered u64, state bytes
+//! moves: magic `LARCH_ST`, version u32, the header's sha256 (32), tokens covered u64, state bytes
 //! u64, the state after the last covered token (none for a dense model), then the sha256 of all of
 //! that. An import takes the complete records up to the tokens the sidecar covers; a torn record
 //! after them is ignored.
