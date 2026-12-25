@@ -14,13 +14,13 @@ is a preview.
 | **Home** | Start a chat, see what needs your approval, pick up the last chat, and check GPU memory |
 | **Dashboard** | A month of your money from the statements, bills, receipts and mail you add, each figure with the lines it came from. See [Dashboard](dashboard.md) |
 | **Chats** | Every saved chat. Search, rename, pin or archive them |
-| **Tasks** | Jobs that run on their own, on a schedule or when something happens. Describe one in words and Larch drafts the steps |
+| **Tasks** | Jobs with a goal and steps that Larch works through, once or on chosen days and times while the app is open |
 | **Models** | The models you have, new ones to download, and what fits on this computer |
-| **Tools** | Folders the agent may use, web search keys and MCP servers |
+| **Tools** | **MCP tools**: add MCP servers. **Connect apps**: commands that let other programs use the model |
 | **Settings** | Appearance, memory, the assistant's behaviour and engine options |
 
 The status card at the bottom of the sidebar shows the loaded model and its speed. The small tree in
-the corner is the assistant: it turns gold from the bottom while it works and its top tier turns
+a chat is the assistant: it turns gold from the bottom while it works and its top tier turns
 ember when it needs you. Every state is also written in words beside it.
 
 ## Chats
@@ -31,11 +31,13 @@ Type in the box at the bottom. The buttons under it add context to the next mess
 |---|---|
 | **+ Attach** | Add files or a folder. See [Documents](documents.md) |
 | **Research** | Search the web, read several sources and write a report with citations |
-| **Code** | Pick a folder to work in. With code mode on and a Git repository picked, the request runs as a code change in the sandbox from [The agent](agent.md#code-mode-and-the-sandbox) and ends with a change to review. Otherwise (code mode is off by default) it is an ordinary chat turn in that folder: the agent reads the files and asks before each write |
-| **Web** | Let the model search the web for this message |
-| **Folder** | Give the chat a folder to read and write |
+| **Write** | Answer without the web tools for this message. When **Settings > General > Advanced** is on, **Code** takes its place |
+| **Code** | Pick a folder to work in. The message is an ordinary chat turn in that folder: the agent reads the files and asks before each write. The app does not run code or tests in this release |
 
-When the agent wants to write a file or run a command, the chat pauses and the request appears in
+Without **Write**, the model can search the web by itself when a question needs it. See
+[Web search](agent.md#web-search).
+
+When the agent wants to write a file or change something through an MCP server, the chat pauses and the request appears in
 **Needs you** on Home and in the chat.
 
 ### Files beside the chat
@@ -102,7 +104,7 @@ The files are not encrypted, and they are deleted when the chat comes back or th
 ## Models
 
 **Library** lists the models on disk. **Discover** searches Hugging Face; each result shows whether it
-fits your GPU before you download it. **This computer** shows the GPU, its memory, and how the loaded
+fits your GPU before you download it. **This computer** (shown when **Settings > General > Advanced** is on) shows the GPU, its memory, and how the loaded
 model uses it: weights, chats and free space.
 
 On a computer with no model yet, Home offers up to three that suit its GPU, each with a **Download**
@@ -118,8 +120,7 @@ context stays as it is. Helpers that read pages or document sections still run s
 sized by what each one asks for and what the chats running hold. When they need more memory than is
 free, a waiting chat's memory moves to disk and comes back for its next turn, while the disk has the
 room (a quarter of the disk's free space past 10 GiB, at most 32 GiB, in the app's data folder); if
-it does not, or a write fails, that chat's history is read again on its next turn. With code mode on, the context stays at 8,192 tokens, since code mode sizes its
-reviewer and experts by the whole context.
+it does not, or a write fails, that chat's history is read again on its next turn.
 
 To keep a fixed context, pick one under **Settings › Advanced › Context window** (8K, 16K, 32K or
 a number of tokens you type) and restart the app; **Auto** goes back to sizing it by free memory.
@@ -148,9 +149,13 @@ original again and keeps the copy for later. Deleting a model deletes its faster
 
 ## Tasks
 
-A task is a list of steps that runs without you: read a folder, ask the model, decide, notify you.
-Build one in **Tasks**, use **Test run** to try it, then **Turn on**. A task that needs approval
-stops and waits in **Needs you**.
+A task has a goal and, if you like, your own steps. Each step asks Larch to do something with what the earlier steps found. With
+no steps, Larch plans them from the goal. Steps can search the web and read from MCP servers you trust; they can't read your
+folders yet. A step that changes something on such a server waits for your approval first.
+
+Press **Save task**, then **Start** to run it once. To repeat it, add your own steps, pick days and a time, and press **Save
+schedule**. A new schedule is saved off, so press **Turn on** on its page, which also has **Run now**.
+Tasks run only while the app is open and a model is loaded. A task that needs you stops and waits in **Needs you**.
 
 ## Keyboard
 

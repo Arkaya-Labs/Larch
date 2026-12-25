@@ -3,22 +3,21 @@
 This page installs Larch from a release, keeps it up to date and removes it. To build it yourself,
 see [Building from source](build.md).
 
-Larch 0.1.2 is for Apple silicon Macs and Windows 11 PCs. The Linux installer comes in the next
-release; until then, the Linux command below says so and stops without changing anything, and you can
-[build Larch from source](build.md).
+Larch installs on Apple silicon Macs, Windows 11 PCs and 64-bit x86 Linux.
 
 ## Before you start
 
 | | Windows | macOS | Linux |
 |---|---|---|---|
-| OS | Windows 11, 64-bit x86 | macOS 26 or later, Apple silicon | 64-bit x86 |
-| GPU | NVIDIA RTX 30, 40 or 50 series, or none | Built in | NVIDIA RTX 30, 40 or 50 series, or none |
-| Also needs | PowerShell 5.1 or later | `curl` | `curl`, `python3` |
+| OS | Windows 11, 64-bit x86 | macOS 26 or later, Apple silicon | 64-bit x86 with glibc 2.39 or newer, such as Ubuntu 24.04 |
+| GPU | NVIDIA RTX 30, 40 or 50 series, or none | Built in | NVIDIA RTX 30, 40 or 50 series, [some AMD Radeon cards](hardware.md#gpus) (preview), or none |
+| Also needs | PowerShell 5.1 or later | `curl` | `curl`, `python3`. For the app: `libxkbcommon-x11` |
 
 Without a supported GPU, the installer offers the CPU build, which works but is slow. Intel Macs and
 32-bit systems are not supported. See [Hardware](hardware.md) for details per card.
 
-The installer stops on Windows 10. NVIDIA cards need driver 580.65 or newer (the R580 branch, the
+The installer stops on Windows 10. On Ubuntu, `sudo apt install libxkbcommon-x11-0` adds the library the Linux app
+needs. Without it, the app's own check fails during the install and nothing is changed. NVIDIA cards need driver 580.65 or newer (the R580 branch, the
 first with CUDA 13); the installer checks this and says so if yours is older.
 
 ## Install
@@ -49,19 +48,18 @@ curl -fsSL https://github.com/Arkaya-Labs/Larch/releases/latest/download/install
 
 ### Linux
 
-From the release after 0.1.2:
-
 ```sh
 curl -fsSL https://github.com/Arkaya-Labs/Larch/releases/latest/download/install.sh | bash
 ```
 
 The installer then:
 
-1. Downloads `larch-setup` and checks its signature, then opens the Larch Setup window.
+1. Downloads `larch-setup`, checks its SHA-256 and size, and opens the Larch Setup window. Setup checks the release's signature
+   before it installs anything.
 2. Asks whether to install the desktop app, the command line tools (`larch`, `larch-agent`), or both.
-3. Detects your GPU and picks the matching build: CUDA, Metal or CPU.
-4. Lists the models from the catalog that fit your GPU memory, with each model's licence. You can
-   skip this and add a model later.
+3. Detects your GPU and picks the matching build: CUDA, Metal, HIP (AMD on Linux) or CPU.
+4. Lists models from the catalog, with each model's licence. It goes by your computer's memory, not your graphics card's, so
+   compare the size with [what fits your GPU](hardware.md#what-fits). You can skip this and add a model later.
 5. Shows the full plan and waits for you to confirm before it changes anything.
 
 Everything installs for your user only. No administrator rights are needed.
@@ -80,7 +78,8 @@ On Windows: `& ([scriptblock]::Create((irm https://github.com/Arkaya-Labs/Larch/
 
 | | Windows | macOS | Linux |
 |---|---|---|---|
-| Programs and data | `%LOCALAPPDATA%\larch` | `~/Library/Application Support/larch` | `~/.local/share/larch` |
+| Programs | `%LOCALAPPDATA%\Programs\larch` | `~/Library/Application Support/larch-install`, with the app in `~/Applications` | `~/.local/share/larch-install` |
+| Data: chats, settings and models | `%LOCALAPPDATA%\larch` | `~/Library/Application Support/larch` | `~/.local/share/larch` |
 | Commands | `%USERPROFILE%\.local\bin` | `~/.local/bin` | `~/.local/bin` |
 
 The installer adds the commands folder to your `PATH` and, if you chose the app, adds Larch to the

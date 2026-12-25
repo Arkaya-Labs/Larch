@@ -52,7 +52,7 @@ model training-context clamp; never configure a client from the requested contex
 | `GET` | `/v1/models/{name}` | OpenAI | The loaded model, whatever the name |
 | `POST` | `/v1/messages` | Anthropic | Streaming, tools, JSON output |
 | `POST` | `/v1/messages/count_tokens` | Anthropic | Counts the prompt's tokens |
-| `GET` | `/health` | Larch | Always unauthenticated |
+| `GET` | `/health` | Larch | Needs no key |
 | `GET` | `/api/status` | Larch | Engine status and telemetry |
 
 ## Examples
@@ -99,8 +99,12 @@ If a client hangs with no reply, it may be sending local requests through an HTT
 
 ## Supported request fields
 
-Larch ignores fields it doesn't know. Fields it knows but can't honour are refused with a `400`
-error that says why, so you never get an answer that silently ignored your settings.
+Larch ignores fields it doesn't know. That includes `top_k`, `min_p`, `repeat_penalty` and `logit_bias` on the OpenAI
+endpoints: set the `top_k_default` and `repeat_penalty_default` [knobs](configuration.md#knobs) when you start the server
+instead. The fields listed as refused below return a `400` error that says why.
+
+A sampling field you leave out takes the knob's value (temperature 0.7, `top_p` 0.95 and `top_k` 40 unless you change
+them), not OpenAI's or Anthropic's default.
 
 ### `/v1/chat/completions`
 
@@ -184,6 +188,21 @@ assistant message is left out of the prompt.
 `larch serve --thinking on` or `--thinking off` sets the default for requests to either API that
 do not choose.
 
+## Errors
+
+| Status | Meaning |
+|---|---|
+| `400` | A field Larch refuses, or a prompt longer than the context |
+| `401` | The key is missing or wrong |
+| `403` | The server has no key, and the request's `Host` or `Origin` is not this machine |
+| `404` | No such endpoint |
+| `411` | The body was sent in chunks, without `Content-Length` |
+| `413` | The request body is over 16 MiB, images included |
+| `429` | The queue is full (the `max_waiting` knob) |
+| `431` | The request head is too large or incomplete |
+| `500` | Any other engine error |
+| `503` | The engine is loading or restarting |
+
 ## Images
 
 Start the server with the model's vision projector to send images:
@@ -219,7 +238,8 @@ them (`recomputed_tokens`), and the prefix cache's `prefix_cache_lookups`, `pref
 
 By default the server needs no key and accepts requests only from this machine. It refuses a request
 whose `Host` isn't a loopback name or whose `Origin` is another website, so a web page you visit
-can't use it.
+can't use it. It sends no CORS headers, so a page served from your own machine can't read its answers either: call it from a
+program or your page's own server, not from a browser script.
 
 Set `LARCH_API_KEY` to require a key:
 

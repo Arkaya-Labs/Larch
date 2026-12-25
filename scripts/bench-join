@@ -6,7 +6,8 @@
 A run longer than one bounded GPU hold runs in contiguous slices of the workload file, each its own hold. The joined
 result is the row as one run would have written it: every request, the summary recomputed by bench.rs's own rules,
 and wall time the sum of the parts' (so the gaps between holds never count). Refuses parts that are not one row's
-N slices, each once, covering the workload without a gap.
+N slices, each once, covering the workload without a gap, and parts with more than one client: each part drains its
+clients at its end, so their summed wall time is longer than one run's.
 """
 
 import functools
@@ -19,7 +20,7 @@ import sys
 # What every part must share: the same row of the same build (the binary's sha256, llama.cpp's for a driver) on the
 # same machine and device.
 SAME = ("schema", "engine", "driver", "build", "llama_cpp", "system_info", "mode", "model", "machine", "concurrency",
-        "replay", "cache_prompt", "cancel_rate", "params", "date_string")
+        "replay", "cache_prompt", "cancel_rate", "params", "date_string", "routes", "ignore_eos", "stream_boundary")
 
 
 def die(msg):
@@ -70,6 +71,8 @@ def join(parts):
         die("every part must be a larch bench --slice result")
     parts = sorted(parts, key=lambda p: p["slice"]["k"])
     n, first = parts[0]["slice"]["n"], parts[0]
+    if first["concurrency"] != 1:
+        die(f"parts at concurrency {first['concurrency']}: only --concurrency 1 joins, as every part drains its clients")
     if [p["slice"]["k"] for p in parts] != list(range(n)) or any(p["slice"]["n"] != n for p in parts):
         die(f"need slices 0..{n - 1} of one --slice K/{n} each once, got {[(p['slice']['k'], p['slice']['n']) for p in parts]}")
     for p in parts[1:]:

@@ -1,9 +1,20 @@
 # larch architecture
 
-*v1.6, 17 Oct 2026.*
+*Design record, v1.6, 17 Oct 2026. Later additions carry their own dates.*
 
-> strided and gait, the live tuner in sections 2.2, 2.3, 11 and 12, have since been dropped from Larch:
-> the `tune` feature and its git dependencies are gone. Those sections record the design as it was.
+> **This page describes the design as of October 2026, not Larch as it is today.** It mixes goals, targets and plans with what was
+> built, and some targets were not met. For current behaviour read [docs/](docs/README.md); for measured speed read
+> [docs/performance.md](docs/performance.md). The main differences:
+>
+> - strided and gait, the live tuner, were dropped. Every mention of them, of `--tune`, `/tune`, `/approve`, `--allow-resource`,
+>   `start_tuning` and workload W7 is history.
+> - Sections 5 and 6 show version 2 of the C ABI. [`kernels/include/larch.h`](kernels/include/larch.h) is at version 17.
+> - Added since: `larch serve` with tool calls, a prefix cache shared across chats, moving chats' state to disk, 8-bit KV pages,
+>   drafters, a multi-threaded CPU backend that serves models, mixture-of-experts layers in system RAM or read from the SSD, more
+>   model architectures, the agent, the desktop app and the installer. Section 18 lists several of these as out of scope.
+> - HIP is a preview on Windows and Linux; see [docs/hardware.md](docs/hardware.md).
+> - `#` numbers, PR numbers, commit hashes, "the handoff" and "the sprint" refer to private development before this repository.
+>   They don't match this repository's issues or pull requests.
 
 This is larch's design record, written for the first build in October 2026. Code comments cite it by section number ("architecture 4.2"), so its numbering is kept; where the code has moved on since, the code and the pages in [docs/](docs/README.md) are current. The goal: the simplest design that meets every requirement of the original brief (R1 to R9, reliability matrix R1 to R13). Every module below lists its **inputs**, **outputs**, **owner thread** and **errors**. Requirements are written R1 to R9; reliability-matrix rows are written "row R1" to "row R13".
 
@@ -60,7 +71,7 @@ This is larch's design record, written for the first build in October 2026. Code
           ▲ (optional) `larch supervise` parent: restart with backoff, Job Object / pipe-EOF
 ```
 
-Kernels sit below the engine thread, behind `kernels/include/larch.h` (C ABI, opaque buffers). Exactly one GPU backend is compiled per build: CUDA (Windows, Linux), Metal (macOS) or HIP (Linux, CI compile-only). The CPU reference backend is always compiled; tests use it, and it is never used for serving.
+Kernels sit below the engine thread, behind `kernels/include/larch.h` (C ABI, opaque buffers). Exactly one GPU backend is compiled per build: CUDA (Windows, Linux), Metal (macOS) or HIP (a preview). The CPU reference backend is always compiled; tests use it, and it is never used for serving.
 
 ---
 
@@ -76,7 +87,7 @@ crates/
   larch-records/          THE contract: records, ring, knob schema, KnobControl trait, errors, JSON Schema export. No GPU, no unsafe
   larch-sys/              bindgen over larch.h; runs CMake (existing). unsafe allowed
   larch-kernels/          safe wrappers: Device, Stream, Buffer, Event, Graph, ops. unsafe allowed (SAFETY comments)
-  larch-model/            GGUF, tokenizer, chat templates, model config, weights, forward graph, Model trait, candle hatch (feature)
+  larch-model/            GGUF, tokenizer, chat templates, model config, weights, forward graph, Model trait
   larch-engine/           intake, scheduler, KV manager, executor, sampler, knob registry + apply, guardrail, A/B, telemetry producer, fault recovery, fit
   larch/                  public library facade + `larch` binary (chat, bench, knob, parity, tokcheck, supervise, info); links strided + gait under feature `tune` (default on)
   cuprum/                  scaffold: router-to-worker message types over larch-records; `cuprum` binary prints version + schema
@@ -92,13 +103,12 @@ tools/llama-logits/        C++ dump tool against llama.cpp's C API (oracle, sect
 tools/llama-serve-bench/   C++ driver on llama.cpp's C API: larch's serve workload at N concurrent, per-request TTFT/TPOT (D13, section 16)
 bench/
   prompts/                 fixed prompt set (jsonl), committed day 1, never edited
-  llama/                   scripts that run llama-bench, llama-batched-bench and llama-serve-bench
-  results/history.csv      one line per merge to dev
+  results/                 result files, one JSON per run, and reports
 fuzz/                      cargo-fuzz targets (gguf, tokenizer, knob requests)
 .github/workflows/ci.yml   win / linux / mac / hip jobs (section 14)
 ```
 
-R8 asks for few crates, so there are seven, and each one maps to one lane owner. Nothing else exists in the repo unless a lane needs it on these three days.
+R8 asks for few crates. The first build had these seven, one per lane owner. Since then `larch-agent`, `larch-app`, `larch-fetch`, `larch-setup` and `larch-task` were added, with the desktop app and the installer in `apps/`.
 
 ### 2.2 strided (its own repository): Rust port beside the Python
 
@@ -269,7 +279,7 @@ Every access is atomic, so there is no data race and no UB. A `loom` test covers
 pub static REGISTRY: &[KnobSpec];   // defined in larch-records so strided/gait/cuprum see the same table
 ```
 
-Activation class and risk class are independent axes (issue #61). Knobs for the 3 days:
+Activation class and risk class are independent axes. Knobs for the 3 days:
 
 | id | name | type | range (default) | activation | risk | applied by |
 |---|---|---|---|---|---|---|
@@ -416,7 +426,7 @@ larch_status larch_sample_prep(larch_stream*, const larch_tensor* logits, const 
                                  const larch_tensor* out_topk_vals_f32 /*[rows,64]*/, const larch_tensor* out_topk_ids_i32, const larch_tensor* out_lse_f32 /*[rows]*/);
 ```
 
-`larch_kv_pool` is `{ larch_buffer* k; larch_buffer* v; uint32_t n_blocks, block_tokens, n_layers, n_kv_heads, head_dim; larch_dtype dtype; uint32_t layer; }`. `larch_rope_params` and `larch_sample_params` (temperature, unused because the host applies it to the 64 candidates; top-k cap; repeat penalty; window) are plain structs. Launch shapes are computed inside the backend from `larch_device_props` and the tensor shapes by pure functions in `src/common/launch.hpp`, which are unit-tested on CPU. Only `splits` (a live knob) is passed in.
+`larch_kv_pool` is `{ larch_buffer* k; larch_buffer* v; uint32_t n_blocks, block_tokens, n_layers, n_kv_heads, head_dim; larch_dtype dtype; uint32_t layer; }`. `larch_rope_params` and `larch_sample_params` (temperature, unused because the host applies it to the 64 candidates; top-k cap; repeat penalty; window) are plain structs. Launch shapes are computed inside the backend from `larch_device_props` and the tensor shapes. Only `splits` (a live knob) is passed in.
 
 ---
 
@@ -465,11 +475,11 @@ So the only f32 tensors on the hot path are the residual stream (one `[rows, d]`
 - `LARCH_CUDA_ARCH` defaults to `86-real;89-real;120-real;120-virtual` (fat binary plus PTX). A single-arch override (`LARCH_CUDA_ARCH=120`) is kept for fast local builds.
 - `cudart_static`. cuBLAS is dynamic (`cublas64_13.dll` / `libcublas.so.13`), found at runtime, and its absence is a clean `LoadError::Backend`.
 - Hot paths use only fp16/bf16 math, warp shuffles and `cp.async` where sm_86 supports it. No FP8/FP4, no Blackwell-only instructions. Inline PTX is allowed only behind an arch guard on a CUDA-only path (6.3's HIP guard), never as the only path. Anything architecture-specific sits behind `props.arch_code` with the common path always present.
-- Launch shapes derive from `compute_units`, `l2_bytes` and `peak_gbps` at startup. Per-arch constants live only in `launch.hpp` tables with a measured comment and fall back to the derived values.
+- Launch shapes derive from `compute_units`, `l2_bytes` and `peak_gbps` at startup. CUDA's per-arch constants are in `src/common/arch.h`.
 - Graphs: one CUDA graph per decode batch bucket {1, 2, 4, 8, 16, 32, 64}, plus exact 9 to 32 on CUDA; other row counts pad to the next bucket. Graph memory is reserved for the buckets the startup `max_batch_seqs` reaches (12 for the default 16 seats on CUDA); a bucket past it, or one whose capture is refused, runs eagerly at its exact rows. Captured lazily on first use and replayed per step. The block table and sequence lengths are device buffers updated before replay, so graphs never need recapture for new requests. Recapture happens only when `attn_decode_splits` changes (one bucket at a time, at a step boundary, < 20 ms).
 - Device lost: any sticky error (`cudaErrorIllegalAddress`, `LaunchFailure`, `LaunchTimeout`) returns `LARCH_ERR_DEVICE_LOST` and the engine exits (D2). Nothing is reset in-process: NVIDIA documents these errors as unrecoverable without relaunching the process, so there is no reset entry point in the ABI.
 
-### 6.3 HIP (AMD RDNA 2/3/4), compile-only in CI for the 3 days
+### 6.3 HIP (AMD RDNA 2/3/4), compile-only in the October 2026 plan
 
 - One source tree. `src/cuda/*.cu` must pass `hipify-perl --print-stats` with zero unconverted calls; CI runs this on every merge.
 - With `LARCH_BACKEND=HIP`, CMake hipifies into the build directory (generated files are never committed) and compiles with `hipcc --offload-arch=gfx1030;gfx1100;gfx1101;gfx1102;gfx1200;gfx1201`.
@@ -483,7 +493,7 @@ So the only f32 tensors on the hot path are the residual stream (one `[rows, d]`
 - Device telemetry on HIP is `Unsupported` for the 3 days.
 - AMD's own HIP coverage, checked 5 Oct (table in section 14): ROCm 10.0 on Linux and the HIP SDK 7.2 on Windows support RDNA 3 and RDNA 4 consumer cards, and no consumer RDNA 2 card.
   - gfx1030 stays in the compile list. AMD still supports it on the Radeon PRO W6800 and V620, and the RX 6800/6900 use the same ISA.
-  - RX 6000 cards are therefore the Vulkan fallback's job. The ABI doesn't preclude it, and it isn't built in the 3 days.
+  - RX 6000 cards were left to a Vulkan fallback in this plan, which was not built. The HIP preview has since passed its tests on an RX 6700S (`gfx1032`) and a Radeon 680M (`gfx1035`); see [docs/hardware.md](docs/hardware.md).
 
 ### 6.4 Metal (macOS, M5 / M5 Pro / M5 Max)
 
@@ -502,7 +512,7 @@ So the only f32 tensors on the hot path are the residual stream (one `[rows, d]`
 
 ### 6.5 CPU reference (always built)
 
-`src/cpu/*.cpp` implements every op as plain loops (f32 accumulate) and graphs as `UNSUPPORTED`. It is the oracle for per-kernel tests (`kernels/tests/*.cpp` run every op on the GPU backend and on CPU, compare with tolerances per dtype), and it lets GPU-less CI run the full engine on a tiny GGUF on all three OSes. It is never used for serving or benchmarks.
+`src/cpu/*.cpp` implements every op as plain loops (f32 accumulate) and graphs as `UNSUPPORTED`. It is the oracle for per-kernel tests (`kernels/tests/*.cpp` run every op on the GPU backend and on CPU, compare with tolerances per dtype), and it lets GPU-less CI run the full engine on a tiny GGUF on all three OSes. It is never used for serving or benchmarks. (The engine computes on a second, multi-threaded CPU device added later: see the top of `larch.h`.)
 
 ---
 
@@ -541,8 +551,8 @@ Changes:
 | `chat` | `tokenizer.chat_template` (Jinja) + `messages: &[Message { role, content }]` | rendered prompt string + extra stop tokens | `minijinja`; unknown template → `LoadError::Template` with a built-in ChatML fallback flag |
 | `weights` | `&GgufFile`, `&Device`, `ModelConfig` | `DeviceWeights { per_layer: Vec<LayerWeights { attn_norm, wq, wk, wv, bq?, bk?, bv?, q_norm?, k_norm?, wo, ffn_norm, w_gate, w_up, w_down }>, tok_embd, out_norm, output }`, each a `Tensor` into one device buffer (or zero-copy wrap on Metal) | `DoesNotFit`, `UnsupportedQuant(ty)` |
 | `graph` | `ModelConfig`, `DeviceWeights`, `Scratch` | `impl Model for Transformer` | |
-| `candle` (feature `candle-hatch`) | GGUF path | `impl Model for CandleModel` | used only if the hour-10 gate fails for a backend |
-| `inkling` | an `inkling2_loop` GGUF (Inkling 2 Mini), `&Device` | `Inkling: Model`: the loop's 48 layer visits over 24 layers' weights (each visit a KV layer and a short-convolution state layer), depth mixing, relative-bias attention, sigmoid-routed SITU experts, through ABI 6's ops (`short_conv`, `clip_norm`, `depth_mix`, `loop_gate`, `situ_mul`, `moe_route_sigmoid`, `attn_rel`, `softcap`); checked against llama.cpp b12723 on the generated models (`tiny::inkling_gguf`, `inkling_gguf_nvfp4`) | `BadGguf` where llama.cpp throws; NVFP4 experts (larch.h's `LARCH_NVFP4`) run on the CPU devices only so far; not yet in the engine's load path |
+| `candle` (feature `candle-hatch`) | GGUF path | `impl Model for CandleModel` | planned as a fallback; never built |
+| `inkling` | an `inkling2_loop` GGUF (Inkling 2 Mini), `&Device` | `Inkling: Model`: the loop's 48 layer visits over 24 layers' weights (each visit a KV layer and a short-convolution state layer), depth mixing, relative-bias attention, sigmoid-routed SITU experts, through ABI 6's ops (`short_conv`, `clip_norm`, `depth_mix`, `loop_gate`, `situ_mul`, `moe_route_sigmoid`, `attn_rel`, `softcap`); checked against llama.cpp b12723 on the generated models (`tiny::inkling_gguf`, `inkling_gguf_nvfp4`) | `BadGguf` where llama.cpp throws; NVFP4 experts (larch.h's `LARCH_NVFP4`) run on Metal and the CPU, not on CUDA or HIP |
 | `vision` | an mmproj GGUF (InternVL's projector), image file bytes | `Image` (sha256, decoded as stb does), `Pixels` (up to 6 tiles and an overview), `Vision::encode_tile` → f32 rows a request's prompt carries as embeddings (`Model::forward_embeds`) | `LoadError::BadGguf`/`UnsupportedArch`; an image past the byte and pixel limits is refused from its header |
 | `inkling_vision` | Inkling 2 Mini's mmproj GGUF (`inkling2v`), image file bytes | `InklingPixels` (the image at its own size, resized only over 1,600 rows, padded to 40-pixel cells), `InklingVision` (encoded whole or in layer slices) → f32 rows `Inkling::forward_embeds` takes after the token norm; `split_media` gives each image a message block of its own, as llama.cpp's chat code does; ABI 7's `gelu_erf` and `to_f16`; checked against llama.cpp b12723 on a generated projector and on m16 (`inkling_image_oracle`) | `BadGguf`/`UnsupportedArch`; `Backend(Unsupported)` on a device without ABI 7's entries (CUDA, HIP), so the engine loads the model alone |
 
@@ -686,7 +696,7 @@ pub enum EngineEvent { Token { id: u32, logprob: f32, top: SmallVec<[(u32, f32);
 - **Guardrail:**
   - On every `Applied` change from `Gait` or `Human`, and on every A/B start, the engine snapshots a baseline: p90 of per-token decode time (`dur_ns / n_decode_seqs` on decode-dominant steps) over the previous 200 decode steps, bucketed by batch size.
   - It then tracks the rolling p90 over 32 steps for the same buckets: for the next 400 decode steps after a change, or on arm-B steps for the whole length of an A/B.
-  - An A/B re-snapshots its baseline at each flip to arm B, from arm A's latest 200 decode steps. Traffic that drifts over a long A/B (chats lengthening, the KV pool cycling) then moves both sides, and only arm B slower than arm A trips it (#213).
+  - An A/B re-snapshots its baseline at each flip to arm B, from arm A's latest 200 decode steps. Traffic that drifts over a long A/B (chats lengthening, the KV pool cycling) then moves both sides, and only arm B slower than arm A trips it.
   - If that exceeds `guardrail_ratio × baseline`, it reverts at the next step boundary, or ends the A/B on arm A (cause `Guardrail`), and writes an `ActivationEvent` naming the trial.
   - Once triggered, the revert lands within one step. The window size and the percentile are the price of not reverting on noise: a p99 of 32 steps is their maximum, so one slow step would trip it. p90 ignores the 3 slowest of 32; more than 3 of 32 steps over the ratio, or a steady slowdown past it, still trips.
   - The trade-off: the guardrail catches broad slowdowns, not rare stalls. In simulation, a slowdown on 3 % of steps was caught 39-46 % of the time over a 400-step watch, against about 100 % with p99. Noise that arrives in bursts of 4 or more slow steps still trips it.
@@ -718,7 +728,7 @@ Any engine-side fault ends the process and `larch supervise` brings it back. Not
 | Process death (exit 3, kill, abort, OOM) | `larch supervise` | `larch chat` resumes its transcript (`<data_dir>/chat/<id>.jsonl`, written after every turn) and re-prefills once; `larch bench` counts the failed requests and carries on | restart at once on exit 3, except that a run that faults before its Ready, after an earlier fault and with no Ready since, backs off 0.25, 0.5, 1, 2 s (cap), so a child that faults at every start does not spin; a marked Larch serving startup refusal (exit 78 on the first run before Ready) stops the supervisor with an error; subsequent startup failures keep the normal recovery path; other deaths back off 0, 0.25, 0.5, 1, 2 s (cap); both reset after 60 s healthy; Windows Job Object kill-on-close; the child exits on supervisor-pipe EOF on every OS; `LARCH_RESTARTED_AT` carries the fault time so the first Ready `HealthEvent` reports `recovery_ms` |
 | strided/gait thread panic | `catch_unwind` in those threads | nothing | the thread restarts; it never touches the engine (requirement R6) |
 
-**Target:** process start → Ready in **< 2 s** (rows R4/R10): warm page cache for the GGUF, a pinned staging buffer for the weight upload, the KV pool preallocated, graphs captured lazily. Measured at H30 on the 5070 Ti, Windows native, with a real TDR and an injected sticky error. Row R5 adds 20 kills in a row with no zombies and no leaked GPU memory (the OS reclaims per process; a test checks free VRAM before and after).
+**Target:** process start → Ready in **< 2 s** (rows R4/R10): warm page cache for the GGUF, a pinned staging buffer for the weight upload, the KV pool preallocated, graphs captured lazily. A real Windows TDR and a real GPU hang have not been tested. The recorded recovery runs used injected faults and process kills, and some of those runs failed; see [reliability.md](bench/results/reliability.md). Row R5 adds 20 kills in a row with no zombies and no leaked GPU memory (the OS reclaims per process; a test checks free VRAM before and after).
 
 Fault injection for tests is compiled in behind the `fault-inject` feature (on in test and bench builds, off in release): `LARCH_FAULT=panic@step:N | device_lost@step:N | hang@step:N | oom@alloc:N`. Device lost on CUDA is real, from a deliberate out-of-bounds kernel in a debug-only op, so the sticky-error path is exercised for real; the test runs under `larch supervise` and asserts the restart time from the ring.
 
@@ -732,7 +742,7 @@ Fault injection for tests is compiled in behind the `fault-inject` feature (on i
 
 - Writes `EngineSample` every step at T1, or every 64th step plus all spans and events at T0.
 - Writes `RequestSpan` on every end, plus `ConfigurationRevision`, `ActivationEvent` and `HealthEvent`. Copies `DeviceSample` from the sampler slot when its sequence changes, and writes `DeploymentSnapshot` and `HostSnapshot` at load.
-- Overhead: one 256-byte slot write per step, so ≈ 1 µs on a 5 to 20 ms step. R5's ≤ 1 % claim is proven by `larch bench --telemetry off|t0|t1` (3 minutes each, same seed), with the result kept in `bench/results`.
+- Overhead: one 256-byte slot write per step, so ≈ 1 µs on a 5 to 20 ms step. The target is a cost of 1 % or less. `larch bench --telemetry off|t0|t1` measures it; no result is published yet.
 
 ---
 
@@ -800,6 +810,9 @@ impl Session {
 - `generate(...)` without a session submits `session: 0, keep_kv: false`: nothing parks, since cross-session adoption is post-sprint (18). Conversations that want reuse go through `Session`; `larch bench` uses it for W1 to W3 (16).
 
 ### 10.2 CLI (`larch` binary)
+
+This table is the October 2026 plan. `/tune`, `/approve`, `--tune`, `--tune-contract` and `--allow-resource` don't exist, and
+`serve`, `launch`, `repack`, `faster` and `routes-check` were added. [docs/cli.md](docs/cli.md) has the current commands.
 
 | Command | Inputs | Output |
 |---|---|---|
@@ -1027,7 +1040,7 @@ One change gets reverted through the declared inverse. The demo forces this with
 |---|---|---|---|
 | Toolchain | VS 2022 Build Tools 17.x (C++ workload; VS 2026 also works with CUDA ≥ 13.2), CUDA 13.4.2 for Windows, CMake ≥ 3.24, Ninja, LLVM (libclang for bindgen), Rust 1.97 `x86_64-pc-windows-msvc` | GCC 14 (WSL: `CUDAHOSTCXX=/usr/bin/g++-14`, CUDA 13.3; CUDA 12.8 fails with the distro glibc) or Clang; CI: Ubuntu 24.04 + CUDA 13.4.2 | macOS 26, Xcode 26 (Metal 4, MetalPerformancePrimitives), CMake, Rust 1.97 `aarch64-apple-darwin` |
 | Binary | `larch.exe` + `cublas64_13.dll`, `cublasLt64_13.dll` alongside | Source build: `larch` + `libcublas.so.13` from the toolkit/driver install. Release: the `cuda` (HIP: `rocm-<gfx>`) runtime package in the folder beside the binaries' folder, found through DT_RPATH `$ORIGIN:$ORIGIN/../cuda` (`scripts/release-manifest.py --build`), which `LD_LIBRARY_PATH` cannot override | `larch` (metallib embedded) |
-| GPU runtime | CUDA, cudart static | CUDA; HIP build compile-only in CI | Metal |
+| GPU runtime | CUDA, cudart static | CUDA; HIP (a preview) | Metal |
 | Device telemetry | NVML (`nvml-wrapper`, loads `nvml.dll` at runtime) | NVML; HIP Unsupported | Unsupported (IOReport later) |
 | Hang behaviour | TDR ≈ 2 s on display GPUs → device lost → exit 3 → supervisor | no TDR on compute GPUs → watchdog → exit 3 → supervisor | command-buffer timeout → device lost → exit 3 → supervisor |
 | Supervision | Job Object kill-on-close + pipe EOF | pipe EOF | pipe EOF |
@@ -1140,27 +1153,30 @@ Reliability matrix → mechanism:
   - the base M5, 24 GB (Metal, 153 GB/s).
 
   AMD and M5 Pro/Max are measured only if hardware turns up through the day-1 network ask; otherwise they read "compiled, not measured" and "designed for, not measured".
-- **Scoreboard:** `bench/results/history.csv` gets one line per merge to `dev` (commit, machine, model, agg tok/s at 8, TTFT p99, TPOT p99, single-stream tok/s). A merge that loses > 3 % is reverted unless it's a correctness fix. Numbers are never edited after publication.
+- **Scoreboard** (the plan; no history is published yet): `bench/results/history.csv` gets one line per merge to `dev` (commit, machine, model, agg tok/s at 8, TTFT p99, TPOT p99, single-stream tok/s). A merge that loses > 3 % is reverted unless it's a correctness fix. Numbers are never edited after publication.
 
 ---
 
 ## 17. Requirements traceability
 
-| Req | Where it's met |
+| Req | Which sections address it |
 |---|---|
 | R1 native Win/mac/Linux | 2, 6, 10.3, 14; CI on all three every merge |
 | R2 backends and generations | 6.2 (sm_86/89/120 fat binary, derived launches, fit 8-24 GB), 6.4 (one metallib, derived dispatch, fit 16-128 GB), 6.3 (HIP from the same sources, wave32-safe, CI compile) |
-| R3 beats llama.cpp | 9.3 (continuous batching + chunked prefill), 9.3 to 9.4 and 10.1.1 (parked sessions, D14), 9.4 (paged KV), 6.2 (graphs, flash-decoding, mmvq ≥ 80 % BW), 16 (two baselines, D15; workloads W1 to W7) |
+| R3 faster than llama.cpp (a goal; the published results are mixed, see [docs/performance.md](docs/performance.md)) | 9.3 (continuous batching + chunked prefill), 9.3 to 9.4 and 10.1.1 (parked sessions, D14), 9.4 (paged KV), 6.2 (graphs, flash-decoding, mmvq, target ≥ 80 % BW), 16 (two baselines, D15; workloads W1 to W7) |
 | R4 complete enough to use | 8 (archs, quants, templates), 9.1-9.7 (sampling params, stops, logprobs, cancel, clean errors), 10 (library, chat, bench, knob), 10.1.1 (a session keeps its KV) |
 | R5 live tuning without downtime | 4.5-4.6, 9.8-9.9, 9.13 |
 | R6 reliability | 9.11-9.12, 10.3, 3 (thread panic boundaries) |
 | R7 strided/gait in-process, direct | 3, 4, 11, 12 |
-| R8 simple | 7 crates, 1 header, 1 ring, 8 record kinds, 16 knobs, sync API, no async runtime |
+| R8 simple | 7 crates in the first build, 1 header, 1 ring, 8 record kinds, 16 knobs, sync API, no async runtime |
 | R9 foolproof | 15 |
-| R-img image paste (added 8 Nov 2026, PRs #457-#463) | 8 (`vision`: InternVL's projector), 9.2 (image spans), 6.2 (`larch_attn_full` on tensor cores), 15 (`image_oracle` against llama.cpp b11458, with mutation runs) |
+| R-img image paste (added 8 Nov 2026) | 8 (`vision`: InternVL's projector), 9.2 (image spans), 6.2 (`larch_attn_full` on tensor cores), 15 (`image_oracle` against llama.cpp b11458, with mutation runs) |
 
 ---
 
 ## 18. Deliberately not in this design (handoff section 11, plus D2/D11)
+
+This is the October 2026 scope. Since then Larch has gained an HTTP server, tool calling, a prefix cache shared across chats,
+moving chats' state to disk, more quantizations and a multi-threaded CPU backend.
 
 HTTP/OpenAI server; pipes, sockets or shared memory between anything; cuprum routing, failover and specialised binaries (cavefish); hitless model swap via a shadow worker; the cache work that builds on D14's blocks: cross-session adoption with a policy that weighs reused tokens against the cached tokens it discards, a parked cap or TTL with local-chat defaults, the block-hash prefix cache shared across conversations (refcounts, copy-on-write for partial blocks, concurrent fan-out, eviction that protects every reader, and cache keys that include computation-affecting state such as LoRA ids and a cache salt, as vLLM's do), host-RAM spill of parked blocks, and incremental tokenisation with boundary tests; the block tables are the foundation, and keeping the kernels and the C ABI unchanged is the goal to verify then, not a guarantee; Vulkan; CPU serving backend; OpenTelemetry export; tool calling, embeddings, quants beyond those listed in 8; vision beyond InternVL's projector (moved into scope 8 Nov 2026: R-img in 17; Qwen 3.5's and Inkling 2's projectors followed), so no vision ops on HIP (they answer UNSUPPORTED) and no on-disk cache of encoded tiles; the rest of the strided rules (r04, r05, r07 and the reserved ones) and the parsers; gait's repo-modification job; a parent/GPU-worker split (deferred; D2's single restart path replaced the in-process reset).

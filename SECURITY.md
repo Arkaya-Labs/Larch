@@ -31,7 +31,8 @@ These describe the current [implementation](crates/larch/src/serve.rs), not a de
   `x-api-key: <key>`. Without a key, a loopback server permits unauthenticated requests. Local processes
   that can reach it share that access. A keyless server refuses a request whose `Host` is not a loopback
   name or whose `Origin` is any other site, so a web page or a DNS-rebinding name cannot use it. A page served from this machine on any
-  port (a local dev server, a notebook) counts as local and can use it. The
+  port (a local dev server, a notebook) counts as local, so its requests are not refused. The server sends no CORS
+  headers, so a browser still keeps that page's scripts from reading the answers. The
   key is a server-wide credential, not per-user authorization or tenant isolation.
 - `GET /health` is unauthenticated. `/v1/*` data APIs and `/api/status` are subject to the configured key. Do not expose telemetry to
   untrusted clients.
@@ -55,4 +56,4 @@ access and redact them before sharing. When using agent tools, review their conf
 the resources they can access; the inference server's API key does not sandbox another process's tools.
 
 Do not commit credentials, API keys, private model files or personal data. Report any accidental
-exposure through the verified private reporting route once it is established.
+exposure through the private route in [Reporting a vulnerability](#reporting-a-vulnerability).

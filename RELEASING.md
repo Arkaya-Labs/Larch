@@ -119,9 +119,9 @@ scripts, and refuses a tag that is not the one on GitHub.
    `crates/larch-setup/release/rules.json` lists each target and its flavours. `release.yml` builds
    only those, the manifest declares only those, and `release-sign` requires only their clean-machine
    gates. A target left out has no setup in the channel pointer, so its install script says that
-   platform is coming soon. 0.1.2 lists `aarch64-apple-darwin` (CPU and Metal)
-   and `x86_64-pc-windows-msvc` (CPU and CUDA). Releases after it also list
-   `x86_64-unknown-linux-gnu` (CPU, CUDA and HIP), and HIP ships only if `hip-gfx1100-plus` passes.
+   platform is coming soon. It lists `aarch64-apple-darwin` (CPU and Metal),
+   `x86_64-pc-windows-msvc` (CPU and CUDA) and `x86_64-unknown-linux-gnu` (CPU, CUDA and HIP), and HIP ships only if
+   `hip-gfx1100-plus` passes.
 5. **Record the gates.**
 
    ```sh

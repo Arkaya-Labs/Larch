@@ -1,12 +1,12 @@
 # Ask about your documents
 
 Larch can read PDFs, papers, notes and web pages and answer questions about them, quoting the text it
-relied on. This part of Larch is called Folio. This page covers how to use it and what to expect
-with long files.
+relied on. It reads `.pdf`, `.md` and `.txt` files, not Word or PowerPoint files. This part of Larch is called Folio.
+This page covers how to use it and what to expect with long files.
 
 ## In the app
 
-1. Start a chat and press **+ Attach**, or drag files into the window.
+1. Start a chat, press **+ Attach** and pick **Files…** or **Folder…**. Only images can be dropped on the message box.
 2. Ask your question.
 
 The answer quotes the document and puts the page after each quote, like
@@ -23,14 +23,16 @@ larch-agent chat -m model.gguf --allow ~/Papers
 
 Then name the file in your question, for example `Summarise the method in switch-routing.pdf`.
 
-## Checked quotes
+## Check the quotes
 
-After the model answers, Larch looks for each quote on the page it cites. When a quote isn't there,
-Larch adds a note under the answer saying so. It never edits the answer itself, so you see exactly
-what the model wrote and which parts it couldn't back up.
+Larch asks the model to quote the document and name the page, so you can look each quote up. After the model answers, Larch
+compares each quote with the page it cites. In this release the result goes only to the agent's log (`agent/log` in your data
+directory); the chat does not show it. Check any quote you rely on against the page.
 
-A missing note doesn't prove the answer is right. It means the quoted words are on that page; the
-model can still draw the wrong conclusion from them.
+For a set too long to read whole, Larch answers from facts it found in the sections. It removes a citation that matches none of
+them and says so under the answer.
+
+A quote that is on the page doesn't prove the answer is right: the model can still draw the wrong conclusion from it.
 
 ## Long documents
 
@@ -47,7 +49,7 @@ the chat, and reads the set by section instead.
 
 ## After a restart
 
-With **Settings > Keep documents ready after restart** on (the default), Larch saves what it read
+With **Settings > Privacy > Keep documents ready after restart** on (the default), Larch saves what it read
 to disk. After you restart the app or the computer, it loads that instead of reading the documents
 again, which is much faster for long files. Turn it off to keep nothing on disk but the files
 themselves.
@@ -59,7 +61,7 @@ The cache lives in `doc-cache` in your data directory and uses at most 8 GiB, an
 ## Scanned PDFs
 
 For pages that are pictures, Larch reads the text with the OCR built into your OS: Vision on macOS
-and Windows OCR on Windows. On Linux it uses `tesseract` if it's installed. Some PDFs can't be read
+and Windows OCR on Windows. On Linux it uses `tesseract` and poppler's `pdftoppm`, if both are installed. Some PDFs can't be read
 by any of these, even though a viewer opens them; Larch says so instead of guessing.
 
 ## Limits
