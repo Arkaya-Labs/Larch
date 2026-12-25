@@ -2,7 +2,7 @@
 
 use std::{cell::OnceCell, sync::LazyLock};
 
-use regex::{Captures, Regex};
+use regex::{Captures, Match, Regex};
 
 use super::{Doc, Range};
 use crate::skills::{ask_docs, read_papers, web_answer};
@@ -128,7 +128,10 @@ pub fn check(answer: &str, docs: &[Doc], sections: &[(String, Range)]) -> Checke
         if let Some(c) = cite {
             out.cited += 1;
             verdict.place = place(&c);
-            match spans(&c, docs, sections) {
+            // A quote whose citation names no page is looked for on them all.
+            let named = spans(&c, docs, sections)
+                .or_else(|why| Ok((past_the_end(&c, docs).ok_or(why)?, Vec::new())));
+            match named {
                 Err(why) => verdict.result = Err(why),
                 Ok((d, spans)) => {
                     out.ran = true;
@@ -172,11 +175,11 @@ pub fn check(answer: &str, docs: &[Doc], sections: &[(String, Range)]) -> Checke
                             elsewhere().map_or(CiteResult::NotFound, CiteResult::FoundElsewhere)
                         }
                     };
-                    verdict.at = Some(match (found, inside) {
-                        (CiteResult::FoundElsewhere(r), _) => r,
-                        (_, Some(hit)) => range(d, hit),
-                        (_, None) => range(d, (spans[0].0, spans[0].1 - 1)),
-                    });
+                    verdict.at = match (found, inside) {
+                        (CiteResult::FoundElsewhere(r), _) => Some(r),
+                        (_, Some(hit)) => Some(range(d, hit)),
+                        (_, None) => (spans.first()).map(|&(a, z)| range(d, (a, z - 1))),
+                    };
                     verdict.result = Ok(found);
                 }
             }
@@ -374,8 +377,9 @@ fn misses(answer: &str, docs: &[Doc], asked: &str, sections: &[(String, Range)])
 
 /// What a retry of `answer` must fix (C2), said plainly for the model: each quote that is not on
 /// the place it cites (`check`), and each number of a sentence that cites a place the number is
-/// not on (`misses`). A number of a sentence that cites nothing gets the note alone (`numbers`):
-/// it may be the model's own knowledge, which a chat on documents may still give.
+/// not on (`misses`), and each citation of a page past the last (`past_the_end`), which leads the
+/// reader nowhere. A number of a sentence that cites nothing gets the note alone (`numbers`): it
+/// may be the model's own knowledge, which a chat on documents may still give.
 pub fn to_fix(
     answer: &str,
     docs: &[Doc],
@@ -404,8 +408,20 @@ pub fn to_fix(
                 m.said, m.number
             ),
         });
+    let pages = CITE.captures_iter(answer).filter_map(|c| {
+        let d = &docs[past_the_end(&c, docs)?];
+        let whose = match docs.len() {
+            1 => "the document".to_owned(),
+            _ => format!("document {}", d.letter()),
+        };
+        Some(format!(
+            "{} names no page: {whose} has {}",
+            &c[0],
+            d.pages.len()
+        ))
+    });
     let mut out: Vec<String> = Vec::new();
-    for problem in quotes.chain(numbers) {
+    for problem in quotes.chain(numbers).chain(pages) {
         if !out.contains(&problem) {
             out.push(problem);
         }
@@ -783,11 +799,15 @@ fn spans(
     let doc = &docs[d];
     let spans: Vec<(usize, usize)> = match (c.get(2), c.get(4)) {
         (Some(from), _) => {
-            // A number is the page's place, from 1; anything else is the label it prints.
-            let page = |x: &str| match x.parse::<usize>() {
-                Ok(n) => n.checked_sub(1).filter(|&i| i < doc.pages.len()),
-                Err(_) => (doc.pages.iter())
-                    .position(|p| (p.label.as_deref()).is_some_and(|l| l.eq_ignore_ascii_case(x))),
+            // A number is the page's place, from 1; one past the last page, and anything else, is
+            // the label a page prints.
+            let page = |x: &str| {
+                let place = x.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+                (place.filter(|&i| i < doc.pages.len())).or_else(|| {
+                    (doc.pages.iter()).position(|p| {
+                        (p.label.as_deref()).is_some_and(|l| l.eq_ignore_ascii_case(x))
+                    })
+                })
             };
             let to = c.get(3).unwrap_or(from);
             match (page(from.as_str()), page(to.as_str())) {
@@ -817,6 +837,20 @@ fn spans(
         return Err(format!("{cite} has no text"));
     }
     Ok((d, spans))
+}
+
+/// The document (its position in `docs`) whose pages citation `c` counts past, when no page prints
+/// the number it gives either: a citation of a page that is not there. A part or a label that is
+/// not found is no such one, as `map::labels` may miss it.
+fn past_the_end(c: &Captures, docs: &[Doc]) -> Option<usize> {
+    let d = match c.get(1) {
+        Some(letter) => (docs.iter()).position(|d| d.letter() == letter.as_str())?,
+        None => (docs.len() == 1).then_some(0)?,
+    };
+    let pages = docs[d].pages.len();
+    let over = |m: Match| m.as_str().parse::<usize>().is_ok_and(|n| n > pages);
+    let past = over(c.get(2)?) || c.get(3).is_some_and(over);
+    (past && spans(c, docs, &[]).is_err()).then_some(d)
 }
 
 /// A part's label as a citation and a heading are compared: lower case, without "§" or
@@ -970,9 +1004,9 @@ fn loose_hits(doc: &[Word], quote: &[Word]) -> Vec<(usize, usize)> {
 /// and line breaks one space, the ends trimmed, and a word that a hyphen breaks at a line end
 /// joined, with the hyphen dropped when `drop` and kept when not ("infor-mation" and
 /// "state-of-the-art" both read either way). Letters are lower case and a PDF's ligatures
-/// (U+FB00 to U+FB06) their letters, so a quote that starts its sentence anew or a page whose
-/// "ffi" is one character still matches (#590 F9). For each byte of the result, the offset in
-/// `text` it came from.
+/// (U+FB00 to U+FB06) and a formula's mathematical letters their plain ones, so a quote that
+/// starts its sentence anew or a page whose "ffi" is one character still matches (#590 F9). For
+/// each byte of the result, the offset in `text` it came from.
 pub(crate) fn compared(text: &str, drop: bool) -> (String, Vec<usize>) {
     let (mut out, mut from) = (String::new(), Vec::new());
     let (mut gap, mut glued, mut at) = (false, false, 0);
@@ -1013,9 +1047,10 @@ pub(crate) fn compared(text: &str, drop: bool) -> (String, Vec<usize>) {
             match c {
                 '\u{201c}' | '\u{201d}' => out.push('"'),
                 '\u{2018}' | '\u{2019}' => out.push('\''),
-                c => match ligature(c) {
-                    Some(letters) => out.push_str(letters),
-                    None => out.extend(c.to_lowercase()),
+                c => match (ligature(c), mathematical(c)) {
+                    (Some(letters), _) => out.push_str(letters),
+                    (_, Some(letter)) => out.push(letter),
+                    _ => out.extend(c.to_lowercase()),
                 },
             }
             from.resize(out.len(), i);
@@ -1026,6 +1061,18 @@ pub(crate) fn compared(text: &str, drop: bool) -> (String, Vec<usize>) {
         }
     }
     (out, from)
+}
+
+/// The plain letter, in lower case, or digit of a mathematical one (U+1D400 to U+1D7FF: italic,
+/// bold and so on), which a formula in a PDF's text mixes with plain ones. Greek ones stay.
+fn mathematical(c: char) -> Option<char> {
+    // Each style is A to Z, then a to z; each style of digits 0 to 9.
+    let of = |first: u8, at: u32| char::from_u32(u32::from(first) + at);
+    match u32::from(c) {
+        n @ 0x1d400..=0x1d6a3 => of(b'a', (n - 0x1d400) % 52 % 26),
+        n @ 0x1d7ce..=0x1d7ff => of(b'0', (n - 0x1d7ce) % 10),
+        _ => None,
+    }
 }
 
 /// The letters of a Latin ligature a PDF's text may carry as one character.
@@ -1236,8 +1283,8 @@ mod tests {
                 ran: true
             }
         );
-        // No cited quote: the check did not run.
-        assert!(!check(r#""fast on data." [p. 9]"#, &a, &[]).ran);
+        // No quote whose citation can be checked: the check did not run.
+        assert!(!check(r#""fast on data." [Table 9]"#, &a, &[]).ran);
     }
 
     #[test]
@@ -1311,6 +1358,59 @@ mod tests {
         let a = [doc(0, &["Rates rose.\n\nThen they fell."])];
         let said = r#""Rates rose. [p. 1] Then they fell" [p. 1]"#;
         assert_eq!(check(said, &a, &[]).notes, [""; 0]);
+    }
+
+    /// A contract's pages print "Page 26 of 80", which a small model cited in place of the page
+    /// marks (25 Dec): the button led nowhere, and the answer passed as unchecked.
+    #[test]
+    fn a_page_past_the_last_is_the_one_that_prints_it_or_is_to_fix() {
+        let mut a = [doc(0, &["Rent is $1,200 a month.", "It ends in May."])];
+        let quoted = r#""Rent is $1,200 a month" [p. 26]"#;
+        let plain = "The lease ends in May [p. 22].";
+        let fix = |answer: &str, a: &[Doc]| to_fix(answer, a, "", &[]);
+        assert_eq!(
+            fix(quoted, &a),
+            [
+                "Quote \"Rent is $1,200 a month\": found on p. 1, not on p. 26",
+                "[p. 26] names no page: the document has 2"
+            ]
+        );
+        assert_eq!(
+            fix(plain, &a),
+            ["[p. 22] names no page: the document has 2"]
+        );
+        assert_eq!(fix("The lease ends in May [p. 2].", &a), [""; 0]);
+        let two = [doc(0, &["Rent."]), doc(1, &["Pets."])];
+        assert_eq!(
+            fix("No pets [B, p. 3].", &two),
+            ["[B, p. 3] names no page: document B has 1"]
+        );
+        // A page that prints the number is the one meant; the marks' own numbers come first.
+        a[0].pages[0].label = Some("26".into());
+        a[0].pages[1].label = Some("1".into());
+        assert_eq!(fix(quoted, &a), [""; 0]);
+        assert_eq!(
+            fix(&quoted.replace("26", "1"), &a),
+            [""; 0],
+            "p. 1 is the first page"
+        );
+    }
+
+    /// A paper's formula mixes plain and italic letters, and a model writes them all one way: right
+    /// quotes of it were "not found" (a small model, 25 Dec).
+    #[test]
+    fn a_formula_matches_in_plain_or_mathematical_letters() {
+        let a = [doc(
+            0,
+            &["L\u{1d43c} =\nDKL \u{1d45d}\u{1d461},: Softmax \u{1d43c}\u{1d461},: ."],
+        )];
+        for said in [
+            "\"\u{1d43f}\u{1d43c} = \u{1d437}\u{1d43e}\u{1d43f} \u{1d45d}\u{1d461},: Softmax \u{1d43c}\u{1d461},:\" [p. 1]",
+            "\"LI = DKL pt,: Softmax It,:\" [p. 1]",
+        ] {
+            let checked = check(said, &a, &[]);
+            assert_eq!((checked.matched, checked.notes.len()), (1, 0), "{said}");
+        }
     }
 
     #[test]
