@@ -27,8 +27,9 @@ env:
   LARCH_CMAKE_GENERATOR: Ninja
 jobs:
   version:
-    # Every job below needs this one, so the `release` environment's required reviewer (set in the
-    # repository settings) approves the whole run before any runner builds or touches the draft.
+    # Every job below needs this one, so a required reviewer on the `release` environment would approve
+    # the whole run before any runner builds or touches the draft. It has none today, so a pushed tag
+    # starts at once; RELEASING.md's one-time setup says how to add one.
     environment: release
     runs-on: ubuntu-24.04
     permissions:
