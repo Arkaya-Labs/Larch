@@ -4883,7 +4883,9 @@ impl Engine {
             return Ok((pins, Vec::new()));
         };
         let props = self.s.device().props()?;
-        let (mut left, unified) = (self.carry_left(&props), host_available_is_device(&props));
+        // A budget set by hand stands in for a discrete card's, whose pins may stay in host memory.
+        let unified = self.opts.carry_bytes.is_none() && host_available_is_device(&props);
+        let mut left = self.carry_left(&props);
         let (mut ram, mut out) = (Vec::new(), Vec::new());
         for pin in pins {
             let kv_n = 2 * key.kv.0 * pin.blocks.len() * key.kv.1;
@@ -13344,6 +13346,36 @@ mod tests {
         assert_eq!(load(after).0, 2, "short of the pool: the last layer");
     }
 
+    /// Through the real loader on a fake CUDA card: the check after a load wants the MTP block's
+    /// room once, though the plan's scratch holds its weights, which the load has taken.
+    #[test]
+    fn the_loaders_check_counts_the_mtp_block_once() {
+        if std::env::var_os("LARCH_GUESS_CHATS").is_some() {
+            return; // a hand-set count plans that count only
+        }
+        let (props, c, ..) = fake_cuda_terms();
+        let mtp = Some(PathBuf::from("mtp"));
+        let (ld, _, n, l) = fake_cuda_seats(1 << 30, |_, _| 1 << 30, None, Some(4), mtp);
+        let (_, asked) = crate::LAST_CHECK.get();
+        assert!(n == 0 && l.auto.expect("planned").kept);
+        let g = larch_model::gguf::Gguf::parse(&tiny::gguf_mtp(Arch::Qwen35Moe, 3)).unwrap();
+        let block = Transformer::nextn_bytes(&g, &c);
+        assert!(block > 0);
+        let slots = ld.model.state_slots() - l.scratch_slots;
+        let beside = l.scratch - block + l.graph_slots + l.graph_arena;
+        let once = crate::fit::serving_need(
+            &props,
+            &c,
+            tiny::CTX,
+            0.85,
+            beside,
+            false,
+            slots,
+            DType::F16,
+        );
+        assert_eq!(asked, once + crate::FREE_SWING);
+    }
+
     /// An automatic drafter on a card that holds the plain load at no host layer and one state
     /// slot would cost a host layer: the load serves without it, as the plain load does. A roomy
     /// card keeps it.
@@ -14912,22 +14944,23 @@ mod tests {
         }
 
         /// A pinned document's chain goes through a same-model reload, on a hybrid and a dense
-        /// model, and the next question reuses the whole document. Host memory here is the
-        /// device's, and a budget short of its KV is the same case on a discrete card: the pin
-        /// goes through unnamed files, gone once it is back.
+        /// model, and the next question reuses the whole document and answers as it did before the
+        /// pin. Within the budget it goes through host memory, as on a discrete card; short of
+        /// it, through unnamed files, gone once it is back.
         #[test]
-        fn a_pin_survives_a_reload_through_disk() {
+        fn a_pin_survives_a_reload_through_host_memory_and_disk() {
             let doc: Vec<u32> = (1..=48).collect();
             let question = |tail: u32| -> Request {
                 let mut p = doc.clone();
                 p.extend([tail; 3]);
-                Request::new(p, 2)
+                Request::new(p, 8)
             };
             for arch in [Arch::Qwen35, Arch::Llama] {
                 for budget in [usize::MAX, 0] {
                     let (mut e, h) = engine(arch, 0, Box::<SuffixDrafter>::default(), 64, false);
                     std::fs::write(&e.opts.model, tiny::gguf(arch, 3)).unwrap();
                     plain_reload(&mut e);
+                    let cold = drive(&mut e, &[h.submit(question(7)).unwrap()]).remove(0);
                     // Pinned as the pool's size allows; a turn's room is a sixth of it here.
                     e.sched.prefix.turn_blocks = e.sched.blocks.total() / 6;
                     e.sched.prefix.pin(1, 0, doc.clone());
@@ -14940,6 +14973,7 @@ mod tests {
                     assert_eq!(e.sched.prefix.chain((0, 0), &doc).len(), 3, "{arch:?}");
                     let asked = drive(&mut e, &[h.submit(question(7)).unwrap()]);
                     assert_eq!(asked[0].usage.cached_tokens, 48, "{arch:?} {budget}");
+                    assert_eq!(asked[0].ids, cold.ids, "{arch:?} {budget}");
                     // Another model drops every pin.
                     e.sched.prefix.unpin_all();
                     assert_eq!(e.sched.prefix.pinned(), 0);
@@ -15283,7 +15317,7 @@ mod tests {
             let turns = |e: &mut Engine| (0..4).for_each(|_| assert!(e.turn().unwrap()));
             pin(&mut e, 1, 0, doc.clone());
             // A pin held outlasts any idle time.
-            e.idle_since = secs(3600);
+            e.idle_since = secs(61);
             turns(&mut e);
             assert_eq!(e.opts.max_context, 2048, "a pin is held");
             // Dropped and taken again: the clock starts at the drop, and the pin returns before it
@@ -17396,6 +17430,86 @@ mod tests {
             assert_eq!(drive(&mut e, &[chat, note, second])[0].ids, plain[0].ids);
         }
 
+        /// A hybrid chat's snapshot at its history's end goes through the drafter switch's reload
+        /// with its running answer: its next turn starts from there and answers as with no switch.
+        #[test]
+        fn a_running_chats_snapshot_goes_through_a_drafter_switch() {
+            let first: Vec<u32> = (1..=40).collect();
+            let next = [&first[..37], &[5, 6, 5, 6, 5]].concat();
+            let turn = |prompt: &[u32], n| Request {
+                session: 9,
+                keep_kv: true,
+                history_end: 37,
+                logprobs: 5,
+                ..Request::new(prompt.to_vec(), n)
+            };
+            let go = |switch: bool| {
+                let draft = Some(Drafted::Dflash(0));
+                let pl = Box::new(PromptLookup);
+                let made = engine_chats(CPU, 0, Arch::Qwen35, 0, pl, 0, false, draft);
+                let (mut e, h) = made.unwrap();
+                std::fs::write(&e.opts.model, tiny::gguf(Arch::Qwen35, 3)).unwrap();
+                let dflash = e.opts.drafter.clone().expect("a drafter");
+                std::fs::write(&dflash, tiny::dflash_gguf(7)).unwrap();
+                plain_reload(&mut e);
+                e.auto = true;
+                e.loaded.as_mut().unwrap().switchable = true;
+                let mut hs = vec![h.submit(turn(&first, 40)).unwrap()];
+                for _ in 0..3 {
+                    assert!(e.turn().unwrap());
+                }
+                if switch {
+                    hs.push(h.submit(Request::new(vec![6, 7], 2)).unwrap());
+                }
+                let a = drive(&mut e, &hs).remove(0);
+                assert_eq!(e.loaded.as_ref().unwrap().draft.is_none(), switch);
+                let b = drive(&mut e, &[h.submit(turn(&next, 8)).unwrap()]).remove(0);
+                std::fs::remove_file(&e.opts.model).unwrap();
+                std::fs::remove_file(&dflash).unwrap();
+                assert_eq!(b.usage.cached_tokens, 37, "went on from the snapshot");
+                (a.ids, b.ids, b.logprobs)
+            };
+            assert_eq!(go(true), go(false));
+        }
+
+        /// A drafter whose file went while the switch had it off stays off: the way back fails
+        /// before the teardown, and later reloads name no missing file.
+        #[test]
+        fn a_drafter_whose_file_went_stays_off() {
+            use crate::engine::DEMAND_DOWN_NS;
+            let clock = Arc::new(AtomicU64::new(1));
+            CLOCK.set(Some(clock.clone()));
+            let draft = Some(Drafted::Dflash(0));
+            let pl = Box::new(PromptLookup);
+            let made = engine_chats(CPU, 0, Arch::Qwen35, 0, pl, 0, false, draft);
+            CLOCK.set(None);
+            let (mut e, h) = made.unwrap();
+            std::fs::write(&e.opts.model, tiny::gguf(Arch::Qwen35, 3)).unwrap();
+            let dflash = e.opts.drafter.clone().expect("a drafter");
+            std::fs::write(&dflash, tiny::dflash_gguf(7)).unwrap();
+            plain_reload(&mut e);
+            e.auto = true;
+            e.loaded.as_mut().unwrap().switchable = true;
+            let chats: Vec<_> = [vec![1, 2, 3], vec![6, 7]]
+                .into_iter()
+                .map(|p| h.submit(Request::new(p, 8)).unwrap())
+                .collect();
+            drive(&mut e, &chats);
+            assert!(e.loaded.as_ref().unwrap().draft.is_none(), "off");
+            assert!(e.drafter_switch.off.is_some());
+            std::fs::remove_file(&dflash).unwrap();
+            assert!(e.turn().unwrap());
+            clock.store(1 + 2 * DEMAND_DOWN_NS, Ordering::Release);
+            assert!(e.turn().unwrap());
+            assert_eq!(h.health().state, HealthState::Ready);
+            assert!(!e.auto, "tried once");
+            assert!(e.opts.drafter.is_none() && e.opts.drafter_auto.is_none());
+            plain_reload(&mut e);
+            let out = drive(&mut e, &[h.submit(Request::new(vec![4, 5], 2)).unwrap()]);
+            assert_eq!(out[0].ids.len(), 2);
+            std::fs::remove_file(&e.opts.model).unwrap();
+        }
+
         /// The model's own MTP block stays on beside a second chat, and a second of pressure
         /// still takes it off.
         #[test]
@@ -19414,6 +19528,54 @@ mod tests {
                 let (plain, _) = run(arch, false, 0, Box::new(PromptLookup), &stopped);
                 let (out, _) = run_draft(arch, Drafted::Mtp(4), &stopped);
                 same(&out, &plain);
+            }
+        }
+
+        /// A Mac's default way of guessing whole: the guess pool shares the model's own MTP block
+        /// among the chats, and they keep checking beside a late prompt's chunks. Each answers as
+        /// it does alone without guesses.
+        #[test]
+        fn the_pool_shares_the_mtp_block_beside_a_late_prompt() {
+            for (arch, seed) in [(Arch::Qwen35, 0), (Arch::Qwen35Moe, 1)] {
+                let mut reqs = prompts(seed);
+                let mut z = seed + 100;
+                let late: Vec<u32> = (0..200)
+                    .map(|_| {
+                        z = mix(z);
+                        (z % u64::from(tiny::VOCAB)) as u32
+                    })
+                    .collect();
+                reqs.push(Request::new(late, 12));
+                let (last, chats) = reqs.split_last().unwrap();
+                // One at a time and a prompt row a step, as a mixed step's exact rows compute.
+                let alone: Vec<_> = {
+                    let (mut e, h) = engine(arch, 0, Box::new(PromptLookup), 0, false);
+                    e.cfg.values[knob_id::PREFILL_CHUNK_TOKENS as usize] = 1.0;
+                    (reqs.iter())
+                        .map(|r| drive(&mut e, &[h.submit(r.clone()).unwrap()]).remove(0).ids)
+                        .collect()
+                };
+                let draft = Some(Drafted::Mtp(4));
+                let (mut e, h) = engine_with(arch, 0, Box::new(PromptLookup), 0, false, draft);
+                (e.sched.pool_guesses, e.mix) = (true, true);
+                e.cfg.values[knob_id::PREFILL_CHUNK_TOKENS as usize] = 48.0;
+                let mut hs: Vec<_> = (chats.iter())
+                    .map(|r| h.submit(r.clone()).unwrap())
+                    .collect();
+                let mut seated = 0;
+                for _ in 0..6 {
+                    assert!(e.turn().unwrap());
+                    seated = seated.max(no_drift(&e));
+                }
+                hs.push(h.submit(last.clone()).unwrap());
+                let out: Vec<_> = drive(&mut e, &hs).into_iter().map(|o| o.ids).collect();
+                assert_eq!(out, alone, "{arch:?}");
+                let stats = h.guess_stats();
+                assert!(
+                    seated > 1 && stats.rounds > 0,
+                    "{arch:?} {seated} {stats:?}"
+                );
+                assert!(e.sched.mixed_steps > 0, "{arch:?}: no step mixed");
             }
         }
 

@@ -898,8 +898,10 @@ fn fault_fails_every_request() {
             Ok(Box::new(m) as Box<dyn Model>)
         };
         let e = start_with(opts, Box::new(load)).unwrap();
-        let running = e.submit(Request::new(vec![1], 100)).unwrap();
-        let queued = e.submit(Request::new(vec![2], 100)).unwrap();
+        // Together: the engine may fail before a second submit.
+        let group = vec![Request::new(vec![1], 100), Request::new(vec![2], 100)];
+        let mut hs = e.submit_group(group).unwrap().into_iter();
+        let (running, queued) = (hs.next().unwrap(), hs.next().unwrap());
         assert_eq!(run(running).1, EngineEvent::Error(want));
         assert_eq!(
             run(queued).1,
@@ -1123,15 +1125,16 @@ fn hybrid_conversations_past_the_slots_run_on_from_host_memory() {
 /// Four conversations on a pool that holds two of them, dense and hybrid: with parked KV allowed
 /// out of the pool (`kv_spill_bytes`), each one's next turn loads its KV back from disk and reuses
 /// its whole history, and gives the tokens and top logprobs a fresh run of its prompt gives;
-/// without it, the history is computed again.
+/// without it, or with a disk that refuses the copy, the history is computed again.
 #[test]
 fn conversations_past_the_pool_run_on_from_spilled_kv() {
     for arch in [Arch::Llama, Arch::Qwen35, Arch::Qwen35Moe] {
         let name = format!("larch-engine-kv-spill-{arch:?}-{}.gguf", std::process::id());
         let path = std::env::temp_dir().join(name);
         std::fs::write(&path, tiny::gguf(arch, 3)).unwrap();
-        let reused = |spill: usize| {
+        let reused = |spill: usize, dir: Option<std::path::PathBuf>| {
             let mut opts = EngineOptions::new(path.clone(), CPU);
+            opts.kv_spill_dir = dir;
             // The CPU pool holds max_context a seat: 96 tokens, two conversations of 41. Two
             // seats give a hybrid a slot for each turn's snapshot.
             opts.max_context = 48;
@@ -1173,11 +1176,15 @@ fn conversations_past_the_pool_run_on_from_spilled_kv() {
                     same_distribution(&a.1, &b.1);
                 }
             }
+            assert_eq!(e.health().state, HealthState::Ready);
             e.shutdown();
             cached
         };
-        assert_eq!(reused(64 << 20), [32; 4], "{arch:?}");
-        assert!(reused(0).iter().sum::<u32>() < 128, "{arch:?}");
+        assert_eq!(reused(64 << 20, None), [32; 4], "{arch:?}");
+        assert!(reused(0, None).iter().sum::<u32>() < 128, "{arch:?}");
+        let gone = path.with_extension("no-such-folder");
+        let cached = reused(64 << 20, Some(gone));
+        assert!(cached.iter().sum::<u32>() < 128, "{arch:?}: {cached:?}");
         std::fs::remove_file(path).unwrap();
     }
 }

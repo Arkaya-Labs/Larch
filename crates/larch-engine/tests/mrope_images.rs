@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use larch_engine::{EngineEvent, EngineOptions, ImageSpan, Request, start};
+use larch_engine::{EngineEvent, EngineOptions, ImageSpan, ReloadChange, Request, start};
 use larch_kernels::{Buffer, CPU, DType, Device, KvPool, Stream, Tensor};
 use larch_model::projector::{ImagePixels, ProjectorConfig};
 use larch_model::qwen_vision::{QwenPixels, QwenVision};
@@ -587,4 +587,60 @@ fn an_image_prompt_with_the_mtp_drafter_answers() {
     let plain = answer(None);
     assert_eq!(plain.len(), 24);
     assert_eq!(answer(Some("mtp".into())), plain);
+}
+
+/// The projector comes back with a reload, and an image prompt then answers as it did before,
+/// with a paste queued when the reload arrived.
+#[test]
+fn an_image_answers_alike_after_a_reload() {
+    let (model, mmproj) = files();
+    let mut o = EngineOptions::new(model.clone(), CPU);
+    o.mmproj = Some(mmproj.clone());
+    o.max_context = 512;
+    o.kv_pool_fraction = 0.3;
+    let e = start(o).unwrap();
+    let ask = || -> Vec<u32> {
+        let v = e.vision().expect("a projector");
+        let image = palette();
+        let (w, h) = (image.width(), image.height());
+        let rows = v.tokens_for(w, h);
+        let mut prompt = text(20, 1);
+        prompt.extend(image_tokens(image.digest(), rows));
+        prompt.extend(text(10, 2));
+        let mut r = Request::new(prompt, 6);
+        r.images = vec![ImageSpan {
+            at: 20,
+            rows,
+            tile_rows: v.unit_rows(w, h),
+            image: image.clone(),
+            pixels: Some(Arc::new(v.cut(&image.decode().unwrap()))),
+        }];
+        let h = e.submit(r).unwrap();
+        let mut ids = Vec::new();
+        for ev in h.events.iter() {
+            match ev {
+                EngineEvent::Token { id, .. } => ids.push(id),
+                EngineEvent::Done { .. } => break,
+                EngineEvent::Prefilled { .. } => {}
+                end => panic!("{end:?}"),
+            }
+        }
+        ids
+    };
+    let before = ask();
+    assert_eq!(before.len(), 6);
+    let v = e.vision().unwrap();
+    let paste = Arc::new(Image::new(png(96, 64).into()).unwrap());
+    e.prepare_image(&paste, Arc::new(v.cut(&paste.decode().unwrap())))
+        .unwrap();
+    e.reload(ReloadChange::default()).unwrap();
+    let encoded = e.tiles_encoded();
+    assert_eq!(ask(), before);
+    assert!(
+        e.tiles_encoded() > encoded,
+        "the new projector's cache was empty"
+    );
+    e.shutdown();
+    std::fs::remove_file(model).unwrap();
+    std::fs::remove_file(mmproj).unwrap();
 }

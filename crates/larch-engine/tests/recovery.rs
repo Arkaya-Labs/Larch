@@ -1094,7 +1094,9 @@ fn shutdown_after_a_fault_leaves_the_exit_to_the_engine() {
 #[test]
 fn watchdog_ignores_idle() {
     let e = start_with(options(), loader(64)).unwrap();
-    std::thread::sleep(Duration::from_millis(5100));
+    // A request arms the watch: an engine that never worked has nothing to expire.
+    assert_eq!(finish(e.submit(Request::new(vec![1], 1)).unwrap()), vec![2]);
+    std::thread::sleep(Duration::from_millis(5500));
     assert_eq!(e.health().state, HealthState::Ready);
     assert_eq!(finish(e.submit(Request::new(vec![1], 1)).unwrap()), vec![2]);
     e.shutdown();
