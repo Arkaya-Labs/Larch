@@ -57,6 +57,13 @@ fn confirmed(s: &mut Ecl, key: &str, e: &ClickEvent) -> bool {
     true
 }
 
+/// What Settings › Privacy says of the network: each case docs/privacy.md lists.
+const ONLINE: &str = "Chats, memory and models are kept on this computer. Larch goes online to \
+                      check for updates, to find and download models, to search the web and read \
+                      pages for a reply or a task, and to list and use the outside tools and apps \
+                      you add. A web search sends its words to the search provider; an outside tool \
+                      gets what the model sends it, which can include text from your chat.";
+
 /// A page's side margin, in `u`.
 const PAGE_X: f32 = 40.;
 
@@ -2758,13 +2765,12 @@ pub fn engine(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
                         ),
                     )
                 }))
-                .children(sm.map(|x| {
+                // Only a limit is known: no cap also stands for a GPU whose power is not measured.
+                .children(sm.and_then(|x| x.power_cap).map(|p| {
                     kv(
                         &th2,
                         "Power",
-                        x.power_cap.map_or("Full".into(), |p| {
-                            format!("{:.0} W, held below {:.0} W", p.limit_w, p.full_w)
-                        }),
+                        format!("{:.0} W, held below {:.0} W", p.limit_w, p.full_w),
                     )
                 }))
                 .children(sm.map(|x| kv(&th2, "Queue wait", format!("{:.0} ms", x.queue_wait_ms))))
@@ -3660,7 +3666,7 @@ pub fn settings(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
                     })),
                 ).child(div().text_size(u(13.5)).text_color(th.ink2).child("A document's read is saved on this computer, so its answers stay fast after a restart.")),
             ))
-            .child(setrow(th, "Where your data is", div().flex_1().flex().flex_col().gap(u(4.)).child(div().text_size(u(14.)).text_color(th.ink2).child("Chats, memory and models stay on this computer. Larch only goes online to search and download models, and to fetch pages the assistant cites.")).child(mono(s.st.data_dir.clone()).text_size(u(12.5)).text_color(th.ink3)))),
+            .child(setrow(th, "Where your data is", div().flex_1().flex().flex_col().gap(u(4.)).child(div().text_size(u(14.)).text_color(th.ink2).child(ONLINE)).child(mono(s.st.data_dir.clone()).text_size(u(12.5)).text_color(th.ink3)))),
         STab::Shortcuts => {
             let m = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
             div().flex().flex_col().children(SHORTCUTS.iter().map(|(k, what)| setrow(&th2, what, div().flex().gap(u(6.)).children(k.split(" … ").map(|k| tag(&th2, logic::keys(k, m)))))))
