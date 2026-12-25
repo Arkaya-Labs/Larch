@@ -710,6 +710,7 @@ where
     }
 }
 
+mod calendar;
 pub mod extract;
 pub mod mail;
 pub mod store;
