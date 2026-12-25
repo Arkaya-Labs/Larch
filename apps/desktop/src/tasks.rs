@@ -585,35 +585,40 @@ fn submit(s: &mut Ecl, cx: &mut Context<Ecl>) {
     );
 }
 
-/// A calendar rule at `time` on `days`. An edited one keeps its zone, start and rule revision,
-/// so a computer moved to another zone never shifts it; a new one starts today in `here`.
+/// A calendar rule at `time` on `days`. An edited one keeps its zone, so a computer moved to
+/// another zone never shifts it; a new one takes `here`. Every save names the zone rules this app
+/// has: the service refuses a rule that names any others.
 fn calendar_rule(
     kept: Option<&Schedule>,
     here: Option<chrono_tz::Tz>,
+    now: DateTime<Utc>,
     time: NaiveTime,
     days: u8,
 ) -> Option<Schedule> {
-    let (start, timezone, rule_revision) = match kept {
+    let (kept, timezone) = match kept {
         Some(Schedule::Calendar {
             start,
+            time: was,
             timezone,
-            rule_revision,
+            days: on,
             ..
-        }) => (*start, *timezone, rule_revision.clone()),
-        _ => {
-            let here = here?;
-            (
-                Utc::now().with_timezone(&here).date_naive(),
-                here,
-                chrono_tz::IANA_TZDB_VERSION.into(),
-            )
-        }
+        }) => (Some((*start, (*was, *on) == (time, days))), *timezone),
+        _ => (None, here?),
+    };
+    let now = now.with_timezone(&timezone);
+    let today = now.date_naive();
+    let start = match kept {
+        // One set for later than any the app sets is a first day someone chose.
+        Some((start, same)) if same || start > today + chrono::Duration::days(1) => start,
+        // The calendar draws a rule from its first day on. A new time counted from the old first
+        // day showed "No run" on days that ran, as one already past showed it today.
+        _ => today + chrono::Duration::days(i64::from(time < now.time())),
     };
     Some(Schedule::Calendar {
         start,
         time,
         timezone,
-        rule_revision,
+        rule_revision: chrono_tz::IANA_TZDB_VERSION.into(),
         days,
     })
 }
@@ -660,7 +665,8 @@ fn save_schedule(s: &mut Ecl, draft: Draft, cx: &mut Context<Ecl>) {
             let Some(time) = NaiveTime::from_hms_opt(h, m, 0) else {
                 return;
             };
-            match calendar_rule(kept.as_ref().map(|(rule, _)| rule), here, time, s.task_days) {
+            let rule = kept.as_ref().map(|(rule, _)| rule);
+            match calendar_rule(rule, here, Utc::now(), time, s.task_days) {
                 Some(rule) => rule,
                 None => {
                     s.say("This computer's time zone is not one the scheduler knows, so a time of day cannot be saved.");
@@ -3780,49 +3786,64 @@ mod tests {
         assert_eq!(stop_a_moving_run(1, true), (Ok(()), 1, false));
     }
 
+    /// A daily rule at `h`:`m` from 2 November 2026, saved by an app with older zone rules.
+    fn saved(timezone: &str, h: u32, m: u32) -> Schedule {
+        Schedule::Calendar {
+            start: NaiveDate::from_ymd_opt(2026, 11, 2).unwrap(),
+            time: NaiveTime::from_hms_opt(h, m, 0).unwrap(),
+            timezone: timezone.parse().unwrap(),
+            rule_revision: "2024a".into(),
+            days: larch_task::schedule::EVERY_DAY,
+        }
+    }
+
     #[test]
-    fn an_edited_calendar_keeps_its_zone_and_start_on_a_computer_moved_elsewhere() {
-        let york: chrono_tz::Tz = "America/New_York".parse().unwrap();
-        let start = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
-        let saved = Schedule::Calendar {
-            start,
-            time: NaiveTime::from_hms_opt(7, 45, 0).unwrap(),
-            timezone: york,
-            rule_revision: "2025b".into(),
-            days: 0b001_1111,
-        };
-        let angeles = "America/Los_Angeles".parse().ok();
-        let eight = NaiveTime::from_hms_opt(8, 0, 0).unwrap();
-        assert_eq!(
-            calendar_rule(Some(&saved), angeles, eight, 0b000_0001),
+    fn an_edited_calendar_keeps_its_zone_on_a_computer_moved_elsewhere() {
+        let saved = saved("America/New_York", 7, 45);
+        let angeles: Option<chrono_tz::Tz> = "America/Los_Angeles".parse().ok();
+        let now = DateTime::from_timestamp(1_794_580_200, 0).unwrap(); // Fri 13 Nov, 9:30 in New York
+        let at = |h, m| NaiveTime::from_hms_opt(h, m, 0).unwrap();
+        let edit = |time, days| match calendar_rule(Some(&saved), angeles, now, time, days) {
             Some(Schedule::Calendar {
-                start,
-                time: eight,
-                timezone: york,
-                rule_revision: "2025b".into(),
-                days: 0b000_0001
-            })
-        );
+                start, timezone, ..
+            }) => (start.day(), timezone.name()),
+            other => panic!("{other:?}"),
+        };
+        // A new goal alone leaves the rule's first day; a new time or day counts from the edit.
+        assert_eq!(edit(at(7, 45), 0b111_1111), (2, "America/New_York"));
+        assert_eq!(edit(at(18, 0), 0b111_1111), (13, "America/New_York"));
+        assert_eq!(edit(at(8, 0), 0b111_1111), (14, "America/New_York"));
+        assert_eq!(edit(at(7, 45), 0b001_1111), (14, "America/New_York"));
         // A new rule takes this computer's zone, and needs one.
         assert!(
-            matches!(calendar_rule(None, angeles, eight, 1), Some(Schedule::Calendar { timezone, .. }) if Some(timezone) == angeles)
+            matches!(calendar_rule(None, angeles, now, at(8, 0), 1), Some(Schedule::Calendar { timezone, .. }) if Some(timezone) == angeles)
         );
-        assert_eq!(calendar_rule(None, None, eight, 1), None);
+        assert_eq!(calendar_rule(None, None, now, at(8, 0), 1), None);
+    }
+
+    /// The service runs only a rule that names the zone rules it was built with, so an edit must
+    /// not hand an older app's name back to it.
+    #[test]
+    fn an_edit_renews_the_zone_rules_so_the_service_takes_it() {
+        let now = DateTime::from_timestamp(1_794_580_200, 0).unwrap();
+        let saved = saved("America/New_York", 7, 45);
+        assert!(saved.next_at_or_after(now).is_err(), "older zone rules");
+        let time = NaiveTime::from_hms_opt(7, 45, 0).unwrap();
+        let edited = calendar_rule(Some(&saved), None, now, time, 0b111_1111).unwrap();
+        assert!(edited.next_at_or_after(now).unwrap().is_some());
     }
 
     #[test]
     fn runs_from_before_an_edit_stay_on_the_calendar() {
-        let utc: chrono_tz::Tz = "UTC".parse().unwrap();
         let day = |d| NaiveDate::from_ymd_opt(2026, 11, d).unwrap();
         let at = |d, h| day(d).and_hms_opt(h, 0, 0).unwrap().and_utc();
-        // Edited on Friday the 13th: from then, daily at 10:00. It ran Wednesday and Thursday at 9.
-        let rule = Schedule::Calendar {
-            start: day(13),
-            time: NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
-            timezone: utc,
-            rule_revision: "2025b".into(),
-            days: larch_task::schedule::EVERY_DAY,
+        let edit = |kept: Option<&Schedule>, now, h| {
+            let time = NaiveTime::from_hms_opt(h, 0, 0).unwrap();
+            let days = larch_task::schedule::EVERY_DAY;
+            calendar_rule(kept, Some(chrono_tz::UTC), now, time, days).unwrap()
         };
+        // Daily at 9:00 from the 2nd; made 10:00 on Friday the 13th, after two runs that week.
+        let rule = edit(Some(&saved("UTC", 9, 0)), at(13, 8), 10);
         let ran = [
             at(11, 9).timestamp(),
             at(12, 9).timestamp(),
@@ -3831,6 +3852,12 @@ mod tests {
         assert_eq!(
             occurrences(&rule, &ran, at(9, 0), at(16, 0)),
             [at(11, 9), at(12, 9), at(13, 10), at(14, 10), at(15, 10)].map(|t| t.timestamp())
+        );
+        // One made in the afternoon for a time in the morning never had that morning's run.
+        let rule = edit(None, at(13, 15), 7);
+        assert_eq!(
+            occurrences(&rule, &[], at(13, 0), at(15, 0)),
+            [at(14, 7).timestamp()]
         );
     }
 }
