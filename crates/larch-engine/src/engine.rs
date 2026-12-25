@@ -3231,10 +3231,8 @@ impl Loaded {
             let model = partial.model.as_mut().expect("loaded model");
             model.alloc_checks(s, state_spares(checks, guess_chats))?;
         }
-        if vision
-            .as_ref()
-            .is_some_and(|v| v.config.proj_dim() != mc.d_model)
-        {
+        // Another family's projector of the model's width would load, and its pictures be read wrongly.
+        if vision.as_ref().is_some_and(|v| !v.config.fits(&mc)) {
             return Err(LoadError::BadGguf(larch_model::gguf::code::MISMATCH, 0));
         }
         let free = crate::device_props(dev).map_err(backend_err)?.vram_free; // what the model left

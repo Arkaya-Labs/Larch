@@ -1256,8 +1256,7 @@ impl App {
             fit,
             source: String::new(),
             library: String::new(),
-            vision: mmproj_beside(&path, ModelConfig::from_gguf(&g).ok().map(|c| c.d_model))
-                .is_some()
+            vision: mmproj_beside(&path, ModelConfig::from_gguf(&g).ok().as_ref()).is_some()
                 && !(self.inner.projector_errors.lock())
                     .unwrap_or_else(PoisonError::into_inner)
                     .contains_key(path.to_string_lossy().as_ref()),
@@ -1326,7 +1325,7 @@ impl App {
         // says why (`AppState::vision_error`).
         let plain = opts.clone();
         let config = model_config(Path::new(path));
-        let beside = projector_beside(Path::new(path), config.as_ref().map(|c| c.d_model));
+        let beside = projector_beside(Path::new(path), config.as_ref());
         opts.mmproj = match &beside {
             Some(Ok((p, true))) => Some(p.clone()),
             _ => None,
@@ -4034,8 +4033,8 @@ fn projector_refused(name: &str, e: &larch::LoadError) -> String {
 
 /// The vision projector beside the model at `model` that loads with it here: [`projector_beside`]'s,
 /// when this platform runs its kind.
-fn mmproj_beside(model: &Path, width: Option<u32>) -> Option<PathBuf> {
-    projector_beside(model, width)?
+fn mmproj_beside(model: &Path, of: Option<&ModelConfig>) -> Option<PathBuf> {
+    projector_beside(model, of)?
         .ok()
         .filter(|&(_, runs)| runs)
         .map(|(p, _)| p)
@@ -4045,11 +4044,14 @@ fn mmproj_beside(model: &Path, width: Option<u32>) -> Option<PathBuf> {
 /// `mmproj*.gguf` in its folder that [`pick_projector`] pairs with it, or the folder's one projector
 /// beside its one model when that projector's name names no model (`mmproj-model-f16.gguf`, as some
 /// repos ship it). Only a projector larch reads by its header (InternVL's, Qwen3-VL's or Inkling
-/// 2's). One whose rows are not the model's width (`width`, its `d_model`, which the caller has
-/// from the header it already read) is `Err`: the engine refuses it at load (`MISMATCH`), and it is
-/// another model's that a generic name paired. A model whose header does not read here (`width`
+/// 2's). One that does not fit the model (`of`, its config, which the caller has from the header it
+/// already read; [`ProjectorConfig::fits`]) is `Err`: the engine refuses it at load (`MISMATCH`), and
+/// it is another model's that a generic name paired. A model whose header does not read here (`of`
 /// None) keeps the projector, and its load says why.
-fn projector_beside(model: &Path, width: Option<u32>) -> Option<Result<(PathBuf, bool), PathBuf>> {
+fn projector_beside(
+    model: &Path,
+    of: Option<&ModelConfig>,
+) -> Option<Result<(PathBuf, bool), PathBuf>> {
     let base = model.file_name()?.to_str()?;
     let (projectors, models) = ggufs_beside(model);
     let names = || projectors.iter().filter_map(|p| p.file_name()?.to_str());
@@ -4064,7 +4066,7 @@ fn projector_beside(model: &Path, width: Option<u32>) -> Option<Result<(PathBuf,
         .iter()
         .find(|p| p.file_name() == Some(name.as_ref()))?;
     let config = vision_projector(path)?;
-    if width.is_some_and(|d| d != config.proj_dim()) {
+    if of.is_some_and(|m| !config.fits(m)) {
         return Some(Err(path.clone()));
     }
     Some(Ok((path.clone(), runs(&config, MAC))))
@@ -5403,28 +5405,38 @@ mod tests {
         assert_eq!(paired, Some(dir.join("mmproj-F16.gguf")));
     }
 
-    /// A projector its generic name pairs with the model, but of another width, is another model's:
-    /// it is named (`Err`) and does not load. One of the model's width pairs.
+    /// A projector its generic name pairs with the model, but of another width or another family, is
+    /// another model's: it is named (`Err`) and does not load. One of the model's own pairs.
     #[test]
-    fn a_projector_of_another_width_is_another_models() {
+    fn a_projector_that_does_not_fit_is_another_models() {
         use larch_model::tiny::{self, Projector};
         let dir = std::env::temp_dir().join(format!("larch-width-pair-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let model = dir.join("Inkling-2-Mini-UD-Q4_K_M.gguf");
         fs::write(&model, tiny::gguf(larch_model::Arch::Llama, 3)).unwrap();
         let projector = dir.join("mmproj-F16.gguf");
-        fs::write(&projector, Projector::inkling(32, 1).gguf()).unwrap();
-        let width = model_config(&model).map(|c| c.d_model);
-        let other = (
-            projector_beside(&model, width),
-            mmproj_beside(&model, width),
-        );
-        fs::write(&projector, Projector::inkling(tiny::D as u32, 1).gguf()).unwrap();
-        let own = projector_beside(&model, width);
+        let of = model_config(&model);
+        let mut beside = |p: Projector| {
+            fs::write(&projector, p.gguf()).unwrap();
+            (
+                projector_beside(&model, of.as_ref()),
+                mmproj_beside(&model, of.as_ref()),
+            )
+        };
+        let d = tiny::D as u32;
+        let others = [
+            Projector::new(32, 1),
+            Projector::inkling(d, 1),
+            Projector::qwen(d, 1),
+        ]
+        .map(&mut beside);
+        let own = beside(Projector::new(d, 1)).0;
         fs::remove_dir_all(&dir).unwrap();
         assert_ne!(tiny::D, 32);
-        assert_eq!(other, (Some(Err(projector.clone())), None));
-        assert_eq!(own, Some(Ok((projector, true))));
+        for other in others {
+            assert_eq!(other, (Some(Err(projector.clone())), None));
+        }
+        assert_eq!(own, Some(Ok((projector, !cfg!(target_os = "macos")))));
     }
 
     /// A projector the device has no room for says so in plain words; any other refusal keeps the
