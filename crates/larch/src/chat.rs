@@ -445,7 +445,9 @@ impl Transcript {
         }
     }
 
-    /// Validates and replays every complete record, repairing only an incomplete trailing write.
+    /// Validates and replays every complete record, repairing only an incomplete trailing write: a
+    /// last line without its end, or one with NUL bytes, which JSON never holds and a power cut
+    /// leaves where the line's blocks were not written yet.
     /// Fails with a message that ends in `IN_USE` while another process holds the transcript.
     pub fn resume(path: &Path) -> Result<(Self, Snapshot)> {
         let (transcript, latest) = Self::recover(path, false)?;
@@ -459,11 +461,19 @@ impl Transcript {
         let mut transcript = Self::locked(file, path)?;
         let mut bytes = Vec::new();
         transcript.file.read_to_end(&mut bytes)?;
-        let end = match bytes.iter().rposition(|&b| b == b'\n') {
-            Some(last) => last + 1,
-            None if initialize => 0,
-            None => bail!("transcript has no complete header"),
-        };
+        let mut end = (bytes.iter().rposition(|&b| b == b'\n')).map_or(0, |last| last + 1);
+        let last = (bytes[..end.saturating_sub(1)].iter())
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |b| b + 1);
+        if bytes[last..end].contains(&0) {
+            eprintln!(
+                "larch: the last turn in {} was only partly written to disk (a crash or a power \
+                 cut) and is removed",
+                path.display()
+            );
+            end = last;
+        }
+        ensure!(end > 0 || initialize, "transcript has no complete header");
         let mut latest = None;
         for (i, line) in bytes[..end].split_inclusive(|&b| b == b'\n').enumerate() {
             let mut read = || -> Result<()> {
@@ -975,6 +985,7 @@ pub fn run(
             Overflow::DropOldestExchanges
         },
     };
+    let resuming = opts.resume.is_some();
     let id = match opts.resume {
         Some(id) => id,
         None => format!(
@@ -1055,15 +1066,26 @@ pub fn run(
             transcript.start(session.opts.clone(), session.history())?;
             transcript
         }
-        None => Transcript::create(&path, session.opts.clone(), session.history())?,
+        None => {
+            if resuming {
+                writeln!(
+                    err,
+                    "no transcript {id} yet: this starts a new conversation"
+                )?;
+            }
+            Transcript::create(&path, session.opts.clone(), session.history())?
+        }
     };
     writeln!(err, "{}", crate::supervise::READY_LINE)?;
     writeln!(err, "transcript {id}; /status, /knob, /ab, /reset, /quit")?;
     if opts.cpu {
         writeln!(err, "CPU reference/debug mode")?;
     }
+    // A cap the context cannot hold is no cap, as `larch serve` takes it: its room would be kept
+    // free of every message.
+    let context = larch.runtime.engine.deployment().ctx_max;
     let params = GenParams {
-        max_tokens: opts.max_tokens.unwrap_or(0),
+        max_tokens: opts.max_tokens.filter(|&n| n < context).unwrap_or(0),
         temperature: opts.temperature,
         stop: opts.stop,
         ..GenParams::default()
@@ -1119,6 +1141,14 @@ pub fn run(
         let guessed = larch.guess_stats();
         let mut stream = match session.send(user, params.clone()) {
             Ok(stream) => stream,
+            Err(crate::EngineError::PromptTooLong { tokens, limit }) => {
+                writeln!(
+                    err,
+                    "too long: the conversation with room for an answer takes {tokens} tokens, and \
+                     the context holds {limit}; send a shorter message or /reset"
+                )?;
+                continue;
+            }
             Err(error) => {
                 writeln!(err, "{error}")?;
                 continue;

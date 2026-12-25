@@ -305,7 +305,10 @@ fn image_forms(
     let mut used = 0u64;
     for (mi, m) in history.iter().enumerate().rev() {
         for (ii, r) in m.images.iter().enumerate().rev() {
-            let Some(img) = images.get(r).filter(|_| !shrunk.contains(r)) else {
+            // By reference, so a picture sent again is in it for its older copy: the newest
+            // message's never shrinks.
+            let shrink = Some(mi) != newest && shrunk.contains(r);
+            let Some(img) = images.get(r).filter(|_| !shrink) else {
                 // Shrunk by an overflow, or its bytes are gone (a file missing from a resumed chat).
                 out[mi][ii] = true;
                 continue;
@@ -1434,6 +1437,13 @@ mod tests {
             forms(&h, &all_notes, &none, &none, &shrunk, Some(&v), 64),
             [false, true, false]
         );
+        // Nor does it when the same picture was sent before: only the older copy shrinks.
+        let mut again = h.clone();
+        let newest = again.iter().rposition(|m| !m.images.is_empty()).unwrap();
+        again[newest].images = vec!["b".into()];
+        let twice = forms(&again, &all_notes, &none, &none, &shrunk, Some(&v), 64);
+        assert_eq!(twice.last(), Some(&false), "{twice:?}");
+        assert!(twice.contains(&true), "{twice:?}");
         // A text-only model sees every image as text (its note, or `[image]`).
         assert_eq!(
             forms(&h, &notes, &none, &none, &no_shrink, None, 16),

@@ -1609,6 +1609,30 @@ fn chat_options(dir: &Temp) -> larch::chat::Options {
     }
 }
 
+/// A `--max-tokens` the context cannot hold caps nothing, as in `larch serve`; it used to refuse every
+/// message. A message that is too long says what the numbers are, and `--resume` of an ID with no
+/// transcript that it starts a new one.
+#[test]
+fn chat_takes_a_cap_past_the_context_and_names_what_is_too_long() {
+    let dir = Temp::new();
+    let options = larch::chat::Options {
+        max_tokens: Some(5000),
+        resume: Some("mistyped".into()),
+        ..chat_options(&dir)
+    };
+    let input = format!("hello there\n{}\n/quit\n", "long ".repeat(600));
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    larch::chat::run(options, Cursor::new(input), &mut out, &mut err).unwrap();
+    let (out, err) = (
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    );
+    assert!(out.contains("tok/s"), "{out}{err}");
+    assert!(err.contains("the context holds 512"), "{err}");
+    assert_eq!(err.matches("too long").count(), 1, "{err}");
+    assert!(err.contains("no transcript mistyped yet"), "{err}");
+}
+
 /// Runs on a zero-GPU host only; `validate_gpu`'s unit tests cover the decision everywhere.
 #[test]
 fn zero_gpu_chat_falls_back_once_but_explicit_device_still_errors() {
@@ -3286,6 +3310,36 @@ fn transcripts_roundtrip_tool_exchanges_and_their_drops() {
     writeln!(file, "{record}").unwrap();
     let error = format!("{:#}", Transcript::resume(&path).err().unwrap());
     assert!(error.contains("invalid transcript line 2"), "{error}");
+
+    // A last line with NUL bytes is a write a power cut left half done: it goes, the turns before it
+    // stay. Anywhere else, or without them, a line that does not parse is refused as before.
+    let path = dir.0.join("half.jsonl");
+    let mut transcript = Transcript::create(&path, SessionOptions::default(), Vec::new()).unwrap();
+    for text in ["one", "two"] {
+        let turn = [message(Role::User, text), message(Role::Assistant, "a")];
+        (transcript.append_turn(Terminal::Length, metrics(), 0, Some(turn))).unwrap();
+    }
+    drop(transcript);
+    let whole = fs::read(&path).unwrap();
+    let lines: Vec<&[u8]> = whole.split_inclusive(|&b| b == b'\n').collect();
+    let nulled = |line: &[u8]| {
+        let mut line = line.to_vec();
+        line[10..30].fill(0);
+        line
+    };
+    fs::write(&path, [lines[0], lines[1], &nulled(lines[2])].concat()).unwrap();
+    let (_, resumed) = Transcript::resume(&path).unwrap();
+    assert_eq!(resumed.history[0].content, "one");
+    assert_eq!(resumed.history.len(), 2);
+    assert_eq!(fs::read(&path).unwrap(), [lines[0], lines[1]].concat());
+    for bad in [
+        [lines[0], &nulled(lines[1]), lines[2]].concat(),
+        [lines[0], lines[1], b"{\"version\":\n"].concat(),
+    ] {
+        fs::write(&path, &bad).unwrap();
+        assert!(Transcript::resume(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bad);
+    }
 
     // A plain line has no tool fields, and a line written before they existed still reads.
     let path = dir.0.join("plain.jsonl");
