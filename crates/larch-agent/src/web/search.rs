@@ -889,11 +889,19 @@ mod tests {
     }
 
     fn serve(replies: Vec<(u16, String)>) -> Server {
-        serve_after(replies, Duration::ZERO)
+        serve_after(replies, || {})
     }
 
-    /// `serve`, each reply sent `delay` after its request is read.
-    fn serve_after(replies: Vec<(u16, String)>, delay: Duration) -> Server {
+    /// Waits until `ready`, which another thread brings about: the limit only ends a broken test.
+    fn until(ready: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !ready() && start.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// `serve`, each reply sent once its request is read and `hold` returns.
+    fn serve_after(replies: Vec<(u16, String)>, hold: impl Fn() + Send + 'static) -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -921,7 +929,7 @@ mod tests {
                 log.lock()
                     .unwrap()
                     .push(String::from_utf8_lossy(&request).into_owned());
-                std::thread::sleep(delay);
+                hold();
                 let reply = format!(
                     "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -962,21 +970,16 @@ mod tests {
     #[test]
     fn a_race_keeps_the_first_good_list() {
         let dir = tempfile::tempdir().unwrap();
-        let slow = serve_after(
-            vec![(200, fixture("duckduckgo_html.html"))],
-            Duration::from_secs(3),
-        );
+        // The slow provider answers only once the race is over: a race that waited for it would
+        // take the hold's whole limit and then its list.
+        let over = Arc::new(AtomicBool::new(false));
+        let raced = over.clone();
+        let slow = serve_after(vec![(200, fixture("duckduckgo_html.html"))], move || {
+            until(|| raced.load(Ordering::Relaxed));
+        });
         let fast = serve(vec![(200, fixture("mojeek.html"))]);
-        // The race is timed, not the process's first certificate load, which every request
-        // waits for: 3.5-5 s on the M5 runner, where this failed 2 runs in 3.
-        drop(larch_fetch::agent("https://example.com"));
-        let start = Instant::now();
         let hits = chain(dir.path(), "rust", &[], false, split(&slow, &fast), true).unwrap();
-        assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "{:?}",
-            start.elapsed()
-        );
+        over.store(true, Ordering::Relaxed);
         assert_eq!(
             hits,
             parse(Provider::Mojeek, &fixture("mojeek.html")).unwrap()
@@ -990,10 +993,12 @@ mod tests {
     #[test]
     fn a_race_whose_faster_provider_fails_waits_for_the_other() {
         let dir = tempfile::tempdir().unwrap();
-        let slow = serve_after(
-            vec![(200, fixture("duckduckgo_html.html"))],
-            Duration::from_millis(500),
-        );
+        // The other answers once the failure is marked: a list first would leave the faster
+        // provider unasked.
+        let down = dir.path().join("down/Mojeek");
+        let slow = serve_after(vec![(200, fixture("duckduckgo_html.html"))], move || {
+            until(|| down.exists());
+        });
         let fast = serve(vec![(429, String::new())]);
         let hits = chain(dir.path(), "rust", &[], false, split(&slow, &fast), true).unwrap();
         assert_eq!(
@@ -1008,14 +1013,22 @@ mod tests {
     #[test]
     fn the_slower_providers_rate_limit_is_marked_after_the_race() {
         let dir = tempfile::tempdir().unwrap();
-        let fast = serve(vec![(200, fixture("duckduckgo_html.html"))]);
-        let slow = serve_after(vec![(429, String::new())], Duration::from_millis(300));
+        let over = Arc::new(AtomicBool::new(false));
+        let raced = over.clone();
+        let slow = serve_after(vec![(429, String::new())], move || {
+            until(|| raced.load(Ordering::Relaxed));
+        });
+        // The list comes once the slower provider has its request: one that is not sent yet when
+        // the race ends never is, and on a busy machine its thread could start that late.
+        let asked = slow.seen.clone();
+        let fast = serve_after(vec![(200, fixture("duckduckgo_html.html"))], move || {
+            until(|| !asked.lock().unwrap().is_empty());
+        });
         chain(dir.path(), "rust", &[], false, split(&fast, &slow), true).unwrap();
         let down = dir.path().join("down/Mojeek");
-        let start = Instant::now();
-        while !down.exists() && start.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        assert!(!down.exists());
+        over.store(true, Ordering::Relaxed);
+        until(|| down.exists());
         assert!(down.exists());
     }
 
