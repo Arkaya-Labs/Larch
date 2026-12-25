@@ -141,12 +141,12 @@ pub struct TextInput {
     pub secret: bool,
     /// The right-click menu's window point while it is open.
     menu: Option<Point<Pixels>>,
-    /// A multiline field that takes its parent's whole height and scrolls inside it, by the wheel
-    /// too (a file being edited), instead of growing with its text.
+    /// A multiline field that takes its parent's whole height and scrolls inside it (a file being
+    /// edited), instead of growing with its text.
     pub fill: bool,
-    /// The cursor and the text's length when a filling field last brought the cursor into view:
-    /// it follows the cursor only when one changed, so the wheel can scroll away from it.
-    seen: (usize, usize),
+    /// The wheel moved the view off the cursor: it stays there until the cursor moves or the text
+    /// changes.
+    away: bool,
 }
 
 /// What a secret field shows: `*` for each byte of the text.
@@ -188,7 +188,7 @@ impl TextInput {
             secret: false,
             menu: None,
             fill: false,
-            seen: (0, 0),
+            away: false,
         }
     }
 
@@ -198,7 +198,7 @@ impl TextInput {
         self.text = text.to_owned();
         self.sel = self.text.len()..self.text.len();
         self.marked = None;
-        cx.notify();
+        self.moved(cx);
     }
 
     /// Replaces the text and puts the cursor and the view at its start: a file opened to edit.
@@ -210,8 +210,7 @@ impl TextInput {
         self.reversed = false;
         self.marked = None;
         self.scroll = px(0.);
-        self.seen = (0, self.text.len());
-        cx.notify();
+        self.moved(cx);
     }
 
     /// Changes the placeholder.
@@ -227,7 +226,7 @@ impl TextInput {
         self.marked = None;
         self.scroll = px(0.);
         self.scroll_x = px(0.);
-        cx.notify();
+        self.moved(cx);
         t
     }
 
@@ -254,6 +253,7 @@ impl TextInput {
         self.sel = r.start + new.len()..r.start + new.len();
         self.reversed = false;
         self.marked = None;
+        self.away = false;
         cx.notify();
     }
 
@@ -341,6 +341,7 @@ impl TextInput {
     fn restore(&mut self, cx: &mut Context<Self>) {
         self.history.run = Some((Kind::Restored, cx.background_executor().now()));
         self.marked = None;
+        self.away = false;
         cx.notify();
     }
 
@@ -350,8 +351,10 @@ impl TextInput {
         self.moved(cx);
     }
 
-    /// The cursor moved: what is typed next is a new step, but for the rest of a composition.
+    /// The cursor moved: the view follows it, and what is typed next is a new step, but for the
+    /// rest of a composition.
     fn moved(&mut self, cx: &mut Context<Self>) {
+        self.away = false;
         if self.marked.is_none() {
             self.history.run = None;
         }
@@ -714,10 +717,23 @@ impl TextInput {
     fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.selecting = false;
     }
-    /// The wheel over a filling field moves its text; the next paint keeps it inside the text.
+    /// The wheel over text taller than its box moves the text; at its end, and with nothing to
+    /// scroll, it goes on to the page behind.
     fn wheel(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.scroll -= e.delta.pixel_delta(self.line_height).y;
-        cx.notify();
+        let to = self.scroll - e.delta.pixel_delta(self.line_height).y;
+        let to = to.clamp(px(0.), self.most());
+        if to != self.scroll {
+            (self.scroll, self.away) = (to, true);
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+    /// The furthest the text scrolls: what of it its box does not show, if that is not just the
+    /// layout's rounding.
+    fn most(&self) -> Pixels {
+        let room = self.bounds.map_or(px(0.), |b| b.size.height);
+        let over = height(&self.lines, self.line_height) - room;
+        if over < px(1.) { px(0.) } else { over }
     }
     fn mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         // A button let go where the window did not see it ended the drag too.
@@ -1083,10 +1099,9 @@ impl Element for Field {
             i.lines = lines.clone();
             i.line_height = lh;
             i.bounds = Some(b);
-            // Keep the cursor's row in view when the text is taller than the field; a filling
-            // field only when the cursor moved or the text changed, so its wheel can scroll.
-            let now = (cursor, text.len());
-            if (!i.fill || i.seen != now)
+            // Keep the cursor's row in view when the text is taller than the field, unless the
+            // wheel scrolled away from it.
+            if !i.away
                 && let Some(p) = i.position(cursor)
             {
                 if p.y < i.scroll {
@@ -1095,9 +1110,7 @@ impl Element for Field {
                     i.scroll = p.y + lh - b.size.height;
                 }
             }
-            i.seen = now;
-            let most = (height(&lines, lh) - b.size.height).max(px(0.));
-            i.scroll = i.scroll.clamp(px(0.), most);
+            i.scroll = i.scroll.clamp(px(0.), i.most());
             // A one-line field does not wrap: its text moves left so the cursor stays in view (a
             // long command or path hid the caret and what was typed past the edge).
             if !multi {
@@ -1229,9 +1242,8 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_move(cx.listener(Self::mouse_move))
-            .when(self.fill, |d| {
-                d.h_full().on_scroll_wheel(cx.listener(Self::wheel))
-            })
+            .on_scroll_wheel(cx.listener(Self::wheel))
+            .when(self.fill, |d| d.h_full())
             .on_action(cx.listener(Self::dismiss))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::right_down))
             .child(Field { input: cx.entity() })
@@ -1785,6 +1797,49 @@ mod tests {
             [3, 4, 7, 8, 9].map(|o| by_word(t, o, true)),
             [3, 4, 7, 8, 9]
         );
+    }
+
+    /// The wheel moves the text of a field taller than its box, and at its end, or with nothing to
+    /// scroll, the page behind. The view stays there until the caret moves or something is typed.
+    #[gpui::test]
+    fn the_wheel_scrolls_a_long_field_then_the_page(cx: &mut gpui::TestAppContext) {
+        let lines: Vec<String> = (0..10).map(|n| format!("line {n}")).collect();
+        let (page, field, cx) = shown(cx, true, None, &lines.join("\n"));
+        // Turns the wheel over the field: how far its text and the page are scrolled then.
+        let wheel = |y: f32, cx: Cx| {
+            let at = field.update(cx, |i, _| i.bounds.unwrap().bottom_left());
+            cx.simulate_event(ScrollWheelEvent {
+                position: at + point(px(9.), px(-5.)),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(y))),
+                ..Default::default()
+            });
+            let page = page.update(cx, |p, _| p.scroll.offset().y);
+            (field.update(cx, |i, _| i.scroll), page)
+        };
+        // Three rows show of ten, the caret's last.
+        assert_eq!(wheel(0., cx), (px(140.), px(0.)));
+        assert_eq!(wheel(30., cx), (px(110.), px(0.)));
+        assert_eq!(wheel(-10., cx), (px(120.), px(0.)));
+        cx.simulate_input("x");
+        assert_eq!(wheel(0., cx), (px(140.), px(0.)));
+        // One letter over another leaves the caret and the length as they were.
+        press(cx, "shift-left");
+        assert_eq!(wheel(500., cx), (px(0.), px(0.)));
+        cx.simulate_input("y");
+        assert_eq!(wheel(0., cx), (px(140.), px(0.)));
+        // Already at its end: the page moves, and then the field under it again.
+        assert_eq!(wheel(-50., cx), (px(140.), px(-50.)));
+        assert_eq!(wheel(20., cx), (px(120.), px(-50.)));
+        for (keys, seen) in [("M-z", 140.), ("up", 120.), ("up up up", 100.)] {
+            wheel(500., cx);
+            press(cx, keys);
+            assert_eq!(field.update(cx, |i, _| i.scroll), px(seen), "{keys}");
+        }
+        wheel(500., cx);
+        assert_eq!(wheel(500., cx), (px(0.), px(0.)));
+        field.update(cx, |i, cx| i.set_text("short", cx));
+        cx.run_until_parked();
+        assert_eq!(wheel(-30., cx), (px(0.), px(-30.)));
     }
 
     /// A one-line field follows its cursor sideways, by no more than it must, and not at all while
