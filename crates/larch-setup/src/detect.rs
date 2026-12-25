@@ -584,8 +584,7 @@ pub fn choose(
                 gpu.name
             ),
             (_, Some((driver, minimum))) => format!(
-                "{}: driver {driver} is too old; update it to {minimum} or newer, then run \
-                 larch-setup repair",
+                "{}: driver {driver} is too old; update it to {minimum} or newer, then repair Larch",
                 gpu.name
             ),
             (Some(cc), None) if rules.is_empty() => format!(

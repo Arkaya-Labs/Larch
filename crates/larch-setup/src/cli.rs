@@ -601,11 +601,13 @@ fn change(
     let release = if offline {
         None
     } else {
-        let selected = match command {
-            Command::Install { version, .. } => version.as_deref(),
+        let selected = match (command, &old) {
+            (Command::Install { version, .. }, _) => version.clone(),
+            // A repair, or a part added to a pinned copy, comes from the release that is installed.
+            (_, Some(r)) if r.pinned.is_some() => files::version(r)?,
             _ => None,
         };
-        Some(client.release(channel, selected)?)
+        Some(client.release(channel, selected.as_deref())?)
     };
     let manifest = match &release {
         Some(r) => r.manifest.clone(),
