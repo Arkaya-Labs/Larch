@@ -7027,44 +7027,6 @@ fn a_text_only_model_answers_an_image_with_the_fixed_text_and_stores_nothing() {
     assert!(!saved.contains("\"images\":[\""), "{saved}");
 }
 
-/// A small model opened a pinned document again with the file tools and answered from their cut
-/// lines (Mac, 24 Nov): the call does not run, and its result sends the model back to the text in
-/// its prompt. Another file is still read.
-#[test]
-fn a_file_tool_on_a_pinned_document_does_not_run_and_another_file_is_read() {
-    let fake = Fake::new(32768);
-    fs::write(fake.files().join("lease.md"), "Rent is $1,200 a month.\n").unwrap();
-    fs::write(fake.files().join("a.txt"), "alpha\n").unwrap();
-    let mut agent = fake.agent();
-    agent.pin_documents(Some(pinned_docs())).unwrap();
-    fake.say(&call("read_file", json!({"path": "lease.md"})));
-    fake.say(&call(
-        "search_files",
-        json!({"query": "rent", "path": "Lease.md"}),
-    ));
-    fake.say(&call("read_file", json!({"path": "a.txt"})));
-    fake.say("\"Rent is $1,200 a month.\" [p. 1]");
-    let got = events(agent.turn("What is the rent?").unwrap());
-    let skipped = "skipped: the document is already in the prompt";
-    let results: Vec<&str> = (got.iter())
-        .filter_map(|e| match e {
-            AgentEvent::ToolResult { summary, .. } => Some(summary.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(results, [skipped, skipped, "alpha\n"], "{got:?}");
-    let history = agent.history();
-    let told = &history[3].content;
-    assert!(
-        told.starts_with("[agent] Not run:")
-            && told.contains("lease.md")
-            && told.contains("document A"),
-        "{told}"
-    );
-    assert_eq!(history[7].content, "alpha\n");
-    assert_eq!(fake.unsaid(), 0);
-}
-
 /// Documents as a chat on them takes them.
 fn pinned_docs() -> Vec<larch_agent::folio::Doc> {
     use larch_agent::folio::{Rep, source};
@@ -7318,33 +7280,39 @@ fn a_call_that_opens_a_pinned_document_is_answered_without_a_read_and_another_fi
     assert_eq!(calls.count(), 6);
 }
 
-/// A PDF's text above is what `read_file` gives of it, so opening it adds nothing.
+/// A PDF's text above is what `read_file` gives of it, so opening it adds nothing; of a Word
+/// file it gives the zipped bytes' refusal.
 #[test]
-fn a_read_of_a_pinned_pdf_is_answered_without_a_run() {
-    let fake = Fake::new(32768);
-    let letter = fake.files().join("letter.pdf");
-    let bench = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../bench/agent/dashboard/docs"
-    );
-    fs::copy(format!("{bench}/letter-rent-renewal-2026-10.pdf"), &letter).unwrap();
-    let mut agent = fake.agent();
-    let chat = agent.chat_id().to_owned();
-    let stop = AtomicBool::new(false);
-    let real = fs::canonicalize(&letter).unwrap();
-    let doc = larch_agent::folio::store(&fake.data(), &chat, "letter.pdf", &real, &stop, None);
-    agent
-        .pin_documents(Some(vec![doc.unwrap().unwrap()]))
-        .unwrap();
-    let before = fake.fed_tokens();
-    fake.say(&call("read_file", json!({"path": "letter.pdf"})));
-    fake.say("It goes up.");
-    events(agent.turn("What happens to the rent?").unwrap());
-    let read = fake.fed_from(before);
-    assert!(
-        read.contains("Not opened: its whole text is already above"),
-        "{read}"
-    );
+fn a_read_of_a_pinned_pdf_or_word_file_is_answered_without_a_run() {
+    let bench = concat!(env!("CARGO_MANIFEST_DIR"), "/../../bench/agent");
+    for (name, from) in [
+        (
+            "letter.pdf",
+            "dashboard/docs/letter-rent-renewal-2026-10.pdf",
+        ),
+        ("lease.docx", "docs-docx/lease-alder-street.docx"),
+    ] {
+        let fake = Fake::new(32768);
+        let file = fake.files().join(name);
+        fs::copy(format!("{bench}/{from}"), &file).unwrap();
+        let mut agent = fake.agent();
+        let chat = agent.chat_id().to_owned();
+        let stop = AtomicBool::new(false);
+        let real = fs::canonicalize(&file).unwrap();
+        let doc = larch_agent::folio::store(&fake.data(), &chat, name, &real, &stop, None);
+        agent
+            .pin_documents(Some(vec![doc.unwrap().unwrap()]))
+            .unwrap();
+        let before = fake.fed_tokens();
+        fake.say(&call("read_file", json!({"path": name})));
+        fake.say("It goes up.");
+        events(agent.turn("What happens to the rent?").unwrap());
+        let read = fake.fed_from(before);
+        assert!(
+            read.contains("Not opened: its whole text is already above"),
+            "{name}: {read}"
+        );
+    }
 }
 
 #[test]

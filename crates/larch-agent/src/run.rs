@@ -1807,7 +1807,7 @@ impl<'a> Turn<'a> {
                     name: call.name.clone(),
                     args: call.args.clone(),
                 });
-                if let Some(content) = self.repeated(&call).or_else(|| self.in_prompt(&call)) {
+                if let Some(content) = self.repeated(&call) {
                     return Ok(self.send(Next::Tools(vec![(id, content)])));
                 }
                 let unseen = self.agent.unseen(&call);
@@ -2826,46 +2826,6 @@ impl<'a> Turn<'a> {
         Some(content.into())
     }
 
-    /// What the model gets, with its result event, for a `read_file` or `search_files` call on a
-    /// document whose whole text the prompt already holds (`Agent::pin_documents`); `None` when
-    /// the call may run. The rule in the prompt alone did not hold a small model to it: on a
-    /// pinned datasheet every run opened the file again, three or four times, and answered from
-    /// the tool's cut lines instead of the pages (Mac, 24 Nov). The tool list stays as it is, as
-    /// the pin's tokens start with it. A file that is not a pinned document, and a search of a
-    /// folder that holds other files, still run.
-    fn in_prompt(&mut self, call: &ToolCall) -> Option<String> {
-        let (docs, _) = self.agent.pinned.as_ref()?;
-        if !["read_file", "search_files"].contains(&call.name.as_str()) {
-            return None;
-        }
-        let name = |p: &Path| Some(p.file_name()?.to_str()?.to_lowercase());
-        let doc = |p: &Path| {
-            let asked = name(p)?;
-            (docs.iter()).find(|d| name(Path::new(&d.name)).as_ref() == Some(&asked))
-        };
-        let doc = match call.args["path"].as_str().filter(|p| *p != ".") {
-            Some(path) => doc(Path::new(path))?,
-            // A search of everything attached, when that is only the documents here.
-            None => {
-                let allowed = &self.agent.ctx.allowed;
-                let all = (allowed.iter()).all(|p| p.is_file() && doc(p).is_some());
-                docs.first().filter(|_| all && !allowed.is_empty())?
-            }
-        };
-        let content = format!(
-            "{NOT_RUN} The whole text of {} is in this prompt already, as document {}, with a \
-             mark such as [p. 3] where each page starts. Answer from that text and quote it with \
-             its page; no tool shows more of it.",
-            doc.name,
-            doc.letter()
-        );
-        self.events.push_back(AgentEvent::ToolResult {
-            name: call.name.clone(),
-            summary: "skipped: the document is already in the prompt".into(),
-        });
-        Some(content)
-    }
-
     fn show(&mut self, text: &str) {
         if self.agent.run.phase == Phase::Chat && !text.is_empty() {
             self.events.push_back(AgentEvent::Text(text.into()));
@@ -3128,7 +3088,8 @@ impl Agent {
     /// made three or four before it answered all the same (Mac, 24 Nov), each a step that brought
     /// a part of what it had. The tools stay on the list: another file is theirs to read, and the
     /// list is part of the pinned prefix. A text file is still opened: the prompt holds it tidied
-    /// (`source::doc`), and one written back from there would lose its indentation.
+    /// (`source::doc`), and one written back from there would lose its indentation. A Word file is
+    /// no such text: `read_file` cannot read it.
     fn only_pinned(&self, call: &ToolCall) -> bool {
         let Some((docs, _)) = &self.pinned else {
             return false;
@@ -3150,7 +3111,10 @@ impl Agent {
         let data = &self.ctx.data_dir;
         let record = source::load(data, &self.chat_id).unwrap_or_default();
         let held: Vec<PathBuf> = (docs.iter())
-            .filter(|d| call.name != "read_file" || d.rep != folio::Rep::Text)
+            .filter(|d| {
+                let word = read_papers::is_docx(Path::new(&d.name));
+                call.name != "read_file" || d.rep != folio::Rep::Text || word
+            })
             .filter_map(|d| record.get(d.index).filter(|e| e.sha256 == d.sha256))
             .filter_map(|e| source::original(data, e))
             .collect();

@@ -1559,8 +1559,10 @@ fn a_page_whose_reader_the_wall_time_stopped_is_no_page_read() {
     let both = vec![server.url("/tower"), server.url("/ferry")];
     let search = [("harbor tower height".to_string(), both)];
     tools.replace(Box::new(Search(search.into_iter().collect(), false)));
-    // FERRY_FACTS's token (reply 3) comes after the wall time and the readers' 15 s past it.
-    let larch = scripted_in(None, vec![(258 + 2 * 3, Duration::from_secs(20))]);
+    // The first token of each reader (replies 2 and 3) comes after the wall time and the readers'
+    // 15 s past it: with one of them slow, the other's ended in time when its page came first.
+    let late = |reply: u32| (258 + 2 * reply, Duration::from_secs(20));
+    let larch = scripted_in(None, vec![late(2), late(3)]);
     let skill = Research {
         rounds: 1,
         // Time for the fetch of two pages of one host.
@@ -1580,7 +1582,6 @@ fn a_page_whose_reader_the_wall_time_stopped_is_no_page_read() {
     let TypedResult::Report { pages, thin, .. } = &result else {
         panic!("not a report")
     };
-    // The scripted engine waits for all its requests at once, so neither reader ended in time.
     assert_eq!((pages, thin), (&0, &0), "{}", run.markdown);
     assert_eq!(steps(&run, "rank").len(), 1, "a reader started");
 }
