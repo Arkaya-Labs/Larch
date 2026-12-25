@@ -152,7 +152,7 @@ fn the_scorer_counts_what_a_scripted_extractor_got_right() {
         unmatched: Vec<&'static str>,
     }
     let closing = json!({"kind": "charge", "payee": "Lanterhill", "amount": "$3,115.80",
-        "date": "2026-10-31", "due": null, "category": "other"});
+        "date": "2026-10-05", "due": null, "category": "other"});
     let cases = [
         Case {
             name: "perfect",
