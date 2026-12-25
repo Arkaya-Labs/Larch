@@ -1128,7 +1128,8 @@ fn mtp_matches(reference: &Path, top_k: u32) {
 /// decode steps, and prefill then decode, in either arch. A step over 16 rows multiplies by f16
 /// weights (dequant + gemm) and one of up to 16 rows by the quantized weights (mmvq), which round
 /// differently, as in every model: so each family is compared within itself, where a split changes
-/// only which step a row is in. Both families against llama.cpp is tests/oracle.rs'.
+/// only which step a row is in, and the two with each other in [`the_two_matrix_routes_agree`]. Both
+/// against llama.cpp is tests/oracle.rs', by hand.
 #[test]
 fn every_split_of_a_sequence_agrees() {
     for (arch, name) in [
@@ -1157,6 +1158,28 @@ fn every_split_of_a_sequence_agrees() {
             mixed.extend(run.step(&[Part::decode(5, i as i32, tok)]));
         }
         same(&sixteens, &mixed, &format!("{name} prefill then decode"));
+    }
+}
+
+/// The hybrids' two matrix routes (dequant + gemm over 16 rows, mmvq up to 16) give the same logits
+/// within 10% of the largest: they round differently (about 1% on these models, less on the
+/// MoEs), and a route whose output is wrong as a whole moves them further.
+#[test]
+fn the_two_matrix_routes_agree() {
+    for arch in [Arch::Qwen35, Arch::Qwen35Moe, Arch::Qwen4] {
+        let path = model_file(arch, &format!("routes-{arch:?}"));
+        let dev = Device::open(CPU).unwrap();
+        let mut run = Run::new(&path, &dev, 2);
+        std::fs::remove_file(&path).unwrap();
+        let t = tokens(40, 1);
+        let [gemm, mmvq] = [(0, 40), (1, 16)].map(|(slot, n)| run.sequence(slot, &t, n).concat());
+        assert_eq!(gemm.len(), mmvq.len());
+        assert!(gemm.iter().chain(&mmvq).all(|x| x.is_finite()), "{arch:?}");
+        let scale = mmvq.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let off = gemm.iter().zip(&mmvq).map(|(a, b)| (a - b).abs());
+        let worst = off.fold(0f32, f32::max);
+        println!("{arch:?}: worst logit difference {worst:e} of {scale}");
+        assert!(worst < 0.1 * scale, "{arch:?}: {worst} of {scale}");
     }
 }
 
