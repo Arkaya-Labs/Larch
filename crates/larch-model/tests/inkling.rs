@@ -431,7 +431,8 @@ fn dumps(model: &str, sha: &str) -> (Dump, [Dump; 2]) {
 /// The CPU reference against llama.cpp's dumps of the generated models, gated as `larch parity` gates, with the
 /// bound and margin calibrated as [`oracle::calibrate`] calibrates them, on llama.cpp's own runs of these prompts
 /// (the model is too small for the calibration protocol's prompt set): the bound 1.5 x the worst pair's p99 KL,
-/// the margin the widest reference gap at which a pair's top-1 differs. Random weights make this model chaotic:
+/// the margin the widest reference gap at which a pair's top-1 differs. That bound, a tail's, is some 25 times
+/// the clean mean, so the mean is held to 1.5 x the worst pair's mean too. Random weights make this model chaotic:
 /// llama.cpp's two attention paths alone disagree by a mean KL of about 1e-3, and rounding flips the experts of
 /// near-tied tokens (tests/data/inkling's tensordump tool finds them), so the gate catches a wrong formula, not
 /// rounding. The tokenizer is checked on the dump's prompts first.
@@ -460,6 +461,7 @@ fn oracle_gate(name: &str, gguf: Generator, sha: &str) {
         })
         .collect();
     let bound = oracle::BOUND_FACTOR * pairs.iter().map(|s| s.p99_kl).fold(0.0, f64::max);
+    let mean_bound = oracle::BOUND_FACTOR * pairs.iter().map(|s| s.mean_kl).fold(0.0, f64::max);
     let margin = pairs.iter().map(|s| s.flip_gap).fold(0.0, f64::max);
     let mut run = Run::new(&p);
     std::fs::remove_file(&p).unwrap();
@@ -491,7 +493,7 @@ fn oracle_gate(name: &str, gguf: Generator, sha: &str) {
     let a = &r.all;
     eprintln!(
         "{name}, larch's CPU reference: {} positions, top-1 {:.4}, {} decisive at margin {margin:.4} with top-1 {:.4}, KL mean \
-         {:.3e} p99 {:.3e} max {:.3e}; bound {bound:.3e}",
+         {:.3e} (bound {mean_bound:.3e}) p99 {:.3e} max {:.3e}; bound {bound:.3e}",
         a.positions,
         a.top1_rate(),
         a.decisive,
@@ -499,6 +501,10 @@ fn oracle_gate(name: &str, gguf: Generator, sha: &str) {
         a.mean_kl,
         a.p99_kl,
         a.max_kl
+    );
+    assert!(
+        a.mean_kl <= mean_bound,
+        "{name}: the CPU reference is further from llama.cpp than its own runs are"
     );
     assert!(
         r.passes(bound),
