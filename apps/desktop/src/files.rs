@@ -9,7 +9,7 @@
 use std::cell::Cell;
 use std::io::Read;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -22,6 +22,7 @@ use gpui::{
     Subscription, UniformListScrollHandle, Window, canvas, div, img, prelude::FluentBuilder, px,
     uniform_list,
 };
+use larch_agent::folio::{self, Doc};
 
 use crate::images;
 use crate::input::{Submitted, TextInput};
@@ -260,7 +261,8 @@ fn unread(e: std::io::Error) -> String {
 const NOT_TEXT: &str = "This file is not text, so it cannot be shown here.";
 
 fn text_body(p: &Path, mut bytes: Vec<u8>, cut: bool) -> Body {
-    if bytes[..bytes.len().min(8192)].contains(&0) {
+    // A PDF need not hold a zero byte early on, and its bytes are never what to read.
+    if bytes.starts_with(b"%PDF-") || bytes[..bytes.len().min(8192)].contains(&0) {
         return Body::No(NOT_TEXT.into());
     }
     // A cut may fall inside a line, or inside a character: the last whole line ends the view.
@@ -276,6 +278,47 @@ fn text_body(p: &Path, mut bytes: Vec<u8>, cut: bool) -> Body {
         lines: Arc::new(lines),
         widest,
     }
+}
+
+/// The files of the chat that the core would name `name` as documents: an attached file goes by
+/// its own name, and one in an attached folder by its path from there, after the folder's own
+/// name when more than that folder is attached (`ask_docs::documents`).
+fn files_named(attached: &[String], name: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for a in attached.iter().map(Path::new) {
+        let own = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !a.is_dir() {
+            out.extend((own == name).then(|| a.to_owned()));
+            continue;
+        }
+        let under = name.strip_prefix(own).and_then(|n| n.strip_prefix('/'));
+        for rel in [Some(name), under].into_iter().flatten() {
+            let file = a.join(rel.split('/').collect::<PathBuf>());
+            out.extend(file.is_file().then_some(file));
+        }
+    }
+    // A folder and a file in it, both attached, name one file.
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The document of the chat that is the file at `path`; None when that is not certain, so that
+/// one file's text never shows as another's. A `Doc` has no path, only a name, so exactly one
+/// must have the file's name and that name must fit no other file. The core also keeps the name
+/// a document was first read by, whatever is attached now, so the bytes must be the same too.
+fn document<'a>(docs: &'a [Doc], attached: &[String], path: &str) -> Option<&'a Doc> {
+    let path = Path::new(path);
+    let mut named = (docs.iter()).filter_map(|d| {
+        let files = files_named(attached, &d.name);
+        files.iter().any(|f| f == path).then_some((d, files.len()))
+    });
+    let (doc, 1) = named.next()? else {
+        return None;
+    };
+    // Listed twice, by a folder and by itself, it is one document still.
+    let one = named.all(|(d, _)| d.index == doc.index);
+    (one && folio::sha(path).is_ok_and(|s| s == doc.sha256)).then_some(doc)
 }
 
 fn picture(p: &Path) -> Body {
@@ -881,8 +924,8 @@ impl Ecl {
             // A PDF or another document of the chat: the text its questions read.
             if matches!(&shown.body, Body::No(why) if why == NOT_TEXT)
                 && let (Some(core), Some(chat)) = (core, chat)
-                && let Ok(docs) = core.documents(&chat)
-                && let Some(d) = docs.into_iter().find(|d| d.name == path)
+                && let (Ok(attached), Ok(docs)) = (core.attachments(&chat), core.documents(&chat))
+                && let Some(d) = document(&docs, &attached, &path)
             {
                 let (lines, widest) = lines_of(&d.text);
                 shown.extracted = true;
@@ -2032,6 +2075,125 @@ mod tests {
         std::fs::write(&path, b"short\n").unwrap();
         assert!(s.stale());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An attached document's text shows in the panel under each name the core gives it, and never
+    /// for another file.
+    #[test]
+    fn a_document_is_shown_only_for_its_own_file() {
+        let dir = std::env::temp_dir().join(format!("larch-file-doc-{}", std::process::id()));
+        let at = |rel: &str| dir.join(rel).display().to_string();
+        for (rel, text) in [
+            ("a/r.pdf", "one"),
+            ("b/r.pdf", "two"),
+            ("b/sub/r.pdf", "three"),
+        ] {
+            std::fs::create_dir_all(dir.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(rel), text).unwrap();
+        }
+        let doc = |index: usize, name: &str, rel: &str| {
+            let sha = folio::sha(&dir.join(rel)).unwrap();
+            folio::source::doc(
+                index,
+                name,
+                &sha,
+                folio::Rep::Text,
+                format!("text of {rel}"),
+            )
+        };
+        let shown = |docs: &[Doc], attached: &[&str], rel: &str| {
+            let attached: Vec<String> = attached.iter().map(|a| at(a)).collect();
+            document(docs, &attached, &at(rel)).map(|d| d.text.clone())
+        };
+        let text = |rel: &str| Some(format!("text of {rel}\n"));
+
+        // One file; a folder alone; and a folder beside another attachment, by its own name.
+        let own = [doc(0, "r.pdf", "a/r.pdf")];
+        assert_eq!(shown(&own, &["a/r.pdf"], "a/r.pdf"), text("a/r.pdf"));
+        let sub = [doc(0, "sub/r.pdf", "b/sub/r.pdf")];
+        assert_eq!(shown(&sub, &["b/"], "b/sub/r.pdf"), text("b/sub/r.pdf"));
+        let both = [
+            doc(0, "r.pdf", "a/r.pdf"),
+            doc(1, "b/sub/r.pdf", "b/sub/r.pdf"),
+        ];
+        assert_eq!(
+            shown(&both, &["a/r.pdf", "b/"], "b/sub/r.pdf"),
+            text("b/sub/r.pdf")
+        );
+        // The folder and the file in it, which the core lists as one document twice.
+        let twice = [both[1].clone(), both[1].clone()];
+        assert_eq!(
+            shown(&twice, &["b/", "b/sub/r.pdf"], "b/sub/r.pdf"),
+            text("b/sub/r.pdf")
+        );
+
+        // Two attached files of one name: neither shows, whichever the documents are.
+        let pair = [doc(0, "r.pdf", "a/r.pdf"), doc(1, "r.pdf", "b/r.pdf")];
+        for docs in [&pair[..], &pair[..1], &pair[1..]] {
+            assert_eq!(shown(docs, &["a/r.pdf", "b/r.pdf"], "a/r.pdf"), None);
+            assert_eq!(shown(docs, &["a/r.pdf", "b/r.pdf"], "b/r.pdf"), None);
+        }
+        // The core kept the name `sub/r.pdf` was first attached by: its text is not `b/r.pdf`'s.
+        let kept = [doc(0, "r.pdf", "b/sub/r.pdf")];
+        assert_eq!(shown(&kept, &["b/"], "b/r.pdf"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A PDF attached to a chat opens in the panel as the text the core read from it, not as its
+    /// bytes, though its first 8 KB hold no zero byte.
+    #[gpui::test]
+    fn an_attached_pdf_shows_its_text(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("larch-file-pdf-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("papers")).unwrap();
+        let file = dir.join("papers/report.pdf");
+        std::fs::write(&file, one_page_pdf("Rent is five dollars")).unwrap();
+        let path = std::fs::canonicalize(&file).unwrap().display().to_string();
+        let device = larch_app::default_device().unwrap();
+        let core = Arc::new(larch_app::App::new(dir.join("data"), device, |_| {}).unwrap());
+        let chat = core.new_chat(None).unwrap();
+        core.attach(&chat, &path).unwrap();
+
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        app.update_in(cx, |s, _, cx| {
+            (s.core, s.open) = (Some(core), Some(chat));
+            s.open_file(path, cx);
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, _| {
+            let shown = s.file.shown.as_ref().expect("the file was read");
+            assert!(shown.extracted);
+            assert_eq!(shown.text().unwrap().trim(), "Rent is five dollars");
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A PDF of one page with `line` on it.
+    fn one_page_pdf(line: &str) -> Vec<u8> {
+        let stream = format!("BT /F1 12 Tf 72 720 Td ({line}) Tj ET");
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R \
+             /Resources << /Font << /F1 3 0 R >> >> >>"
+                .to_owned(),
+            format!(
+                "<< /Length {} >>\nstream\n{stream}\nendstream",
+                stream.len()
+            ),
+        ];
+        let mut out = String::from("%PDF-1.4\n");
+        let mut table = String::from("0000000000 65535 f \n");
+        for (i, o) in objects.iter().enumerate() {
+            table += &format!("{:010} 00000 n \n", out.len());
+            out += &format!("{} 0 obj\n{o}\nendobj\n", i + 1);
+        }
+        let xref = out.len();
+        out += &format!(
+            "xref\n0 6\n{table}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+        );
+        out.into_bytes()
     }
 
     #[test]
