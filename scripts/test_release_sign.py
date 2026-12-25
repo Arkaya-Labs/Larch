@@ -278,6 +278,45 @@ class CandidateThenPublish(unittest.TestCase):
                 rs.publish(args)
 
 
+class CutOff(unittest.TestCase):
+    """A publish or candidate that a server error stopped part way, then the same command again."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.temp = pathlib.Path(temp.name)
+        (self.temp / "primary.key").write_text("secret")
+        self.args = argparse.Namespace(version=V, channel="stable", secret_key=self.temp / "primary.key",
+                                       gate_record=gate_record(self.temp / "gates.md", {"cpu-m8", "clean-windows", "clean-linux", "clean-macos"}))
+        self.gh = FakeGitHub()
+        self.enterContext(signing(self.gh))
+
+    def lose(self, name):
+        """upload() that deletes the old `name` and then fails, as an answer lost on every try does."""
+        def upload(release, path, token):
+            if path.name == name:
+                self.gh.release["assets"] = [a for a in self.gh.release["assets"] if a["name"] != name]
+                raise urllib.error.HTTPError(name, 502, "Bad Gateway", {}, None)
+            self.gh.add(path.name, path.read_bytes())
+        return mock.patch.object(r, "upload", upload)
+
+    def test_publish_finishes_after_any_of_its_uploads_failed(self):
+        rs.candidate(self.args)
+        for name in ("manifest.json", "manifest.json.minisig", "SHA256SUMS", "install.sh"):
+            with self.subTest(name=name), self.lose(name), self.assertRaises(urllib.error.HTTPError):
+                rs.publish(self.args)
+        rs.publish(self.args)
+        final = json.loads(self.gh.asset("manifest.json"))
+        self.assertEqual((final["channel"], final["gated"]), ("stable", ["cpu"]))
+        self.assertFalse(self.gh.release["prerelease"])
+
+    def test_a_half_uploaded_manifest_counts_as_missing(self):
+        rs.candidate(self.args)
+        self.gh.add("manifest.json", b"", state="starter")
+        rs.publish(self.args)
+        self.assertEqual(json.loads(self.gh.asset("manifest.json"))["channel"], "stable")
+
+
 @unittest.skipUnless(shutil.which("minisign"), "minisign is not installed")
 class SignedSums(unittest.TestCase):
     def test_a_replaced_archive_and_its_sum_fail_the_signature_without_the_offline_key(self):

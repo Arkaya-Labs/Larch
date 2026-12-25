@@ -87,6 +87,68 @@ class Download(unittest.TestCase):
         self.assertEqual(self.requests, 4)
 
 
+class Upload(unittest.TestCase):
+    """upload() against a release API that keeps its assets as GitHub does."""
+
+    def upload(self, fail, assets=(("a.zst", "uploaded"),)):
+        """Upload a.zst with `fail(method, n, assets)` answering the n-th request of a method first when it
+        returns a status; returns the release's assets and every request."""
+        held = {i: name_state for i, name_state in enumerate(assets, 1)}
+        release = {"id": 7, "upload_url": f"https://uploads.github.com/repos/{rm.REPO}/releases/7/assets{{?name}}",
+                   "assets": [{"id": i, "name": n, "state": s} for i, (n, s) in held.items()]}
+        counts = {}
+
+        def handle(handler, _, body):
+            method, number = handler.command, counts.setdefault(handler.command, 0) + 1
+            counts[method] = number
+            status = fail(method, number, held)
+            if status:
+                return answer(handler, status)
+            if method == "GET":
+                return answer(handler, 200, json.dumps({"assets": [{"id": i, "name": n, "state": s} for i, (n, s) in held.items()]}).encode())
+            if method == "DELETE":
+                return answer(handler, 204 if held.pop(int(handler.path.split("/")[-1]), None) else 404)
+            if any(name == "a.zst" for name, _ in held.values()):
+                return answer(handler, 422)
+            held[max(held, default=0) + 10] = ("a.zst", "uploaded")
+            self.sent = body
+            answer(handler, 201, b"{}")
+
+        with tempfile.TemporaryDirectory() as temp, server(handle) as seen:
+            path = pathlib.Path(temp) / "a.zst"
+            path.write_bytes(b"new bytes")
+            rm.upload(release, path, "t")
+        return sorted(held.values()), [method for method, _ in seen]
+
+    def test_a_failed_post_is_repeated_over_the_half_uploaded_asset_it_left(self):
+        def fail(method, number, held):
+            if method == "POST" and number == 1:
+                held[99] = ("a.zst", "starter")
+                return 502
+        held, requests = self.upload(fail)
+        self.assertEqual((held, self.sent), ([("a.zst", "uploaded")], b"new bytes"))
+        self.assertEqual(requests, ["DELETE", "POST", "GET", "DELETE", "POST"])
+
+    def test_a_delete_that_succeeded_but_answered_an_error_is_not_fatal(self):
+        def fail(method, number, held):
+            if method == "DELETE" and number == 1:
+                held.clear()
+                return 502
+        self.assertEqual(self.upload(fail)[0], [("a.zst", "uploaded")])
+        # The old file can also be gone before the first try, as when two attempts of a job overlap.
+        self.assertEqual(self.upload(lambda method, number, held: held.clear() if method == "DELETE" else None)[0], [("a.zst", "uploaded")])
+
+    def test_an_asset_the_release_did_not_list_yet_is_replaced(self):
+        def fail(method, number, held):
+            if method == "POST" and number == 1:
+                held[99] = ("a.zst", "starter")
+        self.assertEqual(self.upload(fail, assets=())[0], [("a.zst", "uploaded")])
+
+    def test_a_refused_token_is_not_retried(self):
+        with self.assertRaisesRegex(rm.urllib.error.HTTPError, "403"):
+            self.upload(lambda method, number, held: 403 if method == "POST" else None)
+
+
 class Draft(unittest.TestCase):
     """assemble() with fake archives: the checks between the audited packages and the upload."""
 

@@ -411,7 +411,7 @@ def api(path, token, body=None, method=None):
     def call():
         with request("https://api.github.com/repos/" + REPO + "/" + path, token=token, data=json.dumps(body).encode() if body is not None else None, method=method) as response:
             return json.load(response) if response.status != 204 else None
-    # ponytail: only reads retry (a retried POST or DELETE can repeat a write); retry writes too if a stage step dies on a 5xx.
+    # ponytail: only reads retry here (a retried POST or DELETE can repeat a write); upload() has its own safe retry.
     return retried(call) if body is None and method is None else call()
 
 
@@ -427,14 +427,30 @@ def release_by_tag(tag, token):
 
 
 def upload(release, path, token):
-    """Replace one draft asset while streaming its bytes."""
+    """Replace one draft asset while streaming its bytes. A failed try is repeated from the release's
+    current assets: it may have deleted the old file already, or left a half-uploaded one in its place."""
     import urllib.parse
-    for asset in release.get("assets", []):
-        if asset["name"] == path.name:
-            api("releases/assets/" + str(asset["id"]), token, method="DELETE")
     url = release["upload_url"].split("{")[0] + "?name=" + urllib.parse.quote(path.name, safe="")
-    with path.open("rb") as stream, request(url, token=token, data=stream, size=path.stat().st_size, method="POST", content_type="application/octet-stream") as response:
-        return json.load(response)
+    assets = release.get("assets", [])
+    for wait in (5, 20, 60, None):
+        try:
+            if assets is None:
+                assets = api("releases/" + str(release["id"]), token)["assets"]
+            for asset in assets:
+                if asset["name"] == path.name:
+                    try:
+                        api("releases/assets/" + str(asset["id"]), token, method="DELETE")
+                    except urllib.error.HTTPError as error:
+                        if error.code != 404:  # 404: already gone
+                            raise
+            with path.open("rb") as stream, request(url, token=token, data=stream, size=path.stat().st_size, method="POST", content_type="application/octet-stream") as response:
+                return json.load(response)
+        except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError) as error:
+            # 422: an asset of this name exists, such as the half-uploaded one of a lost connection.
+            if wait is None or isinstance(error, urllib.error.HTTPError) and error.code < 500 and error.code != 422:
+                raise
+            assets = None
+            time.sleep(wait)
 
 
 def download(asset, path, token):
