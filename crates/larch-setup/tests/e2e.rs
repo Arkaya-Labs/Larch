@@ -282,6 +282,11 @@ fn pin_downgrade_and_a_cut_download_are_safe_and_resumable() {
     let pinned = fs::read(f.root.join("receipt.json")).unwrap();
     assert!(!f.run(&["update", "--yes"]).status.success());
     assert_eq!(fs::read(f.root.join("receipt.json")).unwrap(), pinned);
+    // Only an update is refused: a repair puts the pinned release back, not the newest.
+    f.publish("1.2.5", &app, &setup);
+    f.good(&["repair", "--yes"]);
+    assert_eq!(f.receipt().components["cli"].version, "1.2.4");
+    assert_eq!(f.receipt().pinned.as_deref(), Some("1.2.4"));
     f.good(&["unpin", "--yes"]);
     f.publish("1.2.3", &app, &setup);
     let before = fs::read(f.root.join("receipt.json")).unwrap();
