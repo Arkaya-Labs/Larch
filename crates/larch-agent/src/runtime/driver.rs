@@ -3252,4 +3252,98 @@ mod tests {
             "the run waits with no reason; it was: {error}"
         );
     }
+
+    /// A bug before the model is asked: the run waits with the reason, and the thread every task
+    /// runs on lives on.
+    #[test]
+    fn a_planner_that_panics_fails_the_planning() {
+        let planner = super::super::planner::LarchPlanner {
+            larch: fake_larch(),
+            seats: SeatAdmission::new(1).unwrap(),
+            params: larch::GenParams {
+                max_tokens: 64,
+                ..Default::default()
+            },
+            context_tokens: 4096,
+            capacity: 1,
+            max_nodes: 2,
+            allowed_kinds: ["model".to_string()].into(),
+            step_tools: Arc::new(|| panic!("a bug in a server's tool list")),
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        let actor = ActorHandle::start(":memory:", 8).unwrap();
+        let definition = WorkflowDefinition {
+            version: SCHEMA_VERSION,
+            goal: "plan".into(),
+            initial_graph: None,
+            planning_policy: PlanningPolicy::Initial,
+            grants: vec![],
+            budgets: Default::default(),
+            acceptance: vec![],
+        };
+        let state = RunState::new("run".into(), definition).unwrap();
+        actor.create("create".into(), state).unwrap();
+        super::super::planner::InitialPlanner::plan(&planner, &actor, "run").unwrap_err();
+        let s = actor.get("run".into()).unwrap().unwrap();
+        assert_eq!(s.status, types::RunStatus::Waiting);
+        let why = s.attempt_failure.unwrap();
+        assert!(why.contains("a bug in a server's tool list"), "{why}");
+    }
+
+    /// The check "has three bullets" is about the summary, not the reply of the tool that posted
+    /// it; and "today's news" is about today.
+    #[test]
+    fn the_judge_reads_every_steps_result_and_knows_the_date() {
+        let node = |id: &str| Node {
+            when: None,
+            optional: Vec::new(),
+            id: id.into(),
+            depends_on: vec![],
+            kind: NodeKind::Activity,
+            inputs: Default::default(),
+            outputs: Default::default(),
+        };
+        let definition = WorkflowDefinition {
+            version: SCHEMA_VERSION,
+            goal: "summarize, then post it".into(),
+            initial_graph: Some(Graph {
+                nodes: vec![node("summarize"), node("post")],
+            }),
+            planning_policy: PlanningPolicy::Disabled,
+            grants: vec![],
+            budgets: Default::default(),
+            acceptance: vec!["has three bullets".into()],
+        };
+        let mut state = RunState::new("run".into(), definition).unwrap();
+        state.node_results = [("post", "posted"), ("summarize", "- a\n- b\n- c")]
+            .map(|(id, result)| (id.to_owned(), result.to_owned()))
+            .into();
+        state.result = Some("posted".into());
+        assert_eq!(judged(&state), ["- a\n- b\n- c", "posted"]);
+        let today = crate::run::today();
+        assert!(dated(JUDGE_SYSTEM).ends_with(&format!(" Today is {today}.")));
+    }
+
+    /// The panic of what `watched` runs must not leave its watcher reading the store for ever.
+    #[test]
+    fn the_watcher_ends_with_a_panic() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let polled = polls.clone();
+        let cancelled = move || {
+            polled.fetch_add(1, Ordering::SeqCst);
+            false
+        };
+        let run = || {
+            watched(&Default::default(), cancelled, |_| -> () {
+                panic!("a bug")
+            })
+        };
+        execution::caught(run).unwrap_err();
+        // The watcher's clone of the count goes with its thread.
+        let start = std::time::Instant::now();
+        while Arc::strong_count(&polls) > 1 {
+            assert!(start.elapsed() < Duration::from_secs(5), "still watching");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
