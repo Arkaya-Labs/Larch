@@ -685,3 +685,222 @@ fn a_source_read_under_older_checks_is_read_again() {
     assert_eq!(*asked.borrow(), [file("a"), file("b")]);
     assert!(old.stale(&seen).is_empty());
 }
+
+/// `n` messages of one mailbox, each a source.
+fn mailbox(n: usize) -> Vec<Seen> {
+    (0..n)
+        .map(|i| Seen {
+            origin: Origin::Mail {
+                file: "/home/reader/All mail.mbox".into(),
+                message_id: format!("<{i:040}@mail.example.invalid>"),
+            },
+            sha256: Some(format!("{i:064x}")),
+        })
+        .collect()
+}
+
+/// What reading `stale` gives: one charge a message.
+fn one_each(stale: &[(Origin, String)]) -> Vec<Result<Read, String>> {
+    let charge = |(origin, sha256): &(Origin, String)| Read {
+        entries: vec![charge(origin, sha256, 1, 450)],
+        dropped: Vec::new(),
+    };
+    stale.iter().map(|s| Ok(charge(s))).collect()
+}
+
+/// What storing `n` messages, 16 a refresh as the app does, writes: for each refresh, the bytes
+/// each file grew by, or all of it when it was put in place of another.
+fn written(n: usize) -> u64 {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Store::open(data.path()).unwrap();
+    let seen = mailbox(n);
+    let mut sizes = HashMap::new();
+    let mut written = 0;
+    for end in (16..=n).step_by(16) {
+        store.refresh(&seen[..end], at(9), one_each).unwrap();
+        for name in [ENTRIES, SOURCES, PENDING] {
+            let now = fs::metadata(data.path().join(DIR).join(name)).map_or(0, |m| m.len());
+            let before = sizes.insert(name, now).unwrap_or(0);
+            written += match name {
+                PENDING => now.saturating_sub(before),
+                _ if now != before => now,
+                _ => 0,
+            };
+        }
+    }
+    drop(store);
+    // Closed, the store is its two files, and holds every message.
+    assert!(!data.path().join(DIR).join(PENDING).exists());
+    let again = Store::open(data.path()).unwrap();
+    assert_eq!((again.sources().len(), again.entries().len()), (n, n));
+    written
+}
+
+#[test]
+fn a_mailbox_is_not_written_again_for_each_batch() {
+    let (small, large) = (written(800), written(3_200));
+    assert!(
+        large < small * 6,
+        "{small} bytes for 800 messages, {large} for four times as many"
+    );
+}
+
+#[test]
+fn what_is_pending_survives_a_crash_anywhere() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path().join(DIR);
+    let mut store = Store::open(data.path()).unwrap();
+    let mut seen = mailbox(1_000);
+    store.refresh(&seen, at(9), one_each).unwrap();
+    assert!(size(&dir) > WHOLE_BYTES);
+    let base = [ENTRIES, SOURCES].map(|name| fs::read(dir.join(name)).unwrap());
+    // Three refreshes: a message gone and one new, one changed, one that fails.
+    let first = seen.remove(0);
+    seen.push(Seen {
+        origin: file("new"),
+        sha256: Some(sha("N1")),
+    });
+    store.refresh(&seen, at(10), one_each).unwrap();
+    seen[3].sha256 = Some(sha("changed"));
+    store.refresh(&seen, at(11), one_each).unwrap();
+    let before = (store.entries().to_vec(), store.sources().to_vec());
+    let good = fs::read(dir.join(PENDING)).unwrap();
+    seen[4].sha256 = Some(sha("changed too"));
+    let fails = |stale: &[(Origin, String)]| vec![Err("no reply".to_owned()); stale.len()];
+    store.refresh(&seen, at(12), fails).unwrap();
+    let after = (store.entries().to_vec(), store.sources().to_vec());
+    let pending = fs::read(dir.join(PENDING)).unwrap();
+    assert!(after.1.iter().all(|r| r.origin != first.origin));
+    assert_ne!(before, after);
+    // The two files are as they were: the refreshes only added lines.
+    let now = [ENTRIES, SOURCES].map(|name| fs::read(dir.join(name)).unwrap());
+    assert_eq!(now, base);
+
+    let crashed = |entries: &[u8], sources: &[u8], pending: &[u8]| {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().join(DIR);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(ENTRIES), entries).unwrap();
+        fs::write(dir.join(SOURCES), sources).unwrap();
+        fs::write(dir.join(PENDING), pending).unwrap();
+        data
+    };
+    let shows = |data: &TempDir, want: &(Vec<Entry>, Vec<SourceRecord>), when: &str| {
+        let store = Store::open(data.path()).unwrap();
+        assert!(store.torn().is_empty(), "{when}");
+        assert!(store.entries() == want.0, "{when}");
+        assert!(store.sources() == want.1, "{when}");
+    };
+    // The process dies with the last line written, or part of it.
+    shows(
+        &crashed(&base[0], &base[1], &pending),
+        &after,
+        "all written",
+    );
+    for cut in [
+        good.len(),
+        good.len() + 1,
+        good.len() + 90,
+        pending.len() - 1,
+    ] {
+        let when = format!("{cut} of {} bytes", pending.len());
+        let data = crashed(&base[0], &base[1], &pending[..cut]);
+        shows(&data, &before, &when);
+        // The next line goes over what is left of it.
+        let mut store = Store::open(data.path()).unwrap();
+        store.refresh(&seen, at(12), fails).unwrap();
+        assert!(
+            fs::read(data.path().join(DIR).join(PENDING)).unwrap() == pending,
+            "{when}"
+        );
+    }
+    // While the lines are written into the two files: after either rename, or before they go.
+    store.refresh(&seen, at(13), one_each).unwrap();
+    let settled = (store.entries().to_vec(), store.sources().to_vec());
+    store.settle().unwrap();
+    let whole = [ENTRIES, SOURCES].map(|name| fs::read(dir.join(name)).unwrap());
+    assert!(!dir.join(PENDING).exists());
+    let last = {
+        let change = Change {
+            removed: Vec::new(),
+            read: vec![Changed {
+                record: settled.1[4].clone(),
+                entries: (settled.0.iter())
+                    .filter(|e| e.source.origin == settled.1[4].origin)
+                    .cloned()
+                    .collect(),
+            }],
+        };
+        let data = tempfile::tempdir().unwrap();
+        append(data.path(), 0, &change).unwrap();
+        fs::read(data.path().join(PENDING)).unwrap()
+    };
+    let lines = [pending.clone(), last].concat();
+    for (entries, sources, when) in [
+        (&whole[0], &base[1], "the entries renamed"),
+        (&base[0], &whole[1], "the sources renamed"),
+        (&whole[0], &whole[1], "both renamed"),
+    ] {
+        shows(&crashed(entries, sources, &lines), &settled, when);
+    }
+
+    // A line before the last that does not read is no crash's: it is reported, not dropped.
+    let mut bad = pending.clone();
+    bad[100] ^= 1;
+    let data = crashed(&base[0], &base[1], &bad);
+    let error = Store::open(data.path()).unwrap_err();
+    assert!(
+        matches!(error, StoreError::Corrupt { line: 1, .. }),
+        "{error}"
+    );
+}
+
+/// A page opened while a refresh stores reads the store as it was or as it is, never as torn.
+#[test]
+fn a_page_read_during_a_refresh_sees_no_torn_store() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let data = tempfile::tempdir().unwrap();
+    let stop = AtomicBool::new(false);
+    let (opens, torn) = thread::scope(|s| {
+        let page = s.spawn(|| {
+            let (mut opens, mut torn) = (0, 0);
+            while !stop.load(Ordering::Relaxed) {
+                let store = Store::open(data.path()).unwrap();
+                opens += 1;
+                torn += usize::from(!store.torn().is_empty());
+            }
+            (opens, torn)
+        });
+        let mut store = Store::open(data.path()).unwrap();
+        let seen = mailbox(150);
+        for end in 1..=seen.len() {
+            store.refresh(&seen[..end], at(9), one_each).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        page.join().unwrap()
+    });
+    assert_eq!(torn, 0, "of {opens} opens");
+}
+
+#[test]
+fn a_file_another_program_holds_is_tried_again() {
+    let tries = std::cell::Cell::new(0);
+    let busy = |e: &io::Error| e.kind() == io::ErrorKind::ResourceBusy;
+    let after = |n: u32, kind: io::ErrorKind| {
+        let tries = &tries;
+        tries.set(0);
+        move || {
+            tries.set(tries.get() + 1);
+            if tries.get() > n {
+                Ok(())
+            } else {
+                Err(io::Error::from(kind))
+            }
+        }
+    };
+    patiently(busy, after(3, io::ErrorKind::ResourceBusy)).unwrap();
+    assert_eq!(tries.get(), 4);
+    // Any other error is no passing one.
+    let error = patiently(busy, after(3, io::ErrorKind::NotFound)).unwrap_err();
+    assert_eq!((error.kind(), tries.get()), (io::ErrorKind::NotFound, 1));
+}
