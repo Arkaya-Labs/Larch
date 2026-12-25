@@ -713,7 +713,9 @@ fn each_pages_reader_is_a_helper_named_by_its_site_before_the_writers() {
     let tmp = tempfile::tempdir().unwrap();
     let (server, tools) = web(false);
     let (to, heard) = std::sync::mpsc::channel();
-    let (result, _) = telling(to, 0, || research(two(), tmp.path(), &tools, BOTH));
+    let (result, _) = telling(to, Default::default(), || {
+        research(two(), tmp.path(), &tools, BOTH)
+    });
     report(&result);
     // Each helper as it ended, by id.
     let mut board = BTreeMap::new();

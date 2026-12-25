@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     thread::{self, JoinHandle},
@@ -2056,11 +2056,10 @@ impl<'a> Turn<'a> {
         let (tell, progress) = mpsc::channel();
         let (tell_helpers, helpers) = mpsc::channel();
         // The turn's earlier skill calls keep their helpers: this one's come after them.
-        let from = a
-            .helpers
-            .lock()
+        let earlier = (a.helpers.lock())
             .unwrap_or_else(PoisonError::into_inner)
             .len();
+        let next = Arc::new(AtomicUsize::new(earlier));
         let papers = call.name == read_papers::TOOL;
         let web = |progress| web_answer::WebTool {
             engine: Some((a.larch.clone(), a.web, workers, Arc::clone(&a.registry))),
@@ -2119,11 +2118,8 @@ impl<'a> Turn<'a> {
         let thread = thread::Builder::new()
             .name(call.name.clone())
             .spawn(move || {
-                // ponytail: each search numbers its helpers from `from`, so beside one another
-                // they share ids and the board shows the latest; number them apart if the board
-                // shows web helpers.
                 let first = || {
-                    crate::workers::telling(tell_helpers.clone(), from, || {
+                    crate::workers::telling(tell_helpers.clone(), next.clone(), || {
                         tool::run(&*tool, &args, &ctx, &audit, event.clone())
                     })
                 };
@@ -2133,10 +2129,10 @@ impl<'a> Turn<'a> {
                         let ran = thread::scope(|s| {
                             let others: Vec<_> = (more.into_iter())
                                 .map(|(tool, args)| {
-                                    let (to, ctx, audit) = (tell_helpers.clone(), &ctx, &audit);
-                                    let event = event.clone();
+                                    let (to, next) = (tell_helpers.clone(), next.clone());
+                                    let (ctx, audit, event) = (&ctx, &audit, event.clone());
                                     s.spawn(move || {
-                                        crate::workers::telling(to, from, || {
+                                        crate::workers::telling(to, next, || {
                                             tool::run(&tool, &args, ctx, audit, event)
                                         })
                                     })
