@@ -7077,7 +7077,7 @@ fn a_chat_on_documents_is_an_ordinary_turn_after_the_folio_block_with_checks_in_
     // The answer is shown as the model wrote it, and nothing follows it. The quote that is not on
     // its page failed its check, so the model wrote it once more from there (C2); the same again
     // stands, and what the checks still find on it and on the number the documents lack goes to
-    // the audit log: under the answer it read as part of it (Qwen 4, Mac, 15 Dec).
+    // the audit log: under the answer it read as part of it.
     let start = "\"The lease ends 3 March 2027.\" [p. 1] The deposit is 9,999. ";
     let failed = "\"Rent is $1,500 a month.\" [p. 1]";
     let said = format!("{start}{failed}");
