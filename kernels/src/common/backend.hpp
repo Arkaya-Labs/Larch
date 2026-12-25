@@ -9,7 +9,7 @@
 
 struct vv_ops;
 
-// Splash's planes (larch_planes_repack): no backend has kernels for them yet, so every no_weights holds them.
+// Splash's planes (larch_planes_repack): only Metal has kernels for them, so the other backends' no_weights hold them.
 inline constexpr uint32_t VV_PLANES = 1u << LARCH_PL_Q4_K | 1u << LARCH_PL_Q5_K | 1u << LARCH_PL_Q6_K |
                                       1u << LARCH_PL_Q3_K | 1u << LARCH_PL_Q8_0;
 

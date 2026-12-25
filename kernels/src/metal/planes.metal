@@ -11,7 +11,7 @@
 // Splash's bf16 one is, so every step still rounds once), five formats with a run-time switch, the tile's row count a
 // template parameter (Splash's GGUF_COLUMN_ROWS is 2; 4 and 8 are here for exact checks, every row's sum its own at
 // any count), the gate/up activation as vv_silu_mul computes it from f16 gate and up (Larch's model numerics), the
-// down pass's unweighted f32 sums for vv_moe_reduce to add in slot order, and expert tiles a host or vv_pl_moe_tiles
+// down pass's unweighted f32 sums for vv_moe_reduce to add in slot order, and expert tiles a host or vv_pl_moe_group
 // builds instead of Splash's MoE scratch.
 // Keep the source order of float operations (a row's sum is the same at every row count): before the includes.
 #pragma clang fp reassociate(off)

@@ -270,6 +270,12 @@ if(LARCH_BUILD_TESTS)
   # (check_prefill_q8), under shader validation.
   add_test(NAME attention_kv16 COMMAND "${CMAKE_COMMAND}" -E env "LARCH_METAL_ATTN_NAX_Q8=0" "MTL_SHADER_VALIDATION=1"
     "$<TARGET_FILE:attention>")
+  # attention, failing when larch_attn's span kernels refuse (LARCH_TEST_SPAN=1): they load only where they build, and
+  # without them the backend quietly takes slower ones. From the M5 on: M1 to M4 and a VM's GPU have no tensor API.
+  execute_process(COMMAND sysctl -n machdep.cpu.brand_string OUTPUT_VARIABLE mac_chip OUTPUT_STRIP_TRAILING_WHITESPACE)
+  if(mac_chip MATCHES "^Apple M" AND NOT mac_chip MATCHES "^Apple M[1-4]( |$)|Virtual")
+    add_test(NAME attention_span COMMAND "${CMAKE_COMMAND}" -E env "LARCH_TEST_SPAN=1" "$<TARGET_FILE:attention>")
+  endif()
 
   # Separate directory scopes deliberately retain the existing exact test name, so CI's Metal exclusion
   # continues to cover all four GPU comparisons while each forced process receives its real environment.

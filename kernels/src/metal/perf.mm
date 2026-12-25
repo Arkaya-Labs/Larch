@@ -48,6 +48,13 @@ struct arguments {
 
 [[noreturn]] void fail(const std::string& message) { throw std::runtime_error(message); }
 
+// How far a kernel's value is from its reference. A NaN is infinitely far: std::max(err, NaN) keeps err, so a check
+// that folds plain differences passes a NaN output.
+double off_by(float mine, float ref) {
+  const double off = std::fabs(mine - ref);
+  return std::isnan(off) ? INFINITY : off;
+}
+
 void usage() {
   std::puts("usage:");
   std::puts("  metal_perf copy --device ORDINAL --bytes BYTES --iterations COUNT");
@@ -661,7 +668,7 @@ bool run_st_format(const arguments& parsed, const std::string& name) {
       double peak = 0, err = 0;
       for (uint64_t col = 0; col < n; ++col) {
         peak = std::max(peak, double(std::fabs(ref[r][col])));
-        err = std::max(err, double(std::fabs(mine[col] - ref[r][col])));
+        err = std::max(err, off_by(mine[col], ref[r][col]));
       }
       const double rel = peak > 0 ? err / peak : err;
       max_rel = std::isnan(rel) ? INFINITY : std::max(max_rel, rel);
@@ -957,7 +964,7 @@ void run_repack_id(const arguments& parsed) {
   double peak = 0, err = 0;
   for (uint64_t i = 0; i < out_elems; ++i) {
     peak = std::max(peak, double(std::fabs(ref[size_t(i)])));
-    err = std::max(err, double(std::fabs(mine[i] - ref[size_t(i)])));
+    err = std::max(err, off_by(mine[i], ref[size_t(i)]));
   }
   const double rel = peak > 0 ? err / peak : err;
   id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -1142,7 +1149,7 @@ void run_affine_q3(const arguments& parsed) {
   double peak = 0, err = 0;
   for (uint64_t i = 0; i < rows * n; ++i) {
     peak = std::max(peak, double(std::fabs(ref[size_t(i)])));
-    err = std::max(err, double(std::fabs(mine[i] - ref[size_t(i)])));
+    err = std::max(err, off_by(mine[i], ref[size_t(i)]));
   }
   const double rel = peak > 0 ? err / peak : err;
   id<MTLCommandBuffer> cb = [queue commandBuffer];

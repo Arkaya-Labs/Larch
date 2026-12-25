@@ -1,4 +1,4 @@
-// Inkling 2's larch.h entries (ABI 6) on Metal, in the CPU reference's f32 order (kernels/src/cpu/inkling.cpp and
+// Inkling 2's larch.h entries (ABI 7) on Metal, in the CPU reference's f32 order (kernels/src/cpu/inkling.cpp and
 // attn_rel in ops.cpp). backend.mm checks every shape and dtype on the host; nothing here checks data, except that a
 // bad expert id or relative distance reads nothing out of bounds. Sums accumulate in f32 where the reference's are in
 // double: the tolerances of kernels/tests/inkling.cpp allow that.
