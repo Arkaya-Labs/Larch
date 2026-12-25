@@ -57,7 +57,7 @@ pub fn check() -> Result<UpdateCheck> {
     }
     let release = client.release_from_head(&receipt.channel, None, head)?;
     let machine = detect::detect_machine()?;
-    let choice = detect::choose(&machine, &release.manifest, None)?;
+    let choice = detect::choose_kept(&machine, &release.manifest, &receipt.detect)?;
     let roots = Roots::from_env()?;
     let paths = files::snapshot(&root, &roots, &machine.target, "check", machine.os)?;
     let mut unpinned = receipt;
