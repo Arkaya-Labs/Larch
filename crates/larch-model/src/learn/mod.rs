@@ -1697,9 +1697,10 @@ macro_rules! entry_points {
                 Net::train(self, &[std::slice::from_ref(win)], job)
             }
 
-            /// [`Self::train`] over a schedule: step `s` trains on batch `s % schedule.len()`, each of
-            /// its windows weighing the same, under one Adam state. Experts are picked on the first
-            /// batch, and `loss_before`/`loss_after` are its loss at the start and the end.
+            /// [`Self::train`] over a schedule: step `s` trains on batch `s % schedule.len()`, its
+            /// windows weighing as their [`Window::weight`]s, under one Adam state. Experts are picked
+            /// on the first [`SELECT_BATCHES`] batches, and `loss_before`/`loss_after` are the first
+            /// batch's loss at the start and the end.
             pub fn train_schedule(
                 &self,
                 schedule: &[&[Window]],

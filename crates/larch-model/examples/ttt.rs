@@ -3,7 +3,8 @@
 //! them, at lr 0.01 x 2 steps and lr 0.05 x 5 steps. One window per run. With a GPU, the model loads
 //! on GPU 0 (`LARCH_CPU_MOE` layers' experts in host memory, as `--n-cpu-moe`), computes the prefix
 //! and trains there ([`DeviceSuffix`]); without one, a window's first run only computes and caches
-//! its prefix in CACHE and the next trains on the CPU reference ([`Suffix`]):
+//! its prefix in CACHE (the text's activations, kept until you delete them) and the next trains on
+//! the CPU reference ([`Suffix`]):
 //! `LARCH_TTT_TARGET=experts` trains rank-8 adapters on the down projection of the last 8 layers' 4
 //! experts with the largest |dL/dW_down| instead (doc I5; cap 4, lr 2e-3 x 5 steps, a persistent
 //! job's cap measured from its parent: the second sweep's recipe), with `norm` the distance from
@@ -17,6 +18,7 @@
 //! `cargo run --release -p larch-model --example ttt -- MODEL TEXT CACHE WINDOW [WINDOWS] [LEN]`.
 
 use std::fs::File;
+use std::hash::{Hash, Hasher};
 use std::io::BufReader;
 use std::path::Path;
 use std::time::Instant;
@@ -383,7 +385,10 @@ fn main() {
         "the chain and the anchor need a GPU"
     );
     // The serving engine's prefix (the Transformer on the engine's CPU compute device), cached per window.
-    let file = cache.join(format!("w{w}-{len}.f32"));
+    // Named by what it was computed from: another model, text or layer count computes its own.
+    let mut key = std::hash::DefaultHasher::new();
+    (path, flen, first, tokens).hash(&mut key);
+    let file = cache.join(format!("w{w}-{len}-{:016x}.f32", key.finish()));
     let res: Vec<f32> = match std::fs::read(&file) {
         Ok(b) => b
             .chunks_exact(4)
