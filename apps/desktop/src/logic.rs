@@ -1311,7 +1311,20 @@ fn table_at(lines: &[&str], i: usize) -> bool {
         && (lines.get(i + 1)).is_some_and(|n| TABLE_SEP.is_match(n) && n.contains(['|', ':']))
 }
 
-/// A table row's cells: split on `|` outside code, its outer pipes dropped.
+/// Where the text before the `<br>` that ends `cell` stops.
+fn before_br(cell: &str) -> Option<usize> {
+    let ends = |tag: &str| {
+        let at = cell.len().checked_sub(tag.len())?;
+        (cell.as_bytes()[at..].eq_ignore_ascii_case(tag.as_bytes())).then_some(at)
+    };
+    let at = ends("<br>")
+        .or_else(|| ends("<br/>"))
+        .or_else(|| ends("<br />"))?;
+    Some(cell[..at].trim_end_matches(' ').len())
+}
+
+/// A table row's cells: split on `|` outside code, its outer pipes dropped, each `<br>` outside
+/// code a new line (Markdown has no other way to break a cell's line).
 fn cells(line: &str) -> Vec<String> {
     let t = line.trim();
     let t = t.strip_prefix('|').unwrap_or(t);
@@ -1335,6 +1348,14 @@ fn cells(line: &str) -> Vec<String> {
                 code = !code && t[i + 1..].contains('`');
                 cell.push(c);
             }
+            '>' if !code => {
+                cell.push(c);
+                if let Some(before) = before_br(cell) {
+                    cell.truncate(before);
+                    cell.push('\n');
+                }
+            }
+            ' ' if cell.ends_with('\n') => {}
             _ => cell.push(c),
         }
         esc = c == '\\';
@@ -1534,8 +1555,8 @@ re!(
     INLINE,
     concat!(
         r"(`{2,}[^\n]+?`{2,}|`[^`\n]+`)",
-        r"|(^|[\s(])(\*(?:\*\*[^*\n]+\*\*|[^*\s])(?:(?:`[^`\n]+`|\*\*|\s\*\s|[^*\n])*[^*\s](?:\*\*)?)?\*|_[^_\s](?:[^_\n]*[^_\s])?_)([\s).,;:!?]|$)",
-        r"|\*\*(\*?[^*\s](?:(?:`[^`\n]+`|\s\*\*\s|\*?[^*\n])*\*?[^*\s])?\*?)\*\*",
+        r"|(^|[\s(])(\*(?:\*\*[^*]+\*\*|[^*\s])(?:(?:`[^`\n]+`|\*\*|\s\*\s|[^*])*[^*\s](?:\*\*)?)?\*|_[^_\s](?:[^_]*[^_\s])?_)([\s).,;:!?]|$)",
+        r"|\*\*(\*?[^*\s](?:(?:`[^`\n]+`|\s\*\*\s|\*?[^*])*\*?[^*\s])?\*?)\*\*",
         r#"|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\)|~~([^~\n]+)~~"#,
         r"|\$\$([^$\n]+)\$\$|\\\((.+?)\\\)|\\\$|\$([^\s$](?:[^$\n]*[^\s$\\])?)\$|\$[ \t]+([^\s$](?:[^$\n]*[^\s$\\])?)[ \t]+\$"
     )
@@ -2570,6 +2591,12 @@ mod tests {
         // A lone backtick in a row is a key, not the start of code.
         assert_eq!(cells("| Ctrl+` | Toggle |"), ["Ctrl+`", "Toggle"]);
         assert_eq!(cells("| `a|b` | ` | c |"), ["`a|b`", "`", "c"]);
+        // `<br>` breaks a cell's line, bold text's too; in code it is the tag's name.
+        assert_eq!(
+            cells("| x <br> y<BR/>z<br /> | `<br>` | a<b> |"),
+            ["x\ny\nz", "`<br>`", "a<b>"]
+        );
+        assert_eq!(spans("**a\nb**"), [("a\nb".into(), Span::Bold)]);
     }
 
     /// Only web addresses open on a click; brackets in an address stay in it.
