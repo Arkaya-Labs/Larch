@@ -116,7 +116,7 @@ impl Histogram {
     }
 
     /// Writes it to `path` through a synced temporary file beside it, so a crash leaves the old one
-    /// whole.
+    /// whole; an error removes the temporary file, whose name no later process would write again.
     pub fn write(&self, path: &Path) -> io::Result<()> {
         let mut b = Vec::with_capacity(HEADER + 8 * self.counts.len());
         b.extend_from_slice(&MAGIC);
@@ -128,10 +128,15 @@ impl Histogram {
         }
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(format!(".{}.tmp", std::process::id()));
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(&b)?;
-        f.sync_all()?;
-        fs::rename(&tmp, path)
+        let written = fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(&b)?;
+            f.sync_all()?;
+            fs::rename(&tmp, path)
+        });
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        written
     }
 }
 
@@ -167,6 +172,11 @@ mod tests {
             std::fs::write(&p, bad).unwrap();
             assert_eq!(Histogram::read(&p, 9, 2, 3), None);
         }
+        // A write that fails (a folder at its path, as a full disk) leaves no temporary file.
+        std::fs::remove_file(&p).unwrap();
+        std::fs::create_dir(&p).unwrap();
+        assert!(h.write(&p).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
