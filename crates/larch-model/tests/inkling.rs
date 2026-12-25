@@ -489,6 +489,30 @@ fn oracle_gate(name: &str, gguf: Generator, sha: &str) {
     );
 }
 
+/// A split model (`tiny::split`'s parts, as gguf-split writes them) gives the whole file's logits.
+#[test]
+fn a_split_file_answers_as_the_whole() {
+    let p = tiny_file("whole");
+    let toks = tokens(40, 3);
+    let whole = Run::new(&p).sequence(0, &toks, ROWS as usize);
+    std::fs::remove_file(&p).unwrap();
+    for n in [2, 3] {
+        let dir = temp(&format!("split{n}")).with_extension("");
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = |i: usize| dir.join(format!("m-{i:05}-of-{n:05}.gguf"));
+        for (i, b) in tiny::split(&tiny::inkling_gguf(SEED), n).iter().enumerate() {
+            std::fs::write(part(i + 1), b).unwrap();
+        }
+        let mut run = Run::new(&part(1));
+        std::fs::remove_dir_all(&dir).unwrap();
+        same(
+            &whole,
+            &run.sequence(0, &toks, ROWS as usize),
+            &format!("{n} parts"),
+        );
+    }
+}
+
 /// One prefill, chunks of 7, and a prefill then one-row decode steps give the same logits, bit for bit: the
 /// state, the KV and the attention see the same inputs however the rows are split.
 #[test]
