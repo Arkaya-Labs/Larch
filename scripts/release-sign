@@ -134,6 +134,19 @@ def sign(path, secret, comment, primary):
     r.run("minisign", "-Vm", path, "-P", primary, "-x", str(path) + ".minisig")
 
 
+def served(args, channel, token):
+    """The pointer `channel` serves now, or None before its first release; refuses to move it to an older version unasked."""
+    try:
+        now = json.loads(base64.b64decode(r.api("contents/" + channel + ".json?ref=channels", token)["content"]))
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise
+        return None
+    if r.version_order(now["version"]) > r.version_order(args.version) and not args.allow_older:
+        raise ValueError(f"channel {channel} already serves {now['version']}; --allow-older moves it back to {args.version}")
+    return now
+
+
 def channel_commit(version, channel, files, token):
     """Commit a channel's pointer, its signature and any gate evidence atomically."""
     parent = None
@@ -264,10 +277,14 @@ def image_files(root):
     return sorted(files)
 
 
-def signed(args, temp, manifest, setup, name, comment, primary):
-    """Sign the manifest as `name` and the channel pointer that names it; return both files and signatures."""
+def signed(args, temp, manifest, setup, name, comment, primary, now):
+    """Sign the manifest as `name` and the channel pointer that names it; return both files and signatures.
+    `now` is the pointer the channel serves already."""
     manifest_path = temp / name
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    # An update check compares versions only, so a computer that has this version never sees its new files.
+    if now and now["version"] == args.version and now["manifest_sha256"] != r.sha(manifest_path) and not args.replace:
+        raise ValueError(f"channel {manifest['channel']} already serves {args.version} with a different manifest, and installs that have it are not offered this one; --replace signs it anyway")
     sign(manifest_path, args.secret_key, comment, primary)
     pointer_path = temp / (manifest["channel"] + ".json")
     pointer_path.write_text(json.dumps({"schema":1, "channel":manifest["channel"], "version":args.version, "manifest_url":f"https://github.com/{r.REPO}/releases/download/v{args.version}/{name}", "manifest_sha256":r.sha(manifest_path), "setup":setup}, indent=2) + "\n")
@@ -353,13 +370,14 @@ def candidate(args):
     token = os.environ["RELEASES_WRITE"]
     with tempfile.TemporaryDirectory() as temp:
         temp = Path(temp)
+        now = served(args, CANDIDATE, token)
         release, manifest, setup, _ = verified(args, temp, token)
         manifest["channel"] = CANDIDATE
         # Every built flavour installs here: this channel is where its gates run.
         manifest["gated"] = sorted({f for fs in manifest["flavours"].values() for f in fs})
         # Shipped beside the release, so every version has a stable install URL.
         scripts = installers(args.version, temp)
-        files = signed(args, temp, manifest, setup, "manifest-" + CANDIDATE + ".json", "version=" + args.version + " channel=" + CANDIDATE, primary)
+        files = signed(args, temp, manifest, setup, "manifest-" + CANDIDATE + ".json", "version=" + args.version + " channel=" + CANDIDATE, primary, now)
         for path in files[:2] + scripts:
             r.upload(release, path, token)
         channel_commit(args.version, CANDIDATE, {path.name:path.read_bytes() for path in files[2:]}, token)
@@ -377,6 +395,7 @@ def publish(args):
     token = os.environ["RELEASES_WRITE"]
     with tempfile.TemporaryDirectory() as temp:
         temp = Path(temp)
+        now = served(args, args.channel, token)
         release, manifest, setup, downloads = verified(args, temp, token)
         if manifest["channel"] != args.channel:
             raise ValueError("draft manifest identity differs")
@@ -384,7 +403,7 @@ def publish(args):
         manifest["gated"] = [f for f in gated if any(f in fs for fs in manifest["flavours"].values())]
         comment = "version=" + args.version + " channel=" + args.channel + " gates=" + hashlib.sha256(gate_body).hexdigest()
         scripts = installers(args.version, temp)
-        files = signed(args, temp, manifest, setup, "manifest.json", comment, primary)
+        files = signed(args, temp, manifest, setup, "manifest.json", comment, primary, now)
         # The list is signed too: an unsigned list would let anyone who can replace an asset replace its sum.
         checksums = sums(manifest, setup, files[:1] + downloads + scripts, temp)
         sign(checksums, args.secret_key, comment, primary)
@@ -403,6 +422,8 @@ def main():
     parser.add_argument("--channel", default="stable")
     parser.add_argument("--gate-record", type=Path)
     parser.add_argument("--secret-key", type=Path)
+    parser.add_argument("--replace", action="store_true", help="sign a version its channel already serves again, with other files")
+    parser.add_argument("--allow-older", action="store_true", help="move the channel back to an older version than it serves")
     args = parser.parse_args()
     if not r.valid_version(args.version) or not re.fullmatch(r"[A-Za-z0-9_-]+", args.channel) or args.channel == CANDIDATE:
         parser.error("invalid version or channel")

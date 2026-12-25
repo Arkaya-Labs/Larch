@@ -127,6 +127,14 @@ itself (`git fetch --tags`): `release-sign` ships the tag's install scripts.
    This signs the manifest and `SHA256SUMS` for `stable`, uploads them with their signatures, the gate
    record and the install scripts, commits the channel pointer and the gate record to the `channels` branch, then makes the
    release public with install and verify notes.
+   `candidate` and `publish` refuse two things that are usually a mistake:
+
+   - A version its channel already serves, with a different manifest (the tag was moved and built
+     again). An update check compares versions only, so a computer that has the first build is never
+     offered the second: raise the version instead. For another candidate of the same version, add
+     `--replace` and tell the testers to uninstall first.
+   - A version older than the one the channel serves. `--allow-older` moves the channel back; new
+     installs then get the older version, and existing ones keep what they have.
 7. **Check the public install.** On a clean machine, run the install command from the release notes.
    `raw.githubusercontent.com` can serve the old channel pointer for about five minutes after
    publishing; wait and retry before treating that as a failure.

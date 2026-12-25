@@ -149,6 +149,12 @@ class Upload(unittest.TestCase):
             self.upload(lambda method, number, held: 403 if method == "POST" else None)
 
 
+class VersionOrder(unittest.TestCase):
+    def test_versions_sort_as_semver_does(self):
+        order = ["0.1.9", "0.1.10-1", "0.1.10-2", "0.1.10-10", "0.1.10-rc", "0.1.10-rc.2", "0.1.10-rc.10", "0.1.10", "0.2.0", "1.0.0"]
+        self.assertEqual(sorted(reversed(order), key=rm.version_order), order)
+
+
 class Draft(unittest.TestCase):
     """assemble() with fake archives: the checks between the audited packages and the upload."""
 
