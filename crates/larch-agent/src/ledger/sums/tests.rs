@@ -192,7 +192,7 @@ fn a_documents_rows_say_what_its_minus_means() {
         "10/05/2026 STREAMLY PLUS $15.49",
         "10/12/2026 ACME STORE $42.00-",
     );
-    let cases: [(&[&str], Minus); 17] = [
+    let cases: [(&[&str], Minus); 18] = [
         (&["Opening balance $5,000.00", rent, power, pay], Spent),
         // One payment and the pay are enough, and so are two payments alone; one alone is not.
         (&[rent, pay], Spent),
@@ -214,6 +214,10 @@ fn a_documents_rows_say_what_its_minus_means() {
         (&[books, plan, books, plan, books, back], Back),
         (&["Orchardine card", books, back], Unclear),
         (&["Orchardine card", back, back, back], Unclear),
+        (
+            &["Card payments", power, rent, power, rent, power, books],
+            Spent,
+        ),
         // An account's statement speaks of cards too, and pays one.
         (
             &["Checking. Lost card? Call us.", rent, power, back, books],

@@ -256,9 +256,10 @@ const ACCOUNT: [&str; 6] = [
 /// What the document of `lines` means by a minus, from its rows: the lines with a date and a sum,
 /// or every line with a sum when none has both. A row whose words say which way its sum went is
 /// evidence of what its sign means, and so is a plus. Without any, the sign of most rows is the
-/// one of money spent: of the more in a card's statement, whose rows are purchases; elsewhere of
-/// more than two in three when that is the minus, and of five in six when it is none, as a
-/// freelancer's account may hold more customers' payments than bills.
+/// one of money spent. In a card's statement, whose rows are purchases, that is none when there
+/// are more without, and a minus only when five in six rows have it. Elsewhere it is a minus when
+/// more than two in three have it, and none when five in six are without, as a freelancer's
+/// account may hold more customers' payments than bills.
 pub(super) fn minus(lines: &[&str], calendar: &Calendar) -> Minus {
     let says = |line: &str, words: &[&str]| {
         (line.split(|c: char| !c.is_alphanumeric()))
@@ -300,7 +301,13 @@ pub(super) fn minus(lines: &[&str], calendar: &Calendar) -> Minus {
         count(&|l, w| w == Way::Plain && came_in(l))
     };
     let evidence = left + plus + plain_in;
-    let most = !card && out > 1 && out > 2 * plain;
+    // A list of a card's payments may write each with a minus.
+    let most = out > 2 * plain
+        && if card {
+            out >= 5.max(5 * plain)
+        } else {
+            out > 1
+        };
     let few = out > 0 && (card && out < plain || 5 * out <= plain);
     match evidence.cmp(&back) {
         Ordering::Greater if out > 0 && (left + plus > 0 || out > plain) => Minus::Spent,

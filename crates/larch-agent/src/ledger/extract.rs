@@ -444,6 +444,8 @@ impl<'a> Text<'a> {
                 (Way::Minus, Minus::Spent) => Some(Wrong::Left),
                 (Way::Credit, _) | (Way::Minus, Minus::Back) => None,
                 _ if line.refund => None,
+                // What came in, where money spent has a minus.
+                (Way::Plus | Way::Plain, Minus::Spent) if line.row => None,
                 (Way::Minus, _) if !line.row && words() => None,
                 (Way::Minus, _) => Some(Wrong::Unclear),
                 _ => Some(Wrong::NoRefund),
@@ -507,9 +509,9 @@ enum Wrong {
 /// - Its sign is the reply's, and must be the one the line shows. What a minus there means is the
 ///   document's (`sums::minus`): a bank account's statement shows a debit as "-1,850.00", a card's
 ///   a refund. A negative amount, a refund, needs a word of `REFUND_WORDS` on the line, or a
-///   credit's mark, or a minus where that is money back; a positive one that is no income is none
-///   on a line that says `REFUND_ONLY` or marks its sum as a credit, or as money that came in, or
-///   with a minus that may be money back. Income needs a word of `INCOME_WORDS` on its line, or a
+///   credit's mark, or a minus where that is money back, or none where that is money spent; a
+///   positive one that is no income is none on a line that says `REFUND_ONLY` or marks its sum as
+///   a credit, or as money that came in, or with a minus that may be money back. Income needs a word of `INCOME_WORDS` on its line, or a
 ///   transfer from somewhere, or the lines read to say they are a remittance (`REMITTANCE`): a
 ///   purchase is no income.
 /// - Its date, and its due date if it has one, are days written `YYYY-MM-DD`. When the line

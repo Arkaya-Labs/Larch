@@ -747,7 +747,16 @@ fn a_debit_written_with_a_minus_is_no_refund() {
     for (line, kind, payee, amount, date, want) in [
         // A word on the line does not turn its minus round.
         (4, "charge", "Orchardine", "-$500.00", "2026-10-09", None),
+        // What the store gave back, and not a purchase.
         (5, "charge", "Acme Store", "$42.00", "2026-10-12", None),
+        (
+            5,
+            "charge",
+            "Acme Store",
+            "-$42.00",
+            "2026-10-12",
+            Some("-$42.00"),
+        ),
         (2, "income", "Larkspur", "$1,850.00", "2026-10-01", None),
         (
             6,
