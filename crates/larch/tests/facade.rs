@@ -3755,6 +3755,22 @@ fn thinking_false_renders_the_empty_think_block() {
     assert_eq!(s.history().last().unwrap().content, "y");
 }
 
+/// A `<think>` the answer writes is a word of it: all after it stays in the answer and in history.
+#[test]
+fn a_think_tag_inside_the_answer_hides_nothing() {
+    let tails = [
+        ("the ", 1),
+        ("<think>", 4),
+        (" tag opens", 1),
+        (" a block", 1),
+    ];
+    let (v, _) = fixture_with(&tails, 512, TEMPLATE);
+    let mut s = v.session(SessionOptions::default());
+    let (text, _) = collect(s.send("what does the tag do?", params(0)).unwrap());
+    assert_eq!(text, "the <think> tag opens a block");
+    assert_eq!(s.history().last().unwrap().content, text);
+}
+
 /// Advances the test clock (`EngineOptions::clock`) by 7 ms per forward.
 struct Ticking(FakeModel, std::sync::Arc<AtomicU64>);
 impl Model for Ticking {

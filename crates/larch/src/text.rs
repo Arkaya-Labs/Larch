@@ -123,6 +123,8 @@ pub struct TextStream {
     thinking: bool,
     /// After a block, before its first visible piece.
     closed: bool,
+    /// The answer has shown more than blank space, so a `<think>` in it is its text.
+    answered: bool,
     /// The withheld blocks' text, for `Done::thinking`.
     hidden: Option<Vec<u8>>,
     /// Where in `hidden` the last block opened ([`TextStream::open_block`]).
@@ -173,6 +175,9 @@ enum Frame {
 const LOOP_UNIT: usize = 64;
 const LOOP_SPAN: usize = 200;
 const LOOP_COPIES: usize = 8;
+/// The copies of whole lines that are a loop in a code block or a table, where equal rows are
+/// often meant: a 10 by 10 board of zeros, a blank form, a list of empty cells.
+const LOOP_ROWS: usize = 64;
 
 /// A long loop ([`looping`]): the output's last `ECHO_SPAN` bytes, up to a line's end, written
 /// `ECHO_COPIES` times before, within the last `ECHO_WINDOW` bytes.
@@ -182,7 +187,8 @@ const ECHO_WINDOW: usize = 16 << 10;
 
 /// Whether `text` ends in a loop:
 /// - one unit of 1 to 64 characters repeated over at least 200 characters and 8 copies: a small
-///   model stuck emitting `^^^^`, a run of fences or two words in turn;
+///   model stuck emitting `^^^^`, a run of fences or two words in turn; whole lines in a code
+///   block or a table need 64 copies;
 /// - or, outside a code block and at the end of a line, its last 200 bytes (a letter among them)
 ///   written word for word twice before: a model going round whole sentences or paragraphs
 ///   (Qwen3.5-2B, greedy, on a 1000-word essay, wrote the same three paragraphs over and over
@@ -199,9 +205,17 @@ fn looping_in(text: &str, fenced: bool) -> bool {
     let t = text.as_bytes();
     (1..=LOOP_UNIT).any(|p| {
         let n = p * LOOP_COPIES.max(LOOP_SPAN.div_ceil(p));
-        n <= t.len() && {
-            let tail = &t[t.len() - n..];
-            tail.chunks(p).all(|c| c == &tail[..p])
+        let repeats = |n: usize| {
+            n <= t.len() && {
+                let tail = &t[t.len() - n..];
+                tail.chunks(p).all(|c| c == &tail[..p])
+            }
+        };
+        repeats(n) && {
+            let unit = &t[t.len() - p..];
+            let rows =
+                unit.contains(&b'\n') && (unit.contains(&b'|') || fenced != fences_odd(text));
+            !rows || repeats(p * LOOP_ROWS)
         }
     }) || echoing(text, fenced)
 }
@@ -276,6 +290,7 @@ impl TextStream {
             hide_thinking: p.hide_thinking,
             thinking: opens,
             closed: false,
+            answered: false,
             hidden: (opens && p.hide_thinking).then(Vec::new),
             block: 0,
             inkling,
@@ -354,13 +369,15 @@ impl TextStream {
 
     /// Tracks think blocks; whether `id` is withheld: `hide_thinking` and part of a block, its tags,
     /// a token between them, or a blank line right after it, which templates drop with the block
-    /// when they render the answer again.
+    /// when they render the answer again. A block opens before the answer or right after another
+    /// block, as the formats write them: later on, a `<think>` is a word of the answer or of a file
+    /// a tool call writes, and opening there took the rest out of both.
     // ponytail: tags are whole tokens, as in m2's and Qwen 3.5's vocabularies. Match text when a
     // model joins bench/models.toml whose tags split into several tokens.
     fn withheld(&mut self, id: u32) -> bool {
         let piece = self.runtime.tokenizer.decode_piece(id);
         let part = match piece {
-            b"<think>" => {
+            b"<think>" if !self.answered => {
                 self.thinking = true;
                 self.closed = false;
                 if self.hide_thinking {
@@ -376,6 +393,9 @@ impl TextStream {
             _ if self.closed && piece.iter().all(|&b| b == b'\n') => true,
             _ => {
                 self.closed = false;
+                self.answered |= !self.thinking
+                    && !self.runtime.tokenizer.hidden(id)
+                    && !piece.iter().all(u8::is_ascii_whitespace);
                 // EOS and the other control tokens are no text, here as in the answer.
                 if self.thinking
                     && !self.runtime.tokenizer.hidden(id)
@@ -1442,6 +1462,24 @@ mod loop_tests {
             .collect();
         assert!(!looping(&table));
         assert!(!looping(&format!("{}\nok", "-".repeat(150))));
+    }
+
+    /// Equal rows of a board, of blank cells or of a blank form are often what was asked for, in a
+    /// code block or a table; 64 of them are a loop still, and so are fewer outside both.
+    #[test]
+    fn equal_rows_in_code_and_tables_are_no_loop() {
+        let zeros = "    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],\n";
+        for (head, row) in [
+            ("```python\nboard = [\n", zeros),
+            ("```html\n<tr>\n", "    <td></td>\n"),
+            ("| a | b |\n|---|---|\n", "|   |   |   |   |\n"),
+        ] {
+            let cut = (1..=100).find(|&n| looping(&format!("{head}{}", row.repeat(n))));
+            assert_eq!(cut, Some(64), "{row}");
+        }
+        assert!(looping(&zeros.repeat(8)));
+        // A run inside one line is a loop in a code block too.
+        assert!(looping(&format!("```\nx = \"{}", "ab".repeat(100))));
     }
 
     /// Paragraphs gone round a third time end the answer at the end of a line of the third copy;
