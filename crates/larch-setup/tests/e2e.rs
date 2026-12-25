@@ -230,6 +230,11 @@ fn dry_run_changes_nothing_and_json_streams_progress_errors_and_the_receipt() {
     assert_eq!(plan["version"], "1.2.3");
     let parts: Vec<_> = plan["components"].as_object().unwrap().keys().collect();
     assert_eq!(parts, ["app", "cli", "setup"]);
+    // The order they download in, which the window's progress list follows.
+    let order = plan["order"].as_array().unwrap();
+    let mut sorted: Vec<_> = order.iter().map(|v| v.as_str().unwrap()).collect();
+    sorted.sort_unstable();
+    assert_eq!(sorted, ["app", "cli", "setup"]);
     assert!(plan["required"].as_u64().unwrap() > plan["download"].as_u64().unwrap());
     assert!(!f.root.join("receipt.json").exists());
     f.server.cut.store(true, Ordering::Relaxed);
@@ -246,6 +251,11 @@ fn dry_run_changes_nothing_and_json_streams_progress_errors_and_the_receipt() {
             .any(|l| l["event"] == "download" && l["done"] == l["total"])
     );
     assert!(out.iter().any(|l| l["event"] == "apply"));
+    let mut seen: Vec<_> = (out.iter().filter(|l| l["event"] == "unpack"))
+        .map(|l| l["component"].clone())
+        .collect();
+    seen.dedup();
+    assert_eq!(&seen, order);
     let receipt: Receipt = serde_json::from_value(out.last().unwrap().clone()).unwrap();
     assert_eq!(receipt, f.receipt());
 }
@@ -806,6 +816,36 @@ fn interactive_model_failure_happens_after_commit_and_yes_keeps_data() {
     fs::write(data.join("chat/user"), "keep").unwrap();
     f.good(&["uninstall", "--yes"]);
     assert_eq!(fs::read_to_string(data.join("chat/user")).unwrap(), "keep");
+}
+/// The window ticks the model the plan names, by the graphics memory it also gives; a model that is
+/// already on disk, whole, is only recorded.
+#[test]
+fn the_plan_names_a_first_model_and_one_on_disk_is_not_downloaded_again() {
+    let f = Fixture::new();
+    let (app, setup) = f.initial();
+    let mut m = f.publish("1.2.3", &app, &setup);
+    let model = |name: &str, gpu_gb: u64| {
+        serde_json::json!({"display": name, "repo": "org/repo", "file": format!("{name}.gguf"),
+            "revision": "a".repeat(40), "sha256": larch_fetch::sha256_bytes(b"fixture"), "size": 7,
+            "min_mem_gb": 0, "gpu_gb": gpu_gb, "license_url": "https://example.invalid/license"})
+    };
+    m["models"] = serde_json::json!([model("huge", 9000), model("small", 0)]);
+    f.server.publish(&f.key, "1.2.3", m);
+    let args = ["install", "--cli", "--flavour", FLAVOUR, "--yes"];
+    let plan = &lines(&f.good(&[&args[..], &["--dry-run", "--json"]].concat()))[0];
+    assert_eq!(plan["first_model"], "small.gguf");
+    assert!(plan["gpu_memory"].is_u64());
+    f.good(&args);
+    let file = f.roots.data_dir().join("models/small.gguf");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "fixture").unwrap();
+    // The catalog's repository does not exist, so a download would fail.
+    let out = lines(&f.good(&["model", "get", "small.gguf", "--yes", "--json"]));
+    assert!(
+        out.iter()
+            .any(|l| l["component"] == "model" && l["done"] == 7)
+    );
+    assert_eq!(f.receipt().models[0].file, file.to_string_lossy());
 }
 #[test]
 fn a_double_click_takes_its_channel_from_larch_setup_channel() {

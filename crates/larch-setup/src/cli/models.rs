@@ -16,19 +16,38 @@ pub(super) fn fitting(manifest: &Manifest, memory: u64) -> Vec<&CatalogModel> {
         .filter(|m| m.min_mem_gb.saturating_mul(1024 * 1024 * 1024) <= memory)
         .collect()
 }
+/// The memory models get on the graphics this choice uses. A Mac shares all of its memory, and the
+/// catalog's `min_mem_gb` already says which Macs a model suits.
+pub(super) fn graphics_memory(choice: &detect::Choice, machine: &detect::Machine) -> u64 {
+    match (choice.flavour.as_str(), &choice.gpu) {
+        ("metal", _) => machine.memory,
+        ("cpu", _) | (_, None) => 0,
+        (_, Some(gpu)) => gpu.memory,
+    }
+}
 /// Lists a fitting catalog with an explicit skip and license acknowledgement.
-pub(super) fn pick(manifest: &Manifest, memory: u64) -> Result<Option<CatalogModel>> {
+pub(super) fn pick(
+    manifest: &Manifest,
+    memory: u64,
+    graphics: u64,
+) -> Result<Option<CatalogModel>> {
     let fitting = fitting(manifest, memory);
     if fitting.is_empty() {
         return Ok(None);
     }
+    let first = manifest::first_model(fitting.iter().copied(), graphics);
     for (n, m) in fitting.iter().enumerate() {
         eprintln!(
-            "{}: {} ({} bytes, {} GiB memory)",
+            "{}: {} ({} bytes, {} GiB memory){}",
             n + 1,
             m.display,
             m.size,
-            m.min_mem_gb
+            m.min_mem_gb,
+            if first.is_some_and(|f| std::ptr::eq(f, *m)) {
+                ", recommended for this computer"
+            } else {
+                ""
+            }
         );
     }
     eprint!("0: Skip\nModel [Skip]: ");
@@ -88,15 +107,17 @@ pub(super) fn get(
         "https://huggingface.co/{}/resolve/{}/{}",
         m.repo, m.revision, m.file
     );
-    larch_fetch::download(
-        &url,
-        None,
-        &dest,
-        &m.sha256,
-        m.size,
-        progress(json, "model", m.size),
-    )
-    .map_err(|e| Error::Refused(format!("model download: {e}")))?;
+    let mut progress = progress(json, "model", m.size);
+    // A model an earlier install or the app already downloaded is checked and recorded, not fetched
+    // again: these are up to 30 GB.
+    if fs::metadata(&dest).is_ok_and(|f| f.is_file() && f.len() == m.size)
+        && larch_fetch::sha256_file(&dest).is_ok_and(|h| h.eq_ignore_ascii_case(&m.sha256))
+    {
+        progress(m.size, m.size);
+    } else {
+        larch_fetch::download(&url, None, &dest, &m.sha256, m.size, progress)
+            .map_err(|e| Error::Refused(format!("model download: {e}")))?;
+    }
     larch_fetch::index_add(
         &data,
         larch_fetch::IndexEntry {

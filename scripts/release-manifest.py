@@ -724,7 +724,7 @@ def assemble(args):
             # larch-setup refuses an unpinned revision at download time; refuse it here, before signing.
             if not re.fullmatch(r"[0-9a-f]{40}", model["revision"]) or model["display"] in ("", alias):
                 raise ValueError(f"catalog model {alias} needs a pinned revision and a display name")
-            manifest["models"].append({k:model[k] for k in ("display", "repo", "file", "revision", "sha256", "size", "min_mem_gb")} | {"license_url":model["license_url"].format(repo=model["repo"], revision=model["revision"])})
+            manifest["models"].append({k:model[k] for k in ("display", "repo", "file", "revision", "sha256", "size", "min_mem_gb", "gpu_gb")} | {"license_url":model["license_url"].format(repo=model["repo"], revision=model["revision"])})
     if args.audit:
         manifest["features"], packages = audit(args, manifest)
         if args.report:
