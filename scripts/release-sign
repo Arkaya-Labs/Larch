@@ -301,6 +301,32 @@ def installers(version, temp):
     return paths
 
 
+def local_tag(version):
+    """The commit this checkout's tag names, or None without that tag."""
+    try:
+        return r.output("git", "-C", str(r.ROOT), "rev-parse", "--verify", "v" + version + "^{commit}").strip()
+    except subprocess.CalledProcessError:
+        return None
+
+
+def same_tag(version, token):
+    """Refuse a local tag that is not GitHub's: the install scripts and the change list are read from it, and
+    `git fetch --tags` keeps the old one after a tag was moved."""
+    tag = "v" + version
+    if local_tag(version) != r.api("commits/" + tag, token)["sha"]:
+        raise ValueError(f"this checkout's {tag} is not the tag on GitHub; run: git fetch --force origin refs/tags/{tag}:refs/tags/{tag}")
+
+
+def finished(args, now, temp, token):
+    """Whether publish has nothing left to do: the channel serves this version, from the release's public files."""
+    release = r.release_by_tag("v" + args.version, token)
+    if not now or now["version"] != args.version or not release or release["draft"] or release["prerelease"]:
+        return False
+    path = temp / "published.json"
+    download(item(release, "manifest.json"), path, token)
+    return r.sha(path) == now["manifest_sha256"]
+
+
 def sums(manifest, setup, files, temp):
     """SHA256SUMS for every file a user downloads, in `sha256sum -c` form."""
     lines = {Path(a["url"]).name: a["sha256"] for table in ("components", "runtimes") for t in manifest[table].values() for a in t.values()}
@@ -371,6 +397,7 @@ def candidate(args):
     token = os.environ["RELEASES_WRITE"]
     with tempfile.TemporaryDirectory() as temp:
         temp = Path(temp)
+        same_tag(args.version, token)
         now = served(args, CANDIDATE, token)
         release, manifest, setup, _ = verified(args, temp, token)
         manifest["channel"] = CANDIDATE
@@ -398,7 +425,11 @@ def publish(args):
     token = os.environ["RELEASES_WRITE"]
     with tempfile.TemporaryDirectory() as temp:
         temp = Path(temp)
+        same_tag(args.version, token)
         now = served(args, args.channel, token)
+        if not args.replace and finished(args, now, temp, token):
+            print(f"v{args.version} is published already: channel {args.channel} serves it")
+            return
         release, manifest, setup, downloads = verified(args, temp, token, unfinished=not now or now["version"] != args.version)
         if manifest["channel"] != args.channel:
             raise ValueError("draft manifest identity differs")

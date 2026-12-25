@@ -442,6 +442,10 @@ class Pending(ValueError):
     """A dev CI run of the tagged commit has not finished yet."""
 
 
+class NoRun(ValueError):
+    """No dev CI run vouches for the tagged commit; one of a push just made may not be listed yet."""
+
+
 def on_dev(version, token):
     """The tag's commit, refused unless it is on dev: only a commit there was reviewed and ran dev's CI."""
     sha = api("commits/v" + version, token)["sha"]
@@ -457,24 +461,33 @@ def docs_only(diff):
         DOCS_ONLY.fullmatch(f["filename"]) and DOCS_ONLY.fullmatch(f.get("previous_filename", f["filename"])) for f in files)
 
 
-def dev_ci(version, token):
+def dev_ci(version, token, stage="draft"):
     """Refuse a tag whose commit is not on dev or whose push to dev did not pass every DEV_CI workflow.
 
     A workflow that a docs-only push skipped needs a green run on an earlier dev commit since which only
-    docs changed. Returns one line per workflow naming the run that vouches for it."""
+    docs changed. Returns one line per workflow naming the run that vouches for it. A run that ended badly
+    is reported before one that is missing, and that before one still going; `stage` is where the message
+    says to resume the release."""
     sha = on_dev(version, token)
-    resume = f"then resume with: gh workflow run release.yml -f tag=v{version} -f from=draft"
-    lines = []
+    resume = f"then resume with: gh workflow run release.yml -f tag=v{version} -f from={stage}"
+    lines, missing, pending = [], None, None
+
+    def going(workflow, run):
+        return Pending(f"{workflow} is still running on {run['head_sha'][:12]}, {run['html_url']}: wait until it is green, {resume}")
+
     for workflow in DEV_CI:
         path = f"actions/workflows/{workflow}/runs?branch=dev&event=push"
         runs = api(f"{path}&head_sha={sha}&per_page=20", token)["workflow_runs"]
         if runs:
             run = max(runs, key=lambda found: found["run_number"])
             if run["status"] != "completed":
-                raise Pending(f"{workflow} is still running on {sha[:12]}, {run['html_url']}: wait until it is green, {resume}")
+                pending = pending or going(workflow, run)
+                continue
             if run["conclusion"] != "success":
+                # Later pushes to dev cancel a run that still waits for its turn: it has no failed job.
+                again = f"gh run rerun {run['id']}" + ("" if run["conclusion"] == "cancelled" else " --failed")
                 raise ValueError(f"{workflow} ended as {run['conclusion']} on {sha[:12]}, {run['html_url']}: fix dev and tag a new commit, "
-                                 f"or if the commit was not at fault, run 'gh run rerun {run['id']} --failed' until it is green, {resume}")
+                                 f"or if the commit was not at fault, run '{again}' until it is green, {resume}")
             lines.append(f"{workflow}: {run['html_url']}")
             continue
         for run in api(f"{path}&status=success&per_page=30", token)["workflow_runs"]:
@@ -482,8 +495,25 @@ def dev_ci(version, token):
                 lines.append(f"{workflow}: {run['html_url']} (only docs changed since {run['head_sha'][:12]})")
                 break
         else:
-            raise ValueError(f"{workflow} has no green run of a push to dev for {sha[:12]}: wait for it or fix dev, {resume}")
+            # The commit before a docs-only one may have been pushed just before it.
+            for run in api(f"{path}&per_page=30", token)["workflow_runs"]:
+                if run["status"] != "completed" and docs_only(api(f"compare/{run['head_sha']}...{sha}", token)):
+                    pending = pending or going(workflow, run)
+                    break
+            else:
+                missing = missing or NoRun(f"{workflow} has no green run of a push to dev for {sha[:12]}: wait for it or fix dev, {resume}")
+    if missing or pending:
+        raise missing or pending
     return lines
+
+
+def dev_ci_so_far(version, token, stage):
+    """dev_ci() before the builds: a run that ended badly stops the release here, not in its last job hours
+    later. That job waits for the runs still going, which this returns a line about."""
+    try:
+        return "\n".join(dev_ci(version, token, stage))
+    except (Pending, NoRun) as unknown:
+        return str(unknown).partition(": wait")[0] + "; the draft job checks it again"
 
 
 def wait_dev_ci(version, token, minutes):
@@ -910,7 +940,8 @@ def main():
     parser.add_argument("--open-draft", action="store_true")
     parser.add_argument("--stage", type=Path, nargs="+")
     parser.add_argument("--unstage", action="store_true")
-    parser.add_argument("--on-dev", action="store_true", help="refuse a tag whose commit is not on dev")
+    parser.add_argument("--on-dev", action="store_true", help="refuse a tag whose commit is not on dev, or already failed dev's CI")
+    parser.add_argument("--from", dest="stage", default="build", help="with --on-dev: the stage this release run starts from")
     parser.add_argument("--dev-ci", type=int, metavar="MINUTES", help="refuse a tag whose commit did not pass dev's CI, waiting this long for runs still going")
     args = parser.parse_args()
     if not valid_version(args.version) or not re.fullmatch(r"[A-Za-z0-9_-]+", args.channel):
@@ -924,7 +955,7 @@ def main():
     elif args.runtimes:
         runtimes(args)
     elif args.on_dev:
-        on_dev(args.version, os.environ["RELEASES_WRITE"])
+        print(dev_ci_so_far(args.version, os.environ["RELEASES_WRITE"], args.stage))
     elif args.dev_ci is not None:
         print("\n".join(wait_dev_ci(args.version, os.environ["RELEASES_WRITE"], args.dev_ci)))
     elif args.open_draft:

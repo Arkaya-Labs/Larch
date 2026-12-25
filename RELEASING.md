@@ -47,12 +47,15 @@ Do these once, before the first release. They are repository settings, so a PR c
 ## Release steps
 
 Use `X.Y.Z` for the version. Run the local steps from a checkout of the tagged commit that has the tag
-itself (`git fetch --tags`): `release-sign` ships the tag's install scripts.
+itself (`git fetch --tags`, with `--force` if the tag was moved): `release-sign` ships the tag's install
+scripts, and refuses a tag that is not the one on GitHub.
 
-1. **Tag.** On a commit of `dev` (usually its tip). `release.yml` refuses a tag that is not on `dev` in
-   its first job. Its last job refuses one whose push to `dev` did not pass `ci`, `macos` and
-   `backend-builds` (for a commit that changed only docs, the last commit before it that changed more).
-   You can tag right after a merge: the last job waits up to 3 hours for those runs.
+1. **Tag.** On a commit of `dev` (usually its tip). `release.yml` refuses a tag that is not on `dev`, or
+   whose push to `dev` did not pass `ci`, `macos` and `backend-builds` (for a commit that changed only
+   docs, the last commit before it that changed more). Its first job refuses a run that has already
+   failed or was cancelled. You can tag right after a merge: the last job waits up to 3 hours for the
+   runs still going. Merge nothing else into `dev` until all three have started: a later push cancels a
+   run that still waits for its turn, and the release then needs that run again.
 
    ```sh
    git tag -a vX.Y.Z -m vX.Y.Z && git push origin vX.Y.Z
@@ -62,9 +65,9 @@ itself (`git fetch --tags`): `release-sign` ships the tag's install scripts.
    environment has a required reviewer, setup step 4). It builds every declared flavour, audits the
    archives and leaves a draft release on the release repository with an unsigned `manifest.json`. If a
    stage fails after a fix on `dev`, re-run from that stage with the workflow's `from` input instead of
-   re-tagging. If the last job refuses because of `dev`'s CI, its error names the run. When that run is
-   green, resume with `gh workflow run release.yml -f tag=vX.Y.Z -f from=draft`; if it failed because
-   of the commit, fix `dev` and tag a new commit.
+   re-tagging. If a job refuses because of `dev`'s CI, its error names the run, and the command that
+   resumes the release once that run is green. If it failed because of the commit, fix `dev` and tag a
+   new commit.
 3. **Sign the candidate.**
 
    ```sh
@@ -139,6 +142,7 @@ itself (`git fetch --tags`): `release-sign` ships the tag's install scripts.
    The pointer moves last in `candidate` too, so a channel never names files that cannot be downloaded.
    If either command stops part way (a lost connection, a GitHub error), run the same command again: it
    checks and signs everything anew, and a published release is accepted until its channel names it.
+   After that, `publish` only says that the version is published already.
    `candidate` and `publish` refuse two things that are usually a mistake:
 
    - A version its channel already serves, with a different manifest (the tag was moved and built
