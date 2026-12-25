@@ -419,6 +419,14 @@ fn search_files(args: &Value, ctx: &ToolCtx) -> Result<String, ToolError> {
 
 pub(crate) fn read_file(args: &Value, ctx: &ToolCtx) -> Result<String, ToolError> {
     let (lines, start) = read_window(args, ctx)?;
+    // An empty result reads as an empty file.
+    if lines.is_empty() && start > 1 {
+        let path = str_arg(args, "path")?;
+        let all = read_window(&json!({"path": path}), ctx)?.0.len();
+        return Err(ToolError::Invalid(format!(
+            "'{path}' has {all} lines; start_line {start} is past its end"
+        )));
+    }
     // Cut here by whole lines, not in tool::truncate, whose tail cannot know the line numbers:
     // the tail names the line to read on from, so a long file reads in full across calls. 100
     // bytes is room for the tail.
@@ -434,9 +442,20 @@ pub(crate) fn read_file(args: &Value, ctx: &ToolCtx) -> Result<String, ToolError
             used <= cap - 100
         })
         .count();
-    // Not even the first line fits: tool::truncate cuts it by bytes.
+    // Not even the first line fits: its start, and that no start_line reads the rest of it.
     if shown == 0 {
-        return Ok(all);
+        let line = &lines[0];
+        let cut = line.floor_char_boundary(cap - 300);
+        let next = match lines.len() {
+            1 => String::new(),
+            _ => format!("; start_line {} reads the next line", start + 1),
+        };
+        return Ok(format!(
+            "{}\n... line {start} is {} bytes long and only its first {cut} show; read_file cannot \
+             show the rest of it{next}",
+            &line[..cut],
+            line.len()
+        ));
     }
     Ok(format!(
         "{}... {} more lines; read_file with start_line {} continues",
@@ -471,8 +490,11 @@ pub(crate) fn read_window(args: &Value, ctx: &ToolCtx) -> Result<(Vec<String>, u
         true => read_papers::tidy(
             &read_papers::text_of(&real, &AtomicBool::new(false)).map_err(ToolError::Invalid)?,
         ),
-        // Lossy, like the git tools: a Latin-1 file still reads.
-        false => String::from_utf8_lossy(&bytes).into_owned(),
+        false => decoded(&bytes).ok_or_else(|| {
+            ToolError::Invalid(format!(
+                "'{path}' is not a text file; read_file reads text files and PDFs"
+            ))
+        })?,
     };
     let line = |key| whole_arg(args, key).map(|n| n as usize);
     let (start, end) = (line("start_line").unwrap_or(1), line("end_line"));
@@ -488,6 +510,41 @@ pub(crate) fn read_window(args: &Value, ctx: &ToolCtx) -> Result<(Vec<String>, u
         None => lines.map(String::from).collect(),
     };
     Ok((lines, start))
+}
+
+/// A file's `bytes` as text: UTF-16 by its byte order mark (what PowerShell's `>` writes), else
+/// UTF-8, lossy like the git tools, so a Latin-1 file still reads. None for a file with a zero
+/// byte near its start, as git tells a binary one: a spreadsheet's or a picture's bytes would fill
+/// the context with noise.
+fn decoded(bytes: &[u8]) -> Option<String> {
+    let units = |of: fn([u8; 2]) -> u16| -> Vec<u16> {
+        (bytes[2..].chunks_exact(2))
+            .map(|c| of([c[0], c[1]]))
+            .collect()
+    };
+    match bytes {
+        [0xff, 0xfe, ..] => Some(String::from_utf16_lossy(&units(u16::from_le_bytes))),
+        [0xfe, 0xff, ..] => Some(String::from_utf16_lossy(&units(u16::from_be_bytes))),
+        _ if bytes[..bytes.len().min(8000)].contains(&0) => None,
+        _ => Some(String::from_utf8_lossy(bytes).into_owned()),
+    }
+}
+
+/// What the user should know before a yes to a `write_file` with `args` (`prepare_write`'s): that
+/// it leaves the file more than a tenth shorter. read_file shows a long file in parts, so a model
+/// can write back only the part it saw.
+pub(crate) fn shrinks(args: &Value) -> Option<String> {
+    let path = Path::new(args["path"].as_str()?);
+    let (old, new) = (
+        fs::metadata(path).ok()?.len(),
+        args["text"].as_str()?.len() as u64,
+    );
+    (new.saturating_mul(10) < old.saturating_mul(9)).then(|| {
+        format!(
+            "{} holds {old} bytes now. This save replaces all of it with {new} bytes.",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        )
+    })
 }
 
 /// The arguments with the path the write takes, after every check `write_file` runs.
@@ -518,7 +575,27 @@ fn write_file(args: &Value, ctx: &ToolCtx) -> Result<String, ToolError> {
     let (path, text) = (str_arg(args, "path")?, str_arg(args, "text")?);
     // Held from before the check of the path, as `save_over` holds it.
     let _one = writing();
-    write_held(path, &allowed_target(path, ctx)?, text)
+    let real = allowed_target(path, ctx)?;
+    let text = as_it_was(&real, text);
+    write_held(path, &real, &text)
+}
+
+/// `text` with the byte order mark and the Windows line ends of the file at `real` it replaces: a
+/// model writes neither back, and Excel reads a CSV without its mark in the wrong character set.
+fn as_it_was<'t>(real: &Path, text: &'t str) -> std::borrow::Cow<'t, str> {
+    // No file there yet, or one the write's own checks refuse.
+    let old = fs::read_to_string(real).unwrap_or_default();
+    let mark = old.starts_with('\u{feff}') && !text.starts_with('\u{feff}');
+    let ends = old.matches('\n').count();
+    let windows = ends > 0 && ends == old.matches("\r\n").count() && !text.contains('\r');
+    if !mark && !windows {
+        return text.into();
+    }
+    let body = match windows {
+        true => text.replace('\n', "\r\n"),
+        false => text.to_owned(),
+    };
+    format!("{}{body}", if mark { "\u{feff}" } else { "" }).into()
 }
 
 /// `allowed_target` for code mode's write_file, which also makes the folders a new file goes in,

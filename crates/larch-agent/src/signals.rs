@@ -90,7 +90,8 @@ const LIFT: [&str; 6] = [
     "tools back on",
 ];
 
-/// Words that ask for a web search; "look up" and "web search" alone name a lookup or the tool.
+/// Words that ask for a web search (`web_asks`); "look up" and "web search" alone name a lookup or
+/// the tool.
 const WEB: [&str; 5] = [
     "search the web",
     "search online",
@@ -210,19 +211,168 @@ fn latest_on_web(user: &str) -> bool {
         && !said(user, &CLOCK)
 }
 
+/// Words between a refusal and the search it refuses: "you don't have to look it up".
+const REFUSAL_FILL: [&str; 17] = [
+    "have", "having", "need", "want", "to", "you", "bother", "please", "just", "ever", "even",
+    "go", "and", "try", "actually", "reason", "point",
+];
+
+/// Words that start "it support" and the like after "google": the company, not a search.
+const IT_WORK: [&str; 13] = [
+    "support",
+    "department",
+    "certificate",
+    "certificates",
+    "certification",
+    "certifications",
+    "cert",
+    "job",
+    "jobs",
+    "team",
+    "automation",
+    "professional",
+    "specialist",
+];
+
+/// How a message uses one of `WEB`'s phrases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WebAsk {
+    /// It asks for the search: "what is this? look it up".
+    Asked,
+    /// It refuses it: "no need to google it".
+    Refused,
+    /// It talks about one: "a script to search the web", "did you search the web?".
+    Told,
+}
+
+/// Each of `WEB`'s phrases in `user`, where it stands and how it is meant, read by the words before
+/// it in its own clause: "don't guess, look it up" asks, "you don't have to look it up" refuses.
+// ponytail: a list of word orders, not a grammar; a use it misses reads as asked, as every use did
+// before. Add the words a chat shows it missed.
+fn web_asks(user: &str) -> Vec<(std::ops::Range<usize>, WebAsk)> {
+    /// One word: its place, its lower case, and whether a clause starts at it.
+    struct Word {
+        at: std::ops::Range<usize>,
+        word: String,
+        starts: bool,
+    }
+    let mut words: Vec<Word> = Vec::new();
+    let (mut end, mut from) = (0, None);
+    // One character past the end, so the last word closes too.
+    for (i, c) in user.char_indices().chain([(user.len(), ' ')]) {
+        match (c.is_alphanumeric(), from) {
+            (true, None) => from = Some(i),
+            (false, Some(start)) => {
+                let gap = &user[end..start];
+                words.push(Word {
+                    at: start..i,
+                    word: user[start..i].to_lowercase(),
+                    starts: words.is_empty()
+                        || gap.contains(['.', '?', '!', ';', ':', ',', '\n', '(', ')', '\u{2014}']),
+                });
+                (end, from) = (i, None);
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for phrase in WEB {
+        let phrase: Vec<&str> = phrase.split(' ').collect();
+        for i in 0..words.len() {
+            let Some(hit) = words.get(i..i + phrase.len()) else {
+                break;
+            };
+            let same = hit.iter().zip(&phrase).all(|(w, p)| w.word == *p);
+            if !same || hit[1..].iter().any(|w| w.starts) {
+                continue;
+            }
+            let after = (words.get(i + phrase.len())).filter(|w| !w.starts);
+            if phrase == ["google", "it"] {
+                let shouted = !user.chars().any(char::is_lowercase);
+                let named = after.is_some_and(|w| IT_WORK.contains(&w.word.as_str()));
+                if named || (!shouted && &user[hit[1].at.clone()] == "IT") {
+                    continue;
+                }
+            }
+            let start = (0..=i).rev().find(|&j| words[j].starts).unwrap_or(0);
+            let before: Vec<&str> = words[start..i].iter().map(|w| w.word.as_str()).collect();
+            let at = hit[0].at.start..hit[phrase.len() - 1].at.end;
+            found.push((at, web_ask(&before)));
+        }
+    }
+    found.sort_by_key(|(at, _)| at.start);
+    found
+}
+
+/// How a phrase of `WEB` is meant after the words `before` it in its clause.
+fn web_ask(before: &[&str]) -> WebAsk {
+    let fill = (before.iter().rev())
+        .take_while(|w| REFUSAL_FILL.contains(w))
+        .count();
+    let (head, fill) = before.split_at(before.len() - fill);
+    let refused = match head {
+        [.., "never" | "without"] => true,
+        // "Why not google it?"; "if not look it up".
+        [.., "why" | "if", "not"] => false,
+        [.., "not"] => true,
+        [.., "no"] => matches!(fill.first(), Some(&("need" | "reason" | "point"))),
+        // "I don't want to google it" says who does not search, not that no one may.
+        [.., who, "don" | "didn" | "needn" | "shouldn", "t"] | [.., who, "dont"]
+            if ["i", "we", "they"].contains(who) =>
+        {
+            fill.contains(&"you")
+        }
+        [.., "don" | "didn" | "needn" | "shouldn", "t"] | [.., "dont"] => true,
+        _ => false,
+    };
+    if refused {
+        return WebAsk::Refused;
+    }
+    let told = match before {
+        // "Can you search the web", "you can search the web", "I want you to look it up".
+        [
+            ..,
+            "you",
+            "to" | "can" | "could" | "should" | "must" | "may",
+        ] => false,
+        // "Feel free to search the web", "use the internet to look it up".
+        [
+            ..,
+            "try" | "need" | "have" | "want" | "like" | "free" | "tool" | "tools" | "web"
+            | "internet" | "google",
+            "to",
+        ] => false,
+        [
+            ..,
+            "did" | "do" | "does" | "when" | "if" | "how" | "ever",
+            "you",
+        ] => true,
+        [
+            ..,
+            "that" | "which" | "who" | "i" | "we" | "they" | "it" | "me" | "people" | "users",
+        ] => true,
+        [.., "ll" | "could" | "should" | "does" | "did" | "to"] => true,
+        [_, .., "can"] => true,
+        _ => false,
+    };
+    match told {
+        true => WebAsk::Told,
+        false => WebAsk::Asked,
+    }
+}
+
 /// Whether `user`'s own words ask for the web ("look it up", "search the web").
 pub(crate) fn asks_web(user: &str) -> bool {
-    said(user, &WEB)
+    (web_asks(user).iter()).any(|(_, ask)| *ask == WebAsk::Asked)
 }
 
 /// `user` without the words that ask for a search ("look it up"), which a search engine would
 /// read as part of the subject; empty when they are all there is.
 pub(crate) fn web_question(user: &str) -> String {
     let mut text = user.to_owned();
-    for phrase in WEB {
-        // ASCII lower case keeps each byte in its place.
-        while let Some(at) = text.to_ascii_lowercase().find(phrase) {
-            text.replace_range(at..at + phrase.len(), " ");
+    for (at, ask) in web_asks(user).into_iter().rev() {
+        if ask == WebAsk::Asked {
+            text.replace_range(at, " ");
         }
     }
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -236,7 +386,8 @@ pub(crate) fn web_question(user: &str) -> String {
 
 /// The user's "no tools" or "no web search" in `user`, and how long it holds.
 pub(crate) fn limit(user: &str) -> Option<Limit> {
-    let web = match (said(user, &NO_TOOLS), said(user, &NO_WEB)) {
+    let refused = || (web_asks(user).iter()).any(|(_, ask)| *ask == WebAsk::Refused);
+    let web = match (said(user, &NO_TOOLS), said(user, &NO_WEB) || refused()) {
         (true, _) => false,
         (false, true) => true,
         (false, false) => return None,
@@ -364,6 +515,13 @@ pub(crate) fn about_files(user: &str) -> bool {
     (mine || said(user, &THIS_FILE)) && said(user, &READS) && !said(user, &NOT_READS)
 }
 
+/// Whether `user` holds the text it asks about, after a colon: "summarize these notes: buy milk,
+/// call Ana, pay the rent".
+fn carries_text(user: &str) -> bool {
+    user.split_once(':')
+        .is_some_and(|(ask, text)| about_files(ask) && text.split_whitespace().count() >= 3)
+}
+
 /// Words too common to name a paper by its file: "help me write a paper" is not paper.pdf.
 const COMMON: [&str; 8] = [
     "papers",
@@ -436,8 +594,9 @@ pub(crate) fn user_paths(user: &str) -> Vec<&str> {
 
 /// What `user`'s plain words hold the turn's first step to, in this order: a folder or file in
 /// the home folder that is there and outside the allowed folders gets the fixed text, unless the
-/// message is pasted text or a how-to question, and so does a question about the user's files
-/// (`about_files`) in a chat with nothing attached (`NO_FOLDER`); a web search (not "why did you search"), or a
+/// message is pasted text or a how-to question, and so does a short question about the user's files
+/// (`about_files`) in a chat with nothing attached (`NO_FOLDER`), unless the message holds the text
+/// itself or a link to it; a web search (`asks_web`, not "why did you search"), or a
 /// dispute of a fact that changes, web_answer; a sentence that asks to "remember that",
 /// remember; a PDF path, or a URL of a host on the web in a message that asks for its page
 /// (`reads_page`: one that only mentions a link leaves reading it to the model), read_papers,
@@ -481,13 +640,15 @@ pub(crate) fn force(user: &str, ctx: &ToolCtx, papers: &[String], first: bool) -
     let paper = (read_before && said(user, &PAPER))
         || (papers.iter().map(|p| spoken(p)))
             .any(|p| names_a_paper(p.trim()) && said(user, &[p.trim()]));
-    if ctx.allowed.is_empty() && (outside.is_some() || (about_files(user) && plain)) {
+    // Pasted text is the message's own, on one line too, and a link opens without a folder.
+    let files = about_files(user) && plain && !carries_text(user);
+    if ctx.allowed.is_empty() && (outside.is_some() || (files && short(user) && !url)) {
         Some(Force::Fixed(NO_FOLDER.into()))
     } else if let Some(p) = outside {
         Some(Force::Fixed(format!(
             "{p} is not attached to this chat, so I can't read it. Attach it, then ask again."
         )))
-    } else if (said(user, &WEB) && !said(user, &["why did you"])) || said(user, &DISPUTE) {
+    } else if (asks_web(user) && !said(user, &["why did you"])) || said(user, &DISPUTE) {
         Some(Force::Tool("web_answer"))
     } else if asks_to_remember(user) {
         Some(Force::Tool("remember"))
@@ -500,7 +661,7 @@ pub(crate) fn force(user: &str, ctx: &ToolCtx, papers: &[String], first: bool) -
         Some(Force::Tool("web_answer"))
     } else if paper {
         Some(Force::Tool("read_papers"))
-    } else if about_files(user) && plain {
+    } else if files && !ctx.allowed.is_empty() {
         Some(Force::Any)
     } else {
         None
@@ -1283,6 +1444,66 @@ mod tests {
         ] {
             assert_eq!(force(user, &ctx, &papers, false), None, "{user}");
         }
+    }
+
+    /// A search phrase is read with the words before it: a refusal limits the turn, words about a
+    /// search do nothing, and a request keeps every word of its subject.
+    #[test]
+    fn a_search_phrase_is_read_in_its_clause() {
+        for user in [
+            "Never search the web for this. What does a positive ANA test mean?",
+            "You don't have to look it up, what does a positive ANA test mean?",
+            "No need to google it: what does a positive ANA test mean?",
+            "Without having to look it up, what does a positive ANA test mean?",
+            "I'd rather you didn't search the web. What does a positive ANA test mean?",
+            "Don't bother to look it up, what does a positive ANA test mean?",
+            "Please avoid a web search and don't search online: what is lupus?",
+        ] {
+            assert!(!asks_web(user), "{user}");
+            assert!(limit(user).is_some_and(|l| l.web), "{user}");
+        }
+        for user in [
+            "Is the Google IT support certificate worth it?",
+            "Write a cover letter for a Google IT support job",
+            "Write a Python script to search the web for images",
+            "How do I make a voice app that can search the internet?",
+        ] {
+            assert!(!asks_web(user), "{user}");
+            assert_eq!(limit(user), None, "{user}");
+        }
+        for (user, subject) in [
+            ("look it up: who runs Google Italy", "who runs Google Italy"),
+            (
+                "Don't guess, look it up: who won?",
+                "Don't guess, : who won?",
+            ),
+            (
+                "why not google it? what is lupus",
+                "why not ? what is lupus",
+            ),
+        ] {
+            assert!(asks_web(user), "{user}");
+            assert_eq!(limit(user), None, "{user}");
+            assert_eq!(web_question(user), subject, "{user}");
+        }
+    }
+
+    /// Text pasted after a colon is the document: nothing is missing, so nothing is refused.
+    #[test]
+    fn a_document_pasted_in_the_message_needs_no_folder() {
+        let ctx = ToolCtx {
+            allowed: Vec::new(),
+            data_dir: tool::expand_home("~").unwrap(),
+            source: String::new(),
+        };
+        let lease = "The landlord will raise the rent by 4 percent from March. ".repeat(20);
+        let user = format!("Summarize this document: {lease}");
+        assert_eq!(force(&user, &ctx, &[], false), None);
+        let unattached = Some(Force::Fixed(NO_FOLDER.into()));
+        assert_eq!(
+            force("Summarize this document", &ctx, &[], false),
+            unattached
+        );
     }
 
     /// bench/agent/no-folders.jsonl: with nothing attached, a question about the user's files gets

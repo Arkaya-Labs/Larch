@@ -2077,3 +2077,54 @@ fn dot_is_an_attached_file_itself() {
         .unwrap();
     assert!(found.contains("$7,000"), "{found}");
 }
+
+/// read_file shows text, and says what it cannot show instead of an empty or garbled result.
+#[test]
+fn read_file_says_what_it_cannot_show() {
+    let f = Fixture::new();
+    let read = |args| f.call("read_file", args);
+    let mut zip = b"PK\x03\x04\x14\x00\x06\x00".to_vec();
+    zip.extend((0..6000u32).map(|n| (n.wrapping_mul(2654435761) >> 24) as u8));
+    fs::write(f.root().join("budget.xlsx"), zip).unwrap();
+    let e = read(json!({"path": "budget.xlsx"}))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("not a text file"), "{e}");
+    // What PowerShell's `>` writes, in both byte orders.
+    for (mark, bytes) in [
+        ([0xff, 0xfe], u16::to_le_bytes as fn(u16) -> [u8; 2]),
+        ([0xfe, 0xff], u16::to_be_bytes),
+    ] {
+        let mut text = mark.to_vec();
+        text.extend("total: 42\r\n".encode_utf16().flat_map(bytes));
+        fs::write(f.root().join("out.txt"), text).unwrap();
+        assert_eq!(read(json!({"path": "out.txt"})).unwrap(), "total: 42\r\n");
+    }
+    fs::write(f.root().join("two.txt"), "one\ntwo\n").unwrap();
+    let e = (read(json!({"path": "two.txt", "start_line": 50})).unwrap_err()).to_string();
+    assert!(e.contains("has 2 lines"), "{e}");
+    let long = format!("{{\"a\":\"{}\"}}", "x".repeat(20_000));
+    fs::write(f.root().join("data.json"), &long).unwrap();
+    let got = read(json!({"path": "data.json"})).unwrap();
+    assert!(
+        got.contains(&format!("line 1 is {} bytes long", long.len())),
+        "{got}"
+    );
+    assert!(got.len() <= 8000, "{}", got.len());
+}
+
+/// A model writes back neither a byte order mark nor "\r\n": the file keeps both.
+#[test]
+fn a_rewrite_keeps_the_byte_order_mark_and_line_ends() {
+    let f = Fixture::new();
+    let p = f.root().join("a.csv");
+    let write = |text: &str| {
+        (f.call("write_file", json!({"path": "a.csv", "text": text}))).unwrap();
+        fs::read_to_string(&p).unwrap()
+    };
+    fs::write(&p, "\u{feff}a,b\r\n1,2\r\n").unwrap();
+    assert_eq!(write("a,b\n1,3\n"), "\u{feff}a,b\r\n1,3\r\n");
+    // Mixed ends are no style to keep.
+    fs::write(&p, "a\r\nb\n").unwrap();
+    assert_eq!(write("c\nd\n"), "c\nd\n");
+}

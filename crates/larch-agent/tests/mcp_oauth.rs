@@ -150,6 +150,9 @@ fn serve(fake: Arc<Mutex<Fake>>, s: TcpStream) {
             reply(&s, "200 OK", &json_h(), &b.to_string());
         }
         ("POST", "/as/register") => {
+            // A strict service takes a loopback redirect from a native app only.
+            let asked: Value = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(asked["application_type"], "native", "{asked}");
             reply(&s, "201 Created", &json_h(), r#"{"client_id":"client-1"}"#)
         }
         ("GET", "/as/authorize") => {
