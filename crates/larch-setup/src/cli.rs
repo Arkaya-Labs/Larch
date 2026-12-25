@@ -84,6 +84,9 @@ enum Command {
         purge: bool,
     },
     Status,
+    /// Finish or undo a change that was stopped, then print the installed state as `status` does.
+    #[command(hide = true)]
+    Recover,
     /// Open the installer window from this release's signed setup package.
     Window {
         /// Release channel: stable, or candidate for testers.
@@ -109,6 +112,13 @@ fn emit(json: bool, value: serde_json::Value) {
     if json {
         println!("{value}");
     }
+}
+/// What the user should know about a change that went through: text already printed on stderr.
+fn emit_warning(json: bool, message: &str) {
+    emit(
+        json,
+        serde_json::json!({"event": "warning", "message": message}),
+    );
 }
 /// Download progress as `event` lines, at most one per whole percent.
 fn progress(json: bool, component: &str, total: u64) -> impl FnMut(u64, u64) -> bool {
@@ -226,7 +236,7 @@ fn hooks(
         Limits::default(),
     ))
 }
-fn recover(t: &Transaction, roots: &Roots) -> Result<()> {
+fn recover(t: &Transaction, roots: &Roots, json: bool) -> Result<()> {
     let path = t.root().join("journal.json");
     if !path.exists() {
         return Ok(());
@@ -234,9 +244,26 @@ fn recover(t: &Transaction, roots: &Roots) -> Result<()> {
     let j: Journal = serde_json::from_slice(&fs::read(path)?)?;
     let mut h = hooks(j.to.clone(), t.receipt()?, j.txn.clone(), roots)?;
     let direction = t.recover(&mut h, unpack::staged_ok)?;
-    h.report_warnings()?;
+    for warning in h.report_warnings() {
+        emit_warning(json, &warning);
+    }
     eprintln!("Recovered transaction {}: {direction:?}", j.txn);
     Ok(())
+}
+/// Settles what an earlier run left, before a new change: finishes or undoes a transaction that was
+/// stopped, and finishes an uninstall that has removed every component but not its own records.
+/// Returns the installed state, and whether it finished an uninstall.
+fn begin(t: &Transaction, roots: &Roots, json: bool) -> Result<(Option<Receipt>, bool)> {
+    running::clean_old(t)?;
+    recover(t, roots, json)?;
+    files::clean_staging(t, roots, None)?;
+    let receipt = t.receipt()?;
+    if receipt.as_ref().is_none_or(|r| !r.components.is_empty()) {
+        return Ok((receipt, false));
+    }
+    cleanup_install(t, roots)?;
+    eprintln!("Finished removing Larch");
+    Ok((None, true))
 }
 fn saved(client: &Client, root: &Path) -> Result<Manifest> {
     client.saved(
@@ -339,14 +366,10 @@ fn stage(
     }
     Ok(archives)
 }
-fn cleanup_install(t: &Transaction, old: &Receipt, roots: &Roots) -> Result<()> {
-    for c in old.components.values() {
-        files::empty_dirs(&c.dest)?;
-    }
+/// Removes setup's own records of an installation whose components are gone, the receipt last, so
+/// that a run stopped here is finished by the next one.
+fn cleanup_install(t: &Transaction, roots: &Roots) -> Result<()> {
     files::clean_staging(t, roots, Some(""))?;
-    for name in [".staging", ".previous", ".trash"] {
-        files::empty_dirs(&t.root().join(name))?;
-    }
     for name in [
         "manifest.json",
         "manifest.minisig",
@@ -359,6 +382,7 @@ fn cleanup_install(t: &Transaction, old: &Receipt, roots: &Roots) -> Result<()> 
         "setup.log.lock",
         "receipt.json.tmp",
         "journal.json.tmp",
+        "receipt.json",
     ] {
         let p = t.root().join(name);
         t.check_path(&p)?;
@@ -372,10 +396,61 @@ fn cleanup_install(t: &Transaction, old: &Receipt, roots: &Roots) -> Result<()> 
             Err(e) => return Err(e.into()),
         }
     }
+    // The components' folders, and those setup worked in. The lock keeps the root itself.
+    files::empty_dirs(t.root())?;
     if cfg!(target_os = "macos") {
-        files::empty_dirs(&roots.home.join("Applications/.larch-staging"))?;
+        let applications = roots.home.join("Applications");
+        files::empty_dirs(&applications.join("Larch.app"))?;
+        files::empty_dirs(&applications.join(".larch-staging"))?;
     }
     Ok(())
+}
+/// The end of an uninstall, once `cleanup_install` has removed the receipt: the data when `purge`
+/// names the unrecognized files to delete with it, then setup's folder. The folder goes even if some
+/// of the data stays, which is reported last.
+fn leave(
+    t: Transaction,
+    old: Option<&Receipt>,
+    roots: &Roots,
+    purge: Option<&[PathBuf]>,
+    json: bool,
+) -> Result<()> {
+    let purged = purge.map_or(Ok(()), |files| models::purge(roots, old, files, json));
+    running::finish_uninstall(&t)?;
+    let root = t.root().to_owned();
+    fs::remove_file(root.join(".lock"))?;
+    drop(t);
+    files::empty_dirs(&root)?;
+    files::leftovers(&root)?;
+    purged
+}
+/// An uninstall with no component left to remove: one that was stopped and `begin` finished, or a
+/// purge of the data an earlier uninstall kept.
+fn uninstall_rest(
+    t: Transaction,
+    roots: &Roots,
+    args: &Args,
+    purge: bool,
+    finished: bool,
+) -> Result<()> {
+    if !purge && !finished {
+        return Err(Error::Refused("nothing is installed".into()));
+    }
+    let purge = purge || (!args.yes && !args.dry_run && models::ask_purge(roots)?);
+    let files = if purge {
+        models::plan_purge(roots, None, args.yes)?
+    } else {
+        Vec::new()
+    };
+    if args.dry_run {
+        return Ok(());
+    }
+    if purge && !args.yes && !ask("Apply this plan?")? {
+        eprintln!("Nothing changed.");
+        return Ok(());
+    }
+    cleanup_install(&t, roots)?;
+    leave(t, None, roots, purge.then_some(files.as_slice()), args.json)
 }
 /// The review screen's line under --dry-run --json: the plan's sizes, the hardware choice and the
 /// models that fit.
@@ -445,12 +520,22 @@ fn mutate(
         drop(t);
         return running::forward(child);
     }
-    running::clean_old(&t)?;
-    recover(&t, roots)?;
-    files::clean_staging(&t, roots, None)?;
-    let old = t.receipt()?;
+    let (old, finished) = begin(&t, roots, args.json)?;
     let app = old.as_ref().and_then(|r| r.components.get("app")).cloned();
     let outcome = (|| -> Result<()> {
+        if let (
+            None,
+            Request::Uninstall {
+                component: None,
+                purge,
+            },
+        ) = (&old, &req)
+        {
+            return uninstall_rest(t, roots, args, *purge, finished);
+        }
+        if old.is_none() && !matches!(req, Request::Install { .. }) {
+            return Err(Error::Refused("nothing is installed; run install".into()));
+        }
         let machine = detect::detect_machine()?;
         let mut client = Client::from_env()?;
         let channel = match command {
@@ -699,7 +784,9 @@ fn mutate(
             }
             return Err(error);
         }
-        h.report_warnings()?;
+        for warning in h.report_warnings() {
+            emit_warning(args.json, &warning);
+        }
         files::clean_downloads(&archives)?;
         files::empty_dirs(&t.root().join(".staging"))?;
         if matches!(
@@ -709,18 +796,14 @@ fn mutate(
                 ..
             }
         ) {
-            if purge {
-                models::purge(roots, old.as_ref(), &unrecognized)?;
-            }
-            cleanup_install(&t, old.as_ref().unwrap_or(&plan.to), roots)?;
-            fs::remove_file(t.root().join("receipt.json"))?;
-            txn::sync_parent(&t.root().join("receipt.json"))?;
-            running::finish_uninstall(&t)?;
-            let root = t.root().to_owned();
-            fs::remove_file(root.join(".lock"))?;
-            drop(t);
-            files::empty_dirs(&root)?;
-            files::leftovers(&root)?;
+            cleanup_install(&t, roots)?;
+            leave(
+                t,
+                old.as_ref(),
+                roots,
+                purge.then_some(unrecognized.as_slice()),
+                args.json,
+            )?;
         } else {
             if let Some(model) = model
                 && let Err(e) = models::get(&t, roots, &model, true, args.json)
@@ -769,7 +852,7 @@ pub fn run() -> Result<()> {
             } else {
                 None
             };
-            let r = files::receipt(&root)?;
+            let r = files::receipt(&root)?.filter(|r| !r.components.is_empty());
             if args.json {
                 println!("{}", serde_json::to_string(&r)?);
             } else if let Some(r) = r {
@@ -783,6 +866,17 @@ pub fn run() -> Result<()> {
             } else {
                 println!("Not installed");
             }
+            Ok(())
+        }
+        Command::Recover => {
+            let t = acquire(&root, args.txn_child)?;
+            if cfg!(windows) && !args.txn_child {
+                let child = running::restart(&t, &id(), Os::current()?, None, &args)?;
+                drop(t);
+                return running::forward(child);
+            }
+            let (receipt, _) = begin(&t, &roots, args.json)?;
+            emit(args.json, serde_json::to_value(receipt)?);
             Ok(())
         }
         Command::Update { check: true, .. } => {
@@ -831,14 +925,29 @@ pub fn main() {
     if let Err(error) = &result {
         let token = env::var("LARCH_RELEASES_TOKEN").ok();
         let busy = matches!(error, Error::Busy | Error::InUse(_));
+        let removed = matches!(error, Error::DataLeft(_));
         emit(
             env::args_os().any(|a| a == "--json"),
-            serde_json::json!({"event": "error", "message": crate::log::clean(&error.to_string(), token.as_deref()), "busy": busy}),
+            serde_json::json!({
+                "event": "error",
+                "message": crate::log::clean(&error.to_string(), token.as_deref()),
+                "busy": busy,
+                // Another setup holds the lock, rather than Larch itself.
+                "setup": matches!(error, Error::Busy),
+                // Larch is gone all the same; only data is left.
+                "removed": removed,
+            }),
         );
         if busy {
             eprintln!(
                 "{}; state: unchanged; next: close the holder and retry",
                 crate::log::sentence(&crate::log::clean(&error.to_string(), token.as_deref()))
+            );
+        } else if removed {
+            // Not logged: setup's folder is gone, and its log would make it again.
+            eprintln!(
+                "{}",
+                crate::log::clean(&error.to_string(), token.as_deref())
             );
         } else {
             let root =

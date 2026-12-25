@@ -105,7 +105,8 @@ pub(super) fn forward(child: Option<Child>) -> Result<()> {
 pub(super) fn clean_old(t: &Transaction) -> Result<()> {
     let dir = t.root().join(".run");
     t.check_path(&dir.join("scope"))?;
-    let current = fs::canonicalize(env::current_exe()?)?;
+    // None once the running setup's own file is gone, as after the uninstall it just finished.
+    let current = fs::canonicalize(env::current_exe()?).ok();
     let entries = match fs::read_dir(&dir) {
         Ok(v) => v,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -128,7 +129,7 @@ pub(super) fn clean_old(t: &Transaction) -> Result<()> {
         });
         if stem.is_some_and(files::is_txn)
             && e.file_type()?.is_file()
-            && fs::canonicalize(e.path())? != current
+            && fs::canonicalize(e.path()).ok() != current
         {
             match fs::remove_file(e.path()) {
                 Ok(()) => txn::sync_parent(&e.path())?,
@@ -147,8 +148,10 @@ pub(super) fn clean_old(t: &Transaction) -> Result<()> {
 /// Deletes the running copy on Unix or schedules one-file Windows cleanup after exit.
 pub(super) fn finish_uninstall(t: &Transaction) -> Result<()> {
     clean_old(t)?;
-    let exe = fs::canonicalize(env::current_exe()?)?;
     let dir = t.root().join(".run");
+    let Ok(exe) = fs::canonicalize(env::current_exe()?) else {
+        return Ok(());
+    };
     if exe.parent() != Some(dir.as_path()) {
         return Ok(());
     }
