@@ -518,7 +518,7 @@ impl Record {
     }
 
     /// The step the detail panel opens on: `picked` while it is one of this run's, else the one
-    /// that needs attention, the one running, the last finished, or the first.
+    /// that needs attention or was stopped, the one running, the last finished, or the first.
     pub fn focus_step(&self, picked: Option<&str>) -> Option<&str> {
         if let Some(node) = picked.and_then(|p| self.nodes.iter().find(|n| n.id == p)) {
             return Some(&node.id);
@@ -535,7 +535,7 @@ impl Record {
                 .copied()
                 .find(|id| want.contains(&self.step_state(id)))
         };
-        find(&[StepState::NeedsYou, StepState::Failed])
+        find(&[StepState::NeedsYou, StepState::Failed, StepState::Stopped])
             .or_else(|| find(&[StepState::Running, StepState::Paused]))
             .or_else(|| {
                 order

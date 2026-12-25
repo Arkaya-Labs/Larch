@@ -899,6 +899,8 @@ fn edit(
     if s.tasks.edit.as_ref().is_some_and(|e| e.opened == opened)
         && id(&s.task_editing) == id(&editing)
     {
+        // A run or a click may have moved the schedule on: the save is for it as it is now.
+        s.task_editing = editing;
         return;
     }
     fill(s, opened.clone(), cx);
@@ -2317,7 +2319,7 @@ fn step_detail(s: &Ecl, record: &Record, th: &Theme, cx: &mut Context<Ecl>) -> D
                 StepState::Running => Some("Working on it…".into()),
                 StepState::Upcoming => Some("Not started yet.".into()),
                 StepState::Skipped => Some("A condition took this step off the path.".into()),
-                StepState::Stopped => Some("This step was stopped before it finished.".into()),
+                StepState::Stopped => Some("This step did not finish.".into()),
                 StepState::NotRun => Some("The task ended before this step ran.".into()),
                 _ => None,
             });
@@ -2580,7 +2582,9 @@ fn blocks(s: &Ecl, first: NaiveDate, days: i64) -> Vec<Block> {
         let Some((rule, policy)) = s.task_rules.get(&item.id) else {
             continue;
         };
-        let owed = owed(rule, policy, next_due(item), now);
+        // A run that waits for the user takes the late one's place, unless they queue.
+        let held = policy.overlap == Overlap::Skip && s.tasks.held_by(&item.id).is_some();
+        let owed = owed(rule, policy, next_due(item), now).filter(|_| !held);
         let runs = s.tasks.runs_of(&item.id);
         let ran: Vec<i64> = runs
             .iter()
@@ -2645,6 +2649,17 @@ fn occurrences(rule: &Schedule, ran: &[i64], from: DateTime<Utc>, to: DateTime<U
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// What a run that waits for the user does to its schedule's next times, which `overlap` decides.
+fn held_words(overlap: Option<&Overlap>) -> &'static str {
+    match overlap {
+        Some(Overlap::Parallel { .. }) => "A run waits for you.",
+        Some(Overlap::Queue { .. } | Overlap::BufferLatest) => {
+            "A run waits for you. The next ones are held back until it is finished or stopped."
+        }
+        _ => "A run waits for you. The next times are skipped until it is finished or stopped.",
+    }
 }
 
 /// The first past occurrence (in unix seconds) the service will still make a run for, given when
@@ -3249,10 +3264,7 @@ fn schedule_detail(s: &Ecl, item: &ScheduledRecord, th: &Theme, cx: &mut Context
             }),
         ));
     if let Some(run) = s.tasks.held_by(&item.id) {
-        let side_by_side = matches!(
-            s.task_rules.get(&item.id),
-            Some((_, policy)) if matches!(policy.overlap, Overlap::Parallel { .. })
-        );
+        let overlap = s.task_rules.get(&item.id).map(|(_, p)| &p.overlap);
         let id = run.id.clone();
         out = out.child(
             div()
@@ -3262,12 +3274,7 @@ fn schedule_detail(s: &Ecl, item: &ScheduledRecord, th: &Theme, cx: &mut Context
                 .items_start()
                 .gap(u(10.))
                 .text_size(u(14.))
-                .child(div().text_color(th.ember).child(if side_by_side {
-                    "A run waits for you."
-                } else {
-                    "A run waits for you. The next ones are held back until it is finished or \
-                     stopped."
-                }))
+                .child(div().text_color(th.ember).child(held_words(overlap)))
                 .child(button(
                     th,
                     "schedule-held",
@@ -4023,6 +4030,7 @@ mod tests {
             open(s, &ran, cx);
             assert_eq!(fields(s, cx).goal, "Find more evidence");
             assert!(s.tasks.composing);
+            assert_eq!(s.task_editing.as_ref().map(|e| e.revision), Some(3));
             // Another task's edit takes the fields, and still knows the new task.
             edit(s, "Tidy up", &["sort".into()], "initial", &[], None, cx);
             assert_eq!(
@@ -4243,6 +4251,14 @@ mod tests {
             occurrences(&rule, &[], at(13, 0), at(15, 0)),
             [at(14, 7).timestamp()]
         );
+    }
+
+    /// The app's own schedules skip a time that comes due while a run waits; they do not queue it.
+    #[test]
+    fn a_waiting_run_says_what_becomes_of_the_next_times() {
+        let words = held_words(Some(&Policy::default().overlap));
+        assert!(words.contains("skipped") && !words.contains("held back"));
+        assert!(held_words(Some(&Overlap::Queue { max_queued: 5 })).contains("held back"));
     }
 
     /// A run that is late because the one worker is busy is still to come. After days with no
