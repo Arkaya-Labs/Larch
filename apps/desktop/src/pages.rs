@@ -1,7 +1,7 @@
 //! Models (Library, Discover, This computer), Tools (MCP, Connect apps) and Settings (with Memory).
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    AnyElement, App, Bounds, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
     MouseMoveEvent, ParentElement, PathBuilder, PathPromptOptions, Pixels, Rgba, SharedString,
     Stateful, StatefulInteractiveElement, Styled, Window, canvas, div, fill, linear_color_stop,
     linear_gradient, point, prelude::FluentBuilder, px, size,
@@ -40,6 +40,21 @@ pub(crate) fn click(
         f(s, cx);
         cx.notify()
     })
+}
+
+/// Whether click `e` confirms what `key` stands for; the first click only arms it. The second click
+/// of a double-click does neither: the armed button takes the same place, so it would confirm a
+/// question nobody has read.
+fn confirmed(s: &mut Ecl, key: &str, e: &ClickEvent) -> bool {
+    if s.armed.as_deref() != Some(key) {
+        s.armed = Some(key.to_owned());
+        return false;
+    }
+    if e.click_count() > 1 {
+        return false;
+    }
+    s.armed = None;
+    true
 }
 
 /// A page's side margin, in `u`.
@@ -690,12 +705,11 @@ fn model_card(s: &Ecl, th: &Theme, m: &ModelEntry, cx: &mut Context<Ecl>) -> Div
                                     (false, _) => "Delete",
                                 },
                                 if armed { Btn::Danger } else { Btn::Ghost },
-                                click(cx, move |s, cx| {
-                                    if s.armed.as_deref() != Some(del.as_str()) {
-                                        s.armed = Some(del.clone());
+                                cx.listener(move |s, e, _, cx| {
+                                    cx.notify();
+                                    if !confirmed(s, &del, e) {
                                         return;
                                     }
-                                    s.armed = None;
                                     let p = del.clone();
                                     let name = logic::base_name(&del).to_owned();
                                     s.call(
@@ -720,9 +734,14 @@ fn model_card(s: &Ecl, th: &Theme, m: &ModelEntry, cx: &mut Context<Ecl>) -> Div
                                 format!("load-{}", m.path),
                                 "Load",
                                 Btn::Outline,
-                                click(cx, move |s, cx| match has_copy {
-                                    true => s.use_faster(path.clone(), true, cx),
-                                    false => s.load_model(path.clone(), cx),
+                                cx.listener(move |s, e: &ClickEvent, _, cx| {
+                                    cx.notify();
+                                    match has_copy {
+                                        // A double-click on the trash icon, whose place this took.
+                                        _ if armed && e.click_count() > 1 => {}
+                                        true => s.use_faster(path.clone(), true, cx),
+                                        false => s.load_model(path.clone(), cx),
+                                    }
                                 }),
                             ))
                         })
@@ -742,6 +761,9 @@ fn model_card(s: &Ecl, th: &Theme, m: &ModelEntry, cx: &mut Context<Ecl>) -> Div
                 ),
         )
 }
+
+/// A download with more than this fetched asks before Cancel, which deletes it all.
+const MUCH: u64 = 1_000_000_000;
 
 /// The running downloads, one line each, on both Models tabs; None when nothing downloads.
 fn downloads_el(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Option<Div> {
@@ -771,6 +793,9 @@ fn downloads_el(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Option<Div> {
             .trim_end_matches(['-', '_', '.'])
             .replace(['-', '_'], " ");
         let id = id.clone();
+        let key = format!("cancel-{id}");
+        let much = d.got > MUCH;
+        let armed = much && s.armed.as_deref() == Some(key.as_str());
         div()
             .flex()
             .items_center()
@@ -819,10 +844,18 @@ fn downloads_el(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Option<Div> {
             )
             .child(button(
                 th,
-                format!("cancel-{id}"),
-                "Cancel",
-                Btn::Ghost,
-                click(cx, move |s, cx| {
+                key.clone(),
+                if armed {
+                    format!("Delete the {} fetched?", logic::gb(d.got))
+                } else {
+                    "Cancel".into()
+                },
+                if armed { Btn::Danger } else { Btn::Ghost },
+                cx.listener(move |s, e, _, cx| {
+                    cx.notify();
+                    if much && !confirmed(s, &key, e) {
+                        return;
+                    }
                     let id = id.clone();
                     s.call(cx, move |c| c.cancel_download(&id), |_, _, _| {})
                 }),
@@ -1896,13 +1929,11 @@ fn mcp_server_row(s: &Ecl, th: &Theme, srv: &McpServerStatus, cx: &mut Context<E
             "Remove"
         },
         Btn::Danger,
-        click(cx, move |s, cx| {
-            if s.armed.as_deref() != Some(key.as_str()) {
-                s.armed = Some(key.clone());
-                return;
+        cx.listener(move |s, e, _, cx| {
+            if confirmed(s, &key, e) {
+                s.mcp_remove(i.clone(), cx)
             }
-            s.armed = None;
-            s.mcp_remove(i.clone(), cx)
+            cx.notify();
         }),
     ));
     // Built where it shows, after the lines above it: a page's text registers in reading order.
@@ -3646,6 +3677,40 @@ pub fn settings(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
         selects(out, cx)
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod confirm_tests {
+    use super::*;
+
+    /// A double-click arms Delete and stops there; a click after it deletes. Another button's
+    /// click arms that one instead.
+    #[gpui::test]
+    fn a_double_click_does_not_confirm(cx: &mut gpui::TestAppContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        let click = |n: usize| {
+            ClickEvent::Mouse(gpui::MouseClickEvent {
+                down: Default::default(),
+                up: gpui::MouseUpEvent {
+                    click_count: n,
+                    ..Default::default()
+                },
+            })
+        };
+        app.update_in(cx, |s, _, _| {
+            assert!(!confirmed(s, "a", &click(1)));
+            assert!(!confirmed(s, "a", &click(2)));
+            assert_eq!(s.armed.as_deref(), Some("a"));
+            assert!(!confirmed(s, "b", &click(1)));
+            assert!(confirmed(s, "b", &click(1)));
+            assert_eq!(s.armed, None);
+            // The keyboard's click has no double.
+            let enter = ClickEvent::Keyboard(Default::default());
+            assert!(!confirmed(s, "a", &enter));
+            assert!(confirmed(s, "a", &enter));
+        });
     }
 }
 
