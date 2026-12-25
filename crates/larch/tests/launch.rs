@@ -132,6 +132,45 @@ fn serve_finds_an_ollama_model_by_its_tag() {
     fs::remove_dir_all(&home).unwrap();
 }
 
+/// An agent that is not installed is said before the model loads, which can take minutes.
+#[test]
+fn launch_looks_for_the_agent_before_it_starts_a_server() {
+    let home = scratch("no-agent");
+    // A port nothing listens on: bound, then let go.
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+    let port = port.unwrap().port().to_string();
+    let args = ["launch", "codex", "-m", "nothing:1b", "--port", &port];
+    let out = larch_command(&home, &args, None)
+        .env("PATH", &home)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("codex is not on PATH"), "{stderr}");
+    assert!(!stderr.contains("model not found"), "{stderr}");
+    fs::remove_dir_all(&home).unwrap();
+}
+
+/// `larch serve` with no GPU names the option that runs without one.
+#[test]
+fn serve_without_a_gpu_names_the_cpu_option() {
+    if larch_kernels::device_count() != Ok(0) {
+        return; // this machine has one
+    }
+    let home = scratch("no-gpu");
+    let model = home.join("m.gguf");
+    fs::write(&model, "").unwrap();
+    let out = larch(
+        &home,
+        &["serve", "-m", model.to_str().unwrap(), "--port", "0"],
+        None,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(larch::supervise::STARTUP_EXIT));
+    assert!(stderr.contains("use --cpu"), "{stderr}");
+    fs::remove_dir_all(&home).unwrap();
+}
+
 #[test]
 fn launch_without_a_server_or_a_model_says_what_to_pass() {
     let home = scratch("none");
@@ -154,10 +193,14 @@ fn launch_without_a_server_or_a_model_says_what_to_pass() {
     );
     // Codex runs as the others do: it starts a server for its model, which is not found here.
     let port = port.to_string();
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("codex"), "").unwrap();
+    fs::write(bin.join("codex.exe"), "").unwrap();
     let out = larch(
         &home,
         &["launch", "codex", "-m", "nothing:1b", "--port", &port],
-        None,
+        Some(&bin),
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());

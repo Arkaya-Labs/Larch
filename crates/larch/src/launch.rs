@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use serde_json::{Value, json};
 
@@ -95,6 +95,8 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
             opts.port
         ),
         (None, Some(model)) => {
+            // Before the load, which can take minutes.
+            ensure!(on_path(&opts.agent), "{}", not_on_path(&opts.agent));
             started = Some(start(model, opts.port, opts.seats, opts.context, err)?);
             served(opts.port, key.as_deref(), PROBE_TIMEOUT, err)?
                 .context("larch serve started but its /v1/models lists no model")?
@@ -140,11 +142,7 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
     let mut agent = match spawned {
         Ok(agent) => agent,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            bail!(
-                "{} is not on PATH; {}",
-                opts.agent,
-                install_hint(&opts.agent)
-            )
+            bail!(not_on_path(&opts.agent))
         }
         Err(e) => return Err(e).with_context(|| format!("running {}", opts.agent)),
     };
@@ -386,7 +384,7 @@ fn agent_command(agent: &str, base: &str, name: &str, context: u32, key: Option<
                 let at = claude_compacts_at(context, cap);
                 if at < CLAUDE_PROMPT {
                     eprintln!(
-                        "larch: Claude Code compacts at {at} tokens of this {context}-token context, under the up to {CLAUDE_PROMPT} its own prompt and tools take, so it may compact every turn; a larger context (a smaller model, or more free memory) avoids that"
+                        "larch: Claude Code compacts at {at} tokens of this {context}-token context, under the up to {CLAUDE_PROMPT} its own prompt and tools take, so it may compact every turn; a larger context avoids that (start the server with --context N, a smaller model or more free memory)"
                     );
                 }
             }
@@ -539,6 +537,20 @@ fn claude_compacts_at(context: u32, cap: u32) -> u32 {
 
 /// The most tokens Claude Code's system prompt and tools take before a conversation starts.
 const CLAUDE_PROMPT: u32 = 20_000;
+
+/// Whether a folder on PATH holds `agent`, by the names the spawn tries.
+fn on_path(agent: &str) -> bool {
+    let names = match cfg!(windows) {
+        true => vec![format!("{agent}.exe"), format!("{agent}.cmd")],
+        false => vec![agent.to_owned()],
+    };
+    let path = env::var_os("PATH").unwrap_or_default();
+    env::split_paths(&path).any(|dir| names.iter().any(|name| dir.join(name).is_file()))
+}
+
+fn not_on_path(agent: &str) -> String {
+    format!("{agent} is not on PATH; {}", install_hint(agent))
+}
 
 /// How to install `agent`, from its own install instructions.
 fn install_hint(agent: &str) -> &'static str {

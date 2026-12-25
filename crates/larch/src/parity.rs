@@ -27,7 +27,7 @@ use serde_json::json;
 /// Which path feeds the dump's tokens; `all` is the other four.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Mode {
-    /// One batch per prompt: the prompt-reading path.
+    /// Batches of up to 128 tokens, the engine's most for a scored prompt: the prompt-reading path.
     Prefill,
     /// One token per step: the production decode path.
     Decode,
@@ -274,8 +274,10 @@ fn gate(
             let n = replayed(mode, graphs, &s).map_err(|e| {
                 anyhow!("{e}: {eager} decode steps ran eager on a refused capture (LARCH_FIT_DIAGNOSTICS=1 prints why)")
             })?;
-            if mode == Mode::Decode {
-                in_flight(o.parallel, &s)?;
+            match mode {
+                Mode::Decode => in_flight(o.parallel, &s)?,
+                Mode::Prefill => whole_chunks(&d.prompts, &s)?,
+                _ => {}
             }
             Ok((n, mixed(mode, companions, &s)?))
         });
@@ -429,6 +431,26 @@ fn in_flight(parallel: u32, steps: &[EngineSample]) -> Result<()> {
     ensure!(
         most >= parallel,
         "--parallel {parallel}, but at most {most} runs were in flight"
+    );
+    Ok(())
+}
+
+/// The most tokens of a scored prompt the engine reads in one step (its `OBSERVE_CHUNK`), so that a
+/// score does not move with free memory.
+// ponytail: prefill mode therefore never runs a batch past 128 rows, whatever the chunk knob says.
+// Raise it with the engine's when a large-batch prompt path needs its own gate.
+const SCORED_CHUNK: usize = 128;
+
+/// Not run when prefill mode took more steps than its prompts' chunks: the engine reads a prompt in
+/// smaller pieces, without a word, where free memory does not hold its logits rows.
+fn whole_chunks(prompts: &[Prompt], steps: &[EngineSample]) -> Result<()> {
+    let n = steps.iter().filter(|s| s.n_prefill_tokens > 0).count();
+    let want: usize = (prompts.iter())
+        .map(|p| p.tokens.len().div_ceil(SCORED_CHUNK))
+        .sum();
+    ensure!(
+        n == want,
+        "prefill: the prompts ran in {n} steps, not {want}: free device memory"
     );
     Ok(())
 }
@@ -931,6 +953,23 @@ mod tests {
         assert_eq!(lines[0]["model_sha256"], sha(other));
         assert_eq!(lines[0]["ref_model_sha256"], sha(&m));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A smaller chunk stands in for a card whose free memory does not hold a prompt's logits rows.
+    #[test]
+    fn a_prompt_read_in_smaller_pieces_is_not_run() {
+        let (dir, m, d) = fixture("pieces", |_| {});
+        let start = |mut o: EngineOptions| {
+            o.knob_overrides.push((knob_id::PREFILL_CHUNK_TOKENS, 64.0));
+            larch_engine::start(o)
+        };
+        let args = [
+            "-m", &m, "--ref", &d, "--cpu", "--bound", "1", "--margin", "0", "--mode", "prefill",
+        ];
+        let (code, lines, err) = exec_with(&args, start);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!((code, lines.len()), (2, 0), "{err}");
+        assert!(err.contains("ran in 5 steps, not 4"), "{err}");
     }
 
     #[test]

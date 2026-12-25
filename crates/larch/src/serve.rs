@@ -307,10 +307,10 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
         )?;
     }
     let name = served_name(&opts.model, &model, opts.name.as_deref());
-    let device = if opts.cpu {
-        larch_kernels::CPU
-    } else {
-        opts.device.unwrap_or(0)
+    let device = match opts.cpu {
+        true => larch_kernels::CPU,
+        // Named, so a machine with no GPU is told about --cpu: the CPU is too slow to serve unasked.
+        false => crate::chat::gpu(Some(opts.device.unwrap_or(0)))?,
     };
     // The facade keeps only the compiled template; the XML body is read off its source.
     let file = File::open(&model).with_context(|| model.display().to_string())?;

@@ -302,6 +302,12 @@ fn parse_workload(path: &Path, bytes: &[u8]) -> Result<WorkloadFile> {
             !c.turns.is_empty(),
             "{at}: a conversation needs at least one assistant turn"
         );
+        // Sessions and the adapter's checks go by the id.
+        ensure!(
+            convs.iter().all(|o: &Conv| o.id != c.id),
+            "{at}: a second conversation {:?}",
+            c.id
+        );
         convs.push(c);
     }
     ensure!(!convs.is_empty(), "{}: no conversations", path.display());

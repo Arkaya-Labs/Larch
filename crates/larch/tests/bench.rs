@@ -201,6 +201,9 @@ fn workloads_parse_as_the_driver_reads_them_and_bad_lines_are_refused() {
         r#"{"id":"x","messages":[{"role":"tool","content":"a"},{"role":"assistant","max_tokens":2}]}"#,
         // assistant first
         r#"{"id":"x","messages":[{"role":"assistant","max_tokens":2}]}"#,
+        // an id used twice
+        r#"{"id":"x","messages":[{"role":"user","content":"a"},{"role":"assistant","max_tokens":2}]}
+{"id":"x","messages":[{"role":"user","content":"b"},{"role":"assistant","max_tokens":2}]}"#,
         "",
     ] {
         assert!(

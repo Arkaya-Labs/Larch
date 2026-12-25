@@ -32,7 +32,7 @@ pub struct Options {
     #[arg(short = 'm', long)]
     pub model: PathBuf,
     /// DFlash drafter GGUF for the model, or `mtp` for its own MTP block (speculative decoding):
-    /// the load keeps it at the most guessing chats, up to four, whose memory costs no chat, else
+    /// the load keeps it at the most guessing chats, up to eight, whose memory costs no chat, else
     /// at one, and loads without it where one would not fit on the GPU (LARCH_GUESS_CHATS sets the
     /// count by hand); LARCH_DRAFTER when unset.
     #[arg(long)]
@@ -907,6 +907,19 @@ impl Input {
     }
 }
 
+/// The GPU `--device` names; without one, the first, or the CPU where this machine has no GPU.
+pub(crate) fn gpu(device: Option<i32>) -> Result<i32> {
+    let count = larch_kernels::device_count().with_context(|| {
+        format!(
+            "checking GPU devices and driver: {}",
+            larch_kernels::last_error()
+        )
+    })?;
+    validate_gpu(device, count, || {
+        larch_kernels::Device::open(device.unwrap_or(0)).map(drop)
+    })
+}
+
 fn validate_gpu(
     device: Option<i32>,
     count: i32,
@@ -1013,15 +1026,7 @@ pub fn run(
         );
     }
     if !opts.cpu {
-        let count = larch_kernels::device_count().with_context(|| {
-            format!(
-                "checking GPU devices and driver: {}",
-                larch_kernels::last_error()
-            )
-        })?;
-        load.device = validate_gpu(opts.device, count, || {
-            larch_kernels::Device::open(load.device).map(drop)
-        })?;
+        load.device = gpu(opts.device)?;
         if load.device == larch_kernels::CPU {
             writeln!(
                 err,
