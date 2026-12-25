@@ -579,9 +579,12 @@ fn about_itself(assumption: &str) -> bool {
     .any(|p| a.contains(p))
 }
 
+/// The first and last year of a period.
+type Years = (u32, u32);
+
 /// The years 1900 to 2099 written in `text`, each as its first and last: "2012" is itself, "the
 /// 1990s" ten years, "the 2000s" the century.
-fn years(text: &str) -> Vec<(u32, u32)> {
+fn years(text: &str) -> Vec<Years> {
     let mut out = Vec::new();
     let mut at = 0;
     for run in text.split(|c: char| !c.is_ascii_digit()) {
@@ -619,7 +622,7 @@ const NO_START: [&str; 5] = ["before", "until", "till", "earlier", "older"];
 // ponytail: a word list, which leaves an end open when in doubt: a page of another period read is
 // a slot lost, a page dropped may be the one that answers. Grow it from briefs whose period
 // dropped a good page
-fn period(assumption: &str) -> Option<(u32, u32)> {
+fn period(assumption: &str) -> Option<Years> {
     let named = years(assumption);
     let said = words(assumption);
     let any = |of: &[&str]| said.iter().any(|w| of.contains(&w.as_str()));
@@ -653,7 +656,7 @@ const MONTHS: [&str; 12] = [
 
 /// The years a page's title and first line name of its subject: not the year of a date ("Updated
 /// March 3, 2025", "2025-03-03"), which is when the page was written.
-fn titled_years(title: &str) -> Vec<(u32, u32)> {
+fn titled_years(title: &str) -> Vec<Years> {
     let said = words(title);
     let month = |w: &str| w.len() >= 3 && MONTHS.iter().any(|m| m.starts_with(w));
     let day = |w: &str| w.len() <= 2 && w.parse::<u8>().is_ok_and(|d| (1..=31).contains(&d));
@@ -680,7 +683,7 @@ fn titled_years(title: &str) -> Vec<(u32, u32)> {
 fn off_period(assumptions: &[String], subjects: &[Subject], title: &str) -> bool {
     // Only the years assumed, not those ruled out ("...; not the 2026 M3"), and the subjects
     // they are of.
-    let assumed: Vec<(Option<(u32, u32)>, Vec<&Subject>)> = (assumptions.iter())
+    let assumed: Vec<(Option<Years>, Vec<&Subject>)> = (assumptions.iter())
         .map(|a| {
             // A space first, so that a leading "not" is found as one inside is.
             let a = format!(" {}", a.to_lowercase());
@@ -698,7 +701,7 @@ fn off_period(assumptions: &[String], subjects: &[Subject], title: &str) -> bool
     // Off-period for `of` (`None`: for any subject) when every year the title names lies outside
     // the years assumed of it.
     let off = |of: Option<&Subject>| {
-        let span: Vec<(u32, u32)> = (assumed.iter())
+        let span: Vec<Years> = (assumed.iter())
             .filter(|(_, about)| of.is_none_or(|s| about.is_empty() || about.contains(&s)))
             .filter_map(|(period, _)| *period)
             .collect();
