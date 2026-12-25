@@ -1,0 +1,13 @@
+{
+  "schema": "larch-docfollow-docs/1",
+  "docs": [
+    {"id": "p590a", "title": "IRS Publication 590-A (2025): Contributions to Individual Retirement Arrangements", "kind": "tax-guide",
+     "url": "https://www.irs.gov/pub/irs-pdf/p590a.pdf", "file": "p590a.pdf",
+     "sha256": "ca0e42873cfd66d2d9bfd082125d381f8a0c2f3b0a441d7d65ab5ccc06a0e1c7", "pages": 62,
+     "license": "US government work", "checked": "the copy dated Jan 15, 2026; irs.gov was blocked from the build container"},
+    {"id": "cuad-soupman", "title": "Soupman franchise agreement (CUAD v1)", "kind": "contract", "file": "cuad-soupman.txt", "license": "CC BY 4.0, The Atticus Project"},
+    {"id": "cuad-dova", "title": "Dova co-promotion agreement (CUAD v1)", "kind": "contract", "file": "cuad-dova.txt", "license": "CC BY 4.0, The Atticus Project"},
+    {"id": "cuad-harpoon", "title": "Harpoon development agreement (CUAD v1)", "kind": "contract", "file": "cuad-harpoon.txt", "license": "CC BY 4.0, The Atticus Project"},
+    {"id": "cuad-cobrand", "title": "Paperexchange co-branding agreement (CUAD v1)", "kind": "contract", "file": "cuad-cobrand.txt", "license": "CC BY 4.0, The Atticus Project"}
+  ]
+}

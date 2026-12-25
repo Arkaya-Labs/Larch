@@ -455,6 +455,11 @@ pub enum DocState {
     /// ready, and the next question loads the documents again. The app's own state, which the
     /// agent never reports.
     Released,
+    /// The documents just attached are being read, before any question (`App::attach`): `text`
+    /// says which pages ("Reading scanned pages: 3 of 12"). The app's own state.
+    Preparing,
+    /// They were read: the first question opens them from the caches. The app's own state.
+    Prepared,
 }
 
 impl From<larch_agent::folio::Documents> for ChatEvent {

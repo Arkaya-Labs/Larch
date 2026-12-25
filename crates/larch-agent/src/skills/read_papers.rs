@@ -178,8 +178,8 @@ pub const MAX_FILE_BYTES: u64 = 64 << 20;
 /// The character between a PDF's pages in `text_of`'s text: pdftotext's, which every reader here gives.
 pub const PAGE_BREAK: char = '\u{c}';
 
-/// Files a folder gives: papers and plain text.
-const EXTENSIONS: [&str; 5] = ["pdf", "txt", "md", "tex", "text"];
+/// Files a folder gives: papers, Word documents and plain text.
+const EXTENSIONS: [&str; 6] = ["pdf", "docx", "txt", "md", "tex", "text"];
 
 /// Every reader's system prompt; the user's focus, when given, follows it.
 pub const READER_SYSTEM: &str = "You read one research paper, essay, article or other long \
@@ -216,7 +216,7 @@ impl Default for Papers {
 }
 
 /// A paper as a reader gets it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Paper {
     /// The file, as the user's folder names it, or the page's URL; a part of a lone long document
     /// has "(part 2 of 5)" after its name.
@@ -227,6 +227,19 @@ pub struct Paper {
     pub shown: String,
     /// The text was cut to the budget.
     pub cut: bool,
+    /// It is a part of a longer document, whose references went before it was split.
+    pub part: bool,
+}
+
+impl Paper {
+    /// The text a reader's extract is of: without its references, which a part no longer has (its
+    /// contents page may name them in its second half).
+    fn body(&self) -> &str {
+        match self.part {
+            true => &self.text,
+            false => without_references(&self.text),
+        }
+    }
 }
 
 /// One reader's work.
@@ -339,7 +352,8 @@ const PDFTOTEXT_LIMIT: Duration = Duration::from_secs(60);
 
 /// The text of `file`: a PDF through poppler's `pdftotext` when it is installed, else the
 /// built-in reader, then macOS's PDFKit, each page followed by a form feed as pdftotext gives
-/// it; any other file as UTF-8 (lossy). `stop` ends `pdftotext` and PDFKit.
+/// it; a Word document (`.docx`) as `docx_text` reads it; any other file as UTF-8 (lossy).
+/// `stop` ends `pdftotext`, PDFKit and the Word readers.
 pub fn text_of(file: &Path, stop: &AtomicBool) -> Result<String, String> {
     text_in(file, &bytes_of(file)?, stop)
 }
@@ -367,12 +381,115 @@ pub(crate) fn is_pdf(file: &Path, bytes: &[u8]) -> bool {
             .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
 }
 
+/// Whether `file` is a Word document, by its extension: one without it is read as text.
+pub(crate) fn is_docx(file: &Path) -> bool {
+    (file.extension().and_then(|e| e.to_str())).is_some_and(|e| e.eq_ignore_ascii_case("docx"))
+}
+
+/// The text of the Word document `file`: macOS's `textutil` reads it on a Mac; elsewhere, or
+/// when it fails, the body's XML from the archive, through `unzip` or (Windows 10 and later, and
+/// macOS) `tar`, which Rust turns into lines (`docx_lines`). No page breaks: Word sets its pages
+/// when it lays a document out, and the file does not keep them.
+// ponytail: the body alone, no headers, footers, footnotes or comments; read those parts too
+// when a question about one misses
+fn docx_text(file: &Path, stop: &AtomicBool) -> Result<String, String> {
+    if cfg!(target_os = "macos") {
+        let mut cmd = Command::new("textutil");
+        cmd.args(["-convert", "txt", "-stdout"]).arg(file);
+        if let Ok(out) = output_until(cmd, PDFTOTEXT_LIMIT, stop) {
+            return Ok(String::from_utf8_lossy(&out).into_owned());
+        }
+    }
+    let mut unzip = Command::new("unzip");
+    crate::tool::no_window(&mut unzip)
+        .arg("-p")
+        .arg(file)
+        .arg("word/document.xml");
+    let mut tar = Command::new("tar");
+    crate::tool::no_window(&mut tar)
+        .arg("-xOf")
+        .arg(file)
+        .arg("word/document.xml");
+    let mut last = String::new();
+    for cmd in [unzip, tar] {
+        match output_until(cmd, PDFTOTEXT_LIMIT, stop) {
+            Ok(xml) if !xml.is_empty() => return Ok(docx_lines(&String::from_utf8_lossy(&xml))),
+            Ok(_) => last = "the file holds no Word document body".into(),
+            Err(e) => last = e,
+        }
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+    }
+    Err(format!(
+        "cannot read this Word document ({last}): save it as a PDF or a text file"
+    ))
+}
+
+/// The text of a Word document's body XML (`word/document.xml`): each paragraph on a line of
+/// its own, a table's row on one line with a tab between its cells, as `textutil` gives them.
+/// Only text runs count, so field codes and deleted text are left out.
+fn docx_lines(xml: &str) -> String {
+    let (mut out, mut rest, mut in_text, mut cells) = (String::new(), xml, false, 0usize);
+    while let Some(open) = rest.find('<') {
+        if in_text {
+            out.push_str(&crate::web::extract::decode(&rest[..open]));
+        }
+        let Some(close) = rest[open..].find('>') else {
+            break;
+        };
+        let tag = &rest[open + 1..open + close];
+        rest = &rest[open + close + 1..];
+        let name = tag
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .find(|n| !n.is_empty());
+        match (tag.starts_with('/'), name.unwrap_or("")) {
+            (false, "w:t") => in_text = !tag.ends_with('/'),
+            (true, "w:t") => in_text = false,
+            (false, "w:tab") => out.push('\t'),
+            (false, "w:br" | "w:cr") => out.push('\n'),
+            (false, "w:tc") => cells += 1,
+            (true, "w:tc") => {
+                cells = cells.saturating_sub(1);
+                // The space after the cell's last paragraph.
+                if out.ends_with(' ') {
+                    out.pop();
+                }
+                out.push('\t');
+            }
+            (true, "w:tr") => {
+                // The tab after the row's last cell.
+                out.pop();
+                out.push('\n');
+            }
+            (true, "w:p") => out.push(if cells > 0 { ' ' } else { '\n' }),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// `text_of` for `file`, whose bytes `bytes_of` read.
 // ponytail: the built-in reader runs in this thread and does not see `stop`; its input is at
 // most MAX_FILE_BYTES. Move it to a child process if a stop ever waits on it.
 pub(crate) fn text_in(file: &Path, bytes: &[u8], stop: &AtomicBool) -> Result<String, String> {
+    if is_docx(file) {
+        return docx_text(file, stop);
+    }
     if !is_pdf(file, bytes) {
-        return Ok(String::from_utf8_lossy(bytes).into_owned());
+        // Read as text, a Word file's zipped bytes went to the model as its words.
+        if bytes.starts_with(b"PK\x03\x04") {
+            return Err(
+                "it is a Word, Excel or other zipped file, which this app cannot read: \
+                        save it as a PDF or a text file"
+                    .into(),
+            );
+        }
+        let text = ask_docs::decoded(bytes);
+        return match text.contains('\0') {
+            true => Err("it is not a text file".into()),
+            false => Ok(text),
+        };
     }
     let mut poppler = || {
         // Another pdftotext gives no reason worth showing: the built-in reader's error is.
@@ -471,8 +588,12 @@ fn pdfkit(_: &Path, _: &AtomicBool) -> Option<String> {
     None
 }
 
+/// The most of a failed child's standard error its error keeps, in bytes.
+const SAID_BYTES: usize = 300;
+
 /// `cmd`'s output, at most `MAX_FILE_BYTES`, when it exits with success within `limit`; past
-/// the limit, or once `stop` is set, it is killed and this is an error.
+/// the limit, or once `stop` is set, it is killed and this is an error. One that fails says why in
+/// the first words of its standard error, or the error would hold an exit code alone.
 pub fn output_until(
     mut cmd: Command,
     limit: Duration,
@@ -481,9 +602,17 @@ pub fn output_until(
     let mut child = (cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null()))
+        .stderr(Stdio::piped()))
     .spawn()
     .map_err(|e| e.to_string())?;
+    let mut err = child.stderr.take().expect("stderr is piped");
+    let said = thread::spawn(move || {
+        let mut start = Vec::new();
+        let _ = (&mut err).take(4096).read_to_end(&mut start);
+        // The rest is read too: a full pipe would stall the child, and a closed one end it.
+        let _ = std::io::copy(&mut err, &mut std::io::sink());
+        start
+    });
     let out = child.stdout.take().expect("stdout is piped");
     // Read on a thread of its own: a full pipe would stall the child while it is waited on.
     let reader = thread::spawn(move || {
@@ -510,10 +639,17 @@ pub fn output_until(
         let _ = child.wait();
     }
     let bytes = reader.join().map_err(|_| "its reader failed".to_owned())?;
-    match ended? {
-        status if status.success() => bytes.map_err(|e| e.to_string()),
-        status => Err(format!("it failed: {status}")),
+    let said = said.join().unwrap_or_default();
+    let status = ended?;
+    if status.success() {
+        return bytes.map_err(|e| e.to_string());
     }
+    let said = String::from_utf8_lossy(&said);
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    Err(match &said[..said.floor_char_boundary(SAID_BYTES)] {
+        "" => format!("it failed: {status}"),
+        why => format!("it failed: {status}: {why}"),
+    })
 }
 
 /// A PDF's text by the built-in reader, each page followed by a form feed as pdftotext gives it.
@@ -559,7 +695,7 @@ pub fn without_references(text: &str) -> &str {
     for line in text.split_inclusive('\n') {
         let word = line
             .trim()
-            .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' ')
+            .trim_start_matches(|c: char| c.is_ascii_digit() || "#. ".contains(c))
             .trim_end_matches(':')
             .to_ascii_lowercase();
         if REFERENCES.contains(&word.as_str()) {
@@ -671,6 +807,16 @@ pub(crate) fn heading(line: &str) -> Option<String> {
     (numbered || SECTIONS.contains(&lower.as_str())).then_some(lower)
 }
 
+/// `line` without the marks of a Markdown heading: "Results" of "## Results", and "#1 pick" as it
+/// is. For `extract` alone: Folio's map, `blocks`' other caller, reads the marks as levels.
+fn unmarked(line: &str) -> &str {
+    let rest = line.trim_start().trim_start_matches('#');
+    match rest.starts_with(' ') {
+        true => rest,
+        false => line,
+    }
+}
+
 /// Whether a line starts a caption: "Table 2: ...", "Figure 3. ...", "Fig. 1 ...", "TABLE IV".
 fn caption(line: &str) -> bool {
     let lower = line.to_lowercase();
@@ -690,6 +836,11 @@ fn caption(line: &str) -> bool {
 
 /// `text`'s blocks: paragraphs, each heading and each caption on its own, the appendix too.
 pub(crate) fn blocks(text: &str) -> Vec<Block<'_>> {
+    blocks_as(text, |line| line)
+}
+
+/// `blocks`, each line read as a heading as `shown` gives it.
+fn blocks_as(text: &str, shown: fn(&str) -> &str) -> Vec<Block<'_>> {
     let mut out: Vec<Block> = Vec::new();
     let mut section = String::new();
     let mut nth = 0;
@@ -737,7 +888,7 @@ pub(crate) fn blocks(text: &str) -> Vec<Block<'_>> {
         let end = offset + line.len();
         if line.trim().is_empty() {
             close(text, &mut out, &mut open, offset, &section, &mut nth);
-        } else if let Some(name) = heading(line) {
+        } else if let Some(name) = heading(shown(line)) {
             close(text, &mut out, &mut open, offset, &section, &mut nth);
             headed = true;
             section = name;
@@ -775,10 +926,13 @@ pub fn extract(text: &str, tokens: u32, focus: Option<&str>) -> (String, bool) {
     if text.len() <= budget {
         return (text.to_owned(), false);
     }
-    let mut blocks = blocks(text);
-    // An appendix holds proofs and extra tables; a summary stops before it.
+    let mut blocks = blocks_as(text, unmarked);
+    // An appendix holds proofs and extra tables; a summary stops before it. One in the first half
+    // is a line of the contents page, as `without_references` takes a references heading there.
     if let Some(at) = (blocks.iter()).position(|b| {
-        b.part == Part::Heading && matches!(b.section.as_str(), "appendix" | "appendices")
+        b.part == Part::Heading
+            && b.start >= text.len() / 2
+            && matches!(b.section.as_str(), "appendix" | "appendices")
     }) {
         blocks.truncate(at);
     }
@@ -917,29 +1071,53 @@ pub fn read(
 
 /// `text` as a reader gets it, fitted to `tokens` for the user's `focus`.
 fn paper(file: PathBuf, text: String, tokens: u32, focus: Option<&str>) -> Paper {
-    let (shown, cut) = extract(without_references(&text), tokens, focus);
-    Paper {
+    let mut paper = Paper {
         file,
         text,
-        shown,
-        cut,
-    }
+        ..Paper::default()
+    };
+    (paper.shown, paper.cut) = extract(paper.body(), tokens, focus);
+    paper
 }
 
-/// `text` cut at paragraph ends into parts of about `tokens`, at most `max`: past that, the parts
-/// share the text out, and the last takes the rest, which its reader's extract then cuts.
+/// `text` cut into parts of about `tokens`, at most `max`: past that, the parts share the text out,
+/// and the last takes the rest, which its reader's extract then cuts. A part ends at a paragraph's
+/// end, or at a line's or a word's where the next paragraph is longer than a part (the text of
+/// many PDFs is one paragraph) or would leave this one less than half full (a title alone).
 pub fn parts(text: &str, tokens: u32, max: usize) -> Vec<&str> {
     let budget = (tokens as usize * TOKEN_BYTES).max(text.len().div_ceil(max.max(1)));
-    let (mut out, mut start, mut end) = (Vec::new(), 0, 0);
-    for p in text.split_inclusive("\n\n") {
-        if end > start && end + p.len() - start > budget && out.len() + 1 < max {
-            out.push(&text[start..end]);
-            start = end;
+    let mut starts = vec![0];
+    cut_parts(text, 0, &["\n\n", "\n", " "], budget, max, &mut starts);
+    let ends = starts.iter().skip(1).copied().chain([text.len()]);
+    (starts.iter().zip(ends))
+        .map(|(&start, end)| &text[start..end])
+        .collect()
+}
+
+/// Adds to `starts` where new parts start in `piece`, which is at byte `at` of the text: before
+/// the first of its pieces, as `marks` end them, that the part open there has no room for.
+fn cut_parts(
+    piece: &str,
+    mut at: usize,
+    marks: &[&str],
+    budget: usize,
+    max: usize,
+    starts: &mut Vec<usize>,
+) {
+    let Some((mark, finer)) = marks.split_first() else {
+        return;
+    };
+    for p in piece.split_inclusive(mark) {
+        let held = at - starts.last().copied().unwrap_or_default();
+        if held + p.len() > budget && starts.len() < max {
+            match finer.is_empty() || (p.len() <= budget && held >= budget / 2) {
+                true if held > 0 => starts.push(at),
+                true => {}
+                false => cut_parts(p, at, finer, budget, max, starts),
+            }
         }
-        end += p.len();
+        at += p.len();
     }
-    out.push(&text[start..]);
-    out
 }
 
 /// The URL of a paper `papers` names when it is a web link, which is fetched, not a file: an
@@ -1115,7 +1293,7 @@ pub fn refit(paper: &mut Paper, tokens: u32, real: u64, focus: Option<&str>) {
     // first budget by a smaller overshoot would cut longer than the pass before.
     let shown = (paper.shown.len() / TOKEN_BYTES) as u64;
     let scaled = shown * u64::from(tokens) / real;
-    let (shown, cut) = extract(without_references(&paper.text), scaled as u32, focus);
+    let (shown, cut) = extract(paper.body(), scaled as u32, focus);
     paper.shown = shown;
     paper.cut |= cut;
 }
@@ -1345,12 +1523,15 @@ impl Papers {
         // (the demo's time); share the parts out when a summary of several misses a long one's
         // middle
         let parted = match &papers[..] {
-            [Ok(p)] => Some(parts(without_references(&p.text), tokens, MAX_PAPERS))
-                .filter(|parts| parts.len() > 1)
-                .map(|parts| {
-                    let n = parts.len();
-                    // Every part's reader sees the document's title first, as the first part's does.
-                    let title = p.text.lines().next().filter(|l| l.starts_with("# "));
+            [Ok(p)] if p.cut => {
+                // Every part's reader sees the document's title first, as the first part's does.
+                let title = p.text.lines().next().filter(|l| l.starts_with("# "));
+                // Which takes its room of each part's.
+                let titled = title.map_or(0, |t| (t.len() + 2).div_ceil(TOKEN_BYTES));
+                let room = (tokens as usize).saturating_sub(titled) as u32;
+                let parts = parts(p.body(), room, MAX_PAPERS);
+                let n = parts.len();
+                (n > 1).then(|| {
                     (1..)
                         .zip(parts)
                         .map(|(i, text)| {
@@ -1359,10 +1540,18 @@ impl Papers {
                                 Some(title) if i > 1 => format!("{title}\n\n{text}"),
                                 _ => text.into(),
                             };
-                            paper(p.file.with_file_name(named), text, tokens, focus)
+                            let (shown, cut) = extract(&text, tokens, focus);
+                            Paper {
+                                file: p.file.with_file_name(named),
+                                text,
+                                shown,
+                                cut,
+                                part: true,
+                            }
                         })
                         .collect::<Vec<_>>()
-                }),
+                })
+            }
             _ => None,
         };
         if let Some(parted) = &parted {
@@ -1875,6 +2064,41 @@ fn add(data: &Path, chat: &str, read: &Added, stop: &AtomicBool) -> Result<Doc, 
 
 #[cfg(test)]
 mod tests {
+
+    /// Paragraphs are lines, a table's row is one line with its cells apart, entities read as
+    /// their characters, and a field's code and deleted words are left out.
+    #[test]
+    fn a_word_documents_body_reads_as_lines() {
+        let xml = concat!(
+            r#"<?xml version="1.0"?><w:document><w:body>"#,
+            r#"<w:p><w:pPr><w:tabs/></w:pPr><w:r><w:t>Rent</w:t></w:r><w:r><w:tab/>"#,
+            r#"<w:t xml:space="preserve"> $1,850 &amp; "fees" &#x2014; due</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:instrText> PAGE </w:instrText><w:delText>old</w:delText>"#,
+            r#"<w:t>Kept</w:t><w:br/><w:t>after a break</w:t></w:r></w:p>"#,
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Fee</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>$75</w:t></w:r></w:p><w:p><w:r><w:t>late</w:t></w:r></w:p>"#,
+            r#"</w:tc></w:tr></w:tbl><w:p><w:r><w:t>Last &lt;line&gt;</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        assert_eq!(
+            super::docx_lines(xml),
+            "Rent\t $1,850 & \"fees\" \u{2014} due\nKept\nafter a break\nFee\t$75 late\nLast <line>\n"
+        );
+    }
+
+    /// A body of bare "&" signs, which no Word file has but a made one may, takes time by its
+    /// length, not by its square (minutes for this one).
+    #[test]
+    fn a_word_body_of_ampersands_reads_in_linear_time() {
+        let xml = format!("<w:p><w:t>{};</w:t></w:p>", "&".repeat(2_000_000));
+        let start = std::time::Instant::now();
+        assert_eq!(super::docx_lines(&xml).len(), 2_000_002);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
+        );
+    }
 
     /// An AES-256 (R6) file with an empty user password, as manuals ship: the load decrypts it,
     /// and its text reads once, not decrypted twice into an error.

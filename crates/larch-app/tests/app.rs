@@ -553,9 +553,15 @@ fn undo_after_a_reload_never_reverts_the_new_engines_change() {
             .unwrap()
             .value
     };
-    app.load_model(&model).unwrap();
+    // The replies other tests stopped are process-wide (`workers::wait_stopped`), and a load
+    // unloads the engine before it, which one still ending refuses: each load waits for them.
+    let load = || {
+        assert!(larch_agent::workers::wait_stopped(DEADLINE));
+        app.load_model(&model).unwrap();
+    };
+    load();
     let a = set("max_batch_seqs", 4.0);
-    app.load_model(&model).unwrap();
+    load();
     let b = set("prefill_chunk_tokens", 256.0);
     // The new engine numbers its changes afresh, so only the engine tells them apart.
     assert_eq!(a.rev, b.rev);
@@ -919,6 +925,21 @@ fn qwen4_reads_images_with_its_own_projector() {
         assert_eq!(state.vision_error, None);
         send_palette(&app).unwrap();
     }
+}
+
+/// Without its projector, Qwen 4 says how to get one, but on a Mac, which does not download it, that
+/// it would not help there.
+#[test]
+fn qwen4_without_its_projector_gives_advice_that_works_here() {
+    let (dir, app, model, _) = qwen4_beside(|d| tiny::Projector::qwen(d, 5).gguf());
+    fs::remove_file(dir.0.join("models/mmproj-F16.gguf")).unwrap();
+    app.load_model(model.to_str().unwrap()).unwrap();
+    assert!(!app.app_state().vision);
+    let why = match cfg!(target_os = "macos") {
+        true => "Tiny Qwen 4 doesn't support image uploads on Mac yet.",
+        false => larch_agent::NO_VISION,
+    };
+    assert_eq!(send_palette(&app).unwrap_err(), why);
 }
 
 /// Another model's projector left in the folder (Inkling 2's, of another width) does not pair with
@@ -2419,7 +2440,7 @@ fn a_chat_starts_with_nothing_attached_and_keeps_what_is_attached_to_it() {
     assert!(app.attachments(&id).unwrap().is_empty());
     let papers = dir.0.join("papers-ml");
     fs::create_dir(&papers).unwrap();
-    for name in ["a.md", "b.txt", "c.docx"] {
+    for name in ["a.md", "b.txt", "c.pages"] {
         fs::write(papers.join(name), "text").unwrap();
     }
     let real = fs::canonicalize(&papers).unwrap().display().to_string();
@@ -2469,6 +2490,68 @@ fn a_chat_starts_with_nothing_attached_and_keeps_what_is_attached_to_it() {
     assert!(app.attachments(&id).unwrap().is_empty());
 }
 
+/// E1: an attached document is read at once, on a thread of its own, before any question: its
+/// chip says so and the chat's record already gives it its letter.
+#[test]
+fn an_attached_document_is_read_before_any_question() {
+    use larch_app::contract::DocState;
+    let dir = Temp::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let app = App::new(dir.0.clone(), CPU, move |e| {
+        let _ = tx.send(e);
+    })
+    .unwrap();
+    let id = app.new_chat(None).unwrap();
+    let lease = dir.0.join("lease.md");
+    fs::write(&lease, "Rent is $1,200 a month.\n").unwrap();
+    app.attach(&id, lease.to_str().unwrap()).unwrap();
+    let end = Instant::now() + DEADLINE;
+    let said = loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if let Event::Chat {
+            id: chat,
+            event: ChatEvent::Documents { state, text },
+        } = rx.recv_timeout(left).unwrap()
+        {
+            break (chat, state, text);
+        }
+    };
+    assert_eq!(
+        said,
+        (id.clone(), DocState::Prepared, "Ready to ask".into())
+    );
+    let record = larch_agent::folio::source::load(&dir.0, &id).unwrap();
+    assert_eq!(record.len(), 1);
+    assert_eq!(record[0].letter, "A");
+}
+
+/// A chat deleted while what is attached is still being read: the read stops, and nothing of the
+/// documents is written after the chat is gone.
+#[test]
+fn deleting_a_chat_stops_the_read_of_its_documents() {
+    let dir = Temp::new();
+    let app = App::new(dir.0.clone(), CPU, |_| {}).unwrap();
+    let id = app.new_chat(None).unwrap();
+    let papers = dir.0.join("papers");
+    fs::create_dir(&papers).unwrap();
+    let text = "Rent is $1,200 a month.\n".repeat(40_000);
+    for i in 0..20 {
+        fs::write(papers.join(format!("{i:02}.md")), &text).unwrap();
+    }
+    app.attach(&id, papers.to_str().unwrap()).unwrap();
+    let extracts = || fs::read_dir(dir.0.join("agent/extract")).map_or(0, |d| d.count());
+    let end = Instant::now() + DEADLINE;
+    while extracts() == 0 {
+        assert!(Instant::now() < end, "the read never began");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    app.delete_chat(&id).unwrap();
+    // Longer than the read took to write its first file, several times over.
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(extracts(), 0);
+    assert!(!larch_agent::folio::source::record_at(&dir.0, &id).exists());
+}
+
 #[test]
 fn detaching_a_file_forgets_what_the_chat_read_of_it_and_deleting_the_chat_its_record() {
     use larch_agent::folio::{source, store};
@@ -2481,7 +2564,7 @@ fn detaching_a_file_forgets_what_the_chat_read_of_it_and_deleting_the_chat_its_r
     app.attach(&id, file.to_str().unwrap()).unwrap();
     // What a turn on the file leaves: its text in the extract cache and the chat's record.
     let stop = std::sync::atomic::AtomicBool::new(false);
-    let doc = store(&dir.0, &id, "lease.md", &real, &stop)
+    let doc = store(&dir.0, &id, "lease.md", &real, &stop, None)
         .unwrap()
         .unwrap();
     let stamp = source::Stamp::of(&fs::metadata(&real).unwrap()).unwrap();

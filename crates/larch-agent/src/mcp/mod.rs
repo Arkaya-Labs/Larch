@@ -197,6 +197,22 @@ impl Task {
     }
 }
 
+/// The answers of one batch, sent as one array when the last of its messages is done with it: a
+/// notification and a cancelled call have none.
+struct Batch {
+    answers: Mutex<Vec<Value>>,
+    out: Out,
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        let answers = std::mem::take(&mut *lock(&self.answers));
+        if !answers.is_empty() {
+            (self.out)(Value::Array(answers));
+        }
+    }
+}
+
 /// Where a call's result goes: the request's answer, or its task.
 enum Reply {
     Answer(Value, Out),
@@ -283,12 +299,33 @@ impl Server {
         read
     }
 
-    /// Answers one message through `out`; a call answers later, from a worker.
+    /// Answers one line through `out`: a message, or the batch of them that revision 2025-03-26
+    /// has.
     fn handle(&self, line: &str, out: &Out) {
-        let message: Value = match serde_json::from_str(line) {
-            Ok(message) => message,
-            Err(e) => return out(error(Value::Null, -32700, &format!("parse error: {e}"))),
-        };
+        match serde_json::from_str(line) {
+            Ok(Value::Array(batch)) if batch.iter().any(Value::is_object) => {
+                let all = Arc::new(Batch {
+                    answers: Mutex::default(),
+                    out: out.clone(),
+                });
+                let each: Out = Arc::new(move |message| {
+                    if message.get("method").is_some() {
+                        (all.out)(message); // a call's progress does not wait for the others
+                    } else {
+                        lock(&all.answers).push(message);
+                    }
+                });
+                for message in batch {
+                    self.message(message, &each);
+                }
+            }
+            Ok(message) => self.message(message, out),
+            Err(e) => out(error(Value::Null, -32700, &format!("parse error: {e}"))),
+        }
+    }
+
+    /// Answers one message through `out`; a call answers later, from a worker.
+    fn message(&self, message: Value, out: &Out) {
         if !message.is_object() {
             return out(error(Value::Null, -32600, "a message is one JSON object"));
         }

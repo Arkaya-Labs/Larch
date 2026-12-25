@@ -398,8 +398,8 @@ impl Hub {
             }));
         }
         let mut remotes = group(parts);
-        // A projector the app does not load (another kind of vision model) neither downloads nor
-        // says the model reads images.
+        // A projector the app does not load (another kind of vision model, or on a Mac one that does
+        // not run there) neither downloads nor says the model reads images.
         for r in &mut remotes {
             if let Some(p) = r.projector.take_if(|p| !self.loads(repo, &p.path)) {
                 r.file.size_bytes -= p.size;

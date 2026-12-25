@@ -53,10 +53,11 @@ const MIN_PART: u64 = 64;
 /// Bytes of the smallest piece of a long page, so each piece moves past a whole character.
 const MIN_PIECE: usize = 256;
 
-/// An item line: an optional list mark, the item, its quote in quote marks, and its page.
+/// An item line: an optional list mark, the item, its quote in quote marks, and its page. A dash or
+/// a number is a mark only before a space: "1.5 million users" and "-3% margin" are the items' own.
 static LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"^\s*(?:[-*•]|\d+[.)])?\s*(.*?)[\s:\-–—]*["“](.+)["”]\s*(?:\[(?:[A-Z]{1,2},\s*)?pp?\.\s*(\d+))?"#,
+        r#"^\s*(?:(?:[-*]|\d+[.)])\s+|•\s*)?(.*?)[\s:\-–—]*["“](.+)["”]\s*(?:\[(?:[A-Z]{1,2},\s*)?pp?\.\s*(\d+))?"#,
     )
     .expect("a valid pattern")
 });
@@ -315,6 +316,10 @@ mod tests {
              None.\n\
              2. \u{201c}Only a quote\u{201d} [pp. 3-4]\n\
              Heat \u{2013} \"under 60 C\"\n\
+             1.5 million users: \"1.5 million people use it.\"\n\
+             - -3% margin: \"a margin of -3%\"\n\
+             -3% margin: \"a margin of -3%\"\n\
+             \u{2022}Cold: \"over 5 C\"\n\
              a line with no quote [p. 5]",
         );
         assert_eq!(
@@ -327,6 +332,14 @@ mod tests {
                 ),
                 (String::new(), "Only a quote".into(), Some(3)),
                 ("Heat".into(), "under 60 C".into(), None),
+                (
+                    "1.5 million users".into(),
+                    "1.5 million people use it.".into(),
+                    None
+                ),
+                ("-3% margin".into(), "a margin of -3%".into(), None),
+                ("-3% margin".into(), "a margin of -3%".into(), None),
+                ("Cold".into(), "over 5 C".into(), None),
             ]
         );
         let d = paged(0, &["one", "two", "three"]);

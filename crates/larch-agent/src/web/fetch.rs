@@ -3,6 +3,7 @@
 //! quote can be found again offline.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     fs,
     io::{self, Read, Write},
@@ -90,7 +91,7 @@ struct Site {
 /// A score a page lays out as one cell a line ("Aston Villa", "2", "1", "Manchester City" on
 /// mancity.com/results) on one line, "Aston Villa 2-1 Manchester City": split, the reader at no
 /// or little thinking took the line after the higher number for the winner (sport-mancity, 1 Nov).
-pub fn scores_joined(text: &str) -> std::borrow::Cow<'_, str> {
+pub fn scores_joined(text: &str) -> Cow<'_, str> {
     // A team is a short line of letters only: "$", "Rated" with a lone number after, or a third
     // number (tennis sets) is no score.
     static SPLIT: LazyLock<Regex> = LazyLock::new(|| {
@@ -387,11 +388,8 @@ fn fetch(asked: &str, want: Want, data_dir: &Path) -> Result<Page, ToolError> {
             return Err(ToolError::Fetch(refusal(&url, status)));
         }
         // Not `content_type()`, which reads a missing header as text/plain: that page is sniffed.
-        let kind = (resp
-            .header("content-type")
-            .and_then(|v| v.split(';').next()))
-        .map(|v| v.trim().to_ascii_lowercase())
-        .unwrap_or_default();
+        let header = (resp.header("content-type").unwrap_or_default()).to_ascii_lowercase();
+        let kind = header.split(';').next().unwrap_or_default().trim();
         let mut body = Vec::new();
         let mut reader = resp.into_reader();
         let failed = |e: io::Error| ToolError::Fetch(format!("{url}: {e}"));
@@ -400,7 +398,7 @@ fn fetch(asked: &str, want: Want, data_dir: &Path) -> Result<Page, ToolError> {
             .map_err(failed)?;
         // A PDF is read whole up to PDF_BYTES: a cut one has no cross reference table, which
         // sits at its end ("invalid start value" on a 3.2 MB arXiv paper, 5 Nov 2026).
-        let pdf = is_pdf(&kind, &body);
+        let pdf = is_pdf(kind, &body);
         let limit = if pdf {
             max_bytes.max(PDF_BYTES)
         } else {
@@ -417,7 +415,10 @@ fn fetch(asked: &str, want: Want, data_dir: &Path) -> Result<Page, ToolError> {
             )));
         }
         body.truncate(limit);
-        let (mut title, text) = convert(&kind, &body, &url)?;
+        let (mut title, text) = match pdf {
+            true => convert(kind, &body, &url)?,
+            false => convert(kind, &utf8(&body, charset(&header)), &url)?,
+        };
         let sha256 = larch::bench::hex(&larch::bench::sha256(&body));
         // A link can change or vanish: a document's original stays for OCR and a reopen. One
         // that cannot be kept fails no read; a follow-up that needs it says it is not kept.
@@ -432,12 +433,6 @@ fn fetch(asked: &str, want: Want, data_dir: &Path) -> Result<Page, ToolError> {
             true => published("", url.as_str()),
             false => published(&String::from_utf8_lossy(&body), url.as_str()),
         };
-        let sha256 = larch::bench::hex(&larch::bench::sha256(&body));
-        // A link can change or vanish: a document's original stays for OCR and a reopen. One
-        // that cannot be kept fails no read; a follow-up that needs it says it is not kept.
-        if want.blobs && pdf {
-            let _ = source::keep(data_dir, &sha256, &body);
-        }
         let page = Page {
             url: asked.into(),
             final_url: url.into(),
@@ -514,8 +509,9 @@ pub fn note(page: &Page) -> Option<String> {
 }
 
 /// The day `body` says it was published, `YYYY-MM-DD`: an `article:published_time` or
-/// `datePublished` (a meta tag or JSON-LD), a `<time datetime>`, else a date in `url`'s path
-/// (`/2026/9/19/`).
+/// `datePublished` (a meta tag or JSON-LD), its first `<time datetime>` unless one of them is
+/// still to come (an event's page or a schedule, whose times are the events'), else a date in
+/// `url`'s path (`/2026/9/19/`).
 pub fn published(body: &str, url: &str) -> Option<String> {
     static META: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -537,7 +533,13 @@ pub fn published(body: &str, url: &str) -> Option<String> {
         let c = re.captures(text)?;
         dates::iso(&c[1]).map(|_| c[1].to_owned())
     };
-    (iso(&META, body).or_else(|| iso(&TIME, body)))
+    let time = || {
+        // Tomorrow is a page's own today east of UTC.
+        let tomorrow = dates::iso(&larch::bench::utc_now()[..10])? + 1;
+        let to_come = |c: regex::Captures| dates::iso(&c[1]).is_some_and(|d| d > tomorrow);
+        (!TIME.captures_iter(body).any(to_come)).then(|| iso(&TIME, body))?
+    };
+    (iso(&META, body).or_else(time))
         .or_else(|| PATH.captures(url).and_then(|c| day(&c[1], &c[2], &c[3])))
 }
 
@@ -553,9 +555,29 @@ pub struct Seen {
 
 impl Seen {
     /// Adds each http and https URL written in `text`, and each word that starts "www." as an
-    /// https one.
+    /// https one: with the mark it ends in, which may be its own ("/wiki/Apple_Inc."), and
+    /// without, as the sentence's.
     pub fn read(&mut self, text: &str) {
-        self.urls.extend(urls_in(text).filter_map(|u| normal(&u)));
+        for url in urls_in(text) {
+            self.urls.extend(normal(&url));
+            self.urls.extend(normal(url.trim_end_matches(MARKS)));
+        }
+    }
+
+    /// The URLs written in `text` that are not seen, with the mark each ends in or without, each
+    /// once, in the order written, without that mark: it is most often the sentence's.
+    pub fn unseen(&self, text: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for url in urls_in(text) {
+            let bare = url.trim_end_matches(MARKS);
+            let known = [url.as_str(), bare]
+                .into_iter()
+                .any(|u| normal(u).is_some_and(|u| self.urls.contains(&u)));
+            if !known && !out.iter().any(|u| u == bare) {
+                out.push(bare.to_owned());
+            }
+        }
+        out
     }
 
     /// Whether no URL is seen yet.
@@ -584,14 +606,16 @@ fn normal(url: &str) -> Option<String> {
     Some(url.into())
 }
 
-/// The http and https URLs written in `text`, and each word that starts "www." as an https one,
-/// as a user writes a link. Each runs to whitespace, a quote, `<`, `>`, `]`, a backslash (JSON's
-/// escapes) or a `)` it did not open, less a final `.`, `,`, `;`, `:`, `!`, `?` or `'` of the
-/// sentence around it.
 /// The longest URL taken from page text, as browsers and servers commonly cap them.
 const MAX_URL: usize = 2048;
 
-fn urls_in(text: &str) -> impl Iterator<Item = String> {
+/// The marks at a URL's end that may be the sentence's around it.
+const MARKS: [char; 7] = ['.', ',', ';', ':', '!', '?', '\''];
+
+/// The http and https URLs written in `text`, and each word that starts "www." as an https one,
+/// as a user writes a link. Each runs to whitespace, a quote, `<`, `>`, `]`, a backslash (JSON's
+/// escapes) or a `)` it did not open, any final `MARKS` included.
+pub(crate) fn urls_in(text: &str) -> impl Iterator<Item = String> {
     let starts = text.match_indices("http").chain(text.match_indices("www."));
     starts.filter_map(|(at, _)| {
         // Read to `MAX_URL` at most: a page of `http://http://…` read each one to its end, a
@@ -621,7 +645,7 @@ fn urls_in(text: &str) -> impl Iterator<Item = String> {
         });
         // A run with no end within `MAX_URL` is no link.
         let end = end.or((rest.len() <= MAX_URL).then_some(rest.len()))?;
-        let url = rest[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '\'']);
+        let url = &rest[..end];
         Some(match www {
             true => format!("https://{url}"),
             false => url.to_owned(),
@@ -739,12 +763,43 @@ fn is_pdf(kind: &str, body: &[u8]) -> bool {
     kind == "application/pdf" || body.starts_with(b"%PDF-")
 }
 
+/// The charset a `Content-Type` of `header`, in lower case, names.
+fn charset(header: &str) -> Option<&str> {
+    let (_, name) = header.split_once("charset=")?;
+    name.split([';', ' '])
+        .next()
+        .map(|n| n.trim_matches(['"', '\'']))
+}
+
+/// `body` in UTF-8: as it is when it is UTF-8 already, whatever it says it is, or names no
+/// charset that is known; else from the one its byte order mark, its header (`label`) or its
+/// first kilobyte's `<meta>` names.
+fn utf8<'a>(body: &'a [u8], label: Option<&str>) -> Cow<'a, [u8]> {
+    static META: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)<meta[^>]*charset\s*=\s*["']?([a-z0-9_:\-]+)"#).expect("a valid pattern")
+    });
+    // A body cut at `max_bytes` can end inside a character.
+    if std::str::from_utf8(body).map_or_else(|e| e.error_len().is_none(), |_| true) {
+        return body.into();
+    }
+    let named = |label: &str| encoding_rs::Encoding::for_label(label.as_bytes());
+    let marked = encoding_rs::Encoding::for_bom(body).map(|(encoding, _)| encoding);
+    let encoding = marked.or_else(|| label.and_then(named)).or_else(|| {
+        let head = String::from_utf8_lossy(&body[..body.len().min(1024)]);
+        named(&META.captures(&head)?[1])
+    });
+    match encoding {
+        Some(encoding) => encoding.decode(body).0.into_owned().into_bytes().into(),
+        None => body.into(),
+    }
+}
+
 /// `convert`'s title and text, controls kept.
 fn readable(kind: &str, body: &[u8], base: &Url) -> Result<(String, String), ToolError> {
     if is_pdf(kind, body) {
         return pdf(body);
     }
-    // ponytail: UTF-8 only, others read lossily; honour the charset when such pages show up
+    // The caller put it in UTF-8 (`utf8`).
     let text = String::from_utf8_lossy(body);
     let head = text
         .get(..text.floor_char_boundary(1024))
@@ -1104,6 +1159,60 @@ mod tests {
         assert_eq!(published("<p>Saturday</p>", other), None);
     }
 
+    #[test]
+    fn a_page_that_lists_days_to_come_is_not_published_on_one_of_them() {
+        // An event page's first `<time>` is the event's day, a season page's its first game's.
+        let other = "https://a.example/x";
+        let game = r#"<time datetime="2999-06-07">7 June</time>"#;
+        assert_eq!(published(game, other), None);
+        let season = format!(r#"<time datetime="2026-08-15">15 Aug</time> {game}"#);
+        assert_eq!(published(&season, other), None);
+        // Its own date still counts.
+        let meta = r#"<meta property="article:published_time" content="2026-09-19">"#;
+        let day = published(&format!("{meta}{season}"), other);
+        assert_eq!(day.as_deref(), Some("2026-09-19"));
+    }
+
+    #[test]
+    fn a_link_that_ends_in_a_mark_opens_as_written_and_without_it() {
+        let mut seen = Seen {
+            untrusted: true,
+            ..Seen::default()
+        };
+        seen.read(
+            r#"[{"title":"Apple","url":"https://en.wikipedia.org/wiki/Apple_Inc.","snippet":""}]"#,
+        );
+        assert_eq!(
+            seen.refuses("https://en.wikipedia.org/wiki/Apple_Inc."),
+            None
+        );
+        seen.read("Read [it](https://en.wikipedia.org/wiki/Jeopardy!) or see https://a.org/x.");
+        assert_eq!(
+            seen.refuses("https://en.wikipedia.org/wiki/Jeopardy!"),
+            None
+        );
+        assert_eq!(seen.refuses("https://a.org/x"), None);
+    }
+
+    #[test]
+    fn a_page_in_another_charset_reads_in_its_own_letters() {
+        // Windows-1252, named by the page; Shift_JIS, named by the header; UTF-8 whatever is said.
+        let base = url("https://a.example/x");
+        let latin =
+            b"<html><head><meta charset=\"windows-1252\"></head><body><p>caf\xe9 \x80 5 \x96 7</p>";
+        let (_, text) = convert("text/html", &utf8(latin, None), &base).unwrap();
+        assert_eq!(text, "caf\u{e9} \u{20ac} 5 \u{2013} 7");
+        let label = charset("text/html; charset=\"shift_jis\"");
+        assert_eq!(
+            *utf8(b"\x93\xfa\x96\x7b", label),
+            *"\u{65e5}\u{672c}".as_bytes()
+        );
+        let right = "caf\u{e9}".as_bytes();
+        assert_eq!(*utf8(right, Some("iso-8859-1")), *right);
+        // Cut in the middle of a character, as at `max_bytes`: still UTF-8.
+        assert_eq!(*utf8(&right[..4], Some("iso-8859-1")), right[..4]);
+    }
+
     fn url(s: &str) -> Url {
         Url::parse(s).unwrap()
     }
@@ -1255,7 +1364,7 @@ mod tests {
         let text = "See https://a.org/x. Or [https://a.org/y](https://a.org/y), \
             [w](https://w.org/wiki/Rust_(language)) and {\"url\":\"https://b.org/z?q=1\"}\\nhttp://c.org";
         assert_eq!(
-            urls_in(text).collect::<Vec<_>>(),
+            (urls_in(text).map(|u| u.trim_end_matches(MARKS).to_owned())).collect::<Vec<_>>(),
             [
                 "https://a.org/x",
                 "https://a.org/y",

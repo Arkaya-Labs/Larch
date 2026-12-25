@@ -3737,6 +3737,7 @@ impl Engine {
         };
         let engine_id = wall_ns() as u64 ^ u64::from(std::process::id()) << 32;
         let (tx, rx) = channel();
+        let flusher = crate::lifecycle::Flusher::start().map_err(|_| LoadError::Io)?;
         let sh = Arc::new(Shared {
             health: Mutex::new(health),
             effective: RwLock::new(Arc::new(cfg)),
@@ -3752,6 +3753,7 @@ impl Engine {
                 opts.telemetry != TelemetryTier::Off,
             )),
             watch: crate::lifecycle::Watch::new(step_floor(&opts, backend, loaded.info.class)),
+            flusher,
             inbox: Mutex::new(Some(rx)),
             epoch,
             clock: opts.clock.clone(),

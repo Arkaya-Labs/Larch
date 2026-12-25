@@ -869,10 +869,14 @@ fn uses(repo: &str, ctx: Option<u64>, vision: bool) -> Vec<&'static str> {
     u
 }
 
-/// Whether a Hub repo reads images in larch: the Hub files it as image-text-to-text (the search
-/// asks for those too), or the file offered ships a projector larch loads (InternVL's, Qwen 3.5's).
+/// Whether a Hub repo reads images in larch: the file offered ships a projector larch loads here
+/// (InternVL's and Qwen 3.5's, not on a Mac), or, until its files are listed, the Hub files it as
+/// image-text-to-text (the search asks for those too).
 fn reads_images(m: &HfModel, file: Option<&HfFile>) -> bool {
-    m.tags.iter().any(|t| t == "image-text-to-text") || file.is_some_and(|f| f.mmproj.is_some())
+    file.map_or_else(
+        || m.tags.iter().any(|t| t == "image-text-to-text"),
+        |f| f.mmproj.is_some(),
+    )
 }
 
 /// A projector's own repo, and vision models whose projectors larch does not load ("-VL-" or
@@ -2331,7 +2335,7 @@ fn files_el(s: &Ecl, th: &Theme, repo: &str, cx: &mut Context<Ecl>) -> Div {
                 .text_color(th.ink3)
                 .child("Pick a quant: smaller files need less memory; bigger ones stay closer to the original model."),
         )
-        .children(list.iter().map(|f| {
+        .children(quants(list).map(|f| {
             let (rp, file) = (repo.to_owned(), f.file.clone());
             div()
                 .flex()
@@ -3662,6 +3666,37 @@ mod home_tests {
         let beside = format!("{sep}u{sep}alex2{sep}x");
         assert_eq!(super::under_home(&beside, &home), beside);
         assert_eq!(super::under_home(&under, ""), under);
+    }
+}
+
+#[cfg(test)]
+mod discover_tests {
+    use super::*;
+
+    /// The Hub's tag says a repo reads images only until its files say whether larch can: on a Mac
+    /// a Qwen's projector does not run, and its row went on offering images.
+    #[test]
+    fn a_row_reads_images_by_its_file_once_that_is_listed() {
+        let m = HfModel {
+            repo: "o/r".into(),
+            downloads: 0,
+            tags: vec!["image-text-to-text".into()],
+            arch: String::new(),
+            params: None,
+            context_length: None,
+            arch_runs: true,
+        };
+        let file = |mmproj: Option<&str>| HfFile {
+            file: "m-Q4_K_M.gguf".into(),
+            parts: vec!["m-Q4_K_M.gguf".into()],
+            size_bytes: 1,
+            quant: "Q4_K_M".into(),
+            downloaded: false,
+            mmproj: mmproj.map(Into::into),
+        };
+        assert!(reads_images(&m, None));
+        assert!(reads_images(&m, Some(&file(Some("mmproj-F16.gguf")))));
+        assert!(!reads_images(&m, Some(&file(None))));
     }
 }
 

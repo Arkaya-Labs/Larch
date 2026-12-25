@@ -1,7 +1,12 @@
 //! What the user's plain words ask of the turn's tools, read by Rust so the decision does not
 //! swing with the model (v3 design D2, D3 step 1 and D6).
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
+
+use regex::Regex;
 
 use crate::{
     skills::{research::Effort, web_answer},
@@ -85,7 +90,8 @@ const LIFT: [&str; 6] = [
     "tools back on",
 ];
 
-/// Words that ask for a web search; "look up" and "web search" alone name a lookup or the tool.
+/// Words that ask for a web search (`web_asks`); "look up" and "web search" alone name a lookup or
+/// the tool.
 const WEB: [&str; 5] = [
     "search the web",
     "search online",
@@ -205,19 +211,168 @@ fn latest_on_web(user: &str) -> bool {
         && !said(user, &CLOCK)
 }
 
+/// Words between a refusal and the search it refuses: "you don't have to look it up".
+const REFUSAL_FILL: [&str; 17] = [
+    "have", "having", "need", "want", "to", "you", "bother", "please", "just", "ever", "even",
+    "go", "and", "try", "actually", "reason", "point",
+];
+
+/// Words that start "it support" and the like after "google": the company, not a search.
+const IT_WORK: [&str; 13] = [
+    "support",
+    "department",
+    "certificate",
+    "certificates",
+    "certification",
+    "certifications",
+    "cert",
+    "job",
+    "jobs",
+    "team",
+    "automation",
+    "professional",
+    "specialist",
+];
+
+/// How a message uses one of `WEB`'s phrases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WebAsk {
+    /// It asks for the search: "what is this? look it up".
+    Asked,
+    /// It refuses it: "no need to google it".
+    Refused,
+    /// It talks about one: "a script to search the web", "did you search the web?".
+    Told,
+}
+
+/// Each of `WEB`'s phrases in `user`, where it stands and how it is meant, read by the words before
+/// it in its own clause: "don't guess, look it up" asks, "you don't have to look it up" refuses.
+// ponytail: a list of word orders, not a grammar; a use it misses reads as asked, as every use did
+// before. Add the words a chat shows it missed.
+fn web_asks(user: &str) -> Vec<(std::ops::Range<usize>, WebAsk)> {
+    /// One word: its place, its lower case, and whether a clause starts at it.
+    struct Word {
+        at: std::ops::Range<usize>,
+        word: String,
+        starts: bool,
+    }
+    let mut words: Vec<Word> = Vec::new();
+    let (mut end, mut from) = (0, None);
+    // One character past the end, so the last word closes too.
+    for (i, c) in user.char_indices().chain([(user.len(), ' ')]) {
+        match (c.is_alphanumeric(), from) {
+            (true, None) => from = Some(i),
+            (false, Some(start)) => {
+                let gap = &user[end..start];
+                words.push(Word {
+                    at: start..i,
+                    word: user[start..i].to_lowercase(),
+                    starts: words.is_empty()
+                        || gap.contains(['.', '?', '!', ';', ':', ',', '\n', '(', ')', '\u{2014}']),
+                });
+                (end, from) = (i, None);
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for phrase in WEB {
+        let phrase: Vec<&str> = phrase.split(' ').collect();
+        for i in 0..words.len() {
+            let Some(hit) = words.get(i..i + phrase.len()) else {
+                break;
+            };
+            let same = hit.iter().zip(&phrase).all(|(w, p)| w.word == *p);
+            if !same || hit[1..].iter().any(|w| w.starts) {
+                continue;
+            }
+            let after = (words.get(i + phrase.len())).filter(|w| !w.starts);
+            if phrase == ["google", "it"] {
+                let shouted = !user.chars().any(char::is_lowercase);
+                let named = after.is_some_and(|w| IT_WORK.contains(&w.word.as_str()));
+                if named || (!shouted && &user[hit[1].at.clone()] == "IT") {
+                    continue;
+                }
+            }
+            let start = (0..=i).rev().find(|&j| words[j].starts).unwrap_or(0);
+            let before: Vec<&str> = words[start..i].iter().map(|w| w.word.as_str()).collect();
+            let at = hit[0].at.start..hit[phrase.len() - 1].at.end;
+            found.push((at, web_ask(&before)));
+        }
+    }
+    found.sort_by_key(|(at, _)| at.start);
+    found
+}
+
+/// How a phrase of `WEB` is meant after the words `before` it in its clause.
+fn web_ask(before: &[&str]) -> WebAsk {
+    let fill = (before.iter().rev())
+        .take_while(|w| REFUSAL_FILL.contains(w))
+        .count();
+    let (head, fill) = before.split_at(before.len() - fill);
+    let refused = match head {
+        [.., "never" | "without"] => true,
+        // "Why not google it?"; "if not look it up".
+        [.., "why" | "if", "not"] => false,
+        [.., "not"] => true,
+        [.., "no"] => matches!(fill.first(), Some(&("need" | "reason" | "point"))),
+        // "I don't want to google it" says who does not search, not that no one may.
+        [.., who, "don" | "didn" | "needn" | "shouldn", "t"] | [.., who, "dont"]
+            if ["i", "we", "they"].contains(who) =>
+        {
+            fill.contains(&"you")
+        }
+        [.., "don" | "didn" | "needn" | "shouldn", "t"] | [.., "dont"] => true,
+        _ => false,
+    };
+    if refused {
+        return WebAsk::Refused;
+    }
+    let told = match before {
+        // "Can you search the web", "you can search the web", "I want you to look it up".
+        [
+            ..,
+            "you",
+            "to" | "can" | "could" | "should" | "must" | "may",
+        ] => false,
+        // "Feel free to search the web", "use the internet to look it up".
+        [
+            ..,
+            "try" | "need" | "have" | "want" | "like" | "free" | "tool" | "tools" | "web"
+            | "internet" | "google",
+            "to",
+        ] => false,
+        [
+            ..,
+            "did" | "do" | "does" | "when" | "if" | "how" | "ever",
+            "you",
+        ] => true,
+        [
+            ..,
+            "that" | "which" | "who" | "i" | "we" | "they" | "it" | "me" | "people" | "users",
+        ] => true,
+        [.., "ll" | "could" | "should" | "does" | "did" | "to"] => true,
+        [_, .., "can"] => true,
+        _ => false,
+    };
+    match told {
+        true => WebAsk::Told,
+        false => WebAsk::Asked,
+    }
+}
+
 /// Whether `user`'s own words ask for the web ("look it up", "search the web").
 pub(crate) fn asks_web(user: &str) -> bool {
-    said(user, &WEB)
+    (web_asks(user).iter()).any(|(_, ask)| *ask == WebAsk::Asked)
 }
 
 /// `user` without the words that ask for a search ("look it up"), which a search engine would
 /// read as part of the subject; empty when they are all there is.
 pub(crate) fn web_question(user: &str) -> String {
     let mut text = user.to_owned();
-    for phrase in WEB {
-        // ASCII lower case keeps each byte in its place.
-        while let Some(at) = text.to_ascii_lowercase().find(phrase) {
-            text.replace_range(at..at + phrase.len(), " ");
+    for (at, ask) in web_asks(user).into_iter().rev() {
+        if ask == WebAsk::Asked {
+            text.replace_range(at, " ");
         }
     }
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -231,7 +386,8 @@ pub(crate) fn web_question(user: &str) -> String {
 
 /// The user's "no tools" or "no web search" in `user`, and how long it holds.
 pub(crate) fn limit(user: &str) -> Option<Limit> {
-    let web = match (said(user, &NO_TOOLS), said(user, &NO_WEB)) {
+    let refused = || (web_asks(user).iter()).any(|(_, ask)| *ask == WebAsk::Refused);
+    let web = match (said(user, &NO_TOOLS), said(user, &NO_WEB) || refused()) {
         (true, _) => false,
         (false, true) => true,
         (false, false) => return None,
@@ -359,6 +515,13 @@ pub(crate) fn about_files(user: &str) -> bool {
     (mine || said(user, &THIS_FILE)) && said(user, &READS) && !said(user, &NOT_READS)
 }
 
+/// Whether `user` holds the text it asks about, after a colon: "summarize these notes: buy milk,
+/// call Ana, pay the rent".
+fn carries_text(user: &str) -> bool {
+    user.split_once(':')
+        .is_some_and(|(ask, text)| about_files(ask) && text.split_whitespace().count() >= 3)
+}
+
 /// Words too common to name a paper by its file: "help me write a paper" is not paper.pdf.
 const COMMON: [&str; 8] = [
     "papers",
@@ -431,8 +594,9 @@ pub(crate) fn user_paths(user: &str) -> Vec<&str> {
 
 /// What `user`'s plain words hold the turn's first step to, in this order: a folder or file in
 /// the home folder that is there and outside the allowed folders gets the fixed text, unless the
-/// message is pasted text or a how-to question, and so does a question about the user's files
-/// (`about_files`) in a chat with nothing attached (`NO_FOLDER`); a web search (not "why did you search"), or a
+/// message is pasted text or a how-to question, and so does a short question about the user's files
+/// (`about_files`) in a chat with nothing attached (`NO_FOLDER`), unless the message holds the text
+/// itself or a link to it; a web search (`asks_web`, not "why did you search"), or a
 /// dispute of a fact that changes, web_answer; a sentence that asks to "remember that",
 /// remember; a PDF path, or a URL of a host on the web in a message that asks for its page
 /// (`reads_page`: one that only mentions a link leaves reading it to the model), read_papers,
@@ -476,13 +640,15 @@ pub(crate) fn force(user: &str, ctx: &ToolCtx, papers: &[String], first: bool) -
     let paper = (read_before && said(user, &PAPER))
         || (papers.iter().map(|p| spoken(p)))
             .any(|p| names_a_paper(p.trim()) && said(user, &[p.trim()]));
-    if ctx.allowed.is_empty() && (outside.is_some() || (about_files(user) && plain)) {
+    // Pasted text is the message's own, on one line too, and a link opens without a folder.
+    let files = about_files(user) && plain && !carries_text(user);
+    if ctx.allowed.is_empty() && (outside.is_some() || (files && short(user) && !url)) {
         Some(Force::Fixed(NO_FOLDER.into()))
     } else if let Some(p) = outside {
         Some(Force::Fixed(format!(
             "{p} is not attached to this chat, so I can't read it. Attach it, then ask again."
         )))
-    } else if (said(user, &WEB) && !said(user, &["why did you"])) || said(user, &DISPUTE) {
+    } else if (asks_web(user) && !said(user, &["why did you"])) || said(user, &DISPUTE) {
         Some(Force::Tool("web_answer"))
     } else if asks_to_remember(user) {
         Some(Force::Tool("remember"))
@@ -495,7 +661,7 @@ pub(crate) fn force(user: &str, ctx: &ToolCtx, papers: &[String], first: bool) -
         Some(Force::Tool("web_answer"))
     } else if paper {
         Some(Force::Tool("read_papers"))
-    } else if about_files(user) && plain {
+    } else if files && !ctx.allowed.is_empty() {
         Some(Force::Any)
     } else {
         None
@@ -513,6 +679,9 @@ pub(crate) enum Hit {
     UnsearchedNo,
     /// It gives an event's result dated in or after the model's cutoff year.
     AfterCutoff,
+    /// It answers the user's question about a named thing with a figure (a number with a unit, a
+    /// price, a score, the year of an event) from the model's own memory.
+    Figure,
 }
 
 impl Hit {
@@ -522,6 +691,7 @@ impl Hit {
             Hit::Denied | Hit::DeniedFiles => "the reply denied a tool it has",
             Hit::UnsearchedNo => "the reply said no without a search",
             Hit::AfterCutoff => "the reply gave a result after the model's cutoff without a search",
+            Hit::Figure => "the reply stated a figure about a named thing without a search",
         }
     }
 }
@@ -602,11 +772,16 @@ const RESULT: [&str; 5] = ["won", "released", "announced", "launched", "was elec
 /// What the model says about the user, which no search finds.
 const ABOUT_YOU: [&str; 2] = ["information about you", "information about your"];
 
-/// The first check a plain reply's `text` trips, for a step that may call `tools` on a model whose
-/// knowledge ends in `cutoff`, a year (D5): the web checks need web_answer, the file check
-/// read_papers or read_file. A year alone ("plan my 2026 budget") trips nothing, nor does one
-/// after this year, which is a plan or a forecast.
-pub(crate) fn check_reply(text: &str, cutoff: Option<i32>, tools: &[&str]) -> Option<Hit> {
+/// The first check a plain reply's `text` to `user`'s message trips, for a step that may call
+/// `tools` on a model whose knowledge ends in `cutoff`, a year (D5): the web checks need
+/// web_answer, the file check read_papers or read_file. A year alone ("plan my 2026 budget")
+/// trips nothing, nor does one after this year, which is a plan or a forecast.
+pub(crate) fn check_reply(
+    text: &str,
+    user: &str,
+    cutoff: Option<i32>,
+    tools: &[&str],
+) -> Option<Hit> {
     let web = tools.contains(&"web_answer");
     let files = tools
         .iter()
@@ -632,9 +807,114 @@ pub(crate) fn check_reply(text: &str, cutoff: Option<i32>, tools: &[&str]) -> Op
         Some(Hit::UnsearchedNo)
     } else if web && text.split(['.', '!', '?', '\n']).any(unknowable) {
         Some(Hit::AfterCutoff)
+    } else if web && states_figure(text, user) {
+        Some(Hit::Figure)
     } else {
         None
     }
+}
+
+/// Words after a number that make it a figure about a thing: a car's, a team's, a device's, a
+/// place's or a company's. "Years", "minutes" and "degrees" are left out: advice gives them
+/// ("bake 20 minutes at 350 degrees").
+const UNITS: &str = "hp|horsepower|bhp|mpg|mph|kph|km/h|lb-ft|miles|km|kilometers|kilometres|\
+meters|metres|feet|ft|inches|lbs|pounds|kg|kilograms|tons|tonnes|seconds|sec|percent|points|\
+pts|goals|yards|touchdowns|rebounds|assists|runs|wins|losses|games|medals|titles|championships|\
+gb|tb|mah|kwh|kw|watts|liters|litres|gallons|cc|cylinders|million|billion|trillion|dollars|usd|\
+euros|people|residents|employees|subscribers|users|copies|votes|seats|floors|stories";
+
+/// A figure in a sentence: a number with a unit, a price, a score after a result word, or a year
+/// beside an event.
+static FIGURE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?i)\b\d[\d,]*(?:\.\d+)?(?:\s?%|\s?-?(?:{UNITS})\b)|[$€£¥]\s?\d|\b(?:won|beat|defeated|lost|edged|routed|final score)\b[^.!?\n]{{0,40}}?\b\d{{1,3}}\s?[-–]\s?\d{{1,3}}\b|\b(?:released|launched|founded|opened|introduced|debuted|built|completed|born|died|elected|won|signed)\b[^.!?\n]{{0,40}}?\b(?:1[89]|20)\d\d\b|\b(?:1[89]|20)\d\d\b[^.!?\n]{{0,40}}?\b(?:released|launched|founded|opened|introduced|debuted|built|completed|won)\b"
+    ))
+    .expect("a valid pattern")
+});
+
+/// A sentence's end: a stop, "!" or "?" before a space or the end, or a line break, so "5.8
+/// seconds" stays one sentence.
+static SENTENCE_END: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[.!?](?:\s|$)|\n").expect("a valid pattern"));
+
+/// Words that open a question or a request to look something up.
+const ASKS: [&str; 22] = [
+    "what", "whats", "what s", "how", "when", "who", "which", "where", "is", "are", "was", "were",
+    "does", "did", "do", "can", "tell me", "find", "look up", "give me", "list", "show me",
+];
+
+/// Whether `reply` answers `user`'s question about a named thing with a figure from memory: the
+/// user asks (a question mark, or a question or look-up word first) about a thing they name (a
+/// capitalized word past a sentence's start, a word of capitals, a model number such as "XM5" or
+/// "F-150", or a year), or one the reply names in capitals and the user wrote in lower case ("the
+/// honda civic"); and a sentence of the reply that names it gives a figure (`FIGURE`). A figure
+/// the user gave is theirs to repeat, and a message with two or more numbers asks for a sum,
+/// which needs no search. Small models answer such questions from memory and are often wrong
+/// (SimpleQA Verified: 10-34% right with no search, frontier models included), so the turn looks
+/// it up instead.
+pub(crate) fn states_figure(reply: &str, user: &str) -> bool {
+    let asked =
+        user.contains('?') || (ASKS.iter()).any(|a| spoken(user).starts_with(&format!(" {a} ")));
+    let user_numbers: Vec<&str> = (user.split(|c: char| !c.is_ascii_digit()))
+        .filter(|n| !n.is_empty())
+        .collect();
+    // Numbers the user writes as numbers, not a model's digits ("WH-1000XM5") or a year.
+    let operands = (user.split_whitespace())
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|w| {
+            let n = w.trim_end_matches('%').replace([',', '.'], "");
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && named(w).is_empty()
+        })
+        .count();
+    if !asked || operands >= 2 {
+        return false;
+    }
+    let named_by_user = named(user);
+    let lower = user.to_lowercase();
+    SENTENCE_END.split(reply).any(|sentence| {
+        let figures: Vec<&str> = FIGURE.find_iter(sentence).map(|m| m.as_str()).collect();
+        // A figure is the user's when its digits are a number the user gave.
+        let theirs = |f: &&str| {
+            let digits: String = (f.chars())
+                .filter(|c| c.is_ascii_digit() || *c == ',')
+                .collect();
+            let digits = digits.replace(',', "");
+            !digits.is_empty() && user_numbers.contains(&digits.as_str())
+        };
+        let new = figures.iter().any(|f| !theirs(f));
+        let named_here = named(sentence)
+            .iter()
+            .any(|n| lower.contains(&n.to_lowercase()));
+        new && (!named_by_user.is_empty() || named_here)
+    })
+}
+
+/// The names `text` gives: capitalized words of two or more letters past a sentence's start
+/// ("I'm" aside), words with a capital inside ("iPhone"), words of two or more capitals, model
+/// numbers that start with letters ("XM5", "F-150"), and years.
+pub(crate) fn named(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = true;
+    for raw in text.split_whitespace() {
+        let w = raw.trim_matches(|c: char| !c.is_alphanumeric());
+        let ends = raw.ends_with(['.', '!', '?', ':']);
+        let letters = w.chars().filter(|c| c.is_alphabetic()).count();
+        let digits = w.chars().filter(char::is_ascii_digit).count();
+        // One capital alone is a unit or a letter ("98.6 F"), not a name.
+        let capital = w.starts_with(char::is_uppercase) && letters >= 2 && !w.starts_with("I'");
+        // "iPhone", "eBay", "McLaren": a capital inside the word is a name's, even first.
+        let camel = w.chars().skip(1).any(char::is_uppercase) && w.chars().any(char::is_lowercase);
+        let caps = letters >= 2 && w.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
+        // A model's letters come first ("XM5", "F-150", "M3"); a number with its unit glued on
+        // after ("70kg", "8pm", "2fa") is no name.
+        let model = digits > 0 && w.starts_with(char::is_alphabetic);
+        let year = digits == 4 && letters == 0 && (w.starts_with("19") || w.starts_with("20"));
+        if (capital && !start) || camel || caps || model || year {
+            out.push(w);
+        }
+        start = ends;
+    }
+    out
 }
 
 /// Whether `text` says one of `phrases` of the model itself: after "I", "I'm" or "I am".
@@ -1166,6 +1446,66 @@ mod tests {
         }
     }
 
+    /// A search phrase is read with the words before it: a refusal limits the turn, words about a
+    /// search do nothing, and a request keeps every word of its subject.
+    #[test]
+    fn a_search_phrase_is_read_in_its_clause() {
+        for user in [
+            "Never search the web for this. What does a positive ANA test mean?",
+            "You don't have to look it up, what does a positive ANA test mean?",
+            "No need to google it: what does a positive ANA test mean?",
+            "Without having to look it up, what does a positive ANA test mean?",
+            "I'd rather you didn't search the web. What does a positive ANA test mean?",
+            "Don't bother to look it up, what does a positive ANA test mean?",
+            "Please avoid a web search and don't search online: what is lupus?",
+        ] {
+            assert!(!asks_web(user), "{user}");
+            assert!(limit(user).is_some_and(|l| l.web), "{user}");
+        }
+        for user in [
+            "Is the Google IT support certificate worth it?",
+            "Write a cover letter for a Google IT support job",
+            "Write a Python script to search the web for images",
+            "How do I make a voice app that can search the internet?",
+        ] {
+            assert!(!asks_web(user), "{user}");
+            assert_eq!(limit(user), None, "{user}");
+        }
+        for (user, subject) in [
+            ("look it up: who runs Google Italy", "who runs Google Italy"),
+            (
+                "Don't guess, look it up: who won?",
+                "Don't guess, : who won?",
+            ),
+            (
+                "why not google it? what is lupus",
+                "why not ? what is lupus",
+            ),
+        ] {
+            assert!(asks_web(user), "{user}");
+            assert_eq!(limit(user), None, "{user}");
+            assert_eq!(web_question(user), subject, "{user}");
+        }
+    }
+
+    /// Text pasted after a colon is the document: nothing is missing, so nothing is refused.
+    #[test]
+    fn a_document_pasted_in_the_message_needs_no_folder() {
+        let ctx = ToolCtx {
+            allowed: Vec::new(),
+            data_dir: tool::expand_home("~").unwrap(),
+            source: String::new(),
+        };
+        let lease = "The landlord will raise the rent by 4 percent from March. ".repeat(20);
+        let user = format!("Summarize this document: {lease}");
+        assert_eq!(force(&user, &ctx, &[], false), None);
+        let unattached = Some(Force::Fixed(NO_FOLDER.into()));
+        assert_eq!(
+            force("Summarize this document", &ctx, &[], false),
+            unattached
+        );
+    }
+
     /// bench/agent/no-folders.jsonl: with nothing attached, a question about the user's files gets
     /// the fixed answer, and no other row does.
     #[test]
@@ -1315,6 +1655,88 @@ mod tests {
     }
 
     #[test]
+    fn a_figure_about_a_named_thing_is_looked_up() {
+        let rows = [
+            // A named thing, a figure from memory.
+            (
+                "What's the horsepower of the 2024 Toyota Camry XSE?",
+                "The 2024 Camry XSE makes 203 hp.",
+                true,
+            ),
+            (
+                "how much horsepower does a honda civic si have",
+                "The Honda Civic Si has 200 horsepower.",
+                true,
+            ),
+            (
+                "Who won the last Super Bowl?",
+                "The Chiefs beat the Eagles 38-35 in Super Bowl LVII.",
+                true,
+            ),
+            (
+                "How tall is the Burj Khalifa?",
+                "The Burj Khalifa is 828 m tall, with 163 floors.",
+                true,
+            ),
+            (
+                "What does a Sony WH-1000XM5 cost?",
+                "It costs about $399.",
+                true,
+            ),
+            (
+                "When did the iPhone 15 come out?",
+                "Apple released the iPhone 15 in 2023.",
+                true,
+            ),
+            (
+                "How fast is the Tesla Model 3 0-60?",
+                "The Model 3 does 0-60 in 5.8 seconds.",
+                true,
+            ),
+            // No named thing, or no figure, or the user's own numbers, or no question.
+            (
+                "How long should I boil an egg?",
+                "Boil it for 9 minutes.",
+                false,
+            ),
+            ("whats 17% of 2350", "17% of 2350 is 399.5.", false),
+            (
+                "Is a Honda Civic reliable?",
+                "Yes, the Honda Civic is known for reliability.",
+                false,
+            ),
+            (
+                "Does the Tesla Model 3 have 300 miles of range?",
+                "Yes, about 300 miles.",
+                false,
+            ),
+            (
+                "Write a story about Tom.",
+                "Tom ran 5 miles every morning.",
+                false,
+            ),
+            (
+                "What should I pack for Japan?",
+                "Pack light layers and a rain jacket.",
+                false,
+            ),
+            (
+                "How do I convert 5 km to miles?",
+                "5 km is about 3.1 miles.",
+                false,
+            ),
+        ];
+        for (user, reply, want) in rows {
+            assert_eq!(states_figure(reply, user), want, "{user} / {reply}");
+            let hit = check_reply(reply, user, Some(2025), &["web_answer"]);
+            assert_eq!(hit == Some(Hit::Figure), want, "{user} / {reply}");
+        }
+        // Only with web_answer to call.
+        let (user, reply) = ("How tall is the Burj Khalifa?", "It is 828 m tall.");
+        assert_eq!(check_reply(reply, user, Some(2025), &["read_file"]), None);
+    }
+
+    #[test]
     fn a_reply_check_fires_on_clear_words_only() {
         let all = ["web_answer", "read_papers", "read_file"];
         let rows = [
@@ -1367,16 +1789,21 @@ mod tests {
             ("I have no real-time data.", Some(Hit::Denied)),
         ];
         for (reply, want) in rows {
-            assert_eq!(check_reply(reply, Some(2025), &all), want, "{reply}");
+            assert_eq!(check_reply(reply, "", Some(2025), &all), want, "{reply}");
         }
         assert_eq!(
-            check_reply("I can't access the internet.", Some(2025), &["read_file"]),
+            check_reply(
+                "I can't access the internet.",
+                "",
+                Some(2025),
+                &["read_file"]
+            ),
             None
         );
         assert_eq!(
-            check_reply("I can't read PDFs.", Some(2025), &["web_answer"]),
+            check_reply("I can't read PDFs.", "", Some(2025), &["web_answer"]),
             None
         );
-        assert_eq!(check_reply("Max won the 2026 race.", None, &all), None);
+        assert_eq!(check_reply("Max won the 2026 race.", "", None, &all), None);
     }
 }

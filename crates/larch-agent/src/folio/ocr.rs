@@ -78,6 +78,12 @@ pub fn mark(page: usize) -> String {
     format!("[text read from a picture on page {}]", page + 1)
 }
 
+/// The line on page `page` (from 0) whose pictures OCR failed on: the page may hold more than its
+/// text. "Any", as a page with little text may have none.
+pub fn unread(page: usize) -> String {
+    format!("[any picture on page {} could not be read]", page + 1)
+}
+
 /// Whether a page's text layer, `page`, is too thin to trust, so its picture should be read:
 /// too few letters and digits, or too small a share of them.
 pub fn needs_ocr(page: &str) -> bool {

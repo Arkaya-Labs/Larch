@@ -328,6 +328,26 @@ fn the_shipped_set_loads_and_its_my_files_rows_take_the_no_folder_answer() {
     }
 }
 
+/// The web fact rows load: each asks about a named thing with no word that forces the web, so the
+/// chat's own choice (and the figure check) decides whether it searches.
+#[test]
+fn the_web_fact_rows_load_and_none_forces_the_web() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../bench/agent/webfacts.jsonl"
+    );
+    let set = bench::everyday_set(Path::new(path)).unwrap();
+    assert_eq!(set.questions.len(), 40);
+    for q in &set.questions {
+        assert!(
+            ["cars", "sports", "news"].contains(&q.category.as_str()),
+            "{}",
+            q.id
+        );
+        assert!(!q.user.to_lowercase().contains("latest"), "{}", q.id);
+    }
+}
+
 /// The shipped set's row `id`.
 fn shipped(id: &str) -> EverydayQuestion {
     let path = concat!(

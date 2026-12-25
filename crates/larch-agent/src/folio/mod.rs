@@ -4,8 +4,9 @@
 //! with a mark where each page starts), so the engine reads it once and every turn after it
 //! costs only its own words; the agent's usual system text (persona, memory, date) and tools
 //! follow it. The model quotes the words that show a claim and cites the page after them,
-//! `"..." [p. 12]` or `"..." [B, p. 12]`; Rust finds the quote on that page (`cite`) and adds a
-//! note under the answer for each that is not there. It never rewrites the answer.
+//! `"..." [p. 12]` or `"..." [B, p. 12]`; Rust finds the quote on that page (`cite`) before the
+//! sentence shows, sends the model back once to a sentence that fails (`cite::to_fix`), and keeps
+//! what still does not match in the audit log (`check_notes`). It never rewrites the answer.
 //!
 //! The pieces are plain functions other skills may call: the store (`store`, `store_url`,
 //! `load`), the cite check (`cite::check`, `notes`, `checked`), the map of a document
@@ -275,15 +276,17 @@ pub fn before(head: String, plain: &str) -> String {
 /// for the life of the chat. `None` when the file gives no text (a scan, a file the readers
 /// cannot open, or one over read_papers' size cap); the caller then lets ask_docs say so.
 /// `file` is the real path `ask_docs::documents` gives (no link in it): the record and the
-/// extract cache are kept under it, and `forget` looks them up by it.
-// ponytail: no OCR here (`source::text` with no `pictures`): a scan is `None` until the app asks
-// for its pictures to be read and shows their progress
+/// extract cache are kept under it, and `forget` looks them up by it. With `pictures`, the pages
+/// with no text layer are read from their pictures too (`source::text`), even when the record
+/// read the file without them, and `pictures` hears each such page; a question reads with none,
+/// so its turn never waits on OCR (`prepare` does that at attach).
 pub fn store(
     data: &Path,
     chat: &str,
     name: &str,
     file: &Path,
     stop: &AtomicBool,
+    pictures: Option<&dyn Fn(&str)>,
 ) -> Result<Option<Doc>, SkillError> {
     let io = |e| SkillError::Tool(ToolError::Io(file.display().to_string(), e));
     if fs::metadata(file).map_err(io)?.len() > read_papers::MAX_FILE_BYTES {
@@ -295,12 +298,28 @@ pub fn store(
     let stamp = fs::metadata(file).ok().and_then(|m| source::Stamp::of(&m));
     let known = source::load(data, chat).unwrap_or_default();
     let same = |e: &source::Entry| e.source == here && stamp.is_some() && e.stamp == stamp;
+    // Pictures asked for and none read yet: read again with them (the text from the cache).
+    let unscanned = |e: &source::Entry| {
+        pictures.is_some() && ocr::available() && !e.reps.iter().any(|r| r.0 == Rep::Ocr)
+    };
     if let Some((index, entry)) = known.iter().enumerate().find(|(_, e)| same(e))
+        && !unscanned(entry)
         && let Ok(opened) = source::open(data, index, entry, stop)
     {
         return Ok(Some(opened.doc));
     }
-    let read = match source::text(data, file, stop, None) {
+    // Touched, or copied back, with the same bytes: the pictures' text it was read with is still
+    // its own, and the OCR cache gives it again by the hash.
+    let scanned = || {
+        known.iter().any(|e| {
+            e.source == here
+                && e.reps.iter().any(|r| r.0 == Rep::Ocr)
+                && source::original(data, e).is_some()
+        })
+    };
+    let quiet: &dyn Fn(&str) = &|_| {};
+    let pictures = pictures.or_else(|| scanned().then_some(quiet));
+    let read = match source::text(data, file, stop, pictures) {
         Ok(read) => read,
         Err(_) if stop.load(Ordering::Relaxed) => {
             return Err(SkillError::Engine(EngineError::Cancelled));
@@ -314,6 +333,9 @@ pub fn store(
         .is_empty()
     {
         return Ok(None);
+    }
+    if stop.load(Ordering::Relaxed) {
+        return Err(SkillError::Engine(EngineError::Cancelled));
     }
     let index = source::add(data, chat, source::Entry::file(name, file, &read)).map_err(io)?;
     Ok(Some(source::doc(
@@ -369,18 +391,46 @@ pub fn store_url(
 
 /// The chat's documents, in letter order: the files attached as themselves, each stored (`store`),
 /// and the links its source record holds, each reopened as it was read (`source::open`). `None`
-/// when there are none or more files than read_papers reads at once, so that ask_docs answers.
-/// A file that gives no text, and the oldest links past that cap, are left out and named in the
-/// second list, so one scan or a ninth link does not turn off the rest (#590 F5, F6). An attached folder is documents here only when it is a folder of papers
+/// when there are none or more than `MAX_DOCS` files, so that ask_docs answers. A file that
+/// gives no text, and the oldest links past that cap, are left out and named in the second list,
+/// so one scan or a link past the cap does not turn off the rest (#590 F5, F6). An attached folder is documents here only when it is a folder of papers
 /// (`ask_docs::papers_folder`): a repo or a folder of notes and code is attached for its files,
 /// which ask_docs and the file tools read, not to be pinned for its README.
-// ponytail: at most read_papers::MAX_PAPERS documents, each opened from the extract cache per
+// ponytail: at most MAX_DOCS documents, each opened from the extract cache per
 // question while its size and change time hold; keep the set in memory per chat when that shows
 // in a question's time
 pub fn load(
     ctx: &ToolCtx,
     chat: &str,
     stop: &AtomicBool,
+) -> Result<(Option<Vec<Doc>>, Vec<LeftOut>), SkillError> {
+    load_with(ctx, chat, stop, None)
+}
+
+/// Reads the documents attached to chat `chat` ahead of its first question (E1, P8), as `load`
+/// would, into the extract cache and the chat's source record, with the pages that have no text
+/// layer read from their pictures by this machine's OCR (`ocr::available`): a scan is read rather
+/// than left out, and the first question opens every document from the caches. `pictures` hears
+/// each such page before it is read ("Reading scanned pages: 3 of 12") and may wait in it: the app
+/// waits there while a reply is written (Vision slowed the 35B's decode 4-5 %, 13 Nov). How many
+/// documents it read, and those it leaves out; none of either when the set is not Folio's (a
+/// folder of code, or more than `MAX_DOCS` files: `load`'s `None`).
+pub fn prepare(
+    ctx: &ToolCtx,
+    chat: &str,
+    stop: &AtomicBool,
+    pictures: &dyn Fn(&str),
+) -> Result<(usize, Vec<LeftOut>), SkillError> {
+    let (docs, left_out) = load_with(ctx, chat, stop, Some(pictures))?;
+    Ok((docs.map_or(0, |d| d.len()), left_out))
+}
+
+/// `load`, reading pictures as `store` does with `pictures`.
+fn load_with(
+    ctx: &ToolCtx,
+    chat: &str,
+    stop: &AtomicBool,
+    pictures: Option<&dyn Fn(&str)>,
 ) -> Result<(Option<Vec<Doc>>, Vec<LeftOut>), SkillError> {
     let attached = ToolCtx {
         allowed: (ctx.allowed.iter())
@@ -395,16 +445,20 @@ pub fn load(
     let mut links: Vec<(usize, &source::Entry)> = (record.iter().enumerate())
         .filter(|(_, e)| e.stamp.is_none())
         .collect();
-    if files.len() + links.len() == 0 || files.len() > read_papers::MAX_PAPERS {
+    if files.len() + links.len() == 0 || files.len() > MAX_DOCS {
         return Ok((None, Vec::new()));
     }
     let (mut docs, mut skipped) = (Vec::new(), Vec::new());
     // Past the cap, the latest links stay: an old link leaves the set, not every document.
-    let over = (files.len() + links.len()).saturating_sub(read_papers::MAX_PAPERS);
+    let over = (files.len() + links.len()).saturating_sub(MAX_DOCS);
     let cap = "the chat has more documents than are read at once, and this link is the oldest";
     skipped.extend(links.drain(..over).map(|(_, e)| (e.source.clone(), cap)));
     for (name, file) in files {
-        match store(&ctx.data_dir, chat, &name, &file, stop)? {
+        // A stopped read keeps nothing more: what it read may be being deleted (`forget`).
+        if stop.load(Ordering::Relaxed) {
+            return Err(SkillError::Engine(EngineError::Cancelled));
+        }
+        match store(&ctx.data_dir, chat, &name, &file, stop, pictures)? {
             Some(doc) => docs.push(doc),
             None => skipped.push((name, NO_TEXT_LEFT_OUT)),
         }
@@ -421,6 +475,13 @@ pub fn load(
     docs.sort_by_key(|d| d.index);
     Ok(((!docs.is_empty()).then_some(docs), skipped))
 }
+
+/// The most documents a chat's set holds, one letter each (A to Z). The set is read whole only
+/// where it fits (`route`), else ask_docs reads its pieces with the same letters and checks, so a
+/// ninth file no longer turns the set off (E5; it was read_papers' 8). Past it, ask_docs reads
+/// the files by itself, at most `ask_docs::MAX_PDFS` new PDFs a question, as a set of 150 PDFs
+/// stored here at its first question would hold the answer for minutes.
+pub const MAX_DOCS: usize = 26;
 
 /// A document `load` leaves out: its name and why.
 pub type LeftOut = (String, &'static str);
@@ -643,11 +704,13 @@ pub fn notes(_answer: &str, _docs: &[Doc], cut: bool) -> Vec<String> {
 }
 
 /// The quote and number checks on an answer about `docs`, for the audit log: one note for each
-/// quote not on the page it cites (`cite::check`), and one for the numbers no document has
-/// (`cite::numbers`).
-pub fn check_notes(answer: &str, docs: &[Doc]) -> Vec<String> {
-    let mut notes = cite::check(answer, docs, &map::labels(docs)).notes;
-    notes.extend(cite::numbers(answer, docs));
+/// quote not on the page it cites (`cite::check`), and the ones on numbers no document has or
+/// that are not on the page their sentence cites (`cite::numbers`), `asked` being the question
+/// the answer is to.
+pub fn check_notes(answer: &str, docs: &[Doc], asked: &str) -> Vec<String> {
+    let sections = map::labels(docs);
+    let mut notes = cite::check(answer, docs, &sections).notes;
+    notes.extend(cite::numbers(answer, docs, asked, &sections));
     notes
 }
 
@@ -763,16 +826,58 @@ pub fn run(
     })
 }
 
+/// The most bytes of headings `large_note` lists, over all its documents: about 500 tokens of a
+/// context that may be 8,192. A model that knows only the documents' names searches them in the
+/// user's words, and a question worded unlike the text found nothing, while the same question
+/// after a summary, which gave the model the documents' own words, was answered.
+// ponytail: headings only, which `map::outline` finds with no model; a document with none (a
+// scan's text, a letter) still lists nothing. Give those their most telling words when a run
+// shows them searched badly.
+const OUTLINE_BYTES: usize = 2_000;
+
+/// Bytes of the documents' own terms (`map::terms`) the note lists, shared among them as the
+/// headings are: about 20 terms of one document, some 150 tokens (est. at 4 bytes a token). A
+/// contract's headings ("Definitions", "Term") miss the words its clauses use, and a document
+/// with no headings listed nothing to search by.
+const TERMS_BYTES: usize = 600;
+
 /// The system prompt's line for `docs` too long to hold whole (`Route::Large`): their text is not
 /// in the prompt, so it names them and sends a question about them to the tool that can read
 /// them. ask_docs reads only attached files, so a set from links goes to read_papers with the
 /// links (#590 F5), which a chat with nothing attached still has.
 pub fn large_note(docs: &[Doc]) -> String {
+    // Each document's share of `OUTLINE_BYTES` and `TERMS_BYTES`, cut at a heading's or a
+    // term's end.
+    let share = OUTLINE_BYTES / docs.len().max(1);
+    let terms_share = TERMS_BYTES / docs.len().max(1);
     let listed: Vec<String> = (docs.iter())
         .map(|d| {
             let n = d.pages.len();
             let pages = if n == 1 { "page" } else { "pages" };
-            format!("{}. {}, {n} {pages}", d.letter(), d.name)
+            let outline = map::outline(d);
+            let outline = outline.trim_end().trim_end_matches('.');
+            let cut = match outline.len() > share {
+                true => (outline[..outline.floor_char_boundary(share)].rfind("; ")).unwrap_or(0),
+                false => outline.len(),
+            };
+            let mut line = match &outline[..cut] {
+                "" => format!("{}. {}, {n} {pages}", d.letter(), d.name),
+                heads => format!("{}. {}, {n} {pages} ({heads})", d.letter(), d.name),
+            };
+            let mut terms = String::new();
+            for t in map::terms(d) {
+                if terms.len() + t.len() + ", ".len() > terms_share {
+                    break;
+                }
+                if !terms.is_empty() {
+                    terms.push_str(", ");
+                }
+                terms.push_str(&t);
+            }
+            if !terms.is_empty() {
+                line.push_str(&format!(" (Terms: {terms})"));
+            }
+            line
         })
         .collect();
     let is_link = |d: &&Doc| d.name.starts_with("http://") || d.name.starts_with("https://");
@@ -810,7 +915,8 @@ pub fn large_note(docs: &[Doc]) -> String {
         // PDF attached "I don't see any file attached" (Mac, 24 Nov).
         "These documents are attached to this chat: {}. They are too long for this computer to \
          hold whole, so their text is not in this prompt. To answer a question about them, \
-         {how}.{whole} An earlier summary may say where to look, but quote a figure as the \
+         {how}.{whole} The headings and terms listed say what each document covers and in \
+         what words: take search terms from them. An earlier summary may say where to look, but quote a figure as the \
          documents' only from what those tools read this turn, never from memory, and say when \
          an answer comes from only the parts the tools read, not all of the documents.",
         listed.join("; ")
@@ -818,12 +924,19 @@ pub fn large_note(docs: &[Doc]) -> String {
 }
 
 /// The web links in the user's own message `text`, without the punctuation a sentence puts after
-/// them: each is a document when it is a PDF, a Drive or Dropbox share link (`is_document_link`),
+/// them (a ")" the address itself opens stays, as Wikipedia's do): each is a document when it is a PDF, a Drive or Dropbox share link (`is_document_link`),
 /// or an article, which `store_url` decides by what text the page has.
 pub fn links(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
-        let url = word.trim_matches(|c: char| "()<>[]\"'.,;:!?".contains(c));
+        let marks = |c: char| "()<>[]\"'.,;:!?".contains(c);
+        let word = word.trim_start_matches(marks);
+        let mut url = word.trim_end_matches(marks);
+        while url.matches('(').count() > url.matches(')').count()
+            && word[url.len()..].starts_with(')')
+        {
+            url = &word[..=url.len()];
+        }
         let web = url.starts_with("http://") || url.starts_with("https://");
         if web && url.len() > "https://".len() && !out.iter().any(|u| u == url) {
             out.push(url.to_owned());
@@ -847,10 +960,10 @@ pub fn sha(file: &Path) -> io::Result<String> {
 /// Deletes what the chat kept of the documents under `path` (a file or folder taken off a chat,
 /// or each one of a deleted chat's) unless some chat still attaches the same file: the extract
 /// cache's text of each (`source::forget`) and the pin files read from it
-/// (`folio::cache::forget`). Call it after the attachment is saved or the chat's own list is
+/// (`folio::cache::forget`). A file no longer there is known by the chats' source records. Call it after the attachment is saved or the chat's own list is
 /// deleted, so `<data>/chat/*.attached.json` holds what is still attached; a deleted chat's
-/// source record goes with `source::forget_chat`. A document that cannot be read is skipped; the
-/// user's files are never touched. Returns how many documents' copies went.
+/// source record goes with `source::forget_chat`. The user's files are never touched. Returns how
+/// many recorded documents' copies went.
 pub fn forget(data: &Path, path: &Path) -> io::Result<usize> {
     let ctx = |paths: Vec<PathBuf>| ToolCtx {
         allowed: paths,
@@ -861,10 +974,15 @@ pub fn forget(data: &Path, path: &Path) -> io::Result<usize> {
         let docs = ask_docs::documents(&ctx(paths)).unwrap_or_default();
         docs.into_iter().map(|(_, f)| f).collect()
     };
-    let kept = files(attached(data));
+    let attached = attached(data);
+    let kept = files(attached.clone());
+    let mut read = files(vec![path.to_path_buf()]);
+    read.extend((source::files(data).into_iter()).filter(|f| f.starts_with(path)));
+    read.sort();
+    read.dedup();
     let mut gone = Vec::new();
-    for file in files(vec![path.to_path_buf()]) {
-        if !kept.contains(&file) {
+    for file in read {
+        if !kept.contains(&file) && !attached.iter().any(|a| file.starts_with(a)) {
             gone.extend(source::forget(data, &file)?);
         }
     }
@@ -938,6 +1056,111 @@ mod tests {
         source::doc(0, "a.pdf", "sha", Rep::Pdf, source::between(text).into())
     }
 
+    /// E1, P8: a scanned page that a question reads as empty is read at attach from its picture,
+    /// with its progress, and the next question opens the document from the caches with that
+    /// text; a repo is no set to read.
+    #[test]
+    fn a_scan_is_read_at_attach_and_the_first_question_opens_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let scan = dir.path().join("scanned.pdf");
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pages/scanned.pdf");
+        fs::copy(fixture, &scan).unwrap();
+        let ctx = ToolCtx {
+            allowed: vec![scan.clone()],
+            data_dir: dir.path().join("data"),
+            source: String::new(),
+        };
+        let stop = AtomicBool::new(false);
+        // Page 1 is a picture only: a question's read has no text of it.
+        let warranty = "The warranty lasts seven years from delivery.";
+        let (docs, left_out) = load(&ctx, "c", &stop).unwrap();
+        assert!(left_out.is_empty() && !docs.unwrap()[0].text.contains(warranty));
+        let heard = std::sync::Mutex::new(Vec::new());
+        let read = prepare(&ctx, "c", &stop, &|l| {
+            heard.lock().unwrap().push(l.to_owned())
+        });
+        if !ocr::available() {
+            println!("skipped: OCR is not available on this machine");
+            return;
+        }
+        assert_eq!(read.unwrap(), (1, vec![]));
+        assert_eq!(
+            heard.into_inner().unwrap(),
+            [
+                "Reading scanned pages: 1 of 2",
+                "Reading scanned pages: 2 of 2"
+            ]
+        );
+        let (docs, left_out) = load(&ctx, "c", &stop).unwrap();
+        let docs = docs.unwrap();
+        assert!(left_out.is_empty());
+        assert!(
+            docs[0].text.contains(warranty) && docs[0].text.contains("Section 4 covers"),
+            "{}",
+            docs[0].text
+        );
+        assert_eq!(docs[0].letter(), "A");
+        // A repo is no set: nothing read, nothing left out.
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("Cargo.toml"), "[package]\n").unwrap();
+        let ctx = ToolCtx {
+            allowed: vec![repo],
+            ..ctx
+        };
+        assert_eq!(prepare(&ctx, "d", &stop, &|_| {}).unwrap(), (0, vec![]));
+    }
+
+    /// The user's Stop, a detach or a deleted chat ends the read before its next file, so none of it
+    /// is written after what the chat read is deleted.
+    #[test]
+    fn a_stopped_read_at_attach_writes_nothing_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let (note, data) = (dir.path().join("note.md"), dir.path().join("data"));
+        fs::write(&note, "Rent is $5.\n").unwrap();
+        let ctx = ToolCtx {
+            allowed: vec![note],
+            data_dir: data.clone(),
+            source: String::new(),
+        };
+        let read = prepare(&ctx, "c", &AtomicBool::new(true), &|_| {});
+        assert!(
+            matches!(read, Err(SkillError::Engine(EngineError::Cancelled))),
+            "{read:?}"
+        );
+        assert!(source::load(&data, "c").unwrap().is_empty());
+        assert!(!data.join("agent/extract").exists());
+    }
+
+    /// A scan whose change time alone changed (a sync, a copy back) is the file that was read: the
+    /// next question, which never waits on OCR, still has its pictures' text.
+    #[test]
+    fn a_touched_scan_keeps_the_text_read_from_its_pictures() {
+        if !ocr::available() {
+            println!("skipped: OCR is not available on this machine");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let scan = dir.path().join("scanned.pdf");
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pages/scanned.pdf");
+        fs::copy(fixture, &scan).unwrap();
+        let ctx = ToolCtx {
+            allowed: vec![scan.clone()],
+            data_dir: dir.path().join("data"),
+            source: String::new(),
+        };
+        let stop = AtomicBool::new(false);
+        prepare(&ctx, "c", &stop, &|_| {}).unwrap();
+        let read = load(&ctx, "c", &stop).unwrap().0.unwrap();
+        assert!(read[0].text.contains("The warranty lasts seven years"));
+        (fs::File::options().write(true).open(&scan).unwrap())
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(9))
+            .unwrap();
+        assert_eq!(load(&ctx, "c", &stop).unwrap().0.unwrap(), read);
+    }
+
     /// A repo is not a document set for its README, and a file that gives no text is left out by
     /// name while the others stay documents (#590 F6).
     #[test]
@@ -969,6 +1192,37 @@ mod tests {
         assert_eq!(skipped, [("scan.pdf".to_owned(), NO_TEXT_LEFT_OUT)]);
     }
 
+    /// E5: a ninth file keeps the set, each document with its letter; past `MAX_DOCS` files the
+    /// set is ask_docs's alone.
+    #[test]
+    fn a_ninth_file_keeps_the_set_up_to_one_letter_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let papers = dir.path().join("papers");
+        fs::create_dir_all(&papers).unwrap();
+        let ctx = ToolCtx {
+            allowed: vec![papers.clone()],
+            data_dir: dir.path().join("data"),
+            source: String::new(),
+        };
+        let stop = AtomicBool::new(false);
+        let add = |n: usize| {
+            fs::write(papers.join(format!("{n:02}.md")), format!("Note {n}.\n")).unwrap();
+        };
+        (0..9).for_each(add);
+        let letters: Vec<_> = (load(&ctx, "c", &stop).unwrap().0.unwrap().iter())
+            .map(Doc::letter)
+            .collect();
+        assert_eq!(letters, ["A", "B", "C", "D", "E", "F", "G", "H", "I"]);
+        (9..MAX_DOCS).for_each(add);
+        let docs = load(&ctx, "c", &stop).unwrap().0.unwrap();
+        assert_eq!(
+            (docs.len(), docs[MAX_DOCS - 1].letter()),
+            (MAX_DOCS, "Z".into())
+        );
+        add(MAX_DOCS);
+        assert_eq!(load(&ctx, "c", &stop).unwrap(), (None, vec![]));
+    }
+
     /// A large set names the tool that can read it: ask_docs for attached files, and read_papers
     /// to read one through, read_papers with the links for documents from links, which ask_docs
     /// cannot reach.
@@ -988,6 +1242,67 @@ mod tests {
         assert!(!links.contains("ask_docs"));
         let both = large_note(&[file, link]);
         assert!(both.contains("ask_docs") && both.contains("read_papers"));
+    }
+
+    /// A large set's note lists each document's headings, so a first question can be searched in
+    /// the documents' own words, and the lists together stay within `OUTLINE_BYTES`.
+    #[test]
+    fn a_large_sets_note_lists_its_headings_within_the_budget() {
+        let text = "# Roth IRAs\n\nWho can open one.\n\n# Phase-out limits\n\nModified AGI.\n";
+        let note = large_note(&[doc_at(0, "guide.md", text)]);
+        assert!(
+            note.contains("A. guide.md, 1 page (Headings: Roth IRAs")
+                && note.contains("Phase-out limits"),
+            "{note}"
+        );
+        assert!(note.contains("take search terms from them"), "{note}");
+        // A document with no heading lists none.
+        let bare = large_note(&[doc_at(0, "letter.md", "Dear Sam.\n")]);
+        assert!(
+            bare.contains("A. letter.md, 1 page;") || bare.contains("1 page."),
+            "{bare}"
+        );
+        assert!(!bare.contains("Headings"), "{bare}");
+        let long: String = (0..200)
+            .map(|i| format!("# Heading number {i} of the long manual\n\nText.\n\n"))
+            .collect();
+        let docs: Vec<Doc> = (0..4).map(|i| doc_at(i, "manual.md", &long)).collect();
+        let listed = large_note(&docs);
+        // Against the same set with no headings: each list adds its brackets too.
+        let bare: Vec<Doc> = (0..4).map(|i| doc_at(i, "manual.md", "Text.\n")).collect();
+        let most = large_note(&bare).len() + OUTLINE_BYTES + 4 * " ()".len();
+        // No terms: "Heading" starts each line, which no name of a sentence's middle is.
+        assert!(listed.len() <= most, "{}", listed.len());
+        assert!(
+            listed.contains("D. manual.md, 1 page (Headings: Heading number 0"),
+            "{listed}"
+        );
+    }
+
+    /// The note lists the terms a document defines and the names it uses again and again, in
+    /// its share of `TERMS_BYTES`: a contract's headings miss the words its clauses use.
+    #[test]
+    fn a_large_sets_note_lists_its_own_terms_within_the_budget() {
+        let text = "This Agreement (the \"Agreement\") covers the Licensed Products (the \
+                    \"Products\"). The Products ship to the Licensee. Under the Roth IRA rules, \
+                    a Roth IRA owner keeps the Roth IRA, and so the MAGI limit of the MAGI \
+                    test matters to the MAGI rule. IN NO EVENT SHALL ANY PARTY BE LIABLE. \
+                    IN NO EVENT SHALL IT. IN NO EVENT SHALL IT.\n";
+        let note = large_note(&[doc_at(0, "deal.md", text)]);
+        assert!(
+            note.contains("(Terms: Products, Agreement, Roth IRA, MAGI)"),
+            "{note}"
+        );
+        assert!(note.contains("headings and terms listed"), "{note}");
+        let many: String = (0..100)
+            .map(|i| format!("Item {i} (the \"Defined Term Number {i}\") is here.\n"))
+            .collect();
+        let docs: Vec<Doc> = (0..2).map(|i| doc_at(i, "deal.md", &many)).collect();
+        let listed = large_note(&docs);
+        let bare: Vec<Doc> = (0..2).map(|i| doc_at(i, "deal.md", "Text.\n")).collect();
+        let most = large_note(&bare).len() + TERMS_BYTES + 2 * " (Terms: )".len();
+        assert!(listed.len() <= most, "{}", listed.len());
+        assert!(listed.contains("(Terms: Defined Term Number "), "{listed}");
     }
 
     fn say(role: Role, content: &str) -> ChatMessage {
@@ -1043,7 +1358,7 @@ mod tests {
         fs::write(&a, "alpha\n").unwrap();
         fs::write(&b, "beta\n").unwrap();
         let stop = AtomicBool::new(false);
-        let at = |chat, name: &str, f| store(data, chat, name, f, &stop).unwrap().unwrap();
+        let at = |chat, name: &str, f| store(data, chat, name, f, &stop, None).unwrap().unwrap();
         assert_eq!(
             (at("c1", "a.md", &a).index, at("c1", "b.md", &b).index),
             (0, 1)
@@ -1065,7 +1380,7 @@ mod tests {
         fs::write(&file, "alpha\n").unwrap();
         let stop = AtomicBool::new(false);
         let at = || {
-            store(dir.path(), "c", "a.md", &file, &stop)
+            store(dir.path(), "c", "a.md", &file, &stop, None)
                 .unwrap()
                 .unwrap()
         };
@@ -1088,7 +1403,7 @@ mod tests {
         fs::write(&blank, "\n \n").unwrap();
         let stop = AtomicBool::new(false);
         assert_eq!(
-            store(dir.path(), "c", "blank.md", &blank, &stop).unwrap(),
+            store(dir.path(), "c", "blank.md", &blank, &stop, None).unwrap(),
             None
         );
     }
@@ -1203,6 +1518,50 @@ mod tests {
         // The user's files are never touched, and the chat's letters stay.
         assert!(a.exists() && b.exists());
         assert_eq!(source::load(&data, "c").unwrap().len(), 2);
+    }
+
+    /// A file moved or deleted before it is taken off the chat leaves no copy of its text either,
+    /// nor does one only ask_docs read, which no source record names; one another chat still
+    /// attaches stays.
+    #[test]
+    fn forget_deletes_the_text_of_files_that_are_gone_and_of_files_no_record_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let (data, papers) = (root.join("data"), root.join("papers"));
+        fs::create_dir_all(&papers).unwrap();
+        fs::create_dir_all(data.join("chat")).unwrap();
+        let stop = AtomicBool::new(false);
+        let extracts = || match fs::read_dir(data.join("agent/extract")) {
+            Ok(dir) => dir.count(),
+            Err(_) => 0,
+        };
+        for name in ["a.md", "b.md", "kept.md"] {
+            let file = papers.join(name);
+            fs::write(&file, format!("Text of {name}.\n")).unwrap();
+            store(&data, "c", name, &file, &stop, None)
+                .unwrap()
+                .unwrap();
+        }
+        let asked = papers.join("asked.md");
+        fs::write(&asked, "Text ask_docs read.\n").unwrap();
+        let stamp = source::Stamp::of(&fs::metadata(&asked).unwrap()).unwrap();
+        source::save(&data, &asked, stamp, "Text ask_docs read.\n").unwrap();
+        assert_eq!(extracts(), 4);
+        fs::write(
+            data.join("chat/other.attached.json"),
+            serde_json::to_vec(&[papers.join("kept.md")]).unwrap(),
+        )
+        .unwrap();
+        // The file itself, then the folder that held the rest.
+        fs::remove_file(papers.join("a.md")).unwrap();
+        assert_eq!(forget(&data, &papers.join("a.md")).unwrap(), 1);
+        assert_eq!(extracts(), 3);
+        assert_eq!(forget(&data, &asked).unwrap(), 0);
+        assert_eq!(extracts(), 2);
+        fs::remove_file(papers.join("b.md")).unwrap();
+        fs::remove_file(papers.join("kept.md")).unwrap();
+        forget(&data, &papers).unwrap();
+        assert_eq!(extracts(), 1, "another chat's list still names kept.md");
     }
 
     /// A page starts with its mark on a line of its own, and a paragraph repeats it once

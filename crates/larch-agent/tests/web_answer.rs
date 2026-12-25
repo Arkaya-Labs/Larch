@@ -27,7 +27,7 @@ use larch_agent::{
     parse::Family,
     skill::{SkillError, SkillRun},
     skills::{
-        ask_docs::{AskDocs, CHUNK_BYTES, UNNAMED, WORKER_SYSTEM},
+        ask_docs::{AskDocs, CHUNK_BYTES, FIXED, UNNAMED, WORKER_SYSTEM},
         web_answer::{self, NOT_FOUND, Park, Reader, WebAnswer},
     },
     tool::{ARGS_TOKENS, Permission, Registry, Tool, ToolCtx, ToolError, ToolSpec},
@@ -365,6 +365,46 @@ fn a_week_with_too_few_hits_is_topped_up_from_any_date() {
     let mut fetched = site.asked();
     fetched.sort();
     assert_eq!(fetched, ["/a", "/b", "/c"]);
+}
+
+/// "The best films of last year" are not this week's news, though the week has hits enough to fill
+/// every page read.
+#[test]
+fn a_question_about_last_year_does_not_search_the_past_week_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = Site::new(&[("/week", MD, NEWS_PAGE), ("/year", MD, NEWS_PAGE)]);
+    let asked = Arc::default();
+    let mut tools = Registry::builtin();
+    let week: Vec<String> = (0..10).map(|i| site.url(&format!("/week?{i}"))).collect();
+    tools.replace(Box::new(WeekSearch {
+        week: hits(&week),
+        any: hits(&[site.url("/year")]),
+        asked: Arc::clone(&asked),
+    }));
+    let fake = Fake::new(32768);
+    fake.say(NOT_FOUND);
+    let workers = Workers {
+        max_workers: 1,
+        prefix_cache: false,
+    };
+    let skill = WebAnswer {
+        reader: Reader::Plain,
+        ..WebAnswer::default()
+    };
+    (skill.run_with(
+        &fake.larch,
+        &ctx(tmp.path()),
+        workers,
+        "What were the best films of last year?",
+        &tools,
+        Seen::default(),
+        &AtomicBool::default(),
+    ))
+    .unwrap();
+    let asked = asked.lock().unwrap().clone();
+    assert!(!asked.is_empty());
+    assert!(asked.iter().all(|a| a.get("recent").is_none()), "{asked:?}");
+    assert_eq!(site.asked(), ["/year"]);
 }
 
 /// The built-in tools with a search that returns `search`.
@@ -1504,12 +1544,15 @@ fn a_short_answer_that_quotes_anyway_has_its_quote_checked() {
     assert_eq!(fake.unsaid(), 0);
 }
 
+/// A quote the page does not hold is the reader's to fix once (C2); written the same again, the
+/// answer stays as the model wrote it, and the note follows it.
 #[test]
 fn a_quote_the_page_does_not_hold_gets_a_note_and_the_answer_stays() {
     let tmp = tempfile::tempdir().unwrap();
     let (_tower, found) = site(&[(TOWER, MD, TOWER_PAGE)]);
     let fake = Fake::new(32768);
     let answer = "The tower is \"painted a bright shade of green\" [1].";
+    fake.say(answer);
     fake.say(answer);
     let run = read(&fake, tmp.path(), &found, TOWER_QUESTION);
     assert_eq!(run.answer, answer);
@@ -1520,6 +1563,60 @@ fn a_quote_the_page_does_not_hold_gets_a_note_and_the_answer_stays() {
         "{}",
         run.markdown
     );
+    assert_eq!(fake.unsaid(), 0);
+}
+
+/// Told the quote its page does not hold, the reader writes the answer again before it shows,
+/// thinking off (C2), and the fixed answer shows with no note.
+#[test]
+fn a_quote_the_page_does_not_hold_is_written_again_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_tower, found) = site(&[(TOWER, MD, TOWER_PAGE)]);
+    let fake = Fake::new(32768);
+    fake.say("The tower is \"painted a bright shade of green\" [1].");
+    let fixed = "The tower is \"212 metres tall\" [1].";
+    fake.say(fixed);
+    let run = read(&fake, tmp.path(), &found, TOWER_QUESTION);
+    assert_eq!(run.answer, fixed);
+    assert!(notes(&run.markdown).is_empty(), "{}", run.markdown);
+    let told = "the quote \"painted a bright shade of green\" is not on the page it cites";
+    assert!(fake.fed().contains(told), "{}", fake.fed());
+    let retried = (logged(tmp.path()).into_iter())
+        .filter(|e| e.error.as_deref() == Some(FIXED))
+        .count();
+    assert_eq!(retried, 1);
+    assert_eq!(fake.unsaid(), 0);
+}
+
+/// The answer that was written stands when its retry is no better, or fails: the retry is there to
+/// mend it, not to lose it.
+#[test]
+fn a_retry_that_is_worse_or_fails_leaves_the_first_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_tower, found) = site(&[(TOWER, MD, TOWER_PAGE)]);
+    let fake = Fake::new(32768);
+    let first = "The tower is \"212 metres tall\" [1] and \"painted a bright shade of green\" [1].";
+    fake.say(first);
+    fake.say(
+        "It is \"painted a very bright green\" [1] and \"the tallest tower in all the land\" [1].",
+    );
+    let run = read(&fake, tmp.path(), &found, TOWER_QUESTION);
+    assert_eq!(run.answer, first);
+    assert_eq!(
+        notes(&run.markdown),
+        ["_A quote could not be found on page [1]._"]
+    );
+    assert_eq!(fake.unsaid(), 0);
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = Fake::with_template(
+        32768,
+        "{% for m in messages %}{% if 'A check of your answer' in m.content %}\
+         {{ raise_exception('the retry fails') }}{% endif %}{{ m.role }}: {{ m.content }}\n\
+         {% endfor %}",
+    );
+    fake.say(first);
+    let run = read(&fake, tmp.path(), &found, TOWER_QUESTION);
+    assert_eq!(run.answer, first);
 }
 
 /// The notes under a plain answer: its paragraphs in italics.
@@ -1596,6 +1693,14 @@ fn a_number_no_cited_card_or_snippet_holds_gets_a_note() {
             .ends_with("\n\n_215 is not in the pages it cites._"),
         "{}",
         run.markdown
+    );
+    // Several share one note.
+    let tmp = tempfile::tempdir().unwrap();
+    fake.say("It is 215 metres tall, has 49 floors and cost 2.2 billion [1].");
+    let run = read(&fake, tmp.path(), &found, TOWER_QUESTION);
+    assert_eq!(
+        notes(&run.markdown),
+        ["_215, 49 and 2.2 are not in the pages it cites._"]
     );
     // A number only the search's snippet holds is in what the reader saw.
     let snippet = json!([{"title": "Harbor Tower", "url": tower.url(TOWER),
@@ -1712,7 +1817,7 @@ fn a_number_from_the_question_the_date_or_a_pages_own_form_gets_no_note() {
         (
             game,
             asked,
-            "Texas beat Ole Miss 34-27 [1], as both pages say [1-2] [1\u{2013}2].".into(),
+            "Texas beat Ole Miss 34-27 [1], as the page says [1-1] [1\u{2013}1].".into(),
         ),
         // A list's markers are lone digits, which the check leaves out.
         (
@@ -1729,6 +1834,11 @@ fn a_number_from_the_question_the_date_or_a_pages_own_form_gets_no_note() {
     .filter(|(_, notes)| !notes.is_empty())
     .collect();
     assert!(noted.is_empty(), "{noted:#?}");
+    // A range that names a page there is not is a citation dropped, not a number.
+    assert_eq!(
+        say(game, asked, "Texas won 34-27 [1-2]."),
+        "_1 citation named no page and was dropped._"
+    );
     // A number no page, hit, question or date holds still gets its note, and so does one the
     // answer derives from the page's.
     assert_eq!(
@@ -2264,30 +2374,42 @@ fn the_audit_log_holds_one_read_turn_with_its_notes() {
     let (_tower, found) = site(&[(TOWER, MD, TOWER_PAGE)]);
     let fake = Fake::new(32768);
     fake.say("<think>The page gives the height.</think>It is 215 metres tall [1].");
+    // The number is on no page, so the reader writes once more, thinking off (C2), the same.
+    fake.say("It is 215 metres tall [1].");
     let run = read(&fake, tmp.path(), &found, TOWER_QUESTION);
     assert_eq!(run.answer, "It is 215 metres tall [1].");
     let steps: Vec<_> = (run.steps.iter())
         .map(|e| e.step.as_deref().unwrap())
         .collect();
-    assert_eq!(steps, ["search", "fetch", "read", "recheck"]);
+    assert_eq!(steps, ["search", "fetch", "read", "read", "recheck"]);
     let reads: Vec<_> = (logged(tmp.path()).into_iter())
         .filter(|e| e.step.as_deref() == Some("read"))
         .collect();
-    assert_eq!(reads.len(), 1, "{reads:?}");
-    let r = &reads[0];
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    // The first answer's turn, with its thinking and what it had to fix.
+    let tried = reads[0].detail.as_ref().unwrap();
+    assert_eq!(reads[0].error.as_deref(), Some(FIXED));
+    assert!(
+        tried["thinking_tokens"].as_u64().is_some_and(|t| t > 0),
+        "{tried}"
+    );
+    assert_eq!(
+        tried["problems"],
+        json!(["215 is on none of the pages or search results"])
+    );
+    // The answer's turn, with its notes.
+    let r = &reads[1];
     assert_eq!(r.kind, EventKind::Turn);
     assert_eq!(r.skill.as_deref(), Some("web-answer"));
     assert!(r.prompt_tokens.is_some_and(|t| t > 0), "{r:?}");
     assert!(r.wall_ms.is_some(), "{r:?}");
     let detail = r.detail.as_ref().unwrap();
-    assert!(
-        detail["thinking_tokens"].as_u64().is_some_and(|t| t > 0),
-        "{detail}"
-    );
+    assert_eq!(detail["thinking_tokens"].as_u64(), Some(0), "{detail}");
     assert_eq!(
         detail["notes"],
         json!(["_215 is not in the pages it cites._"])
     );
+    assert_eq!(fake.unsaid(), 0);
 }
 
 /// The read event of `run`, which is one.
@@ -3172,4 +3294,20 @@ fn memory_off_keeps_no_daily_note_of_a_web_answer() {
         "How tall is the Harbor Tower in Port Ellis?",
     );
     assert_eq!(fs::read_dir(&daily).unwrap().count(), 1);
+}
+
+/// W2: a task step's web_answer runs on the step's engine, as a chat's does: with no engine it
+/// would refuse every call as one that runs only in a chat. It is a read, and the step's cap
+/// fits its result, as fetch_page's.
+#[test]
+fn a_task_steps_web_answer_has_the_engine() {
+    let fake = Fake::new(8192);
+    let tool = larch_agent::runtime::effects::web_answer_tool(&fake.larch, &fake.data());
+    let spec = tool.spec();
+    assert_eq!(spec.name, web_answer::TOOL);
+    assert_eq!(spec.permission, Permission::Read);
+    assert_eq!(spec.max_result_tokens, u32::MAX);
+    let err = tool.call(&json!({}), &ctx(&fake.data())).unwrap_err();
+    assert_eq!(err.to_string(), "missing required argument 'question'");
+    assert_eq!(fake.unsaid(), 0);
 }

@@ -6,10 +6,23 @@
 //! A refresh (`Store::refresh`) is one operation: a source whose text's SHA-256 is unchanged is
 //! skipped, a new or changed one (or one whose last read failed) is read and its entries replace
 //! the old ones, and a source no longer there loses its entries. A read that fails keeps the
-//! entries of the last good one, and says why (`SourceRecord::failed`) until a read succeeds. Both files are staged first,
-//! then renamed, entries first. A crash between the two renames leaves `sources.json` behind
-//! `entries.jsonl`; opening the store then finds each source whose entries disagree with its
-//! record (`Store::torn`), hides those entries, and reads the source again at the next refresh.
+//! entries of the last good one, and says why (`SourceRecord::failed`) until a read succeeds.
+//!
+//! What a refresh changed goes to `pending.jsonl` first, one synced line a refresh, and from there
+//! into the two files, which are staged, then renamed, entries first; then `pending.jsonl` goes.
+//! Opening the store applies its lines to the two files. They hold whole records with their
+//! entries, so applying one again changes nothing, and a crash anywhere in a write, or a page
+//! opened during it, finds the store as before the refresh or as after it.
+//!
+//! A mailbox is stored in as many refreshes as it has batches of messages. Writing a large store
+//! whole for each would write it the square of its size over, so one over `WHOLE_BYTES` is written
+//! whole only once `pending.jsonl` is half its size, or at the next refresh that changes nothing,
+//! or when the store closes.
+//!
+//! An earlier build had no `pending.jsonl`, and its crash between the two renames left
+//! `sources.json` behind `entries.jsonl`. Opening the store finds each source whose entries
+//! disagree with its record (`Store::torn`), hides those entries, and reads the source again at
+//! the next refresh.
 //!
 //! A line that does not read is reported with its number (`StoreError::Corrupt`) and the files
 //! are left as they are: nothing is dropped to get past it.
@@ -17,8 +30,10 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt, fs,
-    io::{self, Write},
+    io::{self, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    thread,
+    time::Duration,
 };
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -26,7 +41,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use super::{
-    Dropped, Entry, EntryId, ID_HEX, Kind, Origin, Source, Summary, Unread,
+    Dropped, Entry, EntryId, ID_HEX, Kind, Origin, Source, Summary, Unread, extract::CHECKS,
     summary::summarize_months,
 };
 
@@ -36,6 +51,12 @@ pub const DIR: &str = "dashboard";
 pub const ENTRIES: &str = "entries.jsonl";
 /// The sources' file in `DIR`.
 pub const SOURCES: &str = "sources.json";
+/// The file in `DIR` of what was read since the two were last written, while there is any.
+pub const PENDING: &str = "pending.jsonl";
+
+/// The size, both files together, up to which a refresh writes the store whole: a fraction of a
+/// second's writing.
+const WHOLE_BYTES: u64 = 256 << 10;
 
 /// Why a source shows nothing although it was read: its entries and its record disagreed when
 /// the store opened.
@@ -67,6 +88,11 @@ pub struct SourceRecord {
     /// nothing is read again once another reader is in use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reader: Option<String>,
+    /// The version of the checks its entries passed (`extract::CHECKS`): a source read under an
+    /// older one is read again, as entries it wrongly let through would stand for as long as the
+    /// text did not change. 0 for a record from before records named it.
+    #[serde(default)]
+    pub checks: u32,
 }
 
 /// A source as a refresh finds it.
@@ -176,17 +202,54 @@ pub struct Store {
     at: HashMap<Origin, usize>,
     /// What reads the sources now (`read_by`).
     reader: Option<String>,
+    /// The bytes of the two files as last written whole.
+    whole: u64,
+    /// The bytes of `PENDING`'s whole lines, which `entries` and `sources` hold already.
+    pending: u64,
+    /// This store wrote the last of them: one that only read them leaves them to the refresh that
+    /// may be running.
+    appended: bool,
 }
 
 impl Store {
     /// The store in `data_dir`'s `dashboard` folder, empty when it has no files yet. Opening
     /// writes nothing.
     pub fn open(data_dir: &Path) -> Result<Store, StoreError> {
+        /// How long to wait before each new read of a store that looks torn. A refresh may have
+        /// begun and ended a write between the reads of the files; what a crash tore stays.
+        const AGAIN_MS: [u64; 3] = [5, 20, 50];
+        let mut store = Store::read(data_dir)?;
+        for wait in AGAIN_MS {
+            if store.torn.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(wait));
+            store = Store::read(data_dir)?;
+        }
+        Ok(store)
+    }
+
+    /// The store as its files are now.
+    fn read(data_dir: &Path) -> Result<Store, StoreError> {
         let dir = data_dir.join(DIR);
-        let sources = read_sources(&dir.join(SOURCES))?;
-        let entries = read_entries(&dir.join(ENTRIES))?;
+        let [pending, sources, entries] = [PENDING, SOURCES, ENTRIES].map(|name| dir.join(name));
+        // The pending lines first: a refresh may write them into the other two and remove them
+        // meanwhile, and applying them again then changes nothing. All three before any is
+        // parsed, as a refresh that replaces the files between two reads makes them disagree.
+        let bytes = [&pending, &sources, &entries].map(|file| read_file(file));
+        let [pending_bytes, sources_bytes, entries_bytes] = bytes;
+        let (changes, pending) = read_pending(&pending, &pending_bytes?.unwrap_or_default())?;
+        let mut sources = match sources_bytes? {
+            Some(bytes) => read_sources(&sources, &bytes)?,
+            None => Vec::new(),
+        };
+        let mut entries = read_entries(&entries, &entries_bytes?.unwrap_or_default())?;
+        apply(changes, &mut sources, &mut entries);
         let (entries, torn) = reconcile(entries, &sources);
         Ok(Store {
+            whole: size(&dir),
+            pending,
+            appended: false,
             dir,
             entries,
             at: places(&sources),
@@ -213,16 +276,16 @@ impl Store {
         &self.sources
     }
 
-    /// Sources whose entries disagreed with their record when the store opened, as after a crash
-    /// between the two renames of a refresh: their entries are hidden, and the next refresh that
-    /// sees them reads them again.
+    /// Sources whose entries disagreed with their record when the store opened, as after an earlier
+    /// build's crash between the two renames of a refresh: their entries are hidden, and the next
+    /// refresh that sees them reads them again.
     pub fn torn(&self) -> &[Origin] {
         &self.torn
     }
 
     /// The sources of `seen` that a refresh reads, with the SHA-256 of their text: those with a
-    /// text not read yet, changed, last read with an error or a failure, `torn`, or found empty
-    /// by another reader (`read_by`).
+    /// text not read yet, changed, last read with an error or a failure, `torn`, read under
+    /// older checks (`SourceRecord::checks`), or found empty by another reader (`read_by`).
     pub fn stale(&self, seen: &[Seen]) -> Vec<(Origin, String)> {
         (seen.iter())
             .filter_map(|s| {
@@ -232,6 +295,7 @@ impl Store {
                     &r.sha256 == sha256
                         && r.error.is_none()
                         && r.failed.is_none()
+                        && r.checks >= CHECKS
                         && !self.torn.contains(&s.origin)
                         && !self.empty_from_another(r)
                 });
@@ -248,10 +312,10 @@ impl Store {
         empty && self.reader.is_some() && r.reader != self.reader
     }
 
-    /// Brings the store to the sources in `seen`, as one write of both files: `read` gets every
-    /// stale source (`stale`), all at once and only when there is one, and gives one result per
-    /// source in their order: what it read, or why it could not. A source kept as it was is
-    /// skipped; one no longer in `seen` is removed. Nothing is written when nothing changes, and
+    /// Brings the store to the sources in `seen`, as one write: `read` gets every stale source
+    /// (`stale`), all at once and only when there is one, and gives one result per source in their
+    /// order: what it read, or why it could not. A source kept as it was is skipped; one no longer
+    /// in `seen` is removed. Nothing but what is pending is written when nothing changes, and
     /// nothing at all when `read` gives a result that does not fit its source: another number of
     /// results, or an entry, a dropped line or an id that is not that source's.
     pub fn refresh(
@@ -303,6 +367,7 @@ impl Store {
             let old = own.get(&record.origin).map_or(&[][..], Vec::as_slice);
             if !present.contains(&record.origin) {
                 next.done.removed += 1;
+                next.change.removed.push(record.origin.clone());
             } else if let Some((sha256, result)) = fresh.remove(&record.origin) {
                 match result {
                     // A failure keeps the last good read's entries: a page that timed out or a
@@ -324,16 +389,36 @@ impl Store {
             sources,
             entries,
             done,
+            change,
             ..
         } = next;
         if done.read + done.failed + done.removed == 0 {
+            self.settle()?;
             return Ok(done);
         }
-        save(&self.dir, &entries, &sources)?;
+        self.pending = append(&self.dir, self.pending, &change)?;
+        self.appended = true;
         let (entries, torn) = reconcile(entries, &sources);
         self.at = places(&sources);
         (self.entries, self.sources, self.torn) = (entries, sources, torn);
+        if self.whole <= WHOLE_BYTES || self.pending * 2 >= self.whole {
+            self.settle()?;
+        }
         Ok(done)
+    }
+
+    /// Writes what is pending into the two files, and removes it. After a crash on the way the
+    /// pending lines are still there, and opening the store applies them again.
+    fn settle(&mut self) -> Result<(), StoreError> {
+        if self.pending == 0 {
+            return Ok(());
+        }
+        save(&self.dir, &self.entries, &self.sources)?;
+        let file = self.dir.join(PENDING);
+        patiently(held, || fs::remove_file(&file)).map_err(at(&file))?;
+        sync_dir(&self.dir).map_err(at(&self.dir))?;
+        (self.whole, self.pending) = (size(&self.dir), 0);
+        Ok(())
     }
 
     /// The summary of `month` as of `today` (`summarize`), with the sources' part of its
@@ -378,6 +463,16 @@ impl Store {
         let dropped = self.sources.iter().filter(whole).flat_map(|r| &r.dropped);
         let summed = std::mem::take(&mut coverage.dropped);
         coverage.dropped = dropped.cloned().chain(summed).collect();
+    }
+}
+
+impl Drop for Store {
+    /// Writes what is pending into the two files, which recall reads. An error loses nothing and
+    /// needs no word here: the lines stay, and the next refresh, which writes them, reports it.
+    fn drop(&mut self) {
+        if self.appended {
+            let _ = self.settle();
+        }
     }
 }
 
@@ -430,6 +525,8 @@ struct Next {
     entries: Vec<Entry>,
     /// What the refresh did.
     done: Refreshed,
+    /// The records that are new, and those gone.
+    change: Change,
     /// What reads the sources (`Store::read_by`).
     reader: Option<String>,
 }
@@ -463,8 +560,21 @@ impl Next {
             error,
             failed: None,
             reader: self.reader.clone(),
+            checks: CHECKS,
         });
         self.entries.extend(read.entries);
+        self.changed();
+    }
+
+    /// Takes the last record, and its entries, as one the refresh changed.
+    fn changed(&mut self) {
+        if let Some(record) = self.sources.last() {
+            let own = self.entries.len() - record.entries.min(self.entries.len());
+            self.change.read.push(Changed {
+                record: record.clone(),
+                entries: self.entries[own..].to_vec(),
+            });
+        }
     }
 
     /// Keeps `record` and its entries, `own`, as after a good read, with why reading it again
@@ -476,6 +586,7 @@ impl Next {
         if let Some(r) = self.sources.last_mut() {
             r.failed = Some(why);
         }
+        self.changed();
     }
 
     /// Keeps `record` and its entries, `own`, as they are.
@@ -484,6 +595,62 @@ impl Next {
         self.sources.push(record.clone());
         self.entries.extend(own.iter().map(|&e| e.clone()));
     }
+}
+
+/// What one refresh changed, as a line of `PENDING` holds it.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Change {
+    /// The sources no longer there.
+    removed: Vec<Origin>,
+    /// Those read, or whose read failed.
+    read: Vec<Changed>,
+}
+
+/// A source as a refresh left it.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Changed {
+    /// Its record.
+    record: SourceRecord,
+    /// Its entries, all of them.
+    entries: Vec<Entry>,
+}
+
+/// Brings `sources` and their `entries` to what they were after `changes`, in the order the
+/// refreshes left them: a changed record keeps its place and a new one is the last. Changes
+/// applied before change nothing.
+fn apply(changes: Vec<Change>, sources: &mut Vec<SourceRecord>, entries: &mut Vec<Entry>) {
+    if changes.is_empty() {
+        return;
+    }
+    let mut at = places(sources);
+    let mut records: Vec<Option<SourceRecord>> = sources.drain(..).map(Some).collect();
+    // The entries of each source a change names, as the last one left them.
+    let mut own: HashMap<Origin, Vec<Entry>> = HashMap::new();
+    for change in changes {
+        for origin in change.removed {
+            if let Some(i) = at.remove(&origin) {
+                records[i] = None;
+            }
+            own.insert(origin, Vec::new());
+        }
+        for Changed { record, entries } in change.read {
+            own.insert(record.origin.clone(), entries);
+            match at.get(&record.origin) {
+                Some(&i) => records[i] = Some(record),
+                None => {
+                    at.insert(record.origin.clone(), records.len());
+                    records.push(Some(record));
+                }
+            }
+        }
+    }
+    sources.extend(records.into_iter().flatten());
+    entries.retain(|e| !own.contains_key(&e.source.origin));
+    entries.extend(own.into_values().flatten());
+    let at = places(sources);
+    entries.sort_by_key(|e| at.get(&e.source.origin).copied().unwrap_or(usize::MAX));
 }
 
 /// Each record's place in `sources`, by its source.
@@ -555,13 +722,10 @@ fn reconcile(entries: Vec<Entry>, sources: &[SourceRecord]) -> (Vec<Entry>, Vec<
     (kept, torn)
 }
 
-/// The entries in `file`, none when it does not exist. A line that is no entry, or whose id is
+/// The entries in `bytes`, those of `file`. A line that is no entry, or whose id is
 /// not its source line's and kind's, is `StoreError::Corrupt`; one an earlier build named
 /// (`preview_id`) reads with its id of now.
-fn read_entries(file: &Path) -> Result<Vec<Entry>, StoreError> {
-    let Some(bytes) = read_file(file)? else {
-        return Ok(Vec::new());
-    };
+fn read_entries(file: &Path, bytes: &[u8]) -> Result<Vec<Entry>, StoreError> {
     let corrupt = |line: usize, reason: String| StoreError::Corrupt {
         file: file.to_owned(),
         line,
@@ -597,20 +761,17 @@ fn preview_id(source: &Source, kind: Kind) -> EntryId {
     EntryId(hash[..ID_HEX].to_owned())
 }
 
-/// The records in `file`, none when it does not exist. The file holds a JSON list with one
+/// The records in `bytes`, those of `file`. The file holds a JSON list with one
 /// record on each line after the first, so a record that names a source twice is reported at its
 /// line.
-fn read_sources(file: &Path) -> Result<Vec<SourceRecord>, StoreError> {
-    let Some(bytes) = read_file(file)? else {
-        return Ok(Vec::new());
-    };
+fn read_sources(file: &Path, bytes: &[u8]) -> Result<Vec<SourceRecord>, StoreError> {
     let corrupt = |line: usize, reason: String| StoreError::Corrupt {
         file: file.to_owned(),
         line,
         reason,
     };
     let records: Vec<SourceRecord> =
-        serde_json::from_slice(&bytes).map_err(|e| corrupt(e.line(), e.to_string()))?;
+        serde_json::from_slice(bytes).map_err(|e| corrupt(e.line(), e.to_string()))?;
     let mut seen = HashSet::new();
     for (i, r) in records.iter().enumerate() {
         if !seen.insert(&r.origin) {
@@ -618,6 +779,72 @@ fn read_sources(file: &Path) -> Result<Vec<SourceRecord>, StoreError> {
         }
     }
     Ok(records)
+}
+
+/// The changes in `bytes`, those of `file` (`PENDING`), and how many of the bytes hold them. The
+/// last line may have been cut short by a crash, before the refresh that wrote it said it was
+/// done: it is left out, and the next one is written over it. Any other line that does not read is
+/// `StoreError::Corrupt`.
+fn read_pending(file: &Path, bytes: &[u8]) -> Result<(Vec<Change>, u64), StoreError> {
+    let (mut changes, mut read) = (Vec::new(), 0);
+    for (i, line) in bytes.split_inclusive(|&b| b == b'\n').enumerate() {
+        match change(line) {
+            Ok(change) => changes.push(change),
+            Err(_) if read + line.len() == bytes.len() => break,
+            Err(reason) => {
+                return Err(StoreError::Corrupt {
+                    file: file.to_owned(),
+                    line: i + 1,
+                    reason,
+                });
+            }
+        }
+        read += line.len();
+    }
+    Ok((changes, read as u64))
+}
+
+/// The change a line of `PENDING` holds after its SHA-256, or what is wrong with it.
+fn change(line: &[u8]) -> Result<Change, String> {
+    let text = line.strip_suffix(b"\n").ok_or("the line does not end")?;
+    let space = (text.iter().position(|&b| b == b' ')).ok_or("the line has no SHA-256")?;
+    let (sha256, json) = (&text[..space], &text[space + 1..]);
+    if sha256 != larch::bench::hex(&larch::bench::sha256(json)).as_bytes() {
+        return Err("the line is not the one its SHA-256 is of".into());
+    }
+    serde_json::from_slice(json).map_err(|e| e.to_string())
+}
+
+/// Writes `change` as a synced line of `PENDING` in `dir` (made if need be, the user's alone)
+/// after its first `good` bytes, over whatever a write cut short left there. The bytes that are
+/// good now.
+fn append(dir: &Path, good: u64, change: &Change) -> Result<u64, StoreError> {
+    private_dir(dir).map_err(at(dir))?;
+    let path = dir.join(PENDING);
+    let json = serde_json::to_string(change).map_err(|e| at(&path)(e.into()))?;
+    let sha256 = larch::bench::hex(&larch::bench::sha256(json.as_bytes()));
+    let line = format!("{sha256} {json}\n");
+    let write = || {
+        let new = !path.try_exists()?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = patiently(held, || options.open(&path))?;
+        file.set_len(good)?;
+        file.seek(SeekFrom::Start(good))?;
+        file.write_all(line.as_bytes())?;
+        file.sync_all()?;
+        if new { sync_dir(dir) } else { Ok(()) }
+    };
+    write().map_err(at(&path))?;
+    Ok(good + line.len() as u64)
+}
+
+/// The bytes of the store's two files in `dir`.
+fn size(dir: &Path) -> u64 {
+    let bytes = |name| fs::metadata(dir.join(name)).map_or(0, |m| m.len());
+    bytes(ENTRIES) + bytes(SOURCES)
 }
 
 /// The bytes of `file`, or none when it does not exist.
@@ -653,10 +880,9 @@ fn sources_text(sources: &[SourceRecord]) -> serde_json::Result<String> {
     })
 }
 
-/// Writes both files into `dir` (made if need be, the user's alone): both staged and synced,
-/// then the entries renamed into place, then the sources, then the folder synced.
+/// Writes both files into `dir`, which `append` made: both staged and synced, then the entries
+/// renamed into place, then the sources, then the folder synced.
 fn save(dir: &Path, entries: &[Entry], sources: &[SourceRecord]) -> Result<(), StoreError> {
-    private_dir(dir).map_err(at(dir))?;
     let (entries_file, sources_file) = (dir.join(ENTRIES), dir.join(SOURCES));
     let entries = entries_text(entries).map_err(|e| at(&entries_file)(e.into()))?;
     let sources = sources_text(sources).map_err(|e| at(&sources_file)(e.into()))?;
@@ -723,8 +949,39 @@ fn stage(path: &Path, bytes: &[u8]) -> io::Result<Staged> {
 impl Staged {
     /// Renames the staged file over the one it replaces.
     fn commit(self) -> io::Result<()> {
-        self.tmp.persist(&self.path).map(drop).map_err(|e| e.error)
+        let mut tmp = Some(self.tmp);
+        patiently(held, || {
+            let staged = tmp.take().ok_or(io::ErrorKind::NotFound)?;
+            staged.persist(&self.path).map(drop).map_err(|e| {
+                tmp = Some(e.file);
+                e.error
+            })
+        })
     }
+}
+
+/// Whether `e` says that another program has the file open. On Windows a file that the page or
+/// recall is reading, or a virus scanner or the search index has just opened, cannot be replaced
+/// or removed until it is closed, which is soon; elsewhere it can.
+fn held(e: &io::Error) -> bool {
+    /// ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
+    const HELD: [i32; 3] = [5, 32, 33];
+    cfg!(windows) && e.raw_os_error().is_some_and(|code| HELD.contains(&code))
+}
+
+/// `act`, tried again for about a second while its error is one that passes (`passes`).
+fn patiently<T>(
+    passes: impl Fn(&io::Error) -> bool,
+    mut act: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    const WAITS_MS: [u64; 7] = [5, 10, 25, 50, 100, 250, 500];
+    for wait in WAITS_MS {
+        match act() {
+            Err(e) if passes(&e) => thread::sleep(Duration::from_millis(wait)),
+            done => return done,
+        }
+    }
+    act()
 }
 
 /// Makes a rename or a new file in `dir` durable. Windows has no folder flush through std, and

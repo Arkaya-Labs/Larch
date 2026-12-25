@@ -2,6 +2,7 @@
 //! parsing and paper checks of the old web UI's iris-core.js, the step lines of its app.js, a light
 //! Markdown reader, and the number formats. Nothing here touches the window, so all of it is tested.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
@@ -10,7 +11,7 @@ use larch_agent::folio::{
     cite::{self, CiteResult},
     map,
 };
-use larch_app::contract::{DocState, Intent};
+use larch_app::contract::{DocState, Fact, Intent};
 use regex::Regex;
 use serde_json::Value;
 
@@ -433,10 +434,11 @@ re!(
     WARN,
     r"(?i)could not verify|conflict:|conflicting facts|check these numbers|not read:|cut at the length limit|named no page"
 );
-// A web answer's note that a citation named no page: the panel lists it, the chat beside it not.
+// A note of the citation checks (web_answer.rs, ask_docs.rs): about the sources, not the answer, so
+// the side panel lists it and the chat does not.
 re!(
-    DROPPED,
-    r"^_\d+ citations? named no page and (?:was|were) dropped\._$"
+    CHECK,
+    r"^_(?:\d+ citations? named no (?:page|fact) and (?:was|were) dropped|.+ (?:is|are) not (?:in|on) the pages? it cites(?: \[[\d, ]+\])?|A quote could not be found on page \[[\d, ]+\])\._$"
 );
 re!(STOPPED, r"_Stopped:\s*([\s\S]*?)\._");
 re!(DOC, r"(?:^|[\s`(\[])([^\s`<>()\[\]]+\.(?:md|txt)):(\d+)\b");
@@ -514,7 +516,8 @@ pub fn parse_answer(text: &str) -> Answer {
             }
             continue;
         }
-        if !fenced && (in_warnings || WARN.is_match(line)) && !line.trim().is_empty() {
+        let warns = || in_warnings || WARN.is_match(line) || CHECK.is_match(line.trim());
+        if !fenced && !line.trim().is_empty() && warns() {
             let w = line
                 .trim_start_matches(['-', '*', '_', ' ', '\t'])
                 .trim_end_matches(['_', '*']);
@@ -541,13 +544,52 @@ pub fn parse_answer(text: &str) -> Answer {
     a
 }
 
-/// The reply as the chat shows it beside the side panel: without a "Sources" list the panel shows
-/// instead. Only a list whose every line is a source the panel takes from the whole reply (a web
-/// address, no number reused anywhere in it) is left out; anything else in it, or after it, such
-/// as a "could not verify" note, stays, but a note that citations named no page goes to the
-/// panel's notes alone: it is about the sources, not the answer. Copy still takes the whole reply.
+/// The reply without the citation checks' notes ([`CHECK`]), as the chat shows and copies it: a web
+/// answer ended in nine lines like "2.2 is not in the pages it cites." that read as part of it. The
+/// side panel lists them (`parse_answer`), from the whole reply.
+pub fn without_checks(text: &str) -> Cow<'_, str> {
+    // A note is a paragraph after the answer: a reply without one is not read line by line on
+    // every frame.
+    if !text.contains("\n_") {
+        return Cow::Borrowed(text);
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut keep = vec![true; lines.len()];
+    let mut fenced = false;
+    for (i, line) in lines.iter().enumerate() {
+        fenced ^= FENCE.is_match(line);
+        if fenced || !CHECK.is_match(line.trim()) {
+            continue;
+        }
+        keep[i] = false;
+        // With a blank line beside it, so no gap is left where it was.
+        if lines.get(i + 1).is_some_and(|l| l.trim().is_empty()) {
+            keep[i + 1] = false;
+        } else if i > 0 && lines[i - 1].trim().is_empty() {
+            keep[i - 1] = false;
+        }
+    }
+    if keep.iter().all(|k| *k) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(kept(&lines, &keep))
+}
+
+/// The `lines` to `keep`, with no blank ones after the last.
+fn kept(lines: &[&str], keep: &[bool]) -> String {
+    let kept: Vec<&str> = (lines.iter().zip(keep))
+        .filter_map(|(l, k)| k.then_some(*l))
+        .collect();
+    kept.join("\n").trim_end().to_owned()
+}
+
+/// The reply as the chat shows it beside the side panel: [`without_checks`], and without a
+/// "Sources" list the panel shows instead. Only a list whose every line is a source the panel takes
+/// from the whole reply (a web address, no number reused anywhere in it) is left out; anything else
+/// in it, or after it, such as a "could not verify" note, stays. Copy still takes the list.
 pub fn without_sources(text: &str) -> String {
     let panel = parse_answer(text).sources;
+    let text = without_checks(text);
     let lines: Vec<&str> = text.split('\n').collect();
     let mut keep = vec![true; lines.len()];
     let mut fenced = false;
@@ -555,15 +597,6 @@ pub fn without_sources(text: &str) -> String {
     while i < lines.len() {
         if FENCE.is_match(lines[i]) {
             fenced = !fenced;
-        }
-        if !fenced && DROPPED.is_match(lines[i].trim()) {
-            keep[i] = false;
-            // With a blank line beside it, so no gap is left where it was.
-            if lines.get(i + 1).is_some_and(|l| l.trim().is_empty()) {
-                keep[i + 1] = false;
-            } else if i > 0 && lines[i - 1].trim().is_empty() {
-                keep[i - 1] = false;
-            }
         }
         if fenced || !SOURCES.is_match(lines[i]) {
             i += 1;
@@ -583,10 +616,7 @@ pub fn without_sources(text: &str) -> String {
         }
         i = j;
     }
-    let kept: Vec<&str> = (lines.iter().zip(&keep))
-        .filter_map(|(l, k)| k.then_some(*l))
-        .collect();
-    kept.join("\n").trim_end().to_owned()
+    kept(&lines, &keep)
 }
 
 /// The chats as the lists show them: pinned ones first, in pin order, then the rest as given
@@ -679,8 +709,12 @@ pub fn attach_waits(live: bool, refused: Option<&str>) -> bool {
 /// A cite of a pinned-document answer, ready for the page view.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CiteLink {
-    /// What its button says: "p. 3", "B, p. 12", and ": quote not found" after it when it is not.
+    /// What its button says: "p. 3", "B, p. 12", then what the check of its quote came to (C8):
+    /// ": quote checked" on the page it cites, ": quote on p. 5" on another, ": quote not found"
+    /// in no document. A cite without a quote has no mark: nothing was checked.
     pub label: String,
+    /// The quote is on the page the cite names.
+    pub checked: bool,
     /// The quote is in none of the documents; the view shows the page the cite names, unmarked.
     pub missing: bool,
     /// The page view's title: "report.pdf, p. 3", the page the quote is on.
@@ -692,7 +726,7 @@ pub struct CiteLink {
 }
 
 /// The cites of `answer` to `docs`, as folio checks them (the answer is not changed), each once:
-/// a cite whose quote is elsewhere opens the page where it is.
+/// a cite whose quote is elsewhere opens the page where it is, and one with no quote its page.
 pub fn cite_links(answer: &str, docs: &[Doc]) -> Vec<CiteLink> {
     let mut out: Vec<CiteLink> = Vec::new();
     for v in cite::check(answer, docs, &map::labels(docs)).results {
@@ -712,11 +746,15 @@ pub fn cite_links(answer: &str, docs: &[Doc]) -> Vec<CiteLink> {
                 v.doc.map_or(doc.letter(), |d| docs[d].letter())
             ),
         };
-        if missing {
-            label.push_str(": quote not found");
-        }
+        let checked = *result == CiteResult::Matched;
+        label.push_str(&match result {
+            CiteResult::Matched => ": quote checked".to_owned(),
+            CiteResult::NotFound => ": quote not found".to_owned(),
+            CiteResult::FoundElsewhere(_) => format!(": quote on p. {}", n + 1),
+        });
         let link = CiteLink {
             label,
+            checked,
             missing,
             title: format!("{}, p. {}", base_name(&doc.name), n + 1),
             page: doc
@@ -731,6 +769,33 @@ pub fn cite_links(answer: &str, docs: &[Doc]) -> Vec<CiteLink> {
         };
         if !out.contains(&link) {
             out.push(link);
+        }
+    }
+    // A cite with no quote ("Revenue fell 8% [p. 3]", as every cite of an answer read by parts)
+    // opens its page, unmarked; a page a quote's button already names gets no second one.
+    for r in cite::cited(answer, docs, &map::labels(docs)) {
+        let Some(doc) = docs.iter().find(|d| d.index == r.doc) else {
+            continue;
+        };
+        let n = doc.page_of(r.start);
+        let page = &doc.pages[n];
+        let label = match docs.len() {
+            1 => format!("p. {}", n + 1),
+            _ => format!("{}, p. {}", doc.letter(), n + 1),
+        };
+        let title = format!("{}, p. {}", base_name(&doc.name), n + 1);
+        let named = |l: &CiteLink| l.title == title || l.label.split(':').next() == Some(&label);
+        if !out.iter().any(named) {
+            out.push(CiteLink {
+                label,
+                checked: false,
+                missing: false,
+                title,
+                page: (doc.text.get(page.start..page.end))
+                    .unwrap_or_default()
+                    .to_owned(),
+                hit: None,
+            });
         }
     }
     out
@@ -849,6 +914,18 @@ pub fn http_message(code: u16) -> String {
 /// A saved fact's sentence, without the user's words a capture keeps after it.
 pub fn fact_sentence(text: &str) -> &str {
     text.split("\nSaid: ").next().unwrap_or(text)
+}
+
+/// The facts the side panel lists, the newest first, and how many older ones it leaves to Settings >
+/// Memory. `facts` come oldest first, a changed fact last (`memory::list`); the panel took the first
+/// three, so a fact saved in the open chat never showed there.
+pub fn panel_facts(facts: &[Fact]) -> (Vec<&Fact>, usize) {
+    // ponytail: the panel draws every row on every frame; list them all once it draws only the
+    // rows in view
+    const PANEL_FACTS: usize = 50;
+    let shown: Vec<&Fact> = facts.iter().rev().take(PANEL_FACTS).collect();
+    let more = facts.len() - shown.len();
+    (shown, more)
 }
 
 /// Where a fact came from, as the Memory page says it: a capture's `chat <id> turn <n>` by the
@@ -2015,6 +2092,65 @@ mod tests {
         }
     }
 
+    /// Every note the citation checks write leaves the chat's reply and is listed by the panel;
+    /// what the user must know about the answer itself stays.
+    #[test]
+    fn the_citation_checks_notes_are_the_panels_alone() {
+        let answer = "The city spent 2.2 million [1].";
+        for note in [
+            "2.2 is not in the pages it cites.",
+            "2.2, 3.1 and 6000 are not in the pages it cites.",
+            "215 is not in the page it cites [1].",
+            "\"lisbon\" is not on the page it cites [1, 2].",
+            "A quote could not be found on page [1].",
+            "2 citations named no page and were dropped.",
+            "1 citation named no fact and was dropped.",
+        ] {
+            let text = format!("{answer}\n\n_{note}_");
+            assert_eq!(without_checks(&text), answer);
+            assert_eq!(parse_answer(&text).warnings, [note]);
+        }
+        // A chat saved before the numbers shared one line, with another note after them.
+        let cut = "_The answer stops at the limit of 1024 tokens._";
+        let old = format!(
+            "{answer}\n\nSources:\n[1] City, https://example.org/c\n\n_2.2 is not in the pages it cites._\n\n_6000 is not in the pages it cites._\n\n{cut}"
+        );
+        assert_eq!(
+            without_checks(&old),
+            format!("{answer}\n\nSources:\n[1] City, https://example.org/c\n\n{cut}")
+        );
+        assert_eq!(without_sources(&old), format!("{answer}\n\n{cut}"));
+        for t in [
+            "```\n\n_2.2 is not in the pages it cites._\n```",
+            "It says\n_2.2 is not in the pages it cites._ in the report.",
+            cut,
+        ] {
+            assert_eq!(without_checks(t), t);
+        }
+    }
+
+    /// A fact saved just now leads the panel's list, however many are kept.
+    #[test]
+    fn the_side_panel_lists_the_newest_facts_first() {
+        let facts: Vec<Fact> = (0..60)
+            .map(|n| Fact {
+                slug: format!("fact-{n}"),
+                text: format!("Fact {n}."),
+                source: String::new(),
+                updated_at: 0,
+            })
+            .collect();
+        let slugs = |f: &[&Fact]| f.iter().map(|f| f.slug.clone()).collect::<Vec<_>>();
+        let (shown, more) = panel_facts(&facts[..4]);
+        assert_eq!(slugs(&shown), ["fact-3", "fact-2", "fact-1", "fact-0"]);
+        assert_eq!(more, 0);
+        let (shown, more) = panel_facts(&facts);
+        assert_eq!(
+            (shown[0].slug.as_str(), shown.len(), more),
+            ("fact-59", 50, 10)
+        );
+    }
+
     #[test]
     fn code_fences_and_unsafe_urls_do_not_become_evidence() {
         let t = "~~~md\n## Sources\n[1] Example, https://example.org, \"Not evidence.\"\n~~~\n\nSources:\n[1] Credentials, https://user:password@example.org, \"No.\"\n[2] Real, https://example.org, \"Quoted.\"";
@@ -2651,8 +2787,8 @@ mod tests {
         assert_eq!(got.len(), 1, "each cite once");
         let c = &got[0];
         assert_eq!(
-            (c.label.as_str(), c.title.as_str(), c.missing),
-            ("p. 3", "0.pdf, p. 3", false)
+            (c.label.as_str(), c.title.as_str(), c.missing, c.checked),
+            ("p. 3: quote checked", "0.pdf, p. 3", false, true)
         );
         assert_eq!(
             &c.page[c.hit.clone().unwrap()],
@@ -2664,9 +2800,33 @@ mod tests {
         let c = &got[0];
         assert_eq!(
             (c.label.as_str(), c.title.as_str()),
-            ("B, p. 2", "1.pdf, p. 2")
+            ("B, p. 2: quote checked", "1.pdf, p. 2")
         );
         assert_eq!(&c.page[c.hit.clone().unwrap()], "the longer rate text");
+    }
+
+    /// A cite with no quote opens its page with nothing marked, once; the page a quote's cite
+    /// names gets no second button.
+    #[test]
+    fn a_cite_without_a_quote_opens_its_page() {
+        let two = docs(&[&["A one."], &["B one.", "B two has the rate."]]);
+        let got = cite_links(
+            "The rate is up [B, p. 2]. It is [B, p. 2] and [A, p. 1].",
+            &two,
+        );
+        let shown: Vec<_> = (got.iter())
+            .map(|c| (c.label.as_str(), c.title.as_str(), c.hit.is_none()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("B, p. 2", "1.pdf, p. 2", true),
+                ("A, p. 1", "0.pdf, p. 1", true)
+            ]
+        );
+        assert_eq!(got[0].page.trim(), "B two has the rate.");
+        let d = docs(&[&["First page.", "Second page has words in it."]]);
+        assert_eq!(cite_links(r#""page has words in it" [p. 1]"#, &d).len(), 1);
     }
 
     /// A quote that is not on its page opens where it is, or is marked when it is nowhere.
@@ -2674,7 +2834,10 @@ mod tests {
     fn a_cite_that_misses_is_marked_or_opens_where_the_quote_is() {
         let d = docs(&[&["First page.", "Second page has words in it."]]);
         let c = &cite_links(r#""page has words in it" [p. 1]"#, &d)[0];
-        assert_eq!((c.title.as_str(), c.missing), ("0.pdf, p. 2", false));
+        assert_eq!(
+            (c.label.as_str(), c.title.as_str(), c.missing, c.checked),
+            ("p. 1: quote on p. 2", "0.pdf, p. 2", false, false)
+        );
         assert_eq!(&c.page[c.hit.clone().unwrap()], "page has words in it");
         let c = &cite_links(r#""no such thing" [p. 1]"#, &d)[0];
         assert_eq!(
@@ -2686,6 +2849,7 @@ mod tests {
             ),
             ("p. 1: quote not found", "0.pdf, p. 1", true, true)
         );
+        assert!(!c.checked);
     }
 
     #[test]

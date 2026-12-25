@@ -309,16 +309,20 @@ impl Client {
             receipt: receipt.map(Into::into),
         })
     }
-    /// Every run, a page at a time where the host pages (each step's result cut to a card's
-    /// preview there), so a long history never outgrows a frame.
+    /// Every run, a page at a time where the host pages (each as a card shows it there), so a long
+    /// history never outgrows a frame.
     pub fn list(&self) -> Result<Vec<crate::types::RunState>, String> {
         if !self.capabilities.list_pages {
             return self.request(crate::host::Action::List);
         }
         let mut all: Vec<crate::types::RunState> = Vec::new();
         loop {
+            // A host that knows no `after` reads the offset.
             let page: Vec<crate::types::RunState> =
-                self.request(crate::host::Action::ListPage { offset: all.len() })?;
+                self.request(crate::host::Action::ListPage {
+                    offset: all.len(),
+                    after: all.last().map(|run| run.id.clone()),
+                })?;
             if page.is_empty() {
                 return Ok(unique_runs(all));
             }
@@ -377,9 +381,9 @@ impl Client {
     }
 }
 
-/// Runs read a page at a time, each once, by id as the store keeps them. Runs come by id and
-/// none is deleted, so runs created between pages shift the rest forward and a later page can
-/// repeat a block of earlier ones (`[b,c,d]` then `[c,d,e]`); the later copy is the newer read.
+/// Runs read a page at a time, each once, by id as the store keeps them. An older host pages by
+/// offset, so runs created between pages shift the rest forward and a later page can repeat a
+/// block of earlier ones (`[b,c,d]` then `[c,d,e]`); the later copy is the newer read.
 fn unique_runs(pages: Vec<crate::types::RunState>) -> Vec<crate::types::RunState> {
     let mut by_id = std::collections::BTreeMap::new();
     for run in pages {

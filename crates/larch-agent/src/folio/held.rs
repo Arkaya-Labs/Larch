@@ -29,6 +29,8 @@ pub struct Env<'a> {
     pub context: u32,
     /// Whether pins are kept on disk (`config.toml`'s `docs_keep_ready`).
     pub keep: bool,
+    /// Every set goes to ask_docs, whatever its size (`config.toml`'s `docs_route = "large"`).
+    pub large: bool,
     /// The most bytes of pins kept (`docs_cache_bytes`); `None` is `cache::budget`'s default.
     pub budget: Option<u64>,
     /// Set by the user's Stop.
@@ -127,11 +129,17 @@ impl Held {
         let fit = |n: u32| in_time(env.larch.document_fit(n), n, rate);
         // Pinned past the default context's plain-text room, so its file keeps it; a set the pin
         // refuses (too slow to read in time) goes in as text where the loaded context holds it.
-        let plan = match route(docs.clone(), env.context.min(PLAIN_CONTEXT), count, fit) {
-            Route::Large { .. } if env.context > PLAIN_CONTEXT => {
-                route(docs, env.context, count, fit)
-            }
-            plan => plan,
+        let plan = match env.large {
+            true => Route::Large {
+                docs,
+                fits_pages: None,
+            },
+            false => match route(docs.clone(), env.context.min(PLAIN_CONTEXT), count, fit) {
+                Route::Large { .. } if env.context > PLAIN_CONTEXT => {
+                    route(docs, env.context, count, fit)
+                }
+                plan => plan,
+            },
         };
         let (docs, kind) = match plan {
             Route::Small(docs) => (docs, Kind::Small),
@@ -253,7 +261,7 @@ impl Held {
                 Err(cache::Failed::Engine(PinError::NoRoom)) => on(AgentEvent::Notice(
                     "Other chats' documents fill the memory, so these are read again.".into(),
                 )),
-                Err(e) => on(AgentEvent::Notice(format!("document cache: {e:?}"))),
+                Err(e) => on(unkept(&e)),
             }
         }
         if !full && !self.read(env, on, unpin_others)? {
@@ -383,9 +391,14 @@ impl Held {
             return true;
         }
         let dir = cache::dir(env.data);
+        let file = dir.join(&self.key);
         if self.sent == 0 {
             // A file left by another read of this key would take a second header.
-            let _ = std::fs::remove_file(dir.join(&self.key));
+            let _ = std::fs::remove_file(&file);
+        } else if !file.exists() {
+            // Evicted, or cleared in the settings: what is past its end would be a file with no
+            // start, which the next import refuses. Only the memory holds the pin.
+            return false;
         }
         let (from, mut to) = (self.sent, self.sent);
         let wrote = cache::append(&dir, &self.key, |file| {
@@ -409,7 +422,7 @@ impl Held {
             // No room on the volume, or nothing yet to export: only the memory holds the pin.
             Ok(false) | Err(cache::Failed::Engine(PinError::Miss)) => false,
             Err(e) => {
-                on(AgentEvent::Notice(format!("document cache: {e:?}")));
+                on(unkept(&e));
                 false
             }
         }
@@ -439,18 +452,40 @@ impl Held {
         }
     }
 
-    /// Whether `docs` are the documents this holds, by what each was read from, pinned under the
+    /// `docs` as a set read by parts for one question, when the engine cannot hold them now: the
+    /// context it was routed against is none, so the next question routes and holds them again.
+    pub fn by_parts(docs: Vec<Doc>, env: &Env) -> Held {
+        Held {
+            context: 0,
+            ..Held::new(docs, Kind::Large, Vec::new(), env)
+        }
+    }
+
+    /// Whether `docs` are the documents this holds, by what each was read from and its text (OCR
+    /// adds a scan's after its first question), pinned under the
     /// same tools and routed against the same context: a changed list changes the pinned tokens,
     /// and a changed context may change the route (#590 F7), so the set is routed and read again.
     /// A large set counts too, so it is not loaded, counted and routed before every question
     /// (#590 F11).
     pub fn same(&self, docs: &[Doc], env: &Env) -> bool {
-        let key = |d: &Doc| (d.index, d.sha256.clone());
+        let same =
+            |(a, b): (&Doc, &Doc)| a.index == b.index && a.sha256 == b.sha256 && a.text == b.text;
         self.context == env.context
             && self.tools == env.tools
-            && (self.docs.iter().map(key).collect::<Vec<_>>()
-                == docs.iter().map(key).collect::<Vec<_>>())
+            && self.docs.len() == docs.len()
+            && self.docs.iter().zip(docs).all(same)
     }
+}
+
+/// The notice for a pin file that could not be read or written, in plain words.
+fn unkept(why: &cache::Failed<PinError>) -> AgentEvent {
+    let why = match why {
+        cache::Failed::Io(e) | cache::Failed::Engine(PinError::Io(e)) => e.to_string(),
+        cache::Failed::Engine(PinError::Engine(e)) => e.to_string(),
+        cache::Failed::Engine(PinError::NoRoom) => "the memory has no room for it now".into(),
+        cache::Failed::Engine(PinError::Miss) => "the file is not this model's".into(),
+    };
+    AgentEvent::Notice(format!("document cache: {why}"))
 }
 
 /// What the chat hears when a read gives up (`too_slow`).

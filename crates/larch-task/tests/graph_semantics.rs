@@ -367,3 +367,33 @@ fn validation_rejects_misused_guards_optionals_and_map_inputs() {
         .is_ok()
     );
 }
+
+/// A result that is JSON goes into a join as its value, but never with a number changed: a
+/// 22-digit tracking number would come out as `9.4001118992231e21`, version 3.10 as 3.1.
+#[test]
+fn a_join_keeps_every_number_as_its_step_wrote_it() {
+    let results = [
+        ("tracking", "9400111899223100001234"),
+        ("version", "3.10"),
+        ("iban", r#"{"digits": 370400440532013000123456}"#),
+        (
+            "plain",
+            r#"{"note": "3.10 \"at\" 9400111899223100001234", "n": [1, -2.5]}"#,
+        ),
+    ];
+    let ids = results.map(|(id, _)| id);
+    let mut nodes: Vec<Node> = (ids.iter())
+        .map(|id| node(id, &[], NodeKind::Activity))
+        .collect();
+    nodes.push(node("join", &ids, NodeKind::Join));
+    let script = move |r: &ActivityRequest| {
+        let result = results.iter().find(|(id, _)| *id == r.node_id).unwrap().1;
+        Ok(result.to_owned())
+    };
+    let (state, _) = run(nodes, Box::new(script));
+    let joined: serde_json::Value = serde_json::from_str(&state.node_results["join"]).unwrap();
+    for (id, result) in &results[..3] {
+        assert_eq!(joined[id], *result);
+    }
+    assert_eq!(joined["plain"]["n"], serde_json::json!([1, -2.5]));
+}

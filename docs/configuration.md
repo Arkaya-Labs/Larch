@@ -68,8 +68,8 @@ brave_key = ""
 | `brave_key`, `serper_key`, `tavily_key`, `exa_key` | none | Web search provider keys |
 
 The remaining keys (`router`, `router_margin`, `tool_grammar`, `probe_low`, `probe_high`,
-`outside_pick`, `code_experts`, `code_verify`, `docs_workers`, `docs_window`, `max_workers`,
-`paper_tokens`, `doc_followups`, `followup_tokens`, `memory_keys`, `web_reader`) tune
+`outside_pick`, `code_experts`, `code_verify`, `docs_workers`, `docs_window`, `docs_route`,
+`max_workers`, `paper_tokens`, `doc_followups`, `followup_tokens`, `memory_keys`, `web_reader`) tune
 experiments and benchmarks. Leave them at their defaults.
 
 ## Environment variables

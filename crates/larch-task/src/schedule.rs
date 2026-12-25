@@ -15,12 +15,13 @@ pub enum Schedule {
         anchor: DateTime<Utc>,
         seconds: u32,
     },
-    /// Civil time in an IANA timezone on the weekdays `days` names. Rule revision must be
-    /// pinned by the host.
+    /// Civil time in an IANA timezone on the weekdays `days` names.
     Calendar {
         start: NaiveDate,
         time: NaiveTime,
         timezone: Tz,
+        /// The time zone data it was saved with, for information: the installed data computes
+        /// every occurrence, so an update that brings newer data never stops a saved schedule.
         rule_revision: String,
         /// Weekdays it runs on: bit 0 is Monday through bit 6 Sunday; saved before weekdays
         /// existed, every day.
@@ -46,8 +47,9 @@ pub struct Occurrence {
     pub schedule_id: String,
     pub scheduled_at: DateTime<Utc>,
 }
-/// What a due occurrence does while an earlier run of the schedule is unfinished
-/// (including one waiting for the user).
+/// What a due occurrence does while an earlier run of the schedule is unfinished, one that waits
+/// for the user's approval included. A run parked by a failed or cut-off step counts no longer:
+/// nothing goes on in it until the user retries it, and that must not stop the schedule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Overlap {
     /// Record it missed. At most one occurrence of a due window starts: the newest.
@@ -128,15 +130,6 @@ fn civil(timezone: &Tz, date: NaiveDate, time: NaiveTime) -> Result<DateTime<Utc
         }
     })
 }
-fn check_rules(rule_revision: &str) -> Result<(), String> {
-    if rule_revision != chrono_tz::IANA_TZDB_VERSION {
-        return Err(format!(
-            "timezone rule revision {rule_revision} is unavailable; installed revision is {}",
-            chrono_tz::IANA_TZDB_VERSION
-        ));
-    }
-    Ok(())
-}
 fn after(at: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
     at.checked_add_signed(Duration::nanoseconds(1))
         .ok_or_else(|| "schedule time overflow".into())
@@ -175,11 +168,12 @@ impl Schedule {
                 start,
                 time,
                 timezone,
-                rule_revision,
                 days,
+                ..
             } => {
-                check_rules(rule_revision)?;
-                let mut date = (*start).max(from.with_timezone(timezone).date_naive());
+                // From the day before: a time a DST gap skips at midnight falls on the next day.
+                let day = from.with_timezone(timezone).date_naive();
+                let mut date = (*start).max(day.pred_opt().unwrap_or(day));
                 // Bounded search avoids a corrupt timezone/date causing an unbounded tick.
                 for _ in 0..370 {
                     if on_day(*days, date)? {
@@ -218,10 +212,9 @@ impl Schedule {
                 start,
                 time,
                 timezone,
-                rule_revision,
                 days,
+                ..
             } => {
-                check_rules(rule_revision)?;
                 let mut date = to.with_timezone(timezone).date_naive();
                 for _ in 0..370 {
                     if date < *start {
@@ -238,6 +231,21 @@ impl Schedule {
                 Err("calendar search bound exceeded".into())
             }
         }
+    }
+    /// The occurrence a stored cursor `at` stands for. A cursor is saved as an exact occurrence;
+    /// one that is none was computed with older time zone data, which put it an hour off, say, and
+    /// stands for the nearest: read as it is, that day would be passed over or wait for the next.
+    fn meant(&self, at: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
+        let next = self.next_at_or_after(at)?;
+        if next == Some(at) {
+            return Ok(at);
+        }
+        Ok(self
+            .latest_at_or_before(at)?
+            .into_iter()
+            .chain(next)
+            .min_by_key(|near| near.signed_duration_since(at).abs())
+            .unwrap_or(at))
     }
     /// The occurrences in `[from, to)` as one missed span, counted without starting any.
     fn span(
@@ -672,12 +680,8 @@ impl SqliteStore {
         let schedule: Schedule = serde_json::from_str(&row.1).map_err(db_error)?;
         let policy: Policy = serde_json::from_str(&row.2).map_err(db_error)?;
         let definition: WorkflowDefinition = serde_json::from_str(&row.3).map_err(db_error)?;
-        let Some(next_due) = row.4 else {
-            tx.commit().map_err(db_error)?;
-            return Ok(Vec::new());
-        };
-        let stored = parse_time(&next_due)?;
-        let mut cursor = stored;
+        let stored = row.4.as_deref().map(parse_time).transpose()?;
+        let mut cursor = stored.map(|at| schedule.meant(at)).transpose()?;
         // The wall clock ran back past the last pump (a bad RTC, a manual change, a VM restore):
         // the cursor sits in a false future, so resume from now instead of staying silent.
         let rewound = row
@@ -687,19 +691,26 @@ impl SqliteStore {
             .transpose()?
             .is_some_and(|at| at > now);
         if rewound {
+            // A one-time schedule the wrong clock already used up is due again too.
             if let Some(at) = schedule.next_at_or_after(now)? {
-                cursor = cursor.min(at);
+                cursor = Some(cursor.map_or(at, |cursor| cursor.min(at)));
             }
-            forget_misses_from(&tx, &schedule, id, cursor)?;
+            if let Some(from) = cursor {
+                forget_misses_from(&tx, &schedule, id, from)?;
+            }
         }
+        let Some(cursor) = cursor else {
+            tx.commit().map_err(db_error)?;
+            return Ok(Vec::new());
+        };
         if cursor > now {
-            if rewound {
+            if rewound || Some(cursor) != stored {
                 advance(&tx, id, expected_revision, Some(cursor), now)?;
             }
             tx.commit().map_err(db_error)?;
             return Ok(Vec::new());
         }
-        let pending = unfinished_occurrences(&tx, id, None)?;
+        let pending = unfinished_occurrences(&tx, id)?;
         let (active, queued) = (!pending.is_empty(), pending.len().saturating_sub(1));
         let due = due_with_missed(
             &schedule, id, cursor, now, policy, active, queued, scan_limit,
@@ -722,11 +733,10 @@ impl SqliteStore {
             }
         }
         if policy.overlap == Overlap::BufferLatest && !selected.is_empty() {
-            // The newest occurrence replaces every buffered one. Started means an attempt began
-            // (the turn check keeps later ones from starting), not a changed revision: Pause and
-            // Resume, or planning, change the revision of a run that is still waiting its turn.
+            // The newest occurrence replaces every buffered one: the turn check keeps the later
+            // ones from starting.
             for (at, buffered) in &pending {
-                if buffered.last_epoch == 0 && buffered.attempt.is_none() {
+                if !started(buffered) {
                     supersede(&tx, buffered)?;
                     let at = parse_time(at)?;
                     missed.push(Missed {
@@ -781,7 +791,7 @@ impl SqliteStore {
         let next = schedule.next_at_or_after(due.next_from)?;
         // A full queue that keeps its cursor leaves the revision alone, so client edits never race
         // a tick that changed nothing.
-        if rewound || next != Some(stored) {
+        if rewound || next != stored {
             advance(&tx, id, expected_revision, next, now)?;
         }
         tx.commit().map_err(db_error)?;
@@ -798,7 +808,7 @@ impl SqliteStore {
             let mut stmt = self
                 .connection
                 .prepare(
-                    "SELECT id,revision,next_due,pumped_at FROM schedules WHERE enabled=1 ORDER BY id",
+                    "SELECT id,revision,next_due,pumped_at,schedule FROM schedules WHERE enabled=1 ORDER BY id",
                 )
                 .map_err(db_error)?;
             let rows = stmt
@@ -808,15 +818,26 @@ impl SqliteStore {
                         r.get::<_, i64>(1)?,
                         r.get::<_, Option<String>>(2)?,
                         r.get::<_, Option<String>>(3)?,
+                        r.get::<_, String>(4)?,
                     ))
                 })
                 .map_err(db_error)?;
             let mut due = Vec::new();
             for row in rows {
-                let (id, revision, next, pumped) = row.map_err(db_error)?;
+                let (id, revision, next, pumped, schedule) = row.map_err(db_error)?;
                 let next_due = next.as_deref().map(parse_time).transpose()?;
                 let rewound = pumped.as_deref().map(parse_time).transpose()?;
-                if next_due.is_some_and(|at| at <= now) || rewound.is_some_and(|at| at > now) {
+                // A cursor from older time zone data is set right before it comes due: it may
+                // stand for an earlier instant. One that cannot be read fails in its own pump.
+                let moved = |at| {
+                    serde_json::from_str::<Schedule>(&schedule)
+                        .map_err(db_error)
+                        .and_then(|schedule| schedule.meant(at))
+                        .is_ok_and(|meant| meant != at)
+                };
+                if next_due.is_some_and(|at| at <= now || moved(at))
+                    || rewound.is_some_and(|at| at > now)
+                {
                     due.push((id, unsigned_integer(revision)?));
                 }
             }
@@ -899,11 +920,11 @@ impl SqliteStore {
             .optional()
             .map_err(db_error)?;
         let mut due = row.as_ref().and_then(|r| r.1.clone());
-        if let Some((schedule, Some(stored))) = row.filter(|_| enabled)
-            && parse_time(&stored)? < now
-        {
+        if let Some((schedule, Some(stored))) = row.filter(|_| enabled) {
             let schedule: Schedule = serde_json::from_str(&schedule).map_err(db_error)?;
-            if let Some(at) = schedule.next_at_or_after(now)? {
+            if schedule.meant(parse_time(&stored)?)? < now
+                && let Some(at) = schedule.next_at_or_after(now)?
+            {
                 due = Some(at.to_rfc3339());
             }
         }
@@ -927,8 +948,9 @@ impl SqliteStore {
     }
     /// Deletes a schedule, fenced by the revision the user saw: its rule, plan, occurrences and
     /// missed spans go, so it starts nothing again. The runs it started stay as runs of their own,
-    /// which `delete_run` takes once settled. Refused while one of them is unfinished: a queued
-    /// occurrence still waits on the schedule for its turn (`ensure_occurrence_turn`).
+    /// which `delete_run` takes once settled and, one parked by a failed step, the user can still
+    /// retry. Refused while another is unfinished: a queued occurrence still waits on the schedule
+    /// for its turn (`ensure_occurrence_turn`).
     pub fn delete_schedule(&mut self, id: &str, expected_revision: u64) -> Result<(), String> {
         let tx = self
             .connection
@@ -943,7 +965,7 @@ impl SqliteStore {
         if revision.map(unsigned_integer).transpose()? != Some(expected_revision) {
             return Err("unknown schedule or stale revision".into());
         }
-        if !unfinished_occurrences(&tx, id, None)?.is_empty() {
+        if !unfinished_occurrences(&tx, id)?.is_empty() {
             return Err("a run of this schedule is still unfinished".into());
         }
         for table in ["occurrences", "missed_occurrences", "schedule_plans"] {
@@ -1156,41 +1178,87 @@ impl SqliteStore {
     }
 }
 
-/// Queued and buffered occurrences start one at a time, oldest first: refuse a start while
-/// an earlier occurrence of the same schedule is unfinished. Other runs pass.
-pub(crate) fn ensure_occurrence_turn(tx: &Connection, run_id: &str) -> Result<(), String> {
-    let Some((schedule_id, at, policy)): Option<(String, String, String)> = tx
+/// The schedule `run_id` is an occurrence of when its runs go one at a time; None for other runs.
+fn serial_schedule(tx: &Connection, run_id: &str) -> Result<Option<String>, String> {
+    let row: Option<(String, String)> = tx
         .query_row(
-            "SELECT o.schedule_id,o.scheduled_at,s.policy FROM occurrences o JOIN schedules s ON s.id=o.schedule_id WHERE o.run_id=?1",
+            "SELECT o.schedule_id,s.policy FROM occurrences o JOIN schedules s ON s.id=o.schedule_id WHERE o.run_id=?1",
             [run_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
-        .map_err(db_error)?
-    else {
-        return Ok(());
+        .map_err(db_error)?;
+    let Some((schedule_id, policy)) = row else {
+        return Ok(None);
     };
     let policy: Policy = serde_json::from_str(&policy).map_err(db_error)?;
-    if !policy.overlap.serial() || unfinished_occurrences(tx, &schedule_id, Some(&at))?.is_empty() {
+    Ok(policy.overlap.serial().then_some(schedule_id))
+}
+/// Queued and buffered occurrences run one at a time: refuse an attempt while another occurrence
+/// of the same schedule goes first, one already under way before any that waits, the oldest first
+/// among equals. Other runs pass.
+pub(crate) fn ensure_occurrence_turn(tx: &Connection, run_id: &str) -> Result<(), String> {
+    let Some(schedule_id) = serial_schedule(tx, run_id)? else {
+        return Ok(());
+    };
+    let runs = unfinished_occurrences(tx, &schedule_id)?;
+    // The first of the smallest: `runs` is oldest first.
+    let first = runs.iter().min_by_key(|(_, run)| !started(run));
+    if first.is_none_or(|(_, run)| run.id == run_id) {
         return Ok(());
     }
-    Err("an earlier occurrence of this schedule is still unfinished".into())
+    Err("another occurrence of this schedule is still unfinished and goes first".into())
 }
-/// Unfinished runs of a schedule, oldest first, before `before` when given. A finished run never
-/// changes again, so it is flagged once and the partial index skips it on every later scan.
+/// A parked run lost its turn, so a later occurrence may be under way when the user retries it:
+/// refuse the retry until that one ends, or the two would run side by side.
+pub(crate) fn ensure_retry_turn(tx: &Connection, run_id: &str) -> Result<(), String> {
+    let Some(schedule_id) = serial_schedule(tx, run_id)? else {
+        return Ok(());
+    };
+    let runs = unfinished_occurrences(tx, &schedule_id)?;
+    // A paused run kept its turn: it goes on where it stopped.
+    if runs.iter().any(|(_, run)| run.id == run_id) || !runs.iter().any(|(_, run)| started(run)) {
+        return Ok(());
+    }
+    Err("another run of this schedule is under way: retry this one when that one ends".into())
+}
+/// An attempt of it began. Not a changed revision: Pause and Resume, or planning, change the
+/// revision of a run that still waits its turn.
+fn started(run: &RunState) -> bool {
+    run.last_epoch > 0 || run.attempt.is_some()
+}
+/// A failed or cut-off step stopped the run, or its helper: nothing goes on until the user
+/// retries it.
+fn parked(tx: &Connection, run: &RunState) -> Result<bool, String> {
+    if run.status != crate::types::RunStatus::Waiting || run.waiting_decision.is_some() {
+        return Ok(false);
+    }
+    let Some(wait) = (run.waiting_child.as_ref()).filter(|_| run.child_failure.is_none()) else {
+        return Ok(true);
+    };
+    // A helper cut off in its step records no failure on the run that waits for it.
+    let helper: String = tx
+        .query_row(
+            "SELECT state FROM runs WHERE id=?1",
+            [&wait.child_id],
+            |r| r.get(0),
+        )
+        .map_err(db_error)?;
+    parked(tx, &serde_json::from_str(&helper).map_err(db_error)?)
+}
+/// Unfinished runs that hold a place in their schedule, oldest first: parked ones do not. A
+/// finished run never changes again, so it is flagged once and the partial index skips it on
+/// every later scan.
 fn unfinished_occurrences(
     tx: &Connection,
     schedule_id: &str,
-    before: Option<&str>,
 ) -> Result<Vec<(String, RunState)>, String> {
     let rows: Vec<(String, String, String)> = {
         let mut stmt = tx
-            .prepare("SELECT o.scheduled_at,o.run_id,r.state FROM occurrences o JOIN runs r ON r.id=o.run_id WHERE o.schedule_id=?1 AND o.finished=0 AND (?2 IS NULL OR o.scheduled_at<?2) ORDER BY o.scheduled_at")
+            .prepare("SELECT o.scheduled_at,o.run_id,r.state FROM occurrences o JOIN runs r ON r.id=o.run_id WHERE o.schedule_id=?1 AND o.finished=0 ORDER BY o.scheduled_at")
             .map_err(db_error)?;
         let rows = stmt
-            .query_map(params![schedule_id, before], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
+            .query_map([schedule_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .map_err(db_error)?;
         rows.collect::<Result<_, _>>().map_err(db_error)?
     };
@@ -1203,7 +1271,7 @@ fn unfinished_occurrences(
                 [run_id],
             )
             .map_err(db_error)?;
-        } else {
+        } else if !parked(tx, &state)? {
             pending.push((at, state));
         }
     }
@@ -1359,13 +1427,17 @@ fn forget_misses_from(
         .optional()
         .map_err(db_error)?;
     if let Some((first, reason)) = straddling {
-        let span = schedule
-            .span(parse_time(&first)?, from, &reason)?
-            .ok_or("missed span has no occurrence")?;
-        tx.execute(
-            "UPDATE missed_occurrences SET last_at=?1,count=?2 WHERE schedule_id=?3 AND first_at=?4",
-            params![stamp(span.last), sql_integer(span.count)?, id, first],
-        )
+        match schedule.span(parse_time(&first)?, from, &reason)? {
+            Some(span) => tx.execute(
+                "UPDATE missed_occurrences SET last_at=?1,count=?2 WHERE schedule_id=?3 AND first_at=?4",
+                params![stamp(span.last), sql_integer(span.count)?, id, first],
+            ),
+            // Newer time zone data moved its occurrences to `from` or after.
+            None => tx.execute(
+                "DELETE FROM missed_occurrences WHERE schedule_id=?1 AND first_at=?2",
+                params![id, first],
+            ),
+        }
         .map_err(db_error)?;
     }
     Ok(())

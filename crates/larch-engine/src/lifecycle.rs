@@ -2,7 +2,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,6 +18,24 @@ use larch_sys::nvml::{Nvml, Read};
 pub(crate) const POLL: Duration = Duration::from_millis(5);
 pub(crate) const IDLE_WAIT: Duration = Duration::from_millis(250);
 pub(crate) type Flush = Box<dyn FnOnce(RingHandle, Instant) + Send>;
+
+/// The thread that reports a fault and runs the hook, started with the engine and parked until
+/// then: one started at the fault could wait past the hook's 20 ms for its first turn on a
+/// processor (hosted Windows runners, Nov 2026). Ends after its one fault, or with the engine.
+pub(crate) struct Flusher(SyncSender<Box<dyn FnOnce() + Send>>);
+impl Flusher {
+    pub(crate) fn start() -> std::io::Result<Self> {
+        let (tx, rx) = sync_channel::<Box<dyn FnOnce() + Send>>(1);
+        std::thread::Builder::new()
+            .name("larch-fault-flush".into())
+            .spawn(move || {
+                if let Ok(report) = rx.recv() {
+                    report();
+                }
+            })?;
+        Ok(Self(tx))
+    }
+}
 
 /// Shared by the real request and watchdog; no scheduling or KV state is duplicated here.
 pub(crate) struct Completion {
@@ -563,22 +581,19 @@ pub(crate) fn fault(
     let ring = sh.ring.clone();
     let detail = detail.to_owned();
     let (tx, rx) = sync_channel(1);
-    let _ = std::thread::Builder::new()
-        .name("larch-fault-flush".into())
-        .spawn(move || {
-            let _ = writeln!(
-                std::io::stderr(),
-                "larch fault={code:?} detected_ns={detected_ns}"
-            );
-            if !detail.is_empty() {
-                let _ = writeln!(std::io::stderr(), "larch fault detail: {detail}");
-            }
-            if let Some(hook) = hook {
-                let _ =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(ring, deadline)));
-            }
-            let _ = tx.send(());
-        });
+    let _ = sh.flusher.0.try_send(Box::new(move || {
+        let _ = writeln!(
+            std::io::stderr(),
+            "larch fault={code:?} detected_ns={detected_ns}"
+        );
+        if !detail.is_empty() {
+            let _ = writeln!(std::io::stderr(), "larch fault detail: {detail}");
+        }
+        if let Some(hook) = hook {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(ring, deadline)));
+        }
+        let _ = tx.send(());
+    }));
     // Spun on, not slept on: a timed wait can wake long past this deadline where macOS throttles
     // the process (a background job, as hosted CI runs tests). The spin lasts at most the hook's
     // budget, once, on a fault that ends the engine.

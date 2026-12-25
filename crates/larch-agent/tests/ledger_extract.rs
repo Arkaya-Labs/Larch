@@ -10,6 +10,7 @@ use larch_agent::{
     ledger::{
         Category, Coverage, EntryId, Extract, Kind, Money, Origin, Unread,
         extract::{self, Document, OnWorkers, SYSTEM},
+        mail,
     },
     skills::ask_docs::gather,
     tool::ToolCtx,
@@ -235,7 +236,7 @@ fn an_amount_its_line_does_not_show_is_dropped() {
 
 #[test]
 fn an_amount_in_a_currency_its_line_does_not_write_is_dropped() {
-    let text = "Northwind Power bill\n\
+    let text = "Northwind Power bill of 2026-10-20\n\
                 Total due 45.00\n\
                 Late fee €12.00\n\
                 Credit 7.50 USD\n";
@@ -261,7 +262,7 @@ fn an_amount_in_a_currency_its_line_does_not_write_is_dropped() {
 
 #[test]
 fn a_bare_sum_is_in_the_one_currency_its_document_names() {
-    let text = "Harrowgate Bank checking statement, all amounts in USD\n\
+    let text = "Harrowgate Bank checking statement, October 2026, all amounts in USD\n\
                 10/01 LARKSPUR LANE RENTALS 1,850.00\n\
                 10/03 NORTHWIND POWER 82.15\n\
                 10/05 Ref 4471\n\
@@ -420,8 +421,8 @@ fn a_date_the_line_does_not_show_is_dropped() {
             entry(6, "renewal", "Streamly", "$99.00", "2026-10-20"),
             "2026-12-01",
         ),
-        // Kept: a line with no date leaves the date to the excerpt.
-        entry(8, "income", "A friend", "$20.00", "2026-10-31"),
+        // Kept: a line with no date takes one the document writes.
+        entry(8, "income", "A friend", "$20.00", "2026-10-20"),
         // Dropped: another day; another year; the line's own form, not YYYY-MM-DD; no day.
         entry(2, "billDue", "Larkspur", "$1,850.00", "2026-10-02"),
         entry(4, "charge", "Streamly Plus", "$15.49", "2026-05-10"),
@@ -438,6 +439,8 @@ fn a_date_the_line_does_not_show_is_dropped() {
         ),
         // Dropped: a year the line contradicts.
         entry(5, "charge", "Northwind Power", "$82.15", "2025-11-15"),
+        // Dropped: a day the document writes nowhere, on a line with no date.
+        entry(8, "income", "A friend", "$20.00", "2026-10-31"),
     ])]]);
     let out = extract::entries(&script, &[Document::new(file("mixed.txt"), text)]);
     let kept: Vec<_> = (out.entries.iter())
@@ -451,7 +454,7 @@ fn a_date_the_line_does_not_show_is_dropped() {
             (4, day(2026, 10, 5), None),
             (5, day(2026, 10, 20), Some(day(2026, 11, 15))),
             (6, day(2026, 10, 20), Some(day(2026, 12, 1))),
-            (8, day(2026, 10, 31), None),
+            (8, day(2026, 10, 20), None),
         ]
     );
     assert_eq!(
@@ -470,36 +473,411 @@ fn a_date_the_line_does_not_show_is_dropped() {
             (Some(8), "the due date \"soon\" is not a day as YYYY-MM-DD"),
             (Some(7), "line 7 does not show the date 2026-10-19"),
             (Some(5), "line 5 does not show the date 2025-11-15"),
+            (Some(8), "the document does not write the date 2026-10-31"),
         ]
     );
 }
 
 #[test]
-fn a_figure_date_is_read_either_way_round_and_a_sum_is_no_date() {
-    // 03/10 may be 10 March or 3 October; 12.05 and 1.850.000 are sums, which date nothing.
-    let text = "03/10 CAFE AURORA $4.50\n\
+fn a_figure_date_is_read_one_way_round_and_a_sum_is_no_date() {
+    // 03/10 may be 10 March or 3 October: the document's other dates say which. 12.05 and
+    // 1.850.000 are sums, which date nothing.
+    let rows = "03/10 CAFE AURORA $4.50\n\
                 03/10 CAFE AURORA $4.50\n\
                 ACME 12.05 EUR and 1.850.000 EUR\n";
-    let script = Script::new(vec![vec![listing(&[
-        entry(1, "subscription", "Cafe Aurora", "$4.50", "2026-10-04"),
-        entry(1, "charge", "Cafe Aurora", "$4.50", "2026-03-10"),
-        entry(2, "subscription", "Cafe Aurora", "$4.50", "2026-10-03"),
-        entry(3, "charge", "Acme", "12,05 EUR", "2026-07-01"),
-    ])]]);
-    let out = extract::entries(&script, &[Document::new(file("card.txt"), text)]);
-    let kept: Vec<_> = out.entries.iter().map(|e| (e.kind, e.date)).collect();
+    let read = |header: &str| {
+        let script = Script::new(vec![vec![listing(&[
+            entry(2, "subscription", "Cafe Aurora", "$4.50", "2026-10-04"),
+            entry(2, "charge", "Cafe Aurora", "$4.50", "2026-03-10"),
+            entry(3, "subscription", "Cafe Aurora", "$4.50", "2026-10-03"),
+            entry(4, "charge", "Acme", "12,05 EUR", "2026-10-31"),
+        ])]]);
+        let doc = Document::new(file("card.txt"), format!("{header}\n{rows}"));
+        let out = extract::entries(&script, &[doc]);
+        let kept: Vec<_> = out.entries.iter().map(|e| (e.kind, e.date)).collect();
+        let dropped: Vec<_> = (dropped(&out.coverage).into_iter())
+            .map(|(line, why)| (line, why.to_owned()))
+            .collect();
+        (kept, dropped)
+    };
+    let shows_no = |line, date| {
+        let why = format!("line {line} does not show the date {date}");
+        (Some(line), why)
+    };
     assert_eq!(
-        kept,
-        [
-            (Kind::Charge, day(2026, 3, 10)),
-            (Kind::Subscription, day(2026, 10, 3)),
-            (Kind::Charge, day(2026, 7, 1)),
-        ]
+        read("Card statement, 01/10/2026 to 31/10/2026"),
+        (
+            vec![
+                (Kind::Subscription, day(2026, 10, 3)),
+                (Kind::Charge, day(2026, 10, 31)),
+            ],
+            vec![shows_no(2, "2026-10-04"), shows_no(2, "2026-03-10")],
+        )
     );
+    // Nothing says which, in two currencies: neither is kept.
+    let two = "line 2 writes a date that may be two days: nothing says whether its month or its \
+               day is first";
+    assert_eq!(
+        read("Card statement of 2026-10-31"),
+        (
+            vec![(Kind::Charge, day(2026, 10, 31))],
+            vec![
+                shows_no(2, "2026-10-04"),
+                (Some(2), two.to_owned()),
+                (Some(3), two.replace("line 2", "line 3")),
+            ],
+        )
+    );
+}
+
+/// A worker that lists every line of its excerpt that shows a sum as a charge: dated by the
+/// line's day and the year `year` gives for the excerpt, or by `undated` when the line shows no
+/// day.
+fn careless(
+    undated: &'static str,
+    year: impl Fn(&str) -> i32,
+) -> impl Fn(&str, &[String]) -> Vec<Result<String, String>> {
+    move |_, prompts| {
+        let list = |p: &String| {
+            let year = year(p);
+            let entries: Vec<Value> = (p.lines().skip(1))
+                .filter_map(|l| {
+                    let (n, text) = l.split_once(": ")?;
+                    let (_, sum) = text.rsplit_once('$')?;
+                    let date = match text.split_once('/') {
+                        Some((m, rest)) if m.len() == 2 => format!("{year}-{m}-{}", &rest[..2]),
+                        _ => undated.to_owned(),
+                    };
+                    let line = n.parse().ok()?;
+                    Some(entry(
+                        line,
+                        "charge",
+                        "Corner Grocer",
+                        &format!("${sum}"),
+                        &date,
+                    ))
+                })
+                .collect();
+            listing(&entries)
+        };
+        prompts.iter().map(list).collect()
+    }
+}
+
+#[test]
+fn a_statements_rows_take_the_year_the_statement_gives() {
+    // The period spans New Year and stands in the first of several chunks, so most workers read
+    // rows with no year: each row is in the year that puts it inside the period, whatever year
+    // its worker wrote.
+    let mut text = String::from(
+        "Harrowgate Bank checking statement\nStatement period 12/15/2024 to 01/14/2025\n\n",
+    );
+    for i in 0..60 {
+        let (month, day) = if i < 30 {
+            (12, 15 + i / 2)
+        } else {
+            (1, 1 + (i - 30) / 3)
+        };
+        text.push_str(&format!(
+            "{month:02}/{day:02} CORNER GROCER #{i:04} $10.00\n"
+        ));
+    }
+    let docs = [Document::new(file("december.txt"), text)];
+    let out = extract::entries(&careless("", |_| 2026), &docs);
+    assert_eq!(dropped(&out.coverage), []);
+    assert_eq!(out.entries.len(), 60);
+    let (first, last) = (day(2024, 12, 15), day(2025, 1, 14));
+    let outside: Vec<_> = (out.entries.iter())
+        .filter(|e| !(first..=last).contains(&e.date))
+        .collect();
+    assert!(outside.is_empty(), "{outside:?}");
+
+    // A document that gives no year keeps none of them, and says why.
+    let docs = [Document::new(
+        file("notes.txt"),
+        "Corner Grocer\n12/20 CORNER GROCER $10.00\n",
+    )];
+    let out = extract::entries(&careless("", |_| 2026), &docs);
+    assert!(out.entries.is_empty(), "{:?}", out.entries);
     assert_eq!(
         dropped(&out.coverage),
-        [(Some(1), "line 1 does not show the date 2026-10-04")]
+        [(
+            Some(2),
+            "line 2 writes its date without a year, and the document gives none for it"
+        )]
     );
+}
+
+#[test]
+fn a_sum_without_a_date_takes_only_a_day_its_document_writes() {
+    let text = format!(
+        "From: Corner Grocer <r@grocer.invalid>\nDate: Mon, 04 Mar 2024 09:15:00 +0000\n\
+         Subject: Your order\n\n{}\nOrder total: $45.00\n",
+        "Thank you for shopping with us, here is what is on its way to you.\n".repeat(20)
+    );
+    let docs = [Document::new(file("order.txt"), text)];
+    // The prompt's own example day, which the mail never writes.
+    let out = extract::entries(&careless("2026-10-01", |_| 0), &docs);
+    assert!(out.entries.is_empty(), "{:?}", out.entries);
+    assert_eq!(
+        dropped(&out.coverage),
+        [(Some(26), "the document does not write the date 2026-10-01")]
+    );
+    // The day the mail was sent, which the worker of the total reads above its own lines.
+    let prompts = RefCell::new(Vec::new());
+    let worker = |system: &str, p: &[String]| {
+        prompts.borrow_mut().extend_from_slice(p);
+        careless("2024-03-04", |_| 0)(system, p)
+    };
+    let out = extract::entries(&worker, &docs);
+    assert_eq!(dropped(&out.coverage), []);
+    let kept: Vec<_> = out.entries.iter().map(|e| e.date).collect();
+    assert_eq!(kept, [day(2024, 3, 4)]);
+    let prompts = prompts.into_inner();
+    assert!(prompts.len() > 1);
+    for p in &prompts[1..] {
+        let head = "# order.txt\n2: Date: Mon, 04 Mar 2024 09:15:00 +0000\n";
+        assert!(p.starts_with(head), "{p}");
+    }
+}
+
+#[test]
+fn a_mails_raised_cents_are_not_a_hundred_times_the_sum() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plan.eml");
+    for (price, kept) in [
+        ("<span>$49</span><sup>99</sup>", Some("$49.99")),
+        // Set apart by its style alone: the text cannot say how, so neither number is a sum.
+        ("<b>$49</b><i class=cents>99</i>", None),
+    ] {
+        fs::write(
+            &path,
+            format!(
+                "From: Larkvale Mobile <bills@larkvale.invalid>\r\n\
+                 Date: Tue, 03 Nov 2026 09:15:00 +0000\r\nMessage-ID: <a@larkvale.invalid>\r\n\
+                 Content-Type: text/html; charset=utf-8\r\n\r\n\
+                 <p>Paid to Larkvale Mobile: {price}</p>\r\n"
+            ),
+        )
+        .unwrap();
+        let mail = (mail::messages(&path, None).unwrap().next().unwrap()).unwrap();
+        // The worker copies the sum as the line shows it, as the prompt asks.
+        let worker = |_: &str, prompts: &[String]| {
+            let shown = prompts[0].lines().find(|l| l.contains("Paid to")).unwrap();
+            let (line, text) = shown.split_once(": ").unwrap();
+            let sum = text[text.find('$').unwrap()..].split(' ').next().unwrap();
+            let line = line.parse().unwrap();
+            vec![listing(&[entry(
+                line,
+                "charge",
+                "Larkvale Mobile",
+                sum,
+                "2026-11-03",
+            )])]
+        };
+        let out = extract::entries(&worker, &[Document::new(mail.origin, mail.text)]);
+        let got: Vec<_> = out.entries.iter().map(|e| e.amount.to_string()).collect();
+        assert_eq!(got.first().map(String::as_str), kept, "{price}");
+    }
+}
+
+#[test]
+fn a_day_first_statement_is_read_day_first() {
+    let text = "Relevé de compte, soldes en EUR\nPériode du 01/10/2026 au 31/10/2026\n\
+                05/10/2026 MARCHE CENTRAL 62,10 EUR\n17/10/2026 LIBRAIRIE 20,00 EUR\n";
+    let docs = [Document::new(file("releve.txt"), text)];
+    for (date, kept) in [("2026-05-10", 0), ("2026-10-05", 1)] {
+        let said = entry(3, "charge", "Marche Central", "62,10 EUR", date);
+        let out = extract::entries(&Script::new(vec![vec![listing(&[said])]]), &docs);
+        assert_eq!(out.entries.len(), kept, "{date}: {:?}", out.coverage);
+    }
+}
+
+/// The sum kept of what the worker said of `text`, or why it was dropped.
+fn kept(text: &str, said: Value) -> Result<String, String> {
+    let script = Script::new(vec![vec![listing(&[said])]]);
+    let out = extract::entries(&script, &[Document::new(file("statement.txt"), text)]);
+    match out.entries.as_slice() {
+        [e] => Ok(e.amount.to_string()),
+        _ => Err(dropped(&out.coverage)[0].1.to_owned()),
+    }
+}
+
+#[test]
+fn a_credit_on_a_statement_is_not_a_purchase() {
+    for (sum, why) in [
+        (
+            "$42.00 CR",
+            "line 4 marks its sum as a credit, which is negative",
+        ),
+        ("\u{2212}$42.00", "line 4 shows money that came in"),
+        ("($42.00)", "line 4 shows money that came in"),
+        ("$42.00-", "line 4 shows money that came in"),
+    ] {
+        let text = format!(
+            "Orchardine card, October 2026\n10/03/2026 NORTHWIND POWER $82.15\n\
+             10/05/2026 STREAMLY PLUS $15.49\n10/12/2026 ACME STORE {sum}\n"
+        );
+        let said = |amount: &str| {
+            let entry = entry(4, "charge", "Acme Store", amount, "2026-10-12");
+            kept(&text, entry)
+        };
+        assert_eq!(said("-$42.00"), Ok("-$42.00".to_owned()), "{sum}");
+        assert_eq!(said("$42.00"), Err(why.to_owned()), "{sum}");
+    }
+}
+
+/// A bank's statement writes what left the account with a minus and what came in without: read as
+/// on a card's, a payment would lower the month's spending, and a refund would raise it.
+#[test]
+fn a_debit_written_with_a_minus_is_no_refund() {
+    let text = "Harrowgate Bank checking\n\
+                10/01/2026 LARKSPUR LANE RENTALS -$1,850.00\n\
+                10/05/2026 NORTHWIND POWER -$82.15\n\
+                10/09/2026 ORCHARDINE CREDIT CARD -$500.00\n\
+                10/12/2026 ACME STORE $42.00\n\
+                10/15/2026 PAYROLL ALDER WORKS $3,200.00\n";
+    let left = || Err("line 3 shows money that left".to_owned());
+    let power = |amount: &str| {
+        let entry = entry(3, "charge", "Northwind Power", amount, "2026-10-05");
+        kept(text, entry)
+    };
+    assert_eq!(power("$82.15"), Ok("$82.15".to_owned()));
+    assert_eq!(power("-$82.15"), left());
+    for (line, kind, payee, amount, date, want) in [
+        // A word on the line does not turn its minus round.
+        (4, "charge", "Orchardine", "-$500.00", "2026-10-09", None),
+        // What the store gave back, and not a purchase.
+        (5, "charge", "Acme Store", "$42.00", "2026-10-12", None),
+        (
+            5,
+            "charge",
+            "Acme Store",
+            "-$42.00",
+            "2026-10-12",
+            Some("-$42.00"),
+        ),
+        (2, "income", "Larkspur", "$1,850.00", "2026-10-01", None),
+        (
+            6,
+            "income",
+            "Alder Works",
+            "$3,200.00",
+            "2026-10-15",
+            Some("$3,200.00"),
+        ),
+    ] {
+        let got = kept(text, entry(line, kind, payee, amount, date));
+        assert_eq!(got.ok().as_deref(), want, "line {line}: {amount}");
+    }
+
+    // One row alone does not say what its minus means, so it is neither.
+    let alone = "Harrowgate Bank\n10/05/2026 NORTHWIND POWER -$82.15\n";
+    for amount in ["$82.15", "-$82.15"] {
+        let said = entry(2, "charge", "Northwind Power", amount, "2026-10-05");
+        assert_eq!(
+            kept(alone, said),
+            Err("nothing says whether the minus on line 2 is money spent or money back".into())
+        );
+    }
+    // A mail about a refund says it in its own words.
+    let mail = "Larkspire Outfitters: your refund of 2026-10-05\nTotal: -$42.00\n";
+    let said = entry(2, "charge", "Larkspire Outfitters", "-$42.00", "2026-10-05");
+    assert_eq!(kept(mail, said), Ok("-$42.00".to_owned()));
+}
+
+#[test]
+fn a_dollar_sign_is_the_dollar_the_document_says_its_sums_are_in() {
+    let said = |header: &str, amount: &str| {
+        let text = format!("{header}\n2026-10-05 NORTHWIND POWER $82.15\n");
+        kept(
+            &text,
+            entry(2, "charge", "Northwind Power", amount, "2026-10-05"),
+        )
+    };
+    for amount in ["$82.15", "82.15", "CAD 82.15", "$82.15 CAD"] {
+        assert_eq!(
+            said("Maple bank, all sums in CAD", amount),
+            Ok("CAD 82.15".to_owned()),
+            "{amount}"
+        );
+    }
+    assert_eq!(said("Maple bank", "$82.15"), Ok("$82.15".to_owned()));
+    // A receipt says it at its total.
+    let receipt = "Maple Books, 2026-10-05\nTotal: $82.15 CAD\nPaid by card: $82.15\n";
+    for (line, amount) in [(2, "$82.15 CAD"), (2, "$82.15"), (3, "$82.15")] {
+        assert_eq!(
+            kept(
+                receipt,
+                entry(line, "charge", "Maple Books", amount, "2026-10-05")
+            ),
+            Ok("CAD 82.15".to_owned()),
+            "line {line}: {amount}"
+        );
+    }
+    assert_eq!(
+        said("Sums in CAD, and from 2027 in USD", "$82.15"),
+        Err("$82.15 may be in two currencies: the document names two whose sign is $".into())
+    );
+}
+
+#[test]
+fn a_sum_is_read_whole_and_in_its_own_currency() {
+    let said = |header: &str, sum: &str, amount: &str| {
+        let text = format!("{header}\n05/10/2026 HOTEL NORDLYS {sum}\n");
+        kept(
+            &text,
+            entry(2, "charge", "Hotel Nordlys", amount, "2026-10-05"),
+        )
+    };
+    // The way each country writes a sum over a thousand, and the end of one read as a sum.
+    for (header, sum, amount, want) in [
+        ("Relevé", "1 850,00 €", "1 850,00 €", Some("€1,850.00")),
+        ("Relevé", "1\u{a0}850,00 €", "€1850,00", Some("€1,850.00")),
+        ("Relevé", "1 850,00 €", "850,00 €", None),
+        ("Relevé", "1\u{a0}850,00 €", "850,00 €", None),
+        (
+            "Auszug",
+            "CHF 1'850.00",
+            "CHF 1'850.00",
+            Some("CHF 1,850.00"),
+        ),
+        ("Auszug", "CHF 1'850.00", "CHF 850.00", None),
+        (
+            "Kontoutdrag i SEK",
+            "1 850,00",
+            "1 850,00",
+            Some("SEK 1,850.00"),
+        ),
+    ] {
+        let got = said(header, sum, amount);
+        assert_eq!(got.as_deref().ok(), want, "{sum} read as {amount}: {got:?}");
+    }
+    // A statement in dollars with a purchase abroad.
+    let dollars = "Orchardine card, period 10/01/2026 to 10/31/2026, new balance $310.00";
+    for (sum, amount) in [
+        ("THB 1,500.00", "1,500.00"),
+        ("THB 1,500.00", "$1,500.00"),
+        ("\u{20b9}9,850.00", "$9,850.00"),
+        ("C$145.00", "$145.00"),
+        ("2850.00 Kč", "$2850.00"),
+    ] {
+        let text = format!("{dollars}\n10/05/2026 HOTEL NORDLYS {sum}\n");
+        let abroad = entry(2, "charge", "Hotel Nordlys", amount, "2026-10-05");
+        assert_eq!(
+            kept(&text, abroad),
+            Err(format!("line 2 does not show {amount}"))
+        );
+    }
+}
+
+#[test]
+fn an_opening_time_is_no_date() {
+    let text = "Receipt of 2026-10-05\n24/7 Fitness monthly membership $25.00\n";
+    let said = entry(2, "charge", "24/7 Fitness", "$25.00", "2026-10-05");
+    let script = Script::new(vec![vec![listing(&[said])]]);
+    let out = extract::entries(&script, &[Document::new(file("gym.txt"), text)]);
+    assert_eq!(out.entries.len(), 1, "{:?}", out.coverage.dropped);
 }
 
 #[test]
@@ -632,7 +1010,7 @@ fn a_due_date_is_its_own_bills_and_never_the_day_it_was_issued() {
     );
 
     // A plan's next charge, as its receipt gives it below the total.
-    let receipt = "QUILLNEST\n\
+    let receipt = "QUILLNEST, October 3, 2026\n\
                    Total: $4.99\n\
                    Paid with Visa ending 0952\n\
                    Next billing date: November 3, 2026\n";
@@ -644,10 +1022,12 @@ fn a_due_date_is_its_own_bills_and_never_the_day_it_was_issued() {
 
 #[test]
 fn income_and_a_payee_need_the_words_that_say_so() {
-    let text = "Orchardine card statement\n\
+    let text = "Orchardine card statement, November 2026\n\
                 Nov 14 | Tinderwick Hardware | $90.91\n\
                 Nov 25 | Tallowbrook Analytics - payroll | $4,241.22\n\
-                Nov 30 | Dividend | $3.17\n";
+                Nov 30 | Dividend | $3.17\n\
+                Nov 30 | Transfer from checking 2208 | $400.00\n\
+                Nov 30 | Transfer to savings 5530 | $300.00\n";
     let script = Script::new(vec![vec![listing(&[
         // A purchase as income.
         entry(2, "income", "Tinderwick Hardware", "$90.91", "2026-11-14"),
@@ -669,6 +1049,9 @@ fn income_and_a_payee_need_the_words_that_say_so() {
             "2026-11-25",
         ),
         entry(4, "income", "Orchardine", "$3.17", "2026-11-30"),
+        // A transfer in is income, and one out is not.
+        entry(5, "income", "Checking 2208", "$400.00", "2026-11-30"),
+        entry(6, "income", "Savings 5530", "$300.00", "2026-11-30"),
     ])]]);
     let out = extract::entries(&script, &[Document::new(file("card.txt"), text)]);
     assert_eq!(
@@ -679,6 +1062,7 @@ fn income_and_a_payee_need_the_words_that_say_so() {
                 Some(2),
                 "the payee Harbor Lumber is not named in the document"
             ),
+            (Some(6), "line 6 shows no income"),
         ]
     );
     let kept: Vec<_> = out
@@ -688,7 +1072,12 @@ fn income_and_a_payee_need_the_words_that_say_so() {
         .collect();
     assert_eq!(
         kept,
-        [(2, Kind::Charge), (3, Kind::Income), (4, Kind::Income)]
+        [
+            (2, Kind::Charge),
+            (3, Kind::Income),
+            (4, Kind::Income),
+            (5, Kind::Income)
+        ]
     );
 
     // A payer's advice says "Amount" alone: the lines read say it is a payment to the user. The
@@ -704,7 +1093,8 @@ fn income_and_a_payee_need_the_words_that_say_so() {
         ("Betalingsadvies / Payment advice", 1),
         ("Factuur / Invoice", 0),
     ] {
-        let text = format!("STUDIO LERENHOF B.V.\n{heading}\nBedrag / Amount: 980,00 EUR\n");
+        let text =
+            format!("STUDIO LERENHOF B.V., 2026-09-04\n{heading}\nBedrag / Amount: 980,00 EUR\n");
         let script = Script::new(vec![vec![listing(std::slice::from_ref(&amount))]]);
         let out = extract::entries(&script, &[Document::new(file("advice.txt"), text)]);
         assert_eq!(
@@ -919,7 +1309,7 @@ fn gathered_files_become_documents_and_a_scan_is_unread() {
     let line = |words: &str| 1 + lease.text.lines().position(|l| l.contains(words)).unwrap() as u64;
     let (rent, fee) = (line("Monthly rent: $1,850"), line("late fee of $75"));
     let said = [
-        entry(fee, "charge", "Harbor Point", "$75", "2026-09-05"),
+        entry(fee, "charge", "Harbor Point", "$75", "2026-09-01"),
         // A lease's whole dollars: "$1,850" is $1,850.00.
         entry(rent, "charge", "Harbor Point", "$1,850", "2026-09-01"),
     ];

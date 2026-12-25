@@ -9,8 +9,8 @@ use larch_task::{
     ipc::Client,
     runtime::ActorHandle,
     types::{
-        ChildFailureKind, Command, CommandEnvelope, PlanningPolicy, RunState, RunStatus,
-        SCHEMA_VERSION, WorkflowDefinition,
+        Attempt, ChildFailureKind, Command, CommandEnvelope, Effect, EffectStatus, PlanningPolicy,
+        RunState, RunStatus, SCHEMA_VERSION, WorkflowDefinition,
     },
 };
 use std::{
@@ -29,8 +29,10 @@ static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 struct TestDirectory(PathBuf);
 impl TestDirectory {
     fn new() -> Self {
+        // Short: the service's socket goes in it, whose path macOS caps at 104 bytes, 78 of them
+        // its default temp folder and the socket's own name.
         let path = std::env::temp_dir().join(format!(
-            "larch-host-execution-{}-{}",
+            "lt-exec-{}-{}",
             std::process::id(),
             NEXT_DIR.fetch_add(1, Ordering::Relaxed)
         ));
@@ -476,10 +478,44 @@ fn host_records_child_failure_once_then_explicit_retry_can_succeed() {
     server.stop();
 }
 
+/// Panics on the kind "panics", as a bug in a step's reader would; any other kind answers.
 struct Panics;
 impl Driver for Panics {
-    fn execute(&self, _: ActivityRequest) -> Result<ActivityOutcome, String> {
-        panic!("scripted driver panic");
+    fn execute(&self, request: ActivityRequest) -> Result<ActivityOutcome, String> {
+        assert_ne!(request.descriptor.kind, "panics", "scripted driver panic");
+        Ok(ActivityOutcome {
+            output: "done".into(),
+        })
+    }
+}
+fn start(client: &Client, id: &str, kind: &str) {
+    let run = RunState::new(id.into(), definition(id, false)).unwrap();
+    client.create(&format!("create-{id}"), &run).unwrap();
+    let plan = plan(kind, 0, serde_json::Value::Null);
+    (client.start_plan(id, &plan, &format!("start-{id}"), 0)).unwrap();
+}
+
+#[test]
+fn a_step_that_panics_fails_and_the_next_task_still_runs() {
+    let dir = TestDirectory::new();
+    let mut server = Server::start(&dir.0, |path| {
+        host::serve_with_driver(&path, Arc::new(Panics))
+    });
+    let client = Client::connect(&dir.0).unwrap();
+    start(&client, "doomed", "panics");
+    let doomed = wait_for(&client, "doomed", |run| run.attempt_failure.is_some());
+    assert_eq!(doomed.status, RunStatus::Waiting);
+    let why = doomed.attempt_failure.unwrap();
+    assert!(why.contains("scripted driver panic"), "{why}");
+    start(&client, "next", "fine");
+    wait_for(&client, "next", |run| run.status == RunStatus::Succeeded);
+    server.stop();
+}
+
+struct PanickingPlanner;
+impl InitialPlanner for PanickingPlanner {
+    fn plan(&self, _: &ActorHandle, _: &str) -> Result<(), String> {
+        panic!("scripted planner panic");
     }
 }
 
@@ -487,38 +523,102 @@ impl Driver for Panics {
 fn a_panicked_worker_stops_offering_execution() {
     let dir = TestDirectory::new();
     let mut server = Server::start(&dir.0, |path| {
-        host::serve_with_driver(&path, Arc::new(Panics))
+        host::serve_with_planner(&path, Arc::new(Panics), Arc::new(PanickingPlanner))
     });
     let client = Client::connect(&dir.0).unwrap();
     assert!(client.capabilities_at_connect().execution);
-    client
-        .create(
-            "create",
-            &RunState::new("doomed".into(), definition("doomed", false)).unwrap(),
-        )
-        .unwrap();
-    client
-        .start_plan(
-            "doomed",
-            &plan("any", 0, serde_json::Value::Null),
-            "start",
-            0,
-        )
-        .unwrap();
+    let run = RunState::new("doomed".into(), definition("doomed", true)).unwrap();
+    client.create("create", &run).unwrap();
+    client.start_goal("doomed", "start", 0).unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
     while client.capabilities().unwrap().execution {
         assert!(Instant::now() < deadline, "execution still offered");
         thread::sleep(Duration::from_millis(20));
     }
+    let run = RunState::new("late".into(), definition("late", false)).unwrap();
+    client.create("create-late", &run).unwrap();
     let error = client
-        .start_plan(
-            "doomed",
-            &plan("any", 0, serde_json::Value::Null),
-            "again",
-            0,
-        )
+        .start_plan("late", &plan("any", 0, serde_json::Value::Null), "again", 0)
         .unwrap_err();
     assert!(error.contains("not configured"), "{error}");
+    server.stop();
+}
+
+/// Its effects whose digest is "read" only read.
+struct Reads;
+impl Driver for Reads {
+    fn execute(&self, _: ActivityRequest) -> Result<ActivityOutcome, String> {
+        Ok(ActivityOutcome {
+            output: "done".into(),
+        })
+    }
+    fn read_only_effect(&self, effect: &Effect) -> bool {
+        effect.operation_digest == "read"
+    }
+}
+
+/// A web page or an MCP read was on its way when Larch closed: nothing came of it that a user
+/// could look up, so the task can be retried. A write still waits for the user's word.
+#[test]
+fn a_read_in_flight_when_the_host_died_does_not_block_its_task() {
+    let dir = TestDirectory::new();
+    host::runtime_dir(&dir.0).unwrap();
+    let actor = ActorHandle::start(larch_task::store::database_path(&dir.0), 8).unwrap();
+    for (id, digest, cancel) in [
+        ("read", "read", false),
+        ("write", "write", false),
+        ("stopped", "read", true),
+    ] {
+        let send = |n: u64, command| {
+            let envelope = CommandEnvelope {
+                id: format!("{id}-{n}"),
+                expected_revision: n,
+                command,
+            };
+            actor.execute(id.into(), envelope).unwrap();
+        };
+        let run = RunState::new(id.into(), definition(id, false)).unwrap();
+        actor.create(format!("create-{id}"), run).unwrap();
+        let plan = plan("any", 0, serde_json::Value::Null);
+        actor.install_execution_plan(id.into(), plan).unwrap();
+        let attempt = Attempt {
+            id: "a".into(),
+            node_id: "step".into(),
+            epoch: 1,
+            iteration: None,
+        };
+        send(0, Command::StartAttempt { attempt });
+        send(
+            1,
+            Command::RecordIntent {
+                effect_id: "e".into(),
+                attempt_id: "a".into(),
+                epoch: 1,
+                operation_digest: digest.into(),
+            },
+        );
+        if cancel {
+            send(2, Command::Cancel);
+        }
+    }
+    actor.shutdown().unwrap();
+    let mut server = Server::start(&dir.0, |path| {
+        host::serve_with_driver(&path, Arc::new(Reads))
+    });
+    let client = Client::connect(&dir.0).unwrap();
+    let effect = |id: &str| client.get(id).unwrap().unwrap().effects["e"].status.clone();
+    assert_eq!(effect("read"), EffectStatus::ReconciledAbsent);
+    assert_eq!(effect("stopped"), EffectStatus::ReconciledAbsent);
+    assert_eq!(effect("write"), EffectStatus::Uncertain);
+    let read = client.get("read").unwrap().unwrap();
+    assert_eq!(read.status, RunStatus::Waiting);
+    let resume = CommandEnvelope {
+        id: "retry".into(),
+        expected_revision: read.revision,
+        command: Command::Resume,
+    };
+    client.control("read", &resume).unwrap();
+    wait_for(&client, "read", |run| run.status == RunStatus::Succeeded);
     server.stop();
 }
 

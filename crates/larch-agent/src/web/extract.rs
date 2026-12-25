@@ -445,10 +445,18 @@ pub(crate) fn decode(s: &str) -> String {
                         Some(hex) => u32::from_str_radix(hex, 16),
                         None => num.parse(),
                     };
-                    n.ok().map(|n| {
-                        char::from_u32(n)
+                    n.ok().map(|n: u32| match u8::try_from(n) {
+                        // Windows-1252's own characters, as every browser reads them: "&#150;" is
+                        // an en dash, and as a control it was dropped ("10&#150;20" read as 1020).
+                        Ok(byte @ 0x80..0xA0) => {
+                            let byte = [byte];
+                            let (c, _) =
+                                encoding_rs::WINDOWS_1252.decode_without_bom_handling(&byte);
+                            c.chars().next().unwrap_or('\u{FFFD}')
+                        }
+                        _ => char::from_u32(n)
                             .filter(|&c| c != '\0')
-                            .unwrap_or('\u{FFFD}')
+                            .unwrap_or('\u{FFFD}'),
                     })
                 }
                 None => named(name),
@@ -521,9 +529,22 @@ fn named(name: &str) -> Option<char> {
         "emsp" => '\u{2003}',
         "zwj" => '\u{200D}',
         "zwnj" => '\u{200C}',
-        _ => return None,
+        "lsaquo" => '\u{2039}',
+        "rsaquo" => '\u{203A}',
+        // Latin-1's, in the order of their codes.
+        _ => {
+            let at = LATIN_1.split(' ').position(|n| n == name)?;
+            return char::from_u32(0xC0 + u32::try_from(at).ok()?);
+        }
     })
 }
+
+/// The names of the characters U+00C0 to U+00FF, in order.
+const LATIN_1: &str = "Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml \
+    Igrave Iacute Icirc Iuml ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave Uacute \
+    Ucirc Uuml Yacute THORN szlig agrave aacute acirc atilde auml aring aelig ccedil egrave eacute \
+    ecirc euml igrave iacute icirc iuml eth ntilde ograve oacute ocirc otilde ouml divide oslash \
+    ugrave uacute ucirc uuml yacute thorn yuml";
 
 /// The text below `e`, blocks set apart by spaces, without the stripped elements.
 fn text(e: &Elem, out: &mut String) {
@@ -712,31 +733,30 @@ fn block(e: &Elem, base: &Url, quotes: usize, out: &mut Vec<String>) {
             }
         }
         "ul" | "ol" => {
-            let items: Vec<String> = (e.elems().filter(|k| k.name == "li"))
-                .enumerate()
-                .filter_map(|(i, li)| {
-                    let mark = if e.name == "ol" {
-                        format!("{}. ", i + 1)
-                    } else {
-                        "- ".into()
-                    };
-                    let mut sub = Vec::new();
-                    blocks(&li.kids, base, quotes, &mut sub);
-                    let body = sub.join("\n");
-                    let indent = format!("\n{}", " ".repeat(mark.len()));
-                    (!body.is_empty()).then(|| format!("{mark}{}", body.replace('\n', &indent)))
-                })
-                .collect();
+            let number = |name| e.attr(name).and_then(|n| n.trim().parse::<i64>().ok());
+            let mut next = (e.name == "ol").then(|| match e.attr("reversed") {
+                Some(_) => {
+                    let count = e.elems().filter(|k| k.name == "li").count();
+                    (number("start").unwrap_or(count as i64), -1)
+                }
+                None => (number("start").unwrap_or(1), 1),
+            });
+            let mut items = Vec::new();
+            list_items(e, &mut next, base, quotes, &mut items);
             if !items.is_empty() {
                 out.push(items.join("\n"));
             }
         }
         "table" => {
-            let mut rows = Vec::new();
-            table_rows(e, &mut rows);
-            let rows: Vec<Vec<Vec<String>>> = (rows.iter())
+            for caption in e.elems().filter(|k| k.name == "caption") {
+                blocks(&caption.kids, base, quotes, out);
+            }
+            let mut trs = Vec::new();
+            table_rows(e, &mut trs);
+            let is_cell = |c: &&Elem| c.name == "td" || c.name == "th";
+            let rows: Vec<Vec<Vec<String>>> = (trs.iter())
                 .map(|tr| {
-                    (tr.elems().filter(|c| c.name == "td" || c.name == "th"))
+                    (tr.elems().filter(is_cell))
                         .map(|cell| {
                             let mut sub = Vec::new();
                             blocks(&cell.kids, base, quotes, &mut sub);
@@ -751,11 +771,11 @@ fn block(e: &Elem, base: &Url, quotes: usize, out: &mut Vec<String>) {
                 out.extend(rows.into_iter().flatten().flatten());
                 return;
             }
-            let lines: Vec<String> = (rows.iter())
-                .map(|r| {
-                    (r.iter().map(|cell| cell.join(" ")))
-                        .collect::<Vec<_>>()
-                        .join(" | ")
+            let mut columns = Columns::default();
+            let lines: Vec<String> = (trs.iter().zip(&rows))
+                .map(|(tr, row)| {
+                    let cells = tr.elems().filter(is_cell).zip(row);
+                    columns.row(cells.map(|(cell, text)| (cell, text.join(" "))))
                 })
                 .filter(|row| !row.trim_matches([' ', '|']).is_empty())
                 .collect();
@@ -783,6 +803,147 @@ fn block(e: &Elem, base: &Url, quotes: usize, out: &mut Vec<String>) {
         }
         "hr" => {}
         _ => blocks(&e.kids, base, quotes, out),
+    }
+}
+
+/// The items of the list `e`, each `li` with its mark: "- ", or its number in an `ol` (`next`: the
+/// next item's number and the step to the one after), as a browser counts it. What sits between
+/// the items is kept, as a browser shows it: a list right inside this one is the item above's, and
+/// a wrapper's items are this list's.
+fn list_items(
+    e: &Elem,
+    next: &mut Option<(i64, i64)>,
+    base: &Url,
+    quotes: usize,
+    out: &mut Vec<String>,
+) {
+    for kid in &e.kids {
+        let mut sub = Vec::new();
+        let mark = match kid {
+            Node::Elem(li) if li.name == "li" => {
+                blocks(&li.kids, base, quotes, &mut sub);
+                match next {
+                    Some((n, step)) => {
+                        let value = li.attr("value").and_then(|v| v.trim().parse().ok());
+                        let this = value.unwrap_or(*n);
+                        *n = this.saturating_add(*step);
+                        format!("{this}. ")
+                    }
+                    None => "- ".into(),
+                }
+            }
+            Node::Elem(list) if list.name == "ul" || list.name == "ol" => {
+                block(list, base, quotes, &mut sub);
+                "  ".into()
+            }
+            Node::Elem(wrapper) if wrapper.elems().any(|k| k.name == "li") => {
+                list_items(wrapper, next, base, quotes, out);
+                continue;
+            }
+            other => {
+                blocks(std::slice::from_ref(other), base, quotes, &mut sub);
+                String::new()
+            }
+        };
+        let body = sub.join("\n");
+        let indent = format!("\n{}", " ".repeat(mark.len()));
+        if !body.is_empty() {
+            out.push(format!("{mark}{}", body.replace('\n', &indent)));
+        }
+    }
+}
+
+/// A table's columns as its rows are read, so a cell that spans rows or columns leaves the others
+/// under their own headings.
+struct Columns {
+    /// The rows below that each column's last cell still covers, and its text.
+    held: Vec<(usize, String)>,
+    /// The bytes the spans may still add to the table: a hostile page's few spans would write
+    /// gigabytes.
+    spare: usize,
+}
+
+impl Default for Columns {
+    fn default() -> Self {
+        Self {
+            held: Vec::new(),
+            spare: 64 << 10,
+        }
+    }
+}
+
+impl Columns {
+    /// The longest text a spanning cell writes again on each row it covers; a longer one leaves
+    /// its column blank there.
+    const AGAIN: usize = 100;
+
+    /// The next row's line: its `cells` in the columns no cell above covers, a covered column with
+    /// that cell's text again, and a blank for each further column a cell spans.
+    fn row<'a>(&mut self, cells: impl Iterator<Item = (&'a Elem, String)>) -> String {
+        let mut line: Vec<String> = Vec::new();
+        // The cells of `line` to its last one that is more than the blank of a span.
+        let mut end = 0;
+        for (cell, text) in cells {
+            self.covered(&mut line);
+            let span = |name| cell.attr(name).and_then(|n| n.trim().parse::<usize>().ok());
+            let down = span("rowspan").unwrap_or(1).saturating_sub(1);
+            let across = span("colspan").unwrap_or(1).clamp(1, 1000);
+            let again = match text.len() <= Self::AGAIN {
+                true => text.clone(),
+                false => String::new(),
+            };
+            for (i, text) in std::iter::once(text)
+                .chain(std::iter::repeat_n(String::new(), across - 1))
+                .enumerate()
+            {
+                if i > 0 && !self.pay(0) {
+                    break;
+                }
+                let held = match i {
+                    0 => (down, again.clone()),
+                    _ => (down, String::new()),
+                };
+                match self.held.get_mut(line.len()) {
+                    Some(column) => *column = held,
+                    None => self.held.push(held),
+                }
+                line.push(text);
+                if i == 0 {
+                    end = line.len();
+                }
+            }
+        }
+        self.covered(&mut line);
+        let last = line.iter().rposition(|text| !text.is_empty());
+        line.truncate(end.max(last.map_or(0, |i| i + 1)));
+        line.join(" | ")
+    }
+
+    /// Writes the columns from the end of `line` on that a cell above covers.
+    fn covered(&mut self, line: &mut Vec<String>) {
+        while let Some((down @ 1.., text)) = self.held.get_mut(line.len()) {
+            *down -= 1;
+            let text = text.clone();
+            if !self.pay(text.len()) {
+                return;
+            }
+            line.push(text);
+        }
+    }
+
+    /// Whether the spans may add another cell of `bytes`; once they may not, none covers a row.
+    fn pay(&mut self, bytes: usize) -> bool {
+        // " | " parts the cells.
+        match self.spare.checked_sub(bytes + 3) {
+            Some(left) => {
+                self.spare = left;
+                true
+            }
+            None => {
+                self.held.clear();
+                false
+            }
+        }
     }
 }
 
@@ -879,10 +1040,38 @@ fn inline(e: &Elem, base: &Url, line: &mut String) {
         "strong" | "b" => wrap("**", "**"),
         "em" | "i" => wrap("*", "*"),
         "code" | "kbd" | "samp" | "tt" => wrap("`", "`"),
+        // A price struck out is not the price.
+        "del" | "s" | "strike" => wrap("~~", "~~"),
+        // A footnote's mark is no text: Wikipedia's "[2]" would read as an answer's citation.
+        "sup" if is_note(e) => return,
+        // A raised number is no part of the one before it: "10<sup>24</sup>" is not 1024.
+        "sup"
+            if inner
+                .trim_start_matches(['+', '-', '\u{2212}', ' '])
+                .starts_with(|c: char| c.is_ascii_digit())
+                && line.ends_with(char::is_alphanumeric) =>
+        {
+            format!("^{}", inner.trim())
+        }
         "img" => String::new(),
         _ => inner,
     };
     line.push_str(&md);
+}
+
+/// Whether the raised text `e` is a footnote's mark: Wikipedia's `reference`, or only links within
+/// the page.
+fn is_note(e: &Elem) -> bool {
+    let reference = |c: &str| c.split_whitespace().any(|c| c == "reference");
+    let mut kids = (e.kids.iter())
+        .filter(|k| !matches!(k, Node::Text(t) if t.trim().is_empty()))
+        .peekable();
+    let within = |k: &Node| match k {
+        Node::Elem(a) => a.name == "a" && a.attr("href").is_some_and(|h| h.trim().starts_with('#')),
+        // The brackets and commas around the links.
+        Node::Text(t) => !t.contains(char::is_alphanumeric),
+    };
+    e.attr("class").is_some_and(reference) || kids.peek().is_some() && kids.all(within)
 }
 
 /// The text below `e` exactly as written, for `<pre>`.
@@ -1056,6 +1245,89 @@ mod tests {
             "<BODY><DIV ID=main><P>One, two, three, four, five, six.<P>Seven, eight.</span></DIV></BODY>",
         );
         assert_eq!(text, "One, two, three, four, five, six.\n\nSeven, eight.");
+    }
+
+    #[test]
+    fn a_power_a_footnote_mark_and_a_struck_price_do_not_join_the_number_beside_them() {
+        for (page, want) in [
+            (
+                "<p>About 10<sup>24</sup> stars, 10<sup>\u{2212}5</sup> m</p>",
+                "About 10^24 stars, 10^\u{2212}5 m",
+            ),
+            (
+                "<p>From $1,099<sup>2</sup> or $45/mo.</p>",
+                "From $1,099^2 or $45/mo.",
+            ),
+            (
+                "<p>on the 1<sup>st</sup> of May, Larch<sup>TM</sup></p>",
+                "on the 1st of May, LarchTM",
+            ),
+            (
+                "<p>It is 330 metres<sup class='reference'><a href='#cite_note-2'>[2]</a></sup> tall.</p>",
+                "It is 330 metres tall.",
+            ),
+            (
+                "<p>Up to 24 hours<sup><a href='#fn1'>1</a></sup> of video</p>",
+                "Up to 24 hours of video",
+            ),
+            (
+                "<p><del>$999</del> $799</p><p><s>$20</s> $15</p>",
+                "~~$999~~ $799\n\n~~$20~~ $15",
+            ),
+        ] {
+            assert_eq!(md(page).1, want, "{page}");
+        }
+    }
+
+    #[test]
+    fn a_cell_that_spans_rows_or_columns_keeps_the_others_in_their_columns() {
+        let films = "<table><caption>Films</caption><tr><th>Year<th>Title<th>Role</tr>\
+            <tr><td rowspan=2>2010<td>Shutter Island<td>Teddy</tr><tr><td>Inception<td>Cobb</tr>\
+            <tr><td>2012<td colspan=2>None</tr></table>";
+        assert_eq!(
+            md(films).1,
+            "Films\n\nYear | Title | Role\n2010 | Shutter Island | Teddy\n2010 | Inception | Cobb\n\
+             2012 | None"
+        );
+        // A span past the table's end, or of a huge number, adds nothing.
+        let wide = "<table><tr><td rowspan=65534 colspan=999999>a<td>b</tr><tr><td>c</tr></table>";
+        assert!(md(wide).1.len() < 20_000, "{}", md(wide).1.len());
+    }
+
+    #[test]
+    fn a_numbered_list_keeps_the_numbers_a_browser_shows() {
+        let li = "<li>a</li><li>b</li>";
+        assert_eq!(md(&format!("<ol start='11'>{li}</ol>")).1, "11. a\n12. b");
+        assert_eq!(md(&format!("<ol reversed>{li}</ol>")).1, "2. a\n1. b");
+        assert_eq!(
+            md("<ol><li>a</li><li value='7'>b</li><li>c</li></ol>").1,
+            "1. a\n7. b\n8. c"
+        );
+        // No number overflows.
+        let far = i64::MAX;
+        assert!(md(&format!("<ol start='{far}'>{li}</ol>")).1.contains('b'));
+    }
+
+    #[test]
+    fn a_list_keeps_what_sits_between_its_items() {
+        assert_eq!(
+            md("<ul><li>Fruit</li><ul><li>Apple</li></ul><li>Veg</li></ul>").1,
+            "- Fruit\n  - Apple\n- Veg"
+        );
+        assert_eq!(
+            md("<ul><div><li>one</li><li>two</li></div></ul>").1,
+            "- one\n- two"
+        );
+    }
+
+    #[test]
+    fn a_reference_to_a_windows_1252_code_is_its_character() {
+        // `&#150;` is an en dash to every browser; as U+0096 it was dropped as a control, and
+        // "10&#150;20" read as 1020.
+        assert_eq!(
+            md("<p>10&#150;20 don&#x92;t</p>").1,
+            "10\u{2013}20 don\u{2019}t"
+        );
     }
 
     #[test]

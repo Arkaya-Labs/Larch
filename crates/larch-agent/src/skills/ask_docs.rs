@@ -16,9 +16,10 @@ use std::{
 };
 
 use larch::{
-    EngineError, Finish, GenParams, Larch, SessionOptions,
+    EngineError, Finish, GenParams, Larch, Prompt, SessionOptions,
     api::{Grammar, GrammarError, json_schema_regex},
 };
+use larch_model::Message;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -27,7 +28,7 @@ use crate::runtime::inference::SeatAdmission;
 use crate::{
     audit::{Audit, AuditEvent, EventKind},
     config::Thinking,
-    folio::source,
+    folio::{self, cite, source},
     memory::{
         self,
         dates::{day_of_month, month_of, year_of},
@@ -119,16 +120,18 @@ pub const NO_READABLE: &str = "No readable files in ";
 pub const NO_MATCH: &str = "No files match ";
 
 /// What follows `NO_READABLE` or `NO_MATCH`: what the user can do.
-const ATTACH_DOCS: &str = "I can read .pdf, .md and .txt files. Attach a folder or files of \
-those types, then ask again.";
+const ATTACH_DOCS: &str = "I can read .pdf, .docx, .md and .txt files. Attach a folder or files \
+of those types, then ask again.";
 
-/// What follows `NO_TEXT`: what the user can do.
-const ATTACH_TEXT: &str = "I found no text in these PDFs: they look like scans, or locked or \
+/// What follows `NO_TEXT`: what the user can do. A Word document gives no text only when it is
+/// empty or damaged, or when this machine has none of `read_papers::docx_text`'s readers.
+const ATTACH_TEXT: &str = "I found no text in these files: they look like scans, or locked or \
 damaged files, which I can't read yet. Attach a copy with text (a searchable PDF, .md or .txt), \
 then ask again.";
 
 /// The first line of ask_docs's result for `g`, gathered from `folder`: `Read N files (k pdf, m
-/// md, j txt)`, with `; no text in a.pdf` after it when a PDF gave none; else `No text in a.pdf`,
+/// md, j txt)`, with `, d docx` in the brackets when it read Word documents and `; no text in
+/// a.pdf` after it when a PDF gave none; else `No text in a.pdf`,
 /// `No readable files in <folder> (saw: .docx)`, `No readable files in <folder> (3 skipped)` when
 /// documents were there but not read, or `No files match <folder>`.
 pub fn head(g: &Gathered, folder: &str) -> String {
@@ -162,6 +165,10 @@ pub fn head(g: &Gathered, folder: &str) -> String {
         n(".md"),
         n(".txt")
     );
+    // After the three counts the bench and older chats read, and only when there are any.
+    if n(".docx") > 0 {
+        line.insert_str(line.len() - 1, &format!(", {} docx", n(".docx")));
+    }
     if !blank.is_empty() {
         line.push_str(&format!("; no text in {blank}"));
     }
@@ -190,6 +197,55 @@ pub(crate) const SEARCHED: &str = "\n\n_Searched the files in ";
 /// read, not every part of the documents ("_Read 7 of 319 parts, those that best match the
 /// question._"): `run` finds the partial read by it, so it is the note's whole fixed wording.
 pub const PARTS_READ: &str = " parts, those that best match the question._";
+
+/// The note under an answer from a chat's documents read by parts (E8): the pages its pieces came
+/// from, "_Read pp. 3, 12 and 40-41 of 120._", each document's letter first when there are several
+/// ("_Read A pp. 3-4 of 12; B p. 40 of 98._"), so the person knows the rest was not read. `None`
+/// when no piece read has pages: a Markdown or Word file has none.
+fn pages_read(
+    chosen: &[(usize, Option<f64>)],
+    g: &Gathered,
+    docs: &[folio::Doc],
+) -> Option<String> {
+    let mut read: BTreeMap<&Path, BTreeSet<usize>> = BTreeMap::new();
+    for c in chosen.iter().filter_map(|&(i, _)| g.chunks.get(i)) {
+        let last = c.line + u32::try_from(c.text.lines().count().max(1) - 1).unwrap_or(0);
+        if let (Some(a), Some(b)) = (g.page(&c.file, c.line), g.page(&c.file, last)) {
+            read.entry(c.file.as_path()).or_default().extend(a..=b);
+        }
+    }
+    let mut parts: Vec<(String, String)> = Vec::new();
+    for (file, pages) in read {
+        let name = slashed(file);
+        let letter = (docs.len() > 1)
+            .then(|| docs.iter().find(|d| d.name == name).map(folio::Doc::letter))
+            .flatten();
+        let mut runs: Vec<String> = Vec::new();
+        let mut pages = pages.into_iter().peekable();
+        while let Some(start) = pages.next() {
+            let mut end = start;
+            while pages.next_if_eq(&(end + 1)).is_some() {
+                end += 1;
+            }
+            runs.push(match end > start {
+                true => format!("{start}-{end}"),
+                false => start.to_string(),
+            });
+        }
+        let several = runs.len() > 1 || runs[0].contains('-');
+        let listed = match runs.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => runs.join(""),
+        };
+        let total = g.pages.get(file).map_or(0, Vec::len);
+        let p = if several { "pp." } else { "p." };
+        let at = letter.map(|l| format!("{l} ")).unwrap_or_default();
+        parts.push((at.clone(), format!("{at}{p} {listed} of {total}")));
+    }
+    parts.sort();
+    let parts: Vec<String> = parts.into_iter().map(|(_, p)| p).collect();
+    (!parts.is_empty()).then(|| format!("_Read {}._", parts.join("; ")))
+}
 
 /// The start of the note under `NOT_FOUND` when the answer was withheld for a name it lacks.
 pub const WITHHELD: &str = "An answer was withheld";
@@ -229,6 +285,10 @@ enum Verdict {
 
 /// The error of a writer's turn whose thinking was cut and which then said "not found".
 pub(crate) const RETRIED: &str = "thinking cut, then no answer: answered again without thinking";
+
+/// The audit log's error on an answer that failed the check against its sources, which the
+/// model then wrote once more (C2): a documents writer's or a web reader's.
+pub const FIXED: &str = "failed the check against its sources: written again";
 
 /// The start of the note when some excerpts' workers gave no list of facts.
 pub const NO_LIST: &str = "No list of facts came back";
@@ -535,14 +595,14 @@ impl Excerpt {
     }
 
     /// The index of the line that shows `claim`'s money amounts and dates: `at` when it holds
-    /// them all or the claim has none, else the nearest line that holds them all (the earlier of
-    /// two as near), else `at`.
+    /// them all, written another way too (`writes`), or the claim has none, else the nearest line
+    /// that holds them all (the earlier of two as near), else `at`.
     // ponytail: amounts and dates only; a claim that names the wrong thing for its line's value
     // (the renters premium as "the rent and the insurance together") keeps its line, and only the
     // Llama 3 orchestrator, which gets the line alone, is spared the claim
     fn holding(&self, claim: &str, at: usize) -> usize {
         let holds = |line: &String| holds(claim, line);
-        if holds(&self.lines[at]) {
+        if holds(&self.lines[at]) || writes(claim, &self.lines[at]) {
             return at;
         }
         (0..self.lines.len())
@@ -558,6 +618,17 @@ pub fn holds(claim: &str, text: &str) -> bool {
     let (money, when) = (amounts(claim), dates(claim));
     let (m, d) = (amounts(text), dates(text));
     money.iter().all(|a| m.contains(a)) && when.iter().all(|a| d.iter().any(|b| same_date(a, b)))
+}
+
+/// Whether `line` shows all of `claim`'s money amounts and dates in any writing: an amount also as
+/// "500 USD" or alone in its cell, a date also in figures. Looser than `holds`: it only tells that
+/// the line a worker named may stand, never that another line is the claim's.
+fn writes(claim: &str, line: &str) -> bool {
+    let (mut money, mut when) = (amounts(line), dates(line));
+    money.extend(unsigned_amounts(line));
+    when.extend(figure_dates(line));
+    (amounts(claim).iter()).all(|a| money.contains(a))
+        && (dates(claim).iter()).all(|a| when.iter().any(|b| same_date(a, b)))
 }
 
 /// The excerpt of `chunk` from `g`: its own text, and whole lines of its file on each side, up to
@@ -638,8 +709,10 @@ pub struct Chunk {
     /// The line of the file the chunk starts on, counted from 1.
     pub line: u32,
     /// The titles of the `#` headings the chunk's first line is under, outermost first; a
-    /// heading the chunk starts with is one of them. Each is at most `HEADING_BYTES`, and the
-    /// chunks under the same headings share one list.
+    /// heading the chunk starts with is one of them. A PDF's chunk has the one section heading
+    /// it is under (`under_headings`). A chunk that starts inside a Markdown table ends the list
+    /// with the table's header row (`table_head`, P9), so its rows keep their column names. Each
+    /// is at most `HEADING_BYTES`, and the chunks under the same headings share one list.
     pub heading: Arc<[String]>,
     /// The byte of the file the chunk starts at.
     pub start: usize,
@@ -686,9 +759,9 @@ pub struct Gathered {
     /// notes under `rank_pages` would give most of 7 slots to files that only share a word with
     /// the question. Fetched pages, each found for the question, go through `rank_pages`.
     pub folder: bool,
-    /// The extensions of the files `gather` saw and does not read, such as `.docx`.
+    /// The extensions of the files `gather` saw and does not read, such as `.pages`.
     pub others: BTreeSet<String>,
-    /// PDFs that gave no text: a scan, or a file the reader could not open.
+    /// PDFs and Word documents that gave no text: a scan, or a file the reader could not open.
     pub blank: Vec<PathBuf>,
     /// `.md` and `.txt` files over `MAX_FILE_BYTES`, which are not read (counted in `skipped`
     /// too): the notes name them.
@@ -776,8 +849,8 @@ pub fn with_pages(markdown: &str, facts: &Facts, g: &Gathered) -> String {
     .0
 }
 
-/// Every `.pdf`, `.md` and `.txt` file under `folder` (or `folder` itself when it is one such
-/// file), hidden ones skipped, cut into chunks of at most `CHUNK_BYTES`. The folder must resolve inside an allowed folder, which is checked before
+/// Every `.pdf`, `.docx`, `.md` and `.txt` file under `folder` (or `folder` itself when it is one
+/// such file), hidden ones skipped, cut into chunks of at most `CHUNK_BYTES`. The folder must resolve inside an allowed folder, which is checked before
 /// anything is read, and so must each file: a link can lead out. The agent's own folder in the
 /// data folder is left out wherever it is. A file or subfolder that cannot be read is counted, not
 /// an error. The walk stops after `MAX_ENTRIES` entries, and `stopped` says so.
@@ -800,7 +873,7 @@ pub fn gather_from(
 }
 
 /// `gather` on `folder`, or with none on every folder and file attached, each folder's paths
-/// under its name. One that no longer lists is counted in `unlisted`. `stop` ends each PDF's
+/// under its name (`under`). One that no longer lists is counted in `unlisted`. `stop` ends each PDF's
 /// extraction, which then counts as skipped.
 pub fn gather_in(
     ctx: &ToolCtx,
@@ -817,7 +890,7 @@ pub fn gather_in(
         folder: true,
         ..Gathered::default()
     };
-    for attached in all {
+    for (attached, under) in all.iter().zip(under(all)) {
         let shown = attached.to_string_lossy();
         let g = match gather_until(ctx, &shown, stop, &mut pdfs, None) {
             Ok(g) => g,
@@ -826,9 +899,6 @@ pub fn gather_in(
                 continue;
             }
         };
-        // An attached file is its folder's one document, already under its own name.
-        let under = (attached.is_dir().then(|| attached.file_name()).flatten())
-            .map_or_else(PathBuf::new, PathBuf::from);
         let at = |rel: PathBuf| under.join(rel);
         merged.chunks.extend(g.chunks.into_iter().map(|mut c| {
             c.file = at(c.file);
@@ -846,9 +916,45 @@ pub fn gather_in(
         merged.stopped |= g.stopped;
         merged.others.extend(g.others);
         merged.blank.extend(g.blank.into_iter().map(at));
+        merged.oversized.extend(g.oversized.into_iter().map(at));
         merged.passed.extend(g.passed.into_iter().map(at));
     }
     Ok(merged)
+}
+
+/// The folder that each of `attached`'s paths is shown under: none when it is the only one, else a
+/// folder's own name, and none for a file, which is its folder's one document. Two of one name
+/// (the lease.txt of 2024 and of 2025) are shown under the folder above each ("2024/lease.txt"),
+/// numbered when that has one name too, so no document takes another's place or its citations.
+fn under(attached: &[PathBuf]) -> Vec<PathBuf> {
+    if let [_] = attached {
+        return vec![PathBuf::new()];
+    }
+    let name = |p: &Path| p.file_name().map_or_else(PathBuf::new, PathBuf::from);
+    // Each attachment and the folder its name is in.
+    let mut shown: Vec<(&PathBuf, PathBuf)> = Vec::new();
+    for path in attached {
+        // One path attached twice is one document.
+        let repeated = (attached.iter()).any(|p| p != path && name(p) == name(path));
+        let above = path.parent().map(name).unwrap_or_default();
+        let numbered = (2..).map(|n| PathBuf::from(format!("{} ({n})", above.display())));
+        let free = |folder: &PathBuf| {
+            let new = folder.join(name(path));
+            !(shown.iter()).any(|(p, folder)| {
+                let old = folder.join(name(p));
+                *p != path && (old.starts_with(&new) || new.starts_with(&old))
+            })
+        };
+        let folder = (!repeated).then(PathBuf::new).into_iter();
+        let folder = folder.chain([above.clone()]).chain(numbered).find(free);
+        shown.push((path, folder.unwrap_or_default()));
+    }
+    (shown.into_iter())
+        .map(|(path, folder)| match path.is_dir() {
+            true => folder.join(name(path)),
+            false => folder,
+        })
+        .collect()
 }
 
 /// The folder ask_docs reads when its call names none and one is attached: the first.
@@ -891,7 +997,7 @@ fn gather_until(
                     gathered.next = Some(rel.clone());
                 }
                 let path = root.join(&rel);
-                if extension(&path).is_some_and(|e| e != ".pdf")
+                if extension(&path).is_some_and(|e| e != ".pdf" && e != ".docx")
                     && fs::metadata(&path).is_ok_and(|m| m.len() > MAX_FILE_BYTES)
                 {
                     gathered.oversized.push(rel);
@@ -910,7 +1016,11 @@ fn gather_until(
             }
             false => text,
         };
-        gathered.chunks.extend(split(&rel, &text));
+        let mut chunks = split(&rel, &text);
+        if gathered.pages.contains_key(&rel) {
+            under_headings(&mut chunks, &text);
+        }
+        gathered.chunks.extend(chunks);
         // ponytail: a second copy of each file beside its chunks, up to MAX_FILES MB, which the
         // windows read; hold ranges into it instead when a folder that size runs short of memory
         gathered.texts.insert(rel, text);
@@ -964,14 +1074,10 @@ pub fn count(ctx: &ToolCtx, folder: &str) -> Result<usize, ToolError> {
 /// is an error, which ask_docs says in its own words.
 pub(crate) fn documents(ctx: &ToolCtx) -> Result<Vec<(String, PathBuf)>, ToolError> {
     let mut out = Vec::new();
-    for attached in &ctx.allowed {
+    // Named as `gather_in` names them.
+    for (attached, under) in ctx.allowed.iter().zip(under(&ctx.allowed)) {
         let (root, found, _) = listed(ctx, &attached.to_string_lossy())?;
         let (bases, data) = scope(ctx, &root);
-        // Under the folder's own name when more than one is attached, as `gather_in` names them.
-        let under = (ctx.allowed.len() > 1 && attached.is_dir())
-            .then(|| attached.file_name().map(PathBuf::from))
-            .flatten()
-            .unwrap_or_default();
         for rel in found {
             let seen = visible(ctx, &bases, &root.join(&rel), data.as_deref());
             if let Some((real, _)) = seen.filter(|(_, m)| m.is_file()) {
@@ -1004,8 +1110,9 @@ pub(crate) fn scope(ctx: &ToolCtx, root: &Path) -> (Vec<PathBuf>, Option<PathBuf
 }
 
 /// The text of the file at `path`, if it is `visible`, a document (`is_doc`), and a plain file
-/// of at most `MAX_FILE_BYTES` (a PDF: read_papers' cap) that reads; `Some(None)` for a PDF that
-/// gives no text. A PDF past the `pdfs` left, or stopped, is not read.
+/// of at most `MAX_FILE_BYTES` (a PDF or Word document: read_papers' cap) that reads;
+/// `Some(None)` for one of those that gives no text. One past the `pdfs` left, or stopped, is not
+/// read: a Word document is extracted and cached as a PDF is (`pdf_text`), and counts as one.
 fn read(
     ctx: &ToolCtx,
     bases: &[PathBuf],
@@ -1015,7 +1122,7 @@ fn read(
     pdfs: &mut usize,
 ) -> Option<Option<String>> {
     let (real, meta) = visible(ctx, bases, path, data)?;
-    let pdf = extension(&real).is_some_and(|e| e == ".pdf");
+    let pdf = extension(&real).is_some_and(|e| e == ".pdf" || e == ".docx");
     let cap = if pdf {
         read_papers::MAX_FILE_BYTES
     } else {
@@ -1028,15 +1135,25 @@ fn read(
         let text = pdf_text(ctx, &real, &meta, stop, pdfs)?;
         return Some(Some(text).filter(|t| !t.trim().is_empty()));
     }
-    Some(Some(
-        String::from_utf8_lossy(&fs::read(&real).ok()?).into_owned(),
-    ))
+    Some(Some(decoded(&fs::read(&real).ok()?)))
+}
+
+/// A text file's `bytes` as text: UTF-16 when they start with its mark, as an export or Notepad's
+/// "Unicode" does, else UTF-8 (lossy).
+pub(crate) fn decoded(bytes: &[u8]) -> String {
+    match encoding_rs::Encoding::for_bom(bytes) {
+        Some((utf_16, mark)) if utf_16 != encoding_rs::UTF_8 => {
+            let (text, _) = utf_16.decode_without_bom_handling(&bytes[mark..]);
+            text.into_owned()
+        }
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
 }
 
 /// The text of the PDF at `real`, from the extract cache (`source::cached`) when it was read
 /// before, so a changed file misses by construction. Empty when the reader fails on it, which is
-/// cached too, so a broken PDF is tried once. `None`, with nothing cached, when `pdfs` is 0 or
-/// `stop` ends the extraction; one extracted counts off `pdfs`.
+/// cached too, so a broken PDF is tried once. `None`, with nothing cached, when `pdfs` is 0, the
+/// file does not open, or `stop` ends the extraction; one extracted counts off `pdfs`.
 fn pdf_text(
     ctx: &ToolCtx,
     real: &Path,
@@ -1049,8 +1166,11 @@ fn pdf_text(
         Some(text) => text,
         None if *pdfs == 0 || stop.load(Ordering::Relaxed) => return None,
         None => {
+            // One that does not open (no permission yet, a sync has not fetched it) may the next
+            // time: only what a reader made of a PDF's bytes is kept.
+            let bytes = read_papers::bytes_of(real).ok()?;
             *pdfs -= 1;
-            let text = match read_papers::text_of(real, stop) {
+            let text = match read_papers::text_in(real, &bytes, stop) {
                 Ok(text) => text,
                 Err(_) if stop.load(Ordering::Relaxed) => return None,
                 Err(_) => String::new(),
@@ -1131,8 +1251,8 @@ fn walk(
     Ok(())
 }
 
-/// Whether `folder` is a folder of papers: everything in it that is not hidden is a `.pdf`, `.md`
-/// or `.txt` file, no subfolder. A repo or a folder of notes and code is not one, whatever
+/// Whether `folder` is a folder of papers: everything in it that is not hidden is a `.pdf`,
+/// `.docx`, `.md` or `.txt` file, no subfolder. A repo or a folder of notes and code is not one, whatever
 /// README it holds.
 pub(crate) fn papers_folder(folder: &Path) -> bool {
     let Ok(entries) = fs::read_dir(folder) else {
@@ -1152,13 +1272,13 @@ pub(crate) fn papers_folder(folder: &Path) -> bool {
     any
 }
 
-/// Whether the path names a `.pdf`, `.md` or `.txt` file.
+/// Whether the path names a `.pdf`, `.docx`, `.md` or `.txt` file.
 fn is_doc(path: &Path) -> bool {
     extension(path).is_some_and(|e| DOCS.contains(&e.as_str()))
 }
 
 /// The documents ask_docs reads, as the first line of its result counts them.
-const DOCS: [&str; 3] = [".pdf", ".md", ".txt"];
+const DOCS: [&str; 4] = [".pdf", ".docx", ".md", ".txt"];
 
 /// Whether the file is hidden: its name starts with `.`, or macOS or Windows marks it hidden in
 /// `meta`, as they mark ~/Library and AppData, where the agent's own data lives.
@@ -1266,15 +1386,73 @@ pub(crate) fn split_at(file: &Path, text: &str, cap: usize) -> Vec<Chunk> {
                 }
             }
             read = read.max(first);
+            let heading = match table_head(text, start) {
+                Some(head) => titles.iter().cloned().chain([head]).collect(),
+                None => Arc::clone(&titles),
+            };
             Chunk {
                 file: file.into(),
                 line,
-                heading: Arc::clone(&titles),
+                heading,
                 start,
                 text: text[start..end].into(),
             }
         })
         .collect()
+}
+
+/// The header row of the Markdown table whose rows run up to `start` and on from it: a piece cut
+/// inside a table (P9). Its rows alone were numbers without their columns' names, which a worker
+/// and the ranking read as the header (cut-chunk tables lost table questions in arXiv 2604.12047).
+/// The first row of the run, at most `HEADING_BYTES`; `None` when `start` begins no row of a
+/// table that began before it.
+fn table_head(text: &str, start: usize) -> Option<String> {
+    let row = |l: &str| l.trim_start().starts_with('|');
+    if !text[start..].lines().next().is_some_and(row) {
+        return None;
+    }
+    let head = (text[..start].lines().rev())
+        .take_while(|l| row(l))
+        .last()?
+        .trim();
+    Some(head[..head.floor_char_boundary(HEADING_BYTES)].to_owned())
+}
+
+/// Gives each of a PDF's `chunks` (`split` of `text`) the section heading it is under, as a
+/// Markdown file's chunks have theirs from `#` lines: the last line before the chunk's end of
+/// its first line that heads a section (`read_papers::heading`: "3.2 Results", "Abstract") and
+/// stands alone between blank lines. The
+/// ranking and the worker then read "# guide.pdf > 3.2 Results", so a question in the heading's
+/// words finds the section's parts and a fact names its section. A PDF has no `#` lines, and its
+/// chunks carried the file name alone.
+// ponytail: the nearest heading only, not its parents, and read_papers' rule for one (a short
+// numbered line, or a known section name); take `folio::map`'s sections when a contract's
+// "ARTICLE 12" or a filing's "Item 1A" is seen to rank badly
+fn under_headings(chunks: &mut [Chunk], text: &str) {
+    let (mut at, mut heads) = (0, Vec::new());
+    let mut lines = text.split_inclusive('\n').peekable();
+    let mut alone = true;
+    while let Some(line) = lines.next() {
+        // A heading stands alone between blank lines: a wrapped line of a paragraph that starts
+        // "A Roth IRA" reads as a lettered heading too.
+        let ends = lines.peek().is_none_or(|next| next.trim().is_empty());
+        let heads_one = alone && ends && read_papers::heading(line).is_some();
+        alone = line.trim().is_empty();
+        if heads_one {
+            let title = line.trim();
+            let title = title[..title.floor_char_boundary(HEADING_BYTES)].trim_end();
+            heads.push((at, Arc::<[String]>::from([title.to_owned()])));
+        }
+        at += line.len();
+    }
+    for chunk in chunks.iter_mut().filter(|c| c.heading.is_empty()) {
+        // A chunk that starts with a heading is under it.
+        let first = chunk.text.find('\n').map_or(chunk.text.len(), |i| i + 1);
+        let before = heads.partition_point(|&(at, _)| at < chunk.start + first);
+        if let Some((_, title)) = before.checked_sub(1).map(|i| &heads[i]) {
+            chunk.heading = Arc::clone(title);
+        }
+    }
 }
 
 /// The level and title of a Markdown heading line ("## Rent" is 2 and "Rent"), the title cut to
@@ -1303,7 +1481,7 @@ pub fn rank(
     if chunks.len() <= top {
         return Ok((0..chunks.len()).map(|i| (i, None)).collect());
     }
-    scored(chunks, &rank_query(question), top)
+    scored(chunks, &rank_query(question), top, false)
 }
 
 /// `chosen` (best first) with each name the question gives (`question_names`) that a chunk holds
@@ -1378,7 +1556,7 @@ pub(crate) fn rank_stems(
     if chunks.len() <= top {
         return Ok((0..chunks.len()).map(|i| (i, None)).collect());
     }
-    scored(chunks, &stems(question), top)
+    scored(chunks, &stems(question), top, false)
 }
 
 /// The FTS5 query of the question's `rank_words`, each exact and as a prefix, so the exact form
@@ -1401,6 +1579,34 @@ fn stems(question: &str) -> String {
     words.join(" OR ")
 }
 
+/// `rank` for the chunks of a folder's documents: each word matched by its stem and a chunk's
+/// header weighing more (`scored` with `docs`). In the piece check (7 Dec, no model) the part
+/// that holds the answer was in the first read for 47 of 54 docfollow rows (41 with `rank`, none
+/// lost) and 38 of 70 contract and tax-guide rows (36; 8 gained, 3 lost, those by a rank or two).
+// ponytail: porter is English only, and a stem can match an unrelated word; keep an exact column
+// beside the stemmed one if a run shows a stem's match outranking the exact word.
+pub fn rank_docs(
+    chunks: &[Chunk],
+    question: &str,
+    top: usize,
+) -> rusqlite::Result<Vec<(usize, Option<f64>)>> {
+    if chunks.len() <= top {
+        return Ok((0..chunks.len()).map(|i| (i, None)).collect());
+    }
+    scored(chunks, &rank_query(question), top, true)
+}
+
+/// Every chunk that shares a word with `question` (`rank_query`), best first as `rank_docs`
+/// orders them: the order it cuts at its `top`, which the piece check reads the gold part's
+/// place in.
+pub(crate) fn rank_all(chunks: &[Chunk], question: &str) -> rusqlite::Result<Vec<usize>> {
+    Ok(
+        (scored(chunks, &rank_query(question), usize::MAX, true)?.into_iter())
+            .map(|(i, _)| i)
+            .collect(),
+    )
+}
+
 /// Chunks of one page `rank_pages` keeps among the chosen.
 const PER_PAGE: usize = 2;
 
@@ -1417,7 +1623,7 @@ pub fn rank_pages(
         return rank(chunks, question, top);
     }
     let mut seen: BTreeMap<&Path, usize> = BTreeMap::new();
-    let mut all = scored(chunks, &rank_query(question), usize::MAX)?;
+    let mut all = scored(chunks, &rank_query(question), usize::MAX, false)?;
     // A page whose every line scores about 0 (a word on all its lines, as "cookies" on a cookie
     // page or "Texas" on a Texas recap) has scores that say nothing, so its chunks keep the page's
     // order, a recap's lead first, after its longest list or table: the ranker sent intros and
@@ -1487,30 +1693,50 @@ pub(crate) fn longest_list(chunks: &[Chunk], page: &Path) -> Option<usize> {
         .map(|(_, i)| i)
 }
 
-/// The best `top` of `chunks` that match the FTS5 `query`, by BM25, best first.
+/// How much more a document chunk's header (its file and section names) weighs than its text in
+/// `rank_docs`: a section named for the question's words is where its answer most often is.
+/// 3 against 1 read one more gold part in the piece check than 1 against 1 (7 Dec: 2, 3 and 5
+/// gave the same).
+const HEAD_WEIGHT: f64 = 3.0;
+
+/// The best `top` of `chunks` that match the FTS5 `query`, by BM25, best first: with `docs`,
+/// each word by its stem (FTS5's porter tokenizer: "contributions" finds "contribution") and the
+/// header weighing `HEAD_WEIGHT` times the text; else exact words, the header as the text's
+/// first line.
 fn scored(
     chunks: &[Chunk],
     query: &str,
     top: usize,
+    docs: bool,
 ) -> rusqlite::Result<Vec<(usize, Option<f64>)>> {
     if query.is_empty() {
         return Ok(Vec::new());
     }
     let conn = Connection::open_in_memory()?;
-    conn.execute_batch("CREATE VIRTUAL TABLE chunks USING fts5(text, pointers UNINDEXED)")?;
+    let (table, order) = match docs {
+        true => (
+            "head, text, pointers UNINDEXED, tokenize = 'porter unicode61'",
+            format!("bm25(chunks, {HEAD_WEIGHT}, 1.0)"),
+        ),
+        false => ("head UNINDEXED, text, pointers UNINDEXED", "rank".into()),
+    };
+    conn.execute_batch(&format!("CREATE VIRTUAL TABLE chunks USING fts5({table})"))?;
     let mut insert =
-        conn.prepare("INSERT INTO chunks (rowid, text, pointers) VALUES (?1, ?2, ?3)")?;
+        conn.prepare("INSERT INTO chunks (rowid, head, text, pointers) VALUES (?1, ?2, ?3, ?4)")?;
     for (i, chunk) in chunks.iter().enumerate() {
-        let text = format!("{}\n{}", chunk.header(), chunk.text);
-        insert.execute(params![i as i64, text, pointers(chunk)])?;
+        let (head, text) = match docs {
+            true => (chunk.header(), chunk.text.clone()),
+            false => (String::new(), format!("{}\n{}", chunk.header(), chunk.text)),
+        };
+        insert.execute(params![i as i64, head, text, pointers(chunk)])?;
     }
     // Contents and index chunks rank after every other match, not out: one `pointers` takes for
     // them by mistake still ranks when nothing else matches. Ties go by position, so a folder
-    // ranks the same way every time. FTS5's rank is BM25 negated.
-    let mut best = conn.prepare(
-        "SELECT rowid, rank FROM chunks WHERE chunks MATCH ?1 \
-         ORDER BY pointers, rank, rowid LIMIT ?2",
-    )?;
+    // ranks the same way every time. FTS5's rank and bm25() are BM25 negated.
+    let mut best = conn.prepare(&format!(
+        "SELECT rowid, {order} AS score FROM chunks WHERE chunks MATCH ?1 \
+         ORDER BY pointers, score, rowid LIMIT ?2"
+    ))?;
     let top = i64::try_from(top).unwrap_or(i64::MAX);
     best.query_map(params![query, top], |r| {
         Ok((r.get::<_, i64>(0)? as usize, Some(-r.get::<_, f64>(1)?)))
@@ -1567,10 +1793,7 @@ pub(crate) fn rank_words(question: &str) -> Vec<&str> {
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty());
     let kept: Vec<&str> = (words.clone())
-        .filter(|w| {
-            let w = w.to_lowercase();
-            !STOP_WORDS.contains(&w.as_str()) && !QUESTION_WORDS.contains(&w.as_str())
-        })
+        .filter(|w| !asks(&w.to_lowercase()))
         .collect();
     match kept.is_empty() {
         true => words.collect(),
@@ -1741,32 +1964,66 @@ fn amounts(claim: &str) -> Vec<String> {
     claim
         .match_indices(['$', '€', '£'])
         .filter_map(|(at, sign)| {
-            let rest = &claim[at + sign.len()..];
-            let n: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == ',' || *c == '.')
-                .filter(|c| *c != ',')
-                .collect();
-            let after = rest[rest
-                .find(|c: char| !(c.is_ascii_digit() || c == ',' || c == '.'))
-                .unwrap_or(rest.len())..]
-                .trim_start();
-            // "1,850.50" and "1850.5" are one amount, and so are "1850.00" and "1850".
-            // A full stop after the amount ends the sentence, not the amount.
-            let n = n.trim_end_matches('.');
-            let n = scaled(n, after);
-            let n = if n.contains('.') {
-                n.trim_end_matches('0').trim_end_matches('.').to_owned()
-            } else {
-                n
-            };
+            let (n, _) = amount(claim[at + sign.len()..].trim_start());
             (!n.is_empty()).then(|| format!("{sign}{n}"))
         })
         .collect()
 }
 
+/// The digits of the amount `text` starts with, as `amounts` writes them, empty when it starts with
+/// none, and what follows the amount's own digits.
+fn amount(text: &str) -> (String, &str) {
+    let end = text
+        .find(|c: char| !(c.is_ascii_digit() || c == ',' || c == '.'))
+        .unwrap_or(text.len());
+    let after = text[end..].trim_start();
+    // "1,850.50" and "1850.5" are one amount, and so are "1850.00" and "1850".
+    // A full stop after the amount ends the sentence, not the amount.
+    let n = text[..end].replace(',', "");
+    let n = scaled(n.trim_end_matches('.'), after);
+    let n = if n.contains('.') {
+        n.trim_end_matches('0').trim_end_matches('.').to_owned()
+    } else {
+        n
+    };
+    (n, after)
+}
+
+/// Each sign `amounts` reads, with the words that stand for it beside a number.
+const CURRENCIES: [(char, &[&str]); 3] = [
+    ('$', &["usd", "us", "dollar", "dollars"]),
+    ('€', &["eur", "euro", "euros"]),
+    ('£', &["gbp", "pound", "pounds"]),
+];
+
+/// The amounts of `line` with no sign before them, as `amounts` writes them: a number before its
+/// currency ("500 USD", "500 €") under that sign, and one that nothing names, as in a table's cell
+/// ("| 500.00 |"), under every sign. "500 Main Street" and "Unit A500" are none.
+fn unsigned_amounts(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut last = ' ';
+    for (at, c) in line.char_indices() {
+        let before = std::mem::replace(&mut last, c);
+        let signed = (line[..at].trim_end()).ends_with(['$', '€', '£']);
+        if !c.is_ascii_digit() || before.is_alphanumeric() || ".,-/".contains(before) || signed {
+            continue;
+        }
+        let (n, after) = amount(&line[at..]);
+        let next = after.chars().next();
+        let word: String = (after.chars().take_while(|c| c.is_alphanumeric())).collect();
+        let word = word.to_lowercase();
+        let alone = next.is_none_or(|c| "|;)".contains(c));
+        for (sign, names) in CURRENCIES {
+            if alone || next == Some(sign) || names.contains(&word.as_str()) {
+                out.push(format!("{sign}{n}"));
+            }
+        }
+    }
+    out
+}
+
 /// `digits` (an amount without separators) times the magnitude `after` starts with: thousand or k,
-/// million or m, billion or bn, as digits; `digits` as it is when `after` starts with none.
+/// million or m, billion, bn or b, as digits; `digits` as it is when `after` starts with none.
 fn scaled(digits: &str, after: &str) -> String {
     let word: String = after
         .chars()
@@ -1776,7 +2033,7 @@ fn scaled(digits: &str, after: &str) -> String {
     let zeros = match word.as_str() {
         "k" | "thousand" => 3,
         "m" | "mm" | "million" => 6,
-        "bn" | "billion" => 9,
+        "b" | "bn" | "billion" => 9,
         _ => return digits.to_owned(),
     };
     let (whole, frac) = digits.split_once('.').unwrap_or((digits, ""));
@@ -1815,24 +2072,63 @@ pub(crate) fn dates(claim: &str) -> Vec<Date> {
     out
 }
 
+/// The dates `text` writes in figures: "2026-11-03", and "11/03/2026" or "03.11.26" read both with
+/// the month first and with the day first, as nothing there tells which.
+fn figure_dates(text: &str) -> Vec<Date> {
+    let mut out = Vec::new();
+    for token in text.split(|c: char| !(c.is_ascii_digit() || "-/.".contains(c))) {
+        let token = token.trim_matches(['-', '/', '.']);
+        let Some(sep) = token.chars().find(|c| !c.is_ascii_digit()) else {
+            continue;
+        };
+        let parts: Vec<&str> = token.split(sep).collect();
+        let [a, b, c] = parts[..] else { continue };
+        let number = |t: &str| t.parse::<i64>().ok().filter(|_| t.len() <= 4);
+        let (Some(first), Some(second), Some(third)) = (number(a), number(b), number(c)) else {
+            continue;
+        };
+        let mut add = |year: i64, month: i64, day: i64| {
+            if (1..=12).contains(&month) && (1..=31).contains(&day) {
+                out.push((month, day, Some(year)));
+            }
+        };
+        match (a.len(), c.len()) {
+            (4, 1 | 2) => add(first, second, third),
+            (1 | 2, 2 | 4) => {
+                let year = if c.len() == 2 { 2000 + third } else { third };
+                add(year, first, second);
+                add(year, second, first);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Whether `answer` cites `source` (`file:line`) as Rust writes a citation: not as the end of a
-/// longer file name, and not as the start of a longer line number.
+/// longer file name ("[old-lease.md:14]", "[my lease.md:14]"), and not as the start of a longer
+/// line number.
 pub(crate) fn cites(answer: &str, source: &str) -> bool {
     answer.match_indices(source).any(|(at, _)| {
-        let before = answer[..at].chars().next_back();
-        let after = answer[at + source.len()..].chars().next();
-        !before.is_some_and(|c| c.is_alphanumeric() || "-_./".contains(c))
-            && !after.is_some_and(|c| c.is_ascii_digit())
+        let before = &answer[..at];
+        // In a citation's brackets a source stands first or after a comma.
+        let whole = match before.rsplit_once('[') {
+            Some((_, open)) if !open.contains(']') => open.is_empty() || open.ends_with(", "),
+            _ => !before.ends_with(|c: char| c.is_alphanumeric() || "-_./".contains(c)),
+        };
+        whole && !(answer[at + source.len()..]).starts_with(|c: char| c.is_ascii_digit())
     })
 }
 
 /// The names a question gives, as it writes them, once each: its capitalized words that do not
-/// start a sentence, other than "I", the months and the weekdays, and its years (1900 to 2099).
-/// "What is the Wi-Fi password at the Pine Hollow cabin?" names "Wi", "Fi", "Pine" and "Hollow";
-/// "What is the monthly rent for 17 Maple Avenue in 2027?" names "Maple", "Avenue" and "2027".
-/// A question in lower case names nothing here; `file_words` reads what it names from the
-/// folder's file names instead.
+/// start a sentence or a line and are no `STOP_WORDS` or `QUESTION_WORDS`, other than the months
+/// and the weekdays, and its years (1900 to 2099). "What is the Wi-Fi password at the Pine Hollow
+/// cabin?" names "Wi", "Fi", "Pine" and "Hollow"; "What is the monthly rent for 17 Maple Avenue in
+/// 2027?" names "Maple", "Avenue" and "2027". A question in lower case names nothing here;
+/// `file_words` reads what it names from the folder's file names instead. Nor does one whose every
+/// word is a capital's (`all_capitals`), beyond its years.
 pub fn question_names(question: &str) -> Vec<String> {
+    let marked = !all_capitals(question);
     let (mut out, mut word, mut starts): (Vec<String>, String, bool) =
         (Vec::new(), String::new(), true);
     for c in question.chars().chain([' ']) {
@@ -1842,9 +2138,10 @@ pub fn question_names(question: &str) -> Vec<String> {
         }
         if !word.is_empty() {
             let lower = word.to_lowercase();
-            let name = !starts
+            let name = marked
+                && !starts
                 && word.starts_with(char::is_uppercase)
-                && word != "I"
+                && !asks(&lower)
                 && memory::dates::month_of(&lower).is_none()
                 && !WEEKDAYS.contains(&lower.as_str());
             let year = word.len() == 4
@@ -1856,12 +2153,42 @@ pub fn question_names(question: &str) -> Vec<String> {
             starts = false;
             word.clear();
         }
-        if matches!(c, '.' | '?' | '!') {
+        if matches!(c, '.' | '?' | '!' | ':' | '\n') {
             starts = true;
         }
     }
     out
 }
+
+/// Whether `word`, in lower case, is one any question may use, which names nothing.
+fn asks(word: &str) -> bool {
+    STOP_WORDS.contains(&word) || QUESTION_WORDS.contains(&word)
+}
+
+/// Whether the capitals of `question` mark no name: it has no small letter ("HOW MUCH IS THE
+/// RENT?"), or it is written as a title is ("How Much Is My Rent?"), where each word but the small
+/// ones (`TITLE_SMALL`) starts with a capital, one past the first that names nothing (`asks`) too.
+/// "Rent for Alder Street?" and "Who is The Rock?" are no such titles.
+fn all_capitals(question: &str) -> bool {
+    let words = || {
+        (question.split(|c: char| !c.is_alphanumeric()))
+            .filter(|w| w.starts_with(char::is_alphabetic))
+    };
+    let small = |w: &&str| w.starts_with(char::is_lowercase) && !TITLE_SMALL.contains(w);
+    !question.contains(char::is_lowercase)
+        || !words().any(|w| small(&w))
+            && words()
+                .skip(1)
+                .filter(|w| w.starts_with(char::is_uppercase))
+                .map(str::to_lowercase)
+                .any(|w| asks(&w) && w != "the" && w != "a")
+}
+
+/// The words a title leaves without a capital, and what an apostrophe leaves of a word ("What's").
+const TITLE_SMALL: &[&str] = &[
+    "a", "an", "and", "are", "at", "by", "for", "from", "in", "is", "of", "on", "or", "s", "t",
+    "the", "to", "was", "with",
+];
 
 /// Words of file names that say what kind of file it is, not what it is about.
 // ponytail: a fixed list; a user folder whose names repeat a word across many files (say "2024 taxes")
@@ -1982,14 +2309,22 @@ const CONFLICT_WORDS: &[&str] = &["conflict", "contradict", "disagree", "inconsi
 /// `answer` without the sentences that say facts disagree, and how many went. Only Rust says that
 /// (`conflicts`); the run calls this when it found no conflict, so such a sentence is the model's
 /// mistake, as when it called a rent and an insurance premium "conflicting values for the same
-/// thing".
+/// thing". The name of a file it cites is not what a sentence says. When `read`, the prompt the
+/// answer was written from, has such a word, it is the question's or the documents' own ("any
+/// conflict of interest is reported within 30 days"), and every sentence stays.
 // ponytail: the words are four stems; widen them when the audit log shows the model saying it
 // another way
-pub fn without_conflict_talk(answer: &str) -> (String, usize) {
+pub fn without_conflict_talk(answer: &str, read: &str) -> (String, usize) {
+    let says = |text: &str| {
+        let text = text.to_lowercase();
+        CONFLICT_WORDS.iter().any(|w| text.contains(w))
+    };
+    if says(read) {
+        return (answer.trim().to_string(), 0);
+    }
     let (mut kept, mut dropped) = (String::new(), 0);
     for sentence in sentences(answer) {
-        let lower = sentence.to_lowercase();
-        if CONFLICT_WORDS.iter().any(|w| lower.contains(w)) {
+        if says(&bracketed(sentence, |_| Some((String::new(), 0))).0) {
             dropped += 1;
         } else {
             kept.push_str(sentence);
@@ -2018,31 +2353,55 @@ fn section(text: &str, line: u32) -> Vec<String> {
 /// `answer` with each citation of fact numbers ("[2]", "[1, 3]") written as their sources
 /// ("[lease.md:14]"), and how many numbers named no fact of `cited`: those are dropped, and a
 /// citation of only such numbers goes.
-// ponytail: numbers and commas only; a range "[1-3]" stays as text, read it when the audit log
-// shows answers that cite so
 pub fn cite(answer: &str, cited: &[Cited]) -> (String, usize) {
     citations(answer, |n| cited.get(n.checked_sub(1)?).map(Cited::source))
 }
 
-/// `answer` with each number of each citation ("[2]", "[1, 3]") as `f` writes it, and how many
-/// numbers `f` dropped (`None`): a citation of only such numbers goes.
+/// The most numbers a range citation names: a wider one is no citation.
+const RANGE: usize = 10;
+
+/// The numbers a citation's text `inner` names: "2", "1, 3", or the range "1-3", written with a
+/// hyphen or an en dash. None when it is no citation: other text, a range that runs backwards, is
+/// wider than `RANGE` or has a number of three digits ("[2019-21]").
+fn cited_numbers(inner: &str) -> Option<Vec<usize>> {
+    let mut numbers = Vec::new();
+    for part in inner.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        if let Some((a, b)) = part.split_once(['-', '\u{2013}']) {
+            let number = |n: &str| {
+                let n = n.trim();
+                let short = matches!(n.len(), 1 | 2) && n.bytes().all(|b| b.is_ascii_digit());
+                short.then(|| n.parse::<usize>().ok())?
+            };
+            let (a, b) = (number(a)?, number(b)?);
+            if a == 0 || b < a || b - a >= RANGE {
+                return None;
+            }
+            numbers.extend(a..=b);
+            continue;
+        }
+        for n in part.split(' ').filter(|n| !n.is_empty()) {
+            if !n.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            // One too long for a number names no source, as 0 names none.
+            numbers.push(n.parse().unwrap_or(0));
+        }
+    }
+    (!numbers.is_empty()).then_some(numbers)
+}
+
+/// `answer` with each number of each citation ("[2]", "[1, 3]", "[1-3]") as `f` writes it, and how
+/// many numbers `f` dropped (`None`): a citation of only such numbers goes.
 pub(crate) fn citations(
     answer: &str,
     mut f: impl FnMut(usize) -> Option<String>,
 ) -> (String, usize) {
     bracketed(answer, |inner| {
-        let numbers = !inner.is_empty()
-            && inner.chars().any(|c| c.is_ascii_digit())
-            && inner
-                .chars()
-                .all(|c| c.is_ascii_digit() || c == ',' || c == ' ');
-        if !numbers {
-            return None;
-        }
+        let numbers = cited_numbers(inner)?;
         let mut sources = Vec::new();
         let mut unknown = 0;
-        for n in inner.split([',', ' ']).filter(|n| !n.is_empty()) {
-            match n.parse::<usize>().ok().and_then(&mut f) {
+        for n in numbers {
+            match f(n) {
                 Some(s) => sources.push(s),
                 None => unknown += 1,
             }
@@ -2054,13 +2413,20 @@ pub(crate) fn citations(
 /// `answer` with the text of each `[...]` that `f` reads as a citation replaced by what `f` gives
 /// for it, and the sum of the counts `f` gives of what it dropped. `f` gets the text inside the
 /// brackets and returns `None` for one that is no citation, which stays as it is, or the new text
-/// and the count dropped; a citation whose new text is empty goes, with the space before it.
+/// and the count dropped; a citation whose new text is empty goes, with the space before it. Code
+/// stays as it is: the "[2]" of `items[2]` is no citation.
 pub(crate) fn bracketed(
     answer: &str,
     mut f: impl FnMut(&str) -> Option<(String, usize)>,
 ) -> (String, usize) {
     let (mut out, mut rest, mut unknown) = (String::new(), answer, 0);
-    while let Some(open) = rest.find('[') {
+    while let Some(open) = rest.find(['[', '`']) {
+        if rest[open..].starts_with('`') {
+            let end = open + code(&rest[open..]);
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+            continue;
+        }
         let Some(close) = rest[open..].find(']').map(|c| open + c) else {
             break;
         };
@@ -2082,6 +2448,23 @@ pub(crate) fn bracketed(
     }
     out.push_str(rest);
     (out, unknown)
+}
+
+/// The bytes of the code `text` starts with, a span or a fenced block with its backticks: to the
+/// next run of as many of them. An open fence runs to the end, as a reader of the Markdown shows
+/// it; an open span is only its backticks.
+fn code(text: &str) -> usize {
+    let ticks = |t: &str| t.len() - t.trim_start_matches('`').len();
+    let run = ticks(text);
+    let mut at = run;
+    while let Some(next) = text[at..].find('`').map(|i| at + i) {
+        let n = ticks(&text[next..]);
+        at = next + n;
+        if n == run {
+            return at;
+        }
+    }
+    if run >= 3 { text.len() } else { run }
 }
 
 /// The ask-docs skill: gather, rank, workers, the line check, then the answer.
@@ -2118,7 +2501,7 @@ impl Skill for AskDocs {
         SkillSpec {
             name: NAME.into(),
             description:
-                "Answers a question from the .pdf, .md and .txt files in a folder, citing \
+                "Answers a question from the .pdf, .docx, .md and .txt files in a folder, citing \
                           file:line for each fact."
                     .into(),
             tools: Vec::new(),
@@ -2133,13 +2516,60 @@ impl Skill for AskDocs {
         input: &SkillInput,
     ) -> Result<SkillRun, SkillError> {
         let stop = AtomicBool::default();
-        self.run_until(larch, ctx, workers, input, false, &mut Vec::new(), &stop)
+        self.run_until(
+            larch,
+            ctx,
+            workers,
+            input,
+            false,
+            &[],
+            &mut Vec::new(),
+            &stop,
+        )
     }
 }
 
 impl AskDocs {
+    /// `run` on `docs`, a chat's documents read by parts (`folio::Route::Large`): the answer
+    /// cites their pages as the chat's own answers do, is written once more when it fails their
+    /// checks (C2), and has their notes.
+    pub fn run_on(
+        &self,
+        larch: &Larch,
+        ctx: &ToolCtx,
+        workers: Workers,
+        input: &SkillInput,
+        docs: &[folio::Doc],
+    ) -> Result<SkillRun, SkillError> {
+        let never = AtomicBool::default();
+        self.run_until(
+            larch,
+            ctx,
+            workers,
+            input,
+            false,
+            docs,
+            &mut Vec::new(),
+            &never,
+        )
+    }
+
+    /// The skill with config.toml's settings, on a model whose tool calls are `family`'s: what a
+    /// chat runs (`Agent`), and a task step's web_answer (`runtime::effects::web_answer_tool`).
+    pub fn configured(family: Option<Family>, config: &crate::config::Config) -> AskDocs {
+        AskDocs {
+            family,
+            thinking: config.thinking,
+            docs_workers: config.docs_workers,
+            docs_window: config.docs_window,
+            facts_grammar: config.tool_grammar,
+        }
+    }
+
     /// `run`, which `stop` ends with `EngineError::Cancelled`: no worker group starts once it is
     /// set, and every stream of the workers and of the answer is dropped before its next token.
+    /// `docs`, the chat's documents when it reads them by parts, give the answer the chat's page
+    /// citations and their checks (`cite::lettered`, `cite::to_fix`); none, the files' own.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_until(
         &self,
@@ -2148,6 +2578,7 @@ impl AskDocs {
         workers: Workers,
         input: &SkillInput,
         all: bool,
+        docs: &[folio::Doc],
         read: &mut Vec<(PathBuf, u32)>,
         stop: &AtomicBool,
     ) -> Result<SkillRun, SkillError> {
@@ -2156,15 +2587,26 @@ impl AskDocs {
             "gather",
             || gather_in(ctx, (!all).then_some(input.folder.as_str()), stop),
             |g| {
-                json!({"files": g.files, "chunks": g.chunks.len(), "skipped": g.skipped,
-                       "unlisted": g.unlisted.len(), "head": head(g, &input.folder)})
+                let mut detail = json!({"files": g.files, "chunks": g.chunks.len(),
+                    "skipped": g.skipped, "unlisted": g.unlisted.len(),
+                    "head": head(g, &input.folder)});
+                let unread = unread(g);
+                if !unread.is_empty() {
+                    detail["unread"] = json!(unread);
+                }
+                detail
             },
         )?;
         // A retry in the same turn reads parts the last call did not: ranked again with other words,
         // a 319-part tax guide's best 7 were mostly the same 7 (Mac, 14 Dec). The count stays the
         // documents' own.
         let parts = gathered.chunks.len();
-        let place = |c: &Chunk| (Path::new(&input.folder).join(&c.file), c.line);
+        // By the byte a part starts at, not its line: a long line (a PDF's paragraph) is several
+        // parts, and reading one left the others unread for the turn.
+        let place = |c: &Chunk| {
+            let start = u32::try_from(c.start).unwrap_or(u32::MAX);
+            (Path::new(&input.folder).join(&c.file), start)
+        };
         let left: Vec<Chunk> = (gathered.chunks.iter())
             .filter(|c| !read.contains(&place(c)))
             .cloned()
@@ -2173,6 +2615,12 @@ impl AskDocs {
             gathered.chunks = left;
         }
         let request = |f: &Facts| answer_request(self.family, &input.question, f, &gathered.texts);
+        // On a chat's documents, the checks of the notes below, run before the answer shows (C2).
+        let sections = folio::map::labels(docs);
+        let check = |text: &str, facts: &Facts| {
+            let shown = cite::lettered(&with_pages(text, facts, &gathered), docs);
+            cite::to_fix(&shown, docs, &input.question, &sections)
+        };
         let source = Source {
             gathered: &gathered,
             question: &input.question,
@@ -2181,6 +2629,7 @@ impl AskDocs {
             request: &request,
             not_found: NOT_FOUND,
             documents: true,
+            check: (!docs.is_empty()).then_some(&check as &Check),
         };
         let Answered {
             answer: answered,
@@ -2197,7 +2646,7 @@ impl AskDocs {
         };
         if gathered.files == 0 {
             notes.push(format!(
-                "_No .pdf, .md or .txt file was read from {}._",
+                "_No .pdf, .docx, .md or .txt file was read from {}._",
                 input.folder
             ));
         } else if gathered.chunks.is_empty() {
@@ -2215,16 +2664,28 @@ impl AskDocs {
             // "Do not answer" is the parts' that were read: the chat may ask again with other
             // words (`run::NOT_IN_PARTS`), and the person knows the rest was not read.
             notes.push(format!("_Read {} of {parts}{PARTS_READ}", chosen.len()));
+        } else if !docs.is_empty() && chosen.len() < parts {
+            notes.extend(pages_read(&chosen, &gathered, docs));
         }
         read.extend(chosen.iter().map(|&(i, _)| place(&gathered.chunks[i])));
         notes.extend(unread(&gathered));
-        let markdown = [answered.clone()]
-            .into_iter()
+        // On a chat's documents read by parts (`docs`), the answer cites pages as the chat's own
+        // answers do. What its checks still find after the retry goes to the audit log, not under
+        // the answer (`folio::notes`).
+        let mut shown = with_pages(&answered, &facts, &gathered);
+        if !docs.is_empty() && answered != NOT_FOUND {
+            shown = cite::lettered(&shown, docs);
+            let checks = folio::check_notes(&shown, docs, &input.question);
+            if !checks.is_empty() {
+                log.write(step("check", 0.0, Some(json!({ "checks": checks }))))?;
+            }
+        }
+        let notes = (notes.iter()).map(|n| with_pages(n, &facts, &gathered));
+        let markdown = std::iter::once(shown)
             .chain(notes)
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("\n\n");
-        let markdown = with_pages(&markdown, &facts, &gathered);
         let line = format!(
             "{NAME} on {}: \"{}\": {} facts cited, {} dropped, {} workers without a list",
             input.folder,
@@ -2271,13 +2732,7 @@ impl AskDocs {
         stop: &AtomicBool,
     ) -> Result<Answered, SkillError> {
         let gathered = source.gathered;
-        let Extracted {
-            facts,
-            copy,
-            excerpts,
-            origin,
-            chosen,
-        } = self.extract(
+        let mut first = self.extract(
             larch,
             ctx,
             workers,
@@ -2288,6 +2743,36 @@ impl AskDocs {
             log,
             stop,
         )?;
+        // The best parts gave no fact: the next best are read once before Rust abstains. A long
+        // file's answer often ranks just past the parts read (a tax guide's, 21st of 319, 24 Nov),
+        // and a model told "not found" does not always ask again with better words.
+        let more = first.chosen.len() < gathered.chunks.len();
+        if source.documents && more && first.facts.cited.is_empty() && !first.chosen.is_empty() {
+            let read: Vec<usize> = first.chosen.iter().map(|c| c.0).collect();
+            let next = self.extract_until(
+                larch,
+                ctx,
+                workers,
+                gathered,
+                source.extract,
+                ranked_by,
+                source.today,
+                log,
+                stop,
+                stop,
+                true,
+                &read,
+            )?;
+            first = first.then(next)?;
+        }
+        let Extracted {
+            facts,
+            copy,
+            excerpts,
+            origin,
+            chosen,
+            ..
+        } = first;
         let namespace = crate::namespace(&ctx.data_dir);
 
         // Said under the answer, so a cut reply or a failed worker does not pass for an answer.
@@ -2300,7 +2785,8 @@ impl AskDocs {
             // ponytail: every fact that passed goes to the orchestrator; cap the list by tokens
             // when a run fails with the prompt too long for the context
             let request = (source.request)(&facts);
-            let write = |thinking: Thinking, log: &mut Log| {
+            // `again`: the answer before and what it must fix, as the turns after the prompt.
+            let write = |thinking: Thinking, again: Option<(&str, &str)>, log: &mut Log| {
                 let mut session = larch.session(SessionOptions {
                     system: Some(request.system.clone()),
                     // One turn, then dropped, which frees any park: nothing could reuse its KV.
@@ -2309,15 +2795,29 @@ impl AskDocs {
                 });
                 let id = session.id();
                 let p = answer_params(self.family, thinking, namespace);
-                let reply = SeatAdmission::of(larch)
-                    .seat(p.class, stop, || session.send(&request.prompt, p));
+                let reply = SeatAdmission::of(larch).seat(p.class, stop, || match again {
+                    None => session.send(&request.prompt, p),
+                    Some((before, fix)) => {
+                        let message = |role: &str, content: &str| Message {
+                            role: role.into(),
+                            content: content.into(),
+                        };
+                        let messages = vec![
+                            message("system", &request.system),
+                            message("user", &request.prompt),
+                            message("assistant", before),
+                            message("user", fix),
+                        ];
+                        session.generate(Prompt::Messages(messages), p)
+                    }
+                });
                 reply.and_then(|s| answer(id, s, stop)).or_else(|e| {
                     log.write(failed("answer", id, start, &e))?;
                     Err(SkillError::Engine(e))
                 })
             };
             let mut thinking = self.thinking;
-            let mut a = write(thinking, log)?;
+            let mut a = write(thinking, None, log)?;
             // A think block cut at its budget, then "not found" with no citation, though facts
             // passed: the thinking stopped before it weighed them, so the writer answers again
             // without it.
@@ -2333,13 +2833,56 @@ impl AskDocs {
                     ..turn("answer", &a, Some(RETRIED.into()))
                 })?;
                 thinking.budget = 0;
-                a = write(thinking, log)?;
+                a = write(thinking, None, log)?;
+            }
+            // A quote or number of the answer that its cited page does not back (C2): the writer,
+            // told each, writes it once more, thinking off, before it shows. What it still gets
+            // wrong is noted under it.
+            let problems_of = |a: &Answer| match source.check {
+                Some(check) if a.finish != Finish::Length => {
+                    check(&cite(a.text.trim(), &request.facts).0, &facts)
+                }
+                _ => Vec::new(),
+            };
+            let problems = problems_of(&a);
+            // The retry's turn when its answer is not the one shown, for the log.
+            let mut dropped = None;
+            if !problems.is_empty() {
+                log.write(AuditEvent {
+                    wall_ms: Some(ms(start)),
+                    detail: Some(
+                        json!({"problems": problems, "thinking_tokens": thought(larch, &a)}),
+                    ),
+                    ..turn("answer", &a, Some(FIXED.into()))
+                })?;
+                thinking.budget = 0;
+                let fix = format!(
+                    "A check of your answer against the documents found: {}. Write your whole \
+                     answer again: take each quote and number exactly from the fact you cite, and \
+                     cite that fact, or say that the documents do not show it.",
+                    problems.join("; ")
+                );
+                // The answer stays as it was unless the retry mends it: one that fails (its prompt
+                // is longer), is empty or cut, or has as many problems is no better, and the check
+                // may be the one that is wrong.
+                match write(thinking, Some((a.text.trim(), &fix)), log) {
+                    Ok(again)
+                        if again.finish != Finish::Length
+                            && !again.text.trim().is_empty()
+                            && problems_of(&again).len() < problems.len() =>
+                    {
+                        a = again;
+                    }
+                    Ok(again) => dropped = Some(again),
+                    Err(SkillError::Engine(e)) if e != EngineError::Cancelled => {}
+                    Err(e) => return Err(e),
+                }
             }
             let max_tokens = answer_params(self.family, thinking, namespace).max_tokens;
             let limit = format!("the limit of {max_tokens} tokens");
             let (text, unknown) = cite(a.text.trim(), &request.facts);
             let (text, unfounded) = match facts.conflicts.is_empty() && source.documents {
-                true => without_conflict_talk(&text),
+                true => without_conflict_talk(&text, &request.prompt),
                 false => (text, 0),
             };
             // The names the question gives that no excerpt the answer cites holds: an answer
@@ -2393,15 +2936,16 @@ impl AskDocs {
                      facts' values are for different things._"
                 ));
             }
+            let last = dropped.as_ref().unwrap_or(&a);
             log.write(AuditEvent {
                 wall_ms: Some(ms(start)),
                 detail: Some(json!({
                     "unknown_citations": unknown,
                     "conflict_sentences_dropped": unfounded,
                     "names_not_cited": missing,
-                    "thinking_tokens": thought(larch, &a),
+                    "thinking_tokens": thought(larch, last),
                 })),
-                ..turn("answer", &a, error)
+                ..turn("answer", last, error)
             })?;
             if missing.is_empty() {
                 text.trim().to_string()
@@ -2550,13 +3094,26 @@ impl AskDocs {
         stop: &AtomicBool,
     ) -> Result<Extracted, SkillError> {
         self.extract_until(
-            larch, ctx, workers, gathered, question, ranked_by, today, log, stop, stop, true,
+            larch,
+            ctx,
+            workers,
+            gathered,
+            question,
+            ranked_by,
+            today,
+            log,
+            stop,
+            stop,
+            true,
+            &[],
         )
     }
 
     /// `extract`, whose workers `cut` ends too: a cut that is not `stop` (research's wall time)
     /// keeps the facts of the workers done by then. With `helpers`, each worker is a helper the
-    /// chat shows (`Workers::run_helpers`), named by what it reads (`reading`).
+    /// chat shows (`Workers::run_helpers`), named by what it reads (`reading`). The chunks in
+    /// `read` (indices into `gathered.chunks`) were read before and are left out: the next best
+    /// are ranked in their place, and none when `read` holds every match.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn extract_until(
         &self,
@@ -2571,15 +3128,27 @@ impl AskDocs {
         stop: &AtomicBool,
         cut: &AtomicBool,
         helpers: bool,
+        read: &[usize],
     ) -> Result<Extracted, SkillError> {
         // The chunks the workers read, so a run that found nothing shows what it looked at.
         let place = |c: &Chunk| json!({"file": slashed(&c.file), "line": c.line});
+        let top = self.docs_workers;
         let chosen = log.step(
             "rank",
-            || match gathered.folder {
-                true => rank(&gathered.chunks, ranked_by, self.docs_workers)
-                    .map(|c| cover_names(&gathered.chunks, c, ranked_by, self.docs_workers)),
-                false => rank_pages(&gathered.chunks, ranked_by, self.docs_workers),
+            || match (gathered.folder, read.is_empty()) {
+                (true, true) => rank_docs(&gathered.chunks, ranked_by, top)
+                    .map(|c| cover_names(&gathered.chunks, c, ranked_by, top)),
+                (false, true) => rank_pages(&gathered.chunks, ranked_by, top),
+                // The best past those read: the same ranking over both, less the ones read.
+                (folder, false) => match folder {
+                    true => rank_docs(&gathered.chunks, ranked_by, top + read.len()),
+                    false => rank(&gathered.chunks, ranked_by, top + read.len()),
+                }
+                .map(|c| {
+                    (c.into_iter().filter(|(i, _)| !read.contains(i)))
+                        .take(top)
+                        .collect()
+                }),
             },
             |chosen| {
                 let chosen: Vec<_> = chosen
@@ -2593,6 +3162,19 @@ impl AskDocs {
                 json!({ "chosen": chosen, "ranked_by": ranked_by })
             },
         )?;
+        // Nothing past the chunks read matches: no worker runs, and no prompt is anchored for none.
+        if !read.is_empty() && chosen.is_empty() {
+            let facts = Facts::default();
+            let copy = serde_json::to_value(&facts).map_err(|e| SkillError::Log(e.into()))?;
+            return Ok(Extracted {
+                facts,
+                copy,
+                excerpts: Vec::new(),
+                origin: Vec::new(),
+                chosen,
+                unread: Vec::new(),
+            });
+        }
         let chunks: Vec<_> = chosen.iter().map(|&(i, _)| &gathered.chunks[i]).collect();
         let excerpts: Vec<_> = (chunks.iter())
             .map(|c| excerpt(gathered, c, self.docs_window))
@@ -2625,7 +3207,7 @@ impl AskDocs {
         let (mut facts, mut turns) = (Facts::default(), Vec::new());
         // A debugging switch: the documents' text stays out of the log unless it is asked for.
         let log_replies = std::env::var_os(LOG_REPLIES).is_some_and(|v| v == "1");
-        let (mut retried, mut failed) = (0, None);
+        let (mut retried, mut failed, mut unread) = (0, None, Vec::new());
         // The excerpt each fact of `facts.cited` came from.
         let mut origin = Vec::new();
         for (k, ((chunk, ex), (answers, error))) in
@@ -2679,6 +3261,7 @@ impl AskDocs {
             };
             // The turns that came are logged before the run fails.
             if let Some(e) = error {
+                unread.push(chosen[k].0);
                 failed.get_or_insert(e);
                 continue;
             }
@@ -2734,6 +3317,7 @@ impl AskDocs {
             excerpts,
             origin,
             chosen,
+            unread,
         })
     }
 }
@@ -2758,7 +3342,13 @@ pub(crate) struct Source<'a> {
     /// says facts disagree goes when Rust found none. Web pages' URLs name more than their pages
     /// do, and a news answer says "conflict" of a war.
     pub documents: bool,
+    /// What the writer's answer, its citations as sources (`cite`), must fix to pass the checks
+    /// shown under it (C2): with any, it is written once more, told them, before it shows.
+    pub check: Option<&'a Check<'a>>,
 }
+
+/// What an answer, its citations as sources, must fix (`Source::check`).
+pub(crate) type Check<'a> = dyn Fn(&str, &Facts) -> Vec<String> + 'a;
 
 /// What `AskDocs::extract` gives back.
 pub(crate) struct Extracted {
@@ -2772,6 +3362,28 @@ pub(crate) struct Extracted {
     pub origin: Vec<usize>,
     /// The chunks the workers read, best first.
     pub chosen: Vec<(usize, Option<f64>)>,
+    /// Those of `chosen` whose worker the cut stopped before it gave its list.
+    pub unread: Vec<usize>,
+}
+
+impl Extracted {
+    /// This round and `next`, a later one over other chunks, as one: the chunks and excerpts of
+    /// both in the order read, each fact still by its excerpt, and the counts summed, so a worker
+    /// of either round that gave no list is still said.
+    fn then(mut self, next: Extracted) -> Result<Extracted, SkillError> {
+        let before = self.excerpts.len();
+        self.origin.extend(next.origin.iter().map(|k| k + before));
+        self.excerpts.extend(next.excerpts);
+        self.chosen.extend(next.chosen);
+        self.facts.cited.extend(next.facts.cited);
+        self.facts.dropped += next.facts.dropped;
+        self.facts.moved += next.facts.moved;
+        self.facts.unparsed += next.facts.unparsed;
+        self.unread.extend(next.unread);
+        self.facts.conflicts = conflicts(&self.facts.cited);
+        self.copy = serde_json::to_value(&self.facts).map_err(|e| SkillError::Log(e.into()))?;
+        Ok(self)
+    }
 }
 
 /// What `AskDocs::answer` gives back.
@@ -2855,6 +3467,18 @@ impl Log {
 pub(crate) fn unread(gathered: &Gathered) -> Vec<String> {
     let mut notes = Vec::new();
     let skipped = gathered.skipped;
+    if !gathered.blank.is_empty() {
+        let names: Vec<_> = gathered.blank.iter().map(|f| slashed(f)).collect();
+        let (were, they) = match names.len() {
+            1 => ("was", "it has"),
+            _ => ("were", "they have"),
+        };
+        notes.push(format!(
+            "_{} {were} not read: {they} no text I can read (a scan, or a locked or damaged \
+             file)._",
+            names.join(", ")
+        ));
+    }
     if !gathered.oversized.is_empty() {
         let names: Vec<_> = gathered.oversized.iter().map(|f| slashed(f)).collect();
         let (s, were) = plural(names.len(), "was", "were");
@@ -3070,7 +3694,7 @@ pub const TOOL: &str = "ask_docs";
 /// The tool's description: a question about what the documents say goes here, a file the user
 /// names to read_file.
 const TOOL_DESCRIPTION: &str = "Answers a question about what the user's documents say, from the \
-.pdf, .md and .txt files in a folder, citing file:line for each fact. Use it for a question about the \
+.pdf, .docx, .md and .txt files in a folder, citing file:line for each fact. Use it for a question about the \
 content of the user's files; to open a file the user names, use read_file.";
 
 /// The `question` argument's description. The user's words, as they gave them: a model told
@@ -3091,6 +3715,9 @@ pub(crate) struct DocsTool {
     pub(crate) stop: Arc<AtomicBool>,
     /// The parts this turn's earlier calls read, which a retry leaves out (`AskDocs::run_until`).
     pub(crate) read: Arc<Mutex<Vec<(PathBuf, u32)>>>,
+    /// The chat's documents when they are read by parts (`folio::Route::Large`), whose page
+    /// citations and checks the answer gets; empty otherwise.
+    pub(crate) docs: Vec<folio::Doc>,
 }
 
 impl crate::tool::Tool for DocsTool {
@@ -3148,7 +3775,10 @@ impl crate::tool::Tool for DocsTool {
             search: search.into(),
         };
         let mut read = (self.read.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
-        match skill.run_until(larch, ctx, *workers, &input, all, &mut read, &self.stop) {
+        let docs = &self.docs;
+        match skill.run_until(
+            larch, ctx, *workers, &input, all, docs, &mut read, &self.stop,
+        ) {
             // The folder too, so "which folder did you read?" has an answer (a user's chat named
             // another one).
             Ok(run) => {
@@ -3158,19 +3788,185 @@ impl crate::tool::Tool for DocsTool {
                     .find(|e| e.step.as_deref() == Some("gather"));
                 let detail = gathered.and_then(|e| e.detail.as_ref());
                 let head = detail.and_then(|d| d["head"].as_str()).unwrap_or_default();
+                // What to do next takes the place of an answer from no document, but not of the
+                // notes that name what was not read.
+                let instead = |line: &str| {
+                    let notes = detail.and_then(|d| d["unread"].as_array());
+                    ([line].into_iter())
+                        .chain(notes.into_iter().flatten().filter_map(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n\n")
+                };
                 let body = if head.starts_with(NO_TEXT) {
-                    ATTACH_TEXT
+                    instead(ATTACH_TEXT)
                 } else if head.starts_with(NO_MATCH)
                     || (head.starts_with(NO_READABLE) && !head.ends_with(" skipped)"))
                 {
-                    ATTACH_DOCS
+                    instead(ATTACH_DOCS)
                 } else {
-                    &run.markdown
+                    run.markdown.clone()
                 };
                 Ok(format!("{head}\n\n{body}{SEARCHED}{}._", input.folder))
             }
             Err(SkillError::Tool(e)) => Err(e),
             Err(e) => Err(ToolError::Skill(e.to_string())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// E8: a found answer on documents read by parts names the pages read, in runs, each
+    /// document's letter first when there are several; a file without pages adds none.
+    #[test]
+    fn a_partial_read_names_its_pages() {
+        let chunk = |file: &str, line: u32, text: &str| Chunk {
+            file: file.into(),
+            line,
+            heading: Arc::from([]),
+            start: 0,
+            text: text.into(),
+        };
+        // Page starts: lines 1, 11, 21, 31 and 41 (five pages) and 1, 6 (two).
+        let mut g = Gathered::default();
+        g.pages.insert("a.pdf".into(), vec![1, 11, 21, 31, 41]);
+        g.pages.insert("b.pdf".into(), vec![1, 6]);
+        g.chunks = vec![
+            chunk("a.pdf", 2, "one\n"),
+            chunk("a.pdf", 19, "two\nthree\nfour\nfive\n"),
+            chunk("a.pdf", 41, "six\n"),
+            chunk("b.pdf", 7, "seven\n"),
+            chunk("notes.md", 1, "eight\n"),
+            chunk("a.pdf", 33, "unread\n"),
+        ];
+        let doc = |i, name: &str| folio::source::doc(i, name, "sha", folio::Rep::Pdf, "x".into());
+        let docs = [doc(0, "a.pdf"), doc(1, "b.pdf")];
+        let chosen = |at: &[usize]| at.iter().map(|&i| (i, None)).collect::<Vec<_>>();
+        assert_eq!(
+            pages_read(&chosen(&[3, 1, 0, 2, 4]), &g, &docs).as_deref(),
+            Some("_Read A pp. 1-3 and 5 of 5; B p. 2 of 2._")
+        );
+        assert_eq!(
+            pages_read(&chosen(&[0, 2]), &g, &docs[..1]).as_deref(),
+            Some("_Read pp. 1 and 5 of 5._")
+        );
+        assert_eq!(pages_read(&chosen(&[4]), &g, &docs), None);
+    }
+
+    /// P9: a piece cut inside a table names the table's header row after its headings, so its
+    /// rows keep their columns; the piece that holds the header row, and text after the table,
+    /// do not; the text stays the file's, line for line.
+    #[test]
+    fn a_piece_cut_inside_a_table_keeps_its_header_row() {
+        let rows: String = (1..=40)
+            .map(|n| format!("| Trim {n} | {} hp | {} lb-ft |\n", 200 + n, 180 + n))
+            .collect();
+        let text = format!(
+            "# Specs\n\n| Model | Power | Torque |\n|---|---|---|\n{rows}\nAll trims are AWD.\n"
+        );
+        let chunks = split_at(Path::new("car.md"), &text, 256);
+        assert!(chunks.len() > 3, "{chunks:?}");
+        let head = "# car.md > Specs > | Model | Power | Torque |";
+        let cut: Vec<&Chunk> = (chunks.iter())
+            .filter(|c| c.text.starts_with("| Trim"))
+            .collect();
+        assert!(
+            !cut.is_empty() && cut.iter().all(|c| c.header() == head),
+            "{cut:?}"
+        );
+        assert_eq!(chunks[0].header(), "# car.md > Specs");
+        let last = chunks.last().unwrap();
+        assert!(last.text.contains("All trims are AWD."));
+        assert!(
+            !last.text.starts_with('|') || last.header() == head,
+            "{last:?}"
+        );
+        let joined: String = chunks.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(joined.replace("\n\n", "\n"), text.replace("\n\n", "\n"));
+    }
+
+    /// A PDF's chunk is under the last section heading before it, as a Markdown file's is under
+    /// its `#` lines; text before the first heading has none.
+    #[test]
+    fn a_pdfs_chunks_are_under_their_section_headings() {
+        let body = |word: &str| format!("{}\n\n", format!("{word} ").repeat(150).trim_end());
+        let text = format!(
+            "{}1 Who Can Open One\n\n{}{}2.1 Limits\n\n{}A Roth IRA Conversion\nis taxed. {}",
+            body("front"),
+            body("open"),
+            body("more"),
+            body("limit"),
+            body("wrapped")
+        );
+        let mut chunks = split(Path::new("guide.pdf"), &text);
+        under_headings(&mut chunks, &text);
+        let under = |word: &str| {
+            let c = (chunks.iter().find(|c| c.text.contains(word))).unwrap();
+            c.header()
+        };
+        assert_eq!(under("front front"), "# guide.pdf");
+        assert_eq!(under("open open"), "# guide.pdf > 1 Who Can Open One");
+        assert_eq!(under("more more"), "# guide.pdf > 1 Who Can Open One");
+        assert_eq!(under("limit limit"), "# guide.pdf > 2.1 Limits");
+        // A paragraph's first line is no heading, however it reads.
+        assert_eq!(under("wrapped wrapped"), "# guide.pdf > 2.1 Limits");
+    }
+
+    /// A PDF that could not be opened (macOS refused the folder, a sync had not fetched it) is no
+    /// PDF without text: kept as one, it stayed unread after its cause was gone.
+    #[test]
+    fn a_pdf_that_does_not_open_is_tried_again_and_a_broken_one_is_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = ToolCtx {
+            allowed: vec![tmp.path().into()],
+            data_dir: tmp.path().join("data"),
+            source: String::new(),
+        };
+        let (file, stop) = (tmp.path().join("lease.pdf"), AtomicBool::default());
+        fs::write(&file, "%PDF-1.4\n").unwrap();
+        let meta = fs::metadata(&file).unwrap();
+        let stamp = source::Stamp::of(&meta).unwrap();
+        fs::remove_file(&file).unwrap();
+        let mut pdfs = MAX_PDFS;
+        assert_eq!(pdf_text(&ctx, &file, &meta, &stop, &mut pdfs), None);
+        assert_eq!(source::cached(&ctx.data_dir, &file, stamp), None);
+        assert_eq!(pdfs, MAX_PDFS, "it was not extracted");
+        // One that opens and no reader can read is tried once.
+        fs::write(&file, "%PDF-1.4\n").unwrap();
+        let read = pdf_text(&ctx, &file, &meta, &stop, &mut pdfs);
+        assert_eq!((read.as_deref(), pdfs), (Some(""), MAX_PDFS - 1));
+        let kept = source::cached(&ctx.data_dir, &file, stamp);
+        assert_eq!(kept.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn a_magnitude_after_an_amount_scales_it() {
+        for (claim, is) in [
+            ("$3.5B", "$3500000000"),
+            ("$3.5 billion", "$3500000000"),
+            ("$1.2M", "$1200000"),
+            ("$40k", "$40000"),
+            ("$ 500.00", "$500"),
+            ("$1,850.50.", "$1850.5"),
+        ] {
+            assert_eq!(amounts(claim), [is], "{claim}");
+        }
+        assert_eq!(amounts("in $ and 500 more"), [""; 0]);
+    }
+
+    #[test]
+    fn a_source_is_cited_only_as_itself() {
+        assert!(cites("Rent [lease.md:14].", "lease.md:14"));
+        assert!(cites("Rent [a.md:1, lease.md:14].", "lease.md:14"));
+        for other in [
+            "Rent [my lease.md:14].",
+            "Rent [old-lease.md:14].",
+            "Rent [2024/lease.md:14].",
+            "Rent [lease.md:141].",
+        ] {
+            assert!(!cites(other, "lease.md:14"), "{other}");
         }
     }
 }

@@ -65,7 +65,7 @@ use larch::{
 use tempfile::NamedTempFile;
 
 pub use context::{is_turn, turns};
-pub use run::{AgentEvent, AnswerSource, LOOPED, NO_VISION, Turn, knows_until, user_text};
+pub use run::{AgentEvent, AnswerSource, FIXING, LOOPED, NO_VISION, Turn, knows_until, user_text};
 pub use signals::NO_FOLDER;
 pub use tools::files::save_over;
 
@@ -232,7 +232,7 @@ const RETRIEVE_FLOOR: f32 = 1.5;
 
 /// `tools` as one step shows them: every built-in, and the outside tools in order while they fit
 /// [`MAX_OUTSIDE`] and [`OUTSIDE_CHARS`].
-fn capped(tools: &[&'static str], registry: &Registry) -> Vec<&'static str> {
+pub(crate) fn capped(tools: &[&'static str], registry: &Registry) -> Vec<&'static str> {
     let (mut count, mut chars) = (0, 0);
     (tools.iter().copied())
         .filter(|t| {
@@ -265,6 +265,27 @@ fn with_needs(order: &[&'static str], registry: &Registry) -> Vec<&'static str> 
                 out.push(n);
             }
         }
+    }
+    out
+}
+
+/// `history` with each reply that made several calls as one reply a call, each before its own
+/// result. The transcript keeps the replies as they were, for the model that made them.
+fn one_call_each(history: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let mut out = Vec::with_capacity(history.len());
+    let mut later = Vec::new();
+    for mut m in history {
+        if m.role != Role::Tool {
+            // The calls past the first; one that got no result is dropped with the reply's end.
+            later = m.tool_calls.split_off(m.tool_calls.len().min(1));
+        } else if let Some(i) = later.iter().position(|c| c.id == m.tool_call_id) {
+            out.push(ChatMessage {
+                role: Role::Assistant,
+                tool_calls: vec![later.remove(i)],
+                ..ChatMessage::default()
+            });
+        }
+        out.push(m);
     }
     out
 }
@@ -694,7 +715,7 @@ impl Agent {
         });
         let mut allowed = opts.allowed;
         if configured {
-            allowed.extend(config.allowed);
+            allowed.extend(config.allowed.iter().cloned());
         }
         let mut tools = CHAT_TOOLS.to_vec();
         if config.git_tools {
@@ -785,13 +806,7 @@ impl Agent {
         // open with it.
         // ask_docs runs the skill on this engine, with the settings `larch-agent run ask-docs`
         // takes from config.toml.
-        let skill = skills::ask_docs::AskDocs {
-            family,
-            thinking: config.thinking,
-            docs_workers: config.docs_workers,
-            docs_window: config.docs_window,
-            facts_grammar: config.tool_grammar,
-        };
+        let skill = skills::ask_docs::AskDocs::configured(family, &config);
         let workers = workers::Workers {
             max_workers: config.max_workers,
             prefix_cache: opts.prefix_cache,
@@ -862,9 +877,13 @@ impl Agent {
                         .into(),
                 );
             }
-            session
-                .restore(session_opts.clone(), history.clone())
-                .map_err(AgentError::Engine)?;
+            let mut restored = session.restore(session_opts.clone(), history.clone());
+            // A model that takes one call a reply opens a chat whose last model made several.
+            if restored.is_err() && history.iter().any(|m| m.tool_calls.len() > 1) {
+                history = one_call_each(history);
+                restored = session.restore(session_opts.clone(), history.clone());
+            }
+            restored.map_err(AgentError::Engine)?;
             // The images the history names, read back with their notes (a stored note stays one);
             // one that cannot be read is a notice, and its message shows its note or [image].
             lost.extend(larch::chat::resume_images(&mut session, &path, &history));
@@ -968,18 +987,11 @@ impl Agent {
             larch: larch.clone(),
             docs: (skill, workers),
             helpers: Default::default(),
-            web: skills::web_answer::WebAnswer {
-                docs: skill,
-                pages: config.web_pages,
-                reader: config.web_reader,
-                snippets: skills::web_answer::snippet_tier(),
-                one_page: skills::web_answer::one_page_tier(),
-                park: skills::web_answer::park(),
-                race: skills::web_answer::race(),
-                short: skills::web_answer::short_answer(),
-                read_thinking: skills::web_answer::read_thinking(larch.deployment().params_b),
-                dates: skills::web_answer::page_dates(larch.deployment().params_b),
-            },
+            web: skills::web_answer::WebAnswer::configured(
+                skill,
+                &config,
+                larch.deployment().params_b,
+            ),
             papers: skills::read_papers::Papers {
                 family,
                 paper_tokens: config.paper_tokens,
@@ -1581,8 +1593,9 @@ impl Agent {
             match intent {
                 // A change reaches a turn only without a checkout to change: it is answered as
                 // code is.
+                // It searches no web either: a path in the message shows the tools again, not those.
                 Some(router::Intent::Code | router::Intent::Change) if !read() => {
-                    (self.run.masked, self.run.gate) = (true, false);
+                    (self.run.masked, self.run.gate, self.run.no_web) = (true, false, true);
                 }
                 // A run is answered as chat, which reads the files: the app starts no run for it.
                 Some(
@@ -1854,6 +1867,7 @@ impl Agent {
             namespace: self.namespace,
             context: self.max_context,
             keep: config.docs_keep_ready,
+            large: config.docs_large,
             budget: config.docs_cache_bytes,
             stop,
             tools: self.pin_tools(),
@@ -1872,9 +1886,9 @@ impl Agent {
         if let Some(held) = &mut self.held
             && held.same(&docs, &env)
         {
-            // A refused read keeps the record: the next open may load into that plan again.
-            held.hold(&env, on, unpin_others)
-                .map_err(AgentError::Documents)?;
+            if let Err(e) = held.hold(&env, on, unpin_others) {
+                return self.by_parts(docs, e, &env, on);
+            }
             // A read too slow to wait for left the set to be read by section (`Kind::Large`).
             if held.kind == folio::held::Kind::Large && self.large.is_none() {
                 let note = folio::large_note(&held.docs);
@@ -1886,8 +1900,10 @@ impl Agent {
         if let Some(mut old) = self.held.take() {
             old.release(&env, on, false);
         }
-        let held =
-            folio::held::Held::open(&env, docs, on, unpin_others).map_err(AgentError::Documents)?;
+        let held = match folio::held::Held::open(&env, docs.clone(), on, unpin_others) {
+            Ok(held) => held,
+            Err(e) => return self.by_parts(docs, e, &env, on),
+        };
         let (shown, large) = match held.kind {
             folio::held::Kind::Large => (None, Some(folio::large_note(&held.docs))),
             _ => (Some(held.docs.clone()), None),
@@ -1895,6 +1911,31 @@ impl Agent {
         self.held = Some(held);
         self.frame_documents(shown, large)?;
         self.keep_plan(on);
+        Ok(())
+    }
+
+    /// Leaves `docs`, which the engine could not hold (`why`: its memory is full of other chats'
+    /// documents, say), to ask_docs for this question, as a large set is, and says so: an answer
+    /// from their parts, not an error in place of one or an answer without them. The next question
+    /// tries to hold them again. A stopped read is the caller's to end the turn on; its plan's
+    /// record stays, as the next open may load into that plan again.
+    fn by_parts(
+        &mut self,
+        docs: Vec<folio::Doc>,
+        why: skill::SkillError,
+        env: &folio::held::Env,
+        on: &mut dyn FnMut(AgentEvent),
+    ) -> Result<(), AgentError> {
+        if matches!(why, skill::SkillError::Engine(EngineError::Cancelled)) {
+            return Err(AgentError::Documents(why));
+        }
+        let note = folio::large_note(&docs);
+        self.held = Some(folio::held::Held::by_parts(docs, env));
+        self.frame_documents(None, Some(note))?;
+        on(AgentEvent::Notice(format!(
+            "The documents could not be read whole ({why}), so this question searches them by \
+             section."
+        )));
         Ok(())
     }
 
@@ -1942,6 +1983,7 @@ impl Agent {
             namespace: self.namespace,
             context: self.max_context,
             keep: config.docs_keep_ready,
+            large: config.docs_large,
             budget: config.docs_cache_bytes,
             stop,
             tools,
@@ -2165,13 +2207,15 @@ impl Drop for Agent {
 
 /// `larch-agent chat`, on `larch`, which the probe router reads through: one prompt per line; text as it comes, a line per tool call and result,
 /// `y/n` before a write, and the timings after each turn. `/quit` or the end of input stops it.
+/// `typed` is whether `input` is a terminal, where a line that was there before a `y/n` is not its
+/// answer.
 pub fn repl(
     larch: &Larch,
     agent: &mut Agent,
     input: &mut impl BufRead,
     out: &mut impl Write,
+    typed: bool,
 ) -> io::Result<()> {
-    let mut line = String::new();
     loop {
         let (mut user, mut answer) = (None, None);
         // A reopened chat may wait for the write it was closed at, or for a research plan, which
@@ -2180,14 +2224,13 @@ pub fn repl(
             if let Some(plan) = skills::research::shown_parked(call) {
                 writeln!(out, "note: {plan}")?;
             }
-            answer = Some(ask(input, out, call)?);
+            answer = Some(ask(input, out, call, typed)?);
         } else {
             write!(out, "> ")?;
             out.flush()?;
-            line.clear();
-            if input.read_line(&mut line)? == 0 || line.trim() == "/quit" {
+            let Some(line) = read_line(input)?.filter(|l| l.trim() != "/quit") else {
                 return Ok(());
-            }
+            };
             if line.trim().is_empty() {
                 continue;
             }
@@ -2232,7 +2275,9 @@ pub fn repl(
                     AgentEvent::ToolResult { name, summary } => {
                         writeln!(out, "<- {name}: {summary}")?
                     }
-                    AgentEvent::NeedsConfirm { call } => answer = Some(ask(input, out, &call)?),
+                    AgentEvent::NeedsConfirm { call } => {
+                        answer = Some(ask(input, out, &call, typed)?)
+                    }
                     AgentEvent::Notice(text) => writeln!(out, "note: {text}")?,
                     AgentEvent::Progress(text) => writeln!(out, "... {text}")?,
                     AgentEvent::Documents(d) => writeln!(out, "... {d}")?,
@@ -2266,13 +2311,42 @@ fn show(out: &mut impl Write, text: &str, open_line: &mut bool) -> io::Result<()
     Ok(())
 }
 
-/// Asks y/n before a write; anything but yes, or the end of input, declines it.
-fn ask(input: &mut impl BufRead, out: &mut impl Write, call: &parse::ToolCall) -> io::Result<bool> {
-    write!(out, "allow {} {}? [y/n] ", call.name, call.args)?;
-    out.flush()?;
-    let mut line = String::new();
-    input.read_line(&mut line)?;
-    Ok(matches!(line.trim(), "y" | "Y" | "yes"))
+/// The next line of `input`, `None` at its end. Bytes that are not UTF-8 (a paste from another
+/// encoding) read as U+FFFD: they end no chat.
+fn read_line(input: &mut impl BufRead) -> io::Result<Option<String>> {
+    let mut line = Vec::new();
+    let read = input.read_until(b'\n', &mut line)?;
+    Ok((read > 0).then(|| String::from_utf8_lossy(&line).into_owned()))
+}
+
+/// No one reads a question and answers it sooner than this: the line was typed or pasted before.
+const SOONEST: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Asks y/n before a write; anything but yes, or the end of input, declines it. On a terminal
+/// (`typed`), a line that was already there is no answer, such as the second line of a pasted
+/// message: it is asked again.
+fn ask(
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+    call: &parse::ToolCall,
+    typed: bool,
+) -> io::Result<bool> {
+    loop {
+        write!(out, "allow {} {}? [y/n] ", call.name, call.args)?;
+        out.flush()?;
+        let asked = Instant::now();
+        let Some(line) = read_line(input)? else {
+            return Ok(false);
+        };
+        if typed && asked.elapsed() < SOONEST {
+            writeln!(
+                out,
+                "note: that line came before the question, so it is not the answer"
+            )?;
+            continue;
+        }
+        return Ok(matches!(line.trim(), "y" | "Y" | "yes"));
+    }
 }
 
 /// Writes `text` to a temporary file beside `path`, syncs it and renames it over `path`, so a

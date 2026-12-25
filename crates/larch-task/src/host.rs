@@ -2,7 +2,7 @@
 //! default command exposes durable task authoring and controls without inference ownership.
 use crate::{
     runtime::ActorHandle,
-    types::{Command, CommandEnvelope, RunState},
+    types::{Command, CommandEnvelope, EffectStatus, RunState},
 };
 use serde::{Deserialize, Serialize};
 
@@ -108,14 +108,18 @@ pub enum Action {
         command_id: String,
         state: RunState,
     },
+    /// The run whole; one too big for a frame comes without what its tool calls returned.
     Get {
         run_id: String,
     },
     List,
-    /// The runs from `offset`, as many as fit [`LIST_BUDGET`] bytes (one at least), each step's
-    /// result cut to [`LIST_PREVIEW`] characters; `Get` has them whole.
+    /// The runs after the run `after`, or from `offset` when a client older than it asks: as many
+    /// as fit [`LIST_BUDGET`] bytes, one at least, each as a card shows it (see `listed`); `Get`
+    /// has them whole. By id, a run deleted between two pages hides no other.
     ListPage {
         offset: usize,
+        #[serde(default)]
+        after: Option<String>,
     },
     Events {
         run_id: String,
@@ -157,6 +161,15 @@ pub const LIST_BUDGET: usize = MAX_FRAME / 2;
 
 /// The most of each step's result a `ListPage` run carries, as a card shows it.
 pub const LIST_PREVIEW: usize = 2000;
+
+/// The most runs one `ListPage` answer reads from the store.
+const LIST_ROWS: usize = 100;
+
+/// The most bytes of one run a frame carries, with room for the envelope around it.
+const RUN_BUDGET: usize = MAX_FRAME - 1024;
+
+/// Stands for a text a reply had no room for, so it never reads as empty.
+const LEFT_OUT: &str = "(left out)";
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Capabilities {
@@ -369,26 +382,30 @@ pub fn handle(
         Action::Create { command_id, state } => {
             actor.create_paused(command_id, state).and_then(json)
         }
-        Action::Get { run_id } => actor.get(run_id).and_then(json),
-        Action::List => actor.list().and_then(json),
-        // ponytail: one run whose own result passes the frame still fails here; cut `result` too
-        // when a single step's answer ever comes near 1 MiB.
-        Action::ListPage { offset } => actor.list().and_then(|all| {
-            let (mut page, mut bytes) = (Vec::new(), 0);
-            for mut run in all.into_iter().skip(offset) {
-                for result in run.node_results.values_mut() {
-                    if let Some((at, _)) = result.char_indices().nth(LIST_PREVIEW) {
-                        result.truncate(at);
-                    }
-                }
-                bytes += serde_json::to_vec(&run).map_err(|e| e.to_string())?.len();
-                if !page.is_empty() && bytes > LIST_BUDGET {
-                    break;
-                }
-                page.push(run);
+        Action::Get { run_id } => actor.get(run_id).and_then(|mut run| {
+            // The app reads a run's steps and results here; what its tool calls returned goes first.
+            if let Some(run) = &mut run
+                && size(run)? > RUN_BUDGET
+            {
+                leave_out_receipts(run);
             }
-            json(page)
+            json(run)
         }),
+        Action::List => actor.list().and_then(json),
+        Action::ListPage { offset, after } => {
+            actor.list_page(after, offset, LIST_ROWS).and_then(|runs| {
+                let (mut page, mut bytes) = (Vec::new(), 0);
+                for run in runs {
+                    let (run, size) = listed(run)?;
+                    bytes += size;
+                    if !page.is_empty() && bytes > LIST_BUDGET {
+                        break;
+                    }
+                    page.push(run);
+                }
+                json(page)
+            })
+        }
         Action::Events {
             run_id,
             cursor,
@@ -429,6 +446,95 @@ pub fn handle(
         }
     };
     (response(result), false)
+}
+
+fn size(run: &RunState) -> Result<usize, String> {
+    serde_json::to_vec(run)
+        .map(|bytes| bytes.len())
+        .map_err(|e| e.to_string())
+}
+/// `text` cut to what a card shows of a step; true when something went.
+fn cut(text: &mut String) -> bool {
+    let end = text.char_indices().nth(LIST_PREVIEW).map(|(at, _)| at);
+    end.inspect(|at| text.truncate(*at)).is_some()
+}
+fn leave_out_receipts(run: &mut RunState) {
+    for effect in run.effects.values_mut() {
+        if let EffectStatus::Completed { receipt } = &mut effect.status {
+            *receipt = LEFT_OUT.into();
+        }
+    }
+}
+/// `run` as a list carries it, and its bytes: at most a frame whatever it holds, or one long run
+/// would hide every other. Texts no card shows go always. One still too big then loses, step by
+/// step, the end of the texts its card shows, its records of what is over, and its steps. The
+/// action waiting for the user's approval is never cut: one that has no room is replaced whole and
+/// loses its digest, so nobody approves what they were not shown.
+fn listed(mut run: RunState) -> Result<(RunState, usize), String> {
+    fn texts(run: &mut RunState) {
+        let failure = run.child_failure.as_mut().and_then(|f| f.reason.as_mut());
+        for text in [run.result.as_mut(), run.attempt_failure.as_mut(), failure]
+            .into_iter()
+            .flatten()
+        {
+            if cut(text) {
+                text.push_str("\n\n(cut here: too long to list)");
+            }
+        }
+    }
+    fn records(run: &mut RunState) {
+        run.effects.retain(|_, effect| {
+            matches!(
+                effect.status,
+                EffectStatus::Intent | EffectStatus::Uncertain
+            )
+        });
+        let waiting = run.waiting_decision.clone();
+        run.decisions.retain(|id, _| Some(id) == waiting.as_ref());
+        run.partials.clear();
+        run.used_attempt_ids.clear();
+        run.acceptance_receipts.clear();
+        run.node_results.clear();
+    }
+    fn steps(run: &mut RunState) {
+        if cut(&mut run.definition.goal) {
+            run.definition
+                .goal
+                .push_str(" (cut here: too long to list)");
+        }
+        run.definition.initial_graph = None;
+        run.definition.acceptance.clear();
+        run.graph = None;
+        run.started_nodes.clear();
+        run.completed_nodes.clear();
+        run.skipped_nodes.clear();
+    }
+    fn approval(run: &mut RunState) {
+        for decision in run.decisions.values_mut() {
+            decision.scope =
+                "This action is too long to show, so it cannot be approved here.".into();
+            decision.action_digest.clear();
+        }
+    }
+    leave_out_receipts(&mut run);
+    run.node_results.values_mut().for_each(|text| {
+        cut(text);
+    });
+    run.partials.values_mut().flatten().for_each(String::clear);
+    for (id, decision) in &mut run.decisions {
+        if run.waiting_decision.as_ref() != Some(id) {
+            decision.scope.clear();
+        }
+    }
+    let mut bytes = size(&run)?;
+    for shorten in [texts, records, steps, approval] {
+        if bytes <= RUN_BUDGET {
+            break;
+        }
+        shorten(&mut run);
+        bytes = size(&run)?;
+    }
+    Ok((run, bytes))
 }
 
 pub fn serve(data_dir: &std::path::Path) -> Result<(), String> {
@@ -556,7 +662,8 @@ fn serve_inner(
         .write_all(token.as_bytes())
         .and_then(|_| token_file.sync_all())
         .map_err(|e| e.to_string())?;
-    let (mut listener, endpoint_path) = listen(&dir)?;
+    #[cfg(unix)]
+    check_endpoint(&dir)?;
     struct ActorGuard(ActorHandle);
     impl Drop for ActorGuard {
         fn drop(&mut self) {
@@ -585,6 +692,12 @@ fn serve_inner(
         Some(factory) => Some(factory(actor.0.clone(), stop.clone())?),
         None => None,
     };
+    if let Some((driver, _)) = &components {
+        settle_reads(&actor.0, &**driver)?;
+    }
+    // Only now, since a factory may load a model for minutes: a client that connected meanwhile
+    // would give up on its request, which then ran all the same.
+    let (mut listener, endpoint_path) = listen(&dir)?;
     // Exactly one worker owns driver calls. Shutdown joins it before the actor and data lock.
     // Driver implementations must be bounded; arbitrary external tools are not registered here.
     let execution_enabled = components.is_some();
@@ -742,7 +855,7 @@ fn serve_inner(
             ),
         };
         // The reply gets its own budget, whatever the request left.
-        if let Ok(bytes) = serde_json::to_vec(&reply)
+        if let Ok(bytes) = reply_bytes(&reply)
             && set_timeout(&mut stream, REQUEST_DEADLINE).is_ok()
         {
             let _ = write_frame(&mut stream, &bytes, MAX_FRAME);
@@ -758,32 +871,89 @@ fn serve_inner(
     Ok(())
 }
 
+/// The reply as one frame. An answer past the frame limit becomes an error that says so: the
+/// client would otherwise see only a closed connection, whatever it asked.
+fn reply_bytes(reply: &Response) -> serde_json::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(reply)?;
+    if bytes.len() <= MAX_FRAME {
+        return Ok(bytes);
+    }
+    serde_json::to_vec(&response(Err(format!(
+        "the answer is too long to send: {} bytes, and a reply holds {MAX_FRAME}",
+        bytes.len()
+    ))))
+}
+
 /// 32 random bytes as hex: the service token, and on Windows the pipe's unguessable name.
+/// Settles, as one that did not happen, each effect an earlier start left unresolved that `driver`
+/// says only read. A run with an unresolved effect can be neither resumed nor deleted, and nobody
+/// can look up whether a page was read. Its run stays as it was: the user retries it.
+fn settle_reads(actor: &ActorHandle, driver: &dyn crate::execution::Driver) -> Result<(), String> {
+    use crate::types::{EffectStatus, RunStatus};
+    for run in actor.list()? {
+        // The states `ReconcileEffect` takes; no attempt is live yet.
+        if !matches!(
+            run.status,
+            RunStatus::Waiting | RunStatus::Paused | RunStatus::Cancelled
+        ) {
+            continue;
+        }
+        let reads = (run.effects.iter())
+            .filter(|(_, e)| e.status == EffectStatus::Uncertain && driver.read_only_effect(e));
+        for (revision, (effect_id, _)) in (run.revision..).zip(reads) {
+            actor.execute(
+                run.id.clone(),
+                CommandEnvelope {
+                    id: format!("service.settle-read:{revision}"),
+                    expected_revision: revision,
+                    command: Command::ReconcileEffect {
+                        effect_id: effect_id.clone(),
+                        receipt: None,
+                    },
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
 fn random_hex() -> Result<String, String> {
     let mut random = [0u8; 32];
     getrandom::fill(&mut random).map_err(|e| e.to_string())?;
     Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// The bound socket and the file that names it.
+/// Refuses a folder whose path no socket can have, before anything is loaded for it.
+#[cfg(unix)]
+fn check_endpoint(dir: &std::path::Path) -> Result<(), String> {
+    let socket_path = dir.join("service.sock");
+    // The OS caps a socket's path (about 100 bytes) and words it as "shorter than SUN_LEN".
+    std::os::unix::net::SocketAddr::from_pathname(&socket_path)
+        .map(drop)
+        .map_err(|_| {
+            format!(
+                "the data folder's path is too long for the task service ({}); \
+             use a home folder with a shorter path",
+                socket_path.display()
+            )
+        })
+}
+/// The bound socket and the file that names it. `bind` makes the file before the socket listens,
+/// and a client that connects between the two is refused, so the file gets its name once it does.
 #[cfg(unix)]
 fn listen(
     dir: &std::path::Path,
 ) -> Result<(std::os::unix::net::UnixListener, std::path::PathBuf), String> {
     let socket_path = dir.join("service.sock");
-    if socket_path.exists() {
-        std::fs::remove_file(&socket_path).map_err(|e| e.to_string())?;
+    // As long as the socket's own name, which the OS caps with its path.
+    let staged = dir.join("service.next");
+    for left in [&socket_path, &staged] {
+        match std::fs::remove_file(left) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => {}
+        }
     }
-    let listener =
-        std::os::unix::net::UnixListener::bind(&socket_path).map_err(|e| match e.kind() {
-            // The OS caps a socket's path (about 100 bytes) and words it as "shorter than SUN_LEN".
-            std::io::ErrorKind::InvalidInput => format!(
-                "the data folder's path is too long for the task service ({}); \
-             use a home folder with a shorter path",
-                socket_path.display()
-            ),
-            _ => e.to_string(),
-        })?;
+    let listener = std::os::unix::net::UnixListener::bind(&staged).map_err(|e| e.to_string())?;
+    std::fs::rename(&staged, &socket_path).map_err(|e| e.to_string())?;
     Ok((listener, socket_path))
 }
 
@@ -820,20 +990,28 @@ fn set_timeout(stream: &mut Stream, timeout: std::time::Duration) -> std::io::Re
     stream.set_timeout(timeout)
 }
 
-/// The next same-user connection; `None` skips one that failed.
+/// The next same-user connection; `None` skips one that failed. The machine or this process may
+/// be out of file descriptors for a moment, which must not end the service and the step it runs:
+/// only failures that persist for five seconds are returned, as the Windows pipe does.
 #[cfg(unix)]
 fn accept(listener: &mut std::os::unix::net::UnixListener) -> Result<Option<Stream>, String> {
-    let stream = match listener.accept() {
-        Ok((stream, _)) => stream,
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted
-            ) =>
-        {
+    let mut failures = 0;
+    let stream = loop {
+        let error = match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) => error,
+        };
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted
+        ) {
             return Ok(None);
         }
-        Err(error) => return Err(error.to_string()),
+        failures += 1;
+        if failures == 50 {
+            return Err(error.to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     };
     Ok(crate::peer::authenticate_peer(&stream)
         .is_ok()
@@ -918,5 +1096,61 @@ impl DeviceLease {
         Ok(Self {
             _file: Locked(file),
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{
+        io::ErrorKind,
+        os::unix::net::UnixStream,
+        sync::atomic::{AtomicUsize, Ordering},
+        time::{Duration, Instant},
+    };
+
+    /// A client that connects the moment `service.sock` exists is never refused. Bound under that
+    /// name, the socket was there before it listened, and a client polling for it lost the race.
+    #[test]
+    fn the_socket_has_its_name_only_once_it_listens() {
+        // Not the default temp folder: on macOS its path is most of the 104 bytes a socket may have.
+        let dir = std::path::Path::new("/tmp").join(format!("larch-listen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("service.sock");
+        // Each round's socket is reached once, so none has a queue to fill, by a client already
+        // polling as it appears.
+        const ROUNDS: usize = 200;
+        let (round, reached) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let limit = Instant::now() + Duration::from_secs(60);
+        let refused = std::thread::scope(|scope| {
+            let client = scope.spawn(|| {
+                let mut refused = 0;
+                for n in 1..=ROUNDS {
+                    while round.load(Ordering::Acquire) < n - 1 && Instant::now() < limit {
+                        std::thread::yield_now();
+                    }
+                    while Instant::now() < limit {
+                        match UnixStream::connect(&socket) {
+                            Ok(_) => break,
+                            Err(e) if e.kind() == ErrorKind::NotFound => {}
+                            Err(_) => refused += 1,
+                        }
+                    }
+                    reached.store(n, Ordering::Release);
+                }
+                refused
+            });
+            for n in 1..=ROUNDS {
+                let _listener = super::listen(&dir).unwrap();
+                while reached.load(Ordering::Acquire) < n {
+                    std::thread::yield_now();
+                }
+                std::fs::remove_file(&socket).unwrap();
+                round.store(n, Ordering::Release);
+            }
+            client.join().unwrap()
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(Instant::now() < limit, "the client never met a socket");
+        assert_eq!(refused, 0, "refused before {ROUNDS} connections");
     }
 }

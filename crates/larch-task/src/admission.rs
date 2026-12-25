@@ -196,10 +196,7 @@ impl SqliteStore {
         if is_child {
             return Err("child cannot hold an independent budget".into());
         }
-        let count: i64 = tx
-            .query_row("SELECT COUNT(*) FROM admission_permits", [], |r| r.get(0))
-            .map_err(db_error)?;
-        if unsigned_integer(count)? >= u64::try_from(capacity).map_err(db_error)? {
+        if seats_in_use(&tx)? >= u64::try_from(capacity).map_err(db_error)? {
             return Err("capacity exhausted".into());
         }
         let (limit, spent, reserved): (i64, i64, i64) = tx
@@ -286,6 +283,75 @@ impl SqliteStore {
 
 pub(crate) fn attempt_permit(run_id: &str, attempt_id: &str) -> String {
     format!("dispatch:{}:{}:{}", run_id.len(), run_id, attempt_id)
+}
+/// The run and attempt [`attempt_permit`] named; None for a permit reserved any other way.
+fn permit_attempt(permit_id: &str) -> Option<(&str, &str)> {
+    let (len, rest) = permit_id.strip_prefix("dispatch:")?.split_once(':')?;
+    let len: usize = len.parse().ok()?;
+    Some((rest.get(..len)?, rest.get(len..)?.strip_prefix(':')?))
+}
+/// The seats in use. An attempt holds one while its run is on it: one cancelled or cut off with
+/// its usage unknown keeps its tokens reserved, never a seat, or a single stopped step would hold
+/// every other budgeted run back for good.
+fn seats_in_use(tx: &rusqlite::Transaction<'_>) -> Result<u64, String> {
+    let permits: Vec<String> = {
+        let mut stmt = tx
+            .prepare("SELECT id FROM admission_permits")
+            .map_err(db_error)?;
+        let rows = stmt.query_map([], |r| r.get(0)).map_err(db_error)?;
+        rows.collect::<Result<_, _>>().map_err(db_error)?
+    };
+    let mut seats = 0;
+    for permit in &permits {
+        let live = match permit_attempt(permit) {
+            None => true,
+            Some((run_id, attempt_id)) => tx
+                .query_row(
+                    "SELECT json_extract(state,'$.attempt.id')=?2 FROM runs WHERE id=?1",
+                    [run_id, attempt_id],
+                    |r| r.get::<_, Option<bool>>(0),
+                )
+                .optional()
+                .map_err(db_error)?
+                .flatten()
+                .unwrap_or(false),
+        };
+        seats += u64::from(live);
+    }
+    Ok(seats)
+}
+/// Charges in full what a stopped attempt of `run_id` had reserved and nobody measured, so the
+/// user can resume the run and its budget still never runs over. The receipt says so, and a
+/// measurement that comes later no longer matches it.
+pub(crate) fn charge_unknown_usage(
+    tx: &rusqlite::Transaction<'_>,
+    run_id: &str,
+) -> Result<(), String> {
+    let prefix = attempt_permit(run_id, "");
+    let permits: Vec<(String, String, i64)> = {
+        let mut stmt = tx
+            .prepare("SELECT id,root_id,reserved FROM admission_permits WHERE substr(id,1,length(?1))=?1")
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map([&prefix], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(db_error)?;
+        rows.collect::<Result<_, _>>().map_err(db_error)?
+    };
+    for (permit, root, reserved) in permits {
+        tx.execute(
+            "UPDATE admission_roots SET spent=spent+?1,reserved=reserved-?1 WHERE id=?2",
+            params![reserved, root],
+        )
+        .map_err(db_error)?;
+        tx.execute(
+            "INSERT INTO budget_receipts(permit_id,run_id,used,receipt) VALUES(?1,?2,?3,'usage unknown: the whole reservation is charged')",
+            params![permit, run_id, reserved],
+        )
+        .map_err(db_error)?;
+        tx.execute("DELETE FROM admission_permits WHERE id=?1", [&permit])
+            .map_err(db_error)?;
+    }
+    Ok(())
 }
 fn root_for(tx: &rusqlite::Transaction<'_>, run_id: &str) -> Result<String, String> {
     let parent: Option<String> = tx
@@ -645,10 +711,7 @@ impl SqliteStore {
         if spent.checked_add(next).is_none_or(|n| n > budget) {
             return Err("budget exhausted".into());
         }
-        let count: i64 = tx
-            .query_row("SELECT COUNT(*) FROM admission_permits", [], |r| r.get(0))
-            .map_err(db_error)?;
-        if unsigned_integer(count)? >= u64::try_from(capacity).map_err(db_error)? {
+        if seats_in_use(&tx)? >= u64::try_from(capacity).map_err(db_error)? {
             return Err("capacity exhausted".into());
         }
         tx.execute(
@@ -1022,46 +1085,77 @@ impl SqliteStore {
         definition.validate()?;
         Ok(definition)
     }
-    /// Reject deletion when a live run, child, occurrence, pin or receipt still refers to it.
+    /// Deletes a settled run and, in the same transaction, the settled helpers it used: they show
+    /// nothing of their own once it is gone. Refused while one of them is live or an occurrence,
+    /// a pin or a permit outside its attempts still refers to it.
     pub fn delete_run(&mut self, run_id: &str) -> Result<(), String> {
         let _guard = crate::artifacts::lock().map_err(db_error)?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
-        let state = read_run(&tx, run_id)?;
-        if !state.status.terminal()
-            || state.effects.values().any(|effect| {
-                matches!(
-                    effect.status,
-                    crate::types::EffectStatus::Intent | crate::types::EffectStatus::Uncertain
-                )
-            })
+        if root_for(&tx, run_id)? != run_id {
+            return Err(
+                "this run is a helper of another run: delete that one, and this one goes with it"
+                    .into(),
+            );
+        }
+        let mut runs = vec![run_id.to_owned()];
         {
-            return Err("run is active or has uncertain effects".into());
+            let mut stmt = tx
+                .prepare("SELECT child_id FROM children WHERE parent_id=?1")
+                .map_err(db_error)?;
+            for child in stmt.query_map([run_id], |r| r.get(0)).map_err(db_error)? {
+                runs.push(child.map_err(db_error)?);
+            }
         }
-        let referenced: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM artifact_pins WHERE run_id=?1 UNION ALL SELECT 1 FROM children WHERE parent_id=?1 OR child_id=?1 UNION ALL SELECT 1 FROM occurrences WHERE run_id=?1 UNION ALL SELECT 1 FROM budget_receipts WHERE run_id=?1 UNION ALL SELECT 1 FROM admission_permits WHERE root_id=?1)",
-                [run_id],
-                |r| r.get(0),
-            )
-            .map_err(db_error)?;
-        if referenced {
-            return Err("run is still referenced".into());
+        for id in &runs {
+            let state = read_run(&tx, id)?;
+            if !state.status.terminal()
+                || state.effects.values().any(|effect| {
+                    matches!(
+                        effect.status,
+                        crate::types::EffectStatus::Intent | crate::types::EffectStatus::Uncertain
+                    )
+                })
+            {
+                return Err(if id == run_id {
+                    "run is active or has uncertain effects".into()
+                } else {
+                    format!("helper {id} of this run is active or has uncertain effects")
+                });
+            }
+            let referenced: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM artifact_pins WHERE run_id=?1 UNION ALL SELECT 1 FROM occurrences WHERE run_id=?1 UNION ALL SELECT 1 FROM admission_permits WHERE root_id=?1 AND substr(id,1,9)<>'dispatch:')",
+                    [id],
+                    |r| r.get(0),
+                )
+                .map_err(db_error)?;
+            if referenced {
+                return Err("run is still referenced".into());
+            }
         }
-        tx.execute("DELETE FROM execution_plans WHERE run_id=?1", [run_id])
-            .map_err(db_error)?;
-        tx.execute("DELETE FROM events WHERE run_id=?1", [run_id])
-            .map_err(db_error)?;
-        tx.execute("DELETE FROM step_stats WHERE run_id=?1", [run_id])
-            .map_err(db_error)?;
-        tx.execute("DELETE FROM commands WHERE run_id=?1", [run_id])
-            .map_err(db_error)?;
-        tx.execute("DELETE FROM admission_roots WHERE id=?1", [run_id])
-            .map_err(db_error)?;
-        tx.execute("DELETE FROM runs WHERE id=?1", [run_id])
-            .map_err(db_error)?;
+        // Rows that refer to others go before them.
+        for table in ["child_messages", "child_origins", "children"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE parent_id=?1"), [run_id])
+                .map_err(db_error)?;
+        }
+        for id in &runs {
+            for sql in [
+                "DELETE FROM execution_plans WHERE run_id=?1",
+                "DELETE FROM events WHERE run_id=?1",
+                "DELETE FROM step_stats WHERE run_id=?1",
+                "DELETE FROM commands WHERE run_id=?1",
+                "DELETE FROM budget_receipts WHERE run_id=?1",
+                "DELETE FROM task_outbox WHERE kind='start' AND payload=?1",
+                "DELETE FROM admission_permits WHERE root_id=?1",
+                "DELETE FROM admission_roots WHERE id=?1",
+                "DELETE FROM runs WHERE id=?1",
+            ] {
+                tx.execute(sql, [id]).map_err(db_error)?;
+            }
+        }
         tx.commit().map_err(db_error)?;
         Ok(())
     }
