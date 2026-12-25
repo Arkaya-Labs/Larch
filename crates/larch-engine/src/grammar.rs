@@ -249,8 +249,10 @@ fn typed(
                 .flat_map(|r| r.iter().filter_map(Value::as_str))
                 .collect();
             let listed = get(o, "properties").is_some();
-            let missing = |k: &&&str| !props.iter().any(|p| p.0 == **k);
-            if let Some(k) = required.iter().filter(|_| listed).find(missing) {
+            let has = |k: &str| {
+                (o.iter()).any(|o| o.get("properties").is_some_and(|p| p.get(k).is_some()))
+            };
+            if let Some(k) = required.iter().filter(|_| listed).find(|k| !has(k)) {
                 return Err(unsupported(format!("required {k} has no property")));
             }
             if props.is_empty() {
