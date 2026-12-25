@@ -2645,3 +2645,86 @@ fn a_faster_version_that_fails_or_runs_without_graphs_falls_back_to_the_original
     app.delete_model(model).unwrap();
     assert!(!copy.exists(), "the faster version goes with its model");
 }
+
+/// An app over `dir` whose event sink panics once, at the first event `trips` picks: a bug on the
+/// thread that sends it.
+fn tripped(dir: &Path, trips: fn(&Event) -> bool) -> (App, Receiver<Event>, String) {
+    let (tx, rx) = channel();
+    let armed = std::sync::atomic::AtomicBool::new(true);
+    let app = App::new(dir.to_owned(), CPU, move |e| {
+        if trips(&e) && armed.swap(false, Ordering::SeqCst) {
+            panic!("the event sink fails");
+        }
+        let _ = tx.send(e);
+    })
+    .unwrap();
+    app.set_model_dirs(Vec::new());
+    // Room for the agent's system prompt.
+    let model = dir.join("models").join("tiny-16k.gguf");
+    fs::write(&model, tiny_gguf_ctx("llama", Some(16384))).unwrap();
+    (app, rx, model.to_str().unwrap().to_owned())
+}
+
+/// A reply whose thread panics still ends: with an error, and with its chat free for the next send.
+/// It used to stay busy until a restart, and to keep the model from being unloaded.
+#[test]
+fn a_panicking_reply_ends_with_an_error_and_frees_its_chat() {
+    let dir = Temp::new();
+    let delta = |e: &Event| {
+        matches!(
+            e,
+            Event::Chat {
+                event: ChatEvent::Delta { .. },
+                ..
+            }
+        )
+    };
+    let (app, rx, model) = tripped(&dir.0, delta);
+    app.load_model(&model).unwrap();
+    let id = app.new_chat(None).unwrap();
+    app.send(&id, "hello", params(8)).unwrap();
+    let events = turn(&rx, &id);
+    assert!(
+        matches!(events.last(), Some(ChatEvent::Error { .. })),
+        "{events:?}"
+    );
+    app.send(&id, "hello", params(8)).unwrap();
+    let events = turn(&rx, &id);
+    assert!(
+        matches!(events.last(), Some(ChatEvent::Done { .. })),
+        "{events:?}"
+    );
+    app.load_model(&model).unwrap();
+}
+
+/// The same for an agent's turn ([`a_panicking_reply_ends_with_an_error_and_frees_its_chat`]).
+#[test]
+fn a_panicking_agent_turn_ends_with_an_error_and_frees_its_chat() {
+    let dir = Temp::new();
+    let (app, rx, model) = tripped(&dir.0, |e| matches!(e, Event::Chat { .. }));
+    app.load_model(&model).unwrap();
+    let id = app.new_chat(None).unwrap();
+    app.agent_send(&id, "hello", None, Some(Intent::Chat), &[])
+        .unwrap();
+    let events = agent_turn(&rx, &id);
+    assert!(
+        matches!(events.last(), Some(ChatEvent::Error { .. })),
+        "{events:?}"
+    );
+    app.agent_send(&id, "hello", None, Some(Intent::Chat), &[])
+        .unwrap();
+    app.cancel(&id).unwrap();
+    agent_turn(&rx, &id);
+    app.load_model(&model).unwrap();
+}
+
+/// A load that panics leaves no model loading: the next load is not refused.
+#[test]
+fn a_panicking_load_does_not_stay_loading() {
+    let dir = Temp::new();
+    let (app, _rx, model) = tripped(&dir.0, |e| matches!(e, Event::Health(Health::Loading)));
+    let e = app.load_model(&model).unwrap_err();
+    assert!(e.contains("internal error"), "{e}");
+    assert_eq!(app.app_state().health, Health::Empty);
+    app.load_model(&model).unwrap();
+}
