@@ -662,7 +662,8 @@ fn serve_inner(
         .write_all(token.as_bytes())
         .and_then(|_| token_file.sync_all())
         .map_err(|e| e.to_string())?;
-    let (mut listener, endpoint_path) = listen(&dir)?;
+    #[cfg(unix)]
+    check_endpoint(&dir)?;
     struct ActorGuard(ActorHandle);
     impl Drop for ActorGuard {
         fn drop(&mut self) {
@@ -691,6 +692,9 @@ fn serve_inner(
         Some(factory) => Some(factory(actor.0.clone(), stop.clone())?),
         None => None,
     };
+    // Only now, since a factory may load a model for minutes: a client that connected meanwhile
+    // would give up on its request, which then ran all the same.
+    let (mut listener, endpoint_path) = listen(&dir)?;
     // Exactly one worker owns driver calls. Shutdown joins it before the actor and data lock.
     // Driver implementations must be bounded; arbitrary external tools are not registered here.
     let execution_enabled = components.is_some();
@@ -884,6 +888,21 @@ fn random_hex() -> Result<String, String> {
     Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+/// Refuses a folder whose path no socket can have, before anything is loaded for it.
+#[cfg(unix)]
+fn check_endpoint(dir: &std::path::Path) -> Result<(), String> {
+    let socket_path = dir.join("service.sock");
+    // The OS caps a socket's path (about 100 bytes) and words it as "shorter than SUN_LEN".
+    std::os::unix::net::SocketAddr::from_pathname(&socket_path)
+        .map(drop)
+        .map_err(|_| {
+            format!(
+                "the data folder's path is too long for the task service ({}); \
+             use a home folder with a shorter path",
+                socket_path.display()
+            )
+        })
+}
 /// The bound socket and the file that names it.
 #[cfg(unix)]
 fn listen(
@@ -894,15 +913,7 @@ fn listen(
         std::fs::remove_file(&socket_path).map_err(|e| e.to_string())?;
     }
     let listener =
-        std::os::unix::net::UnixListener::bind(&socket_path).map_err(|e| match e.kind() {
-            // The OS caps a socket's path (about 100 bytes) and words it as "shorter than SUN_LEN".
-            std::io::ErrorKind::InvalidInput => format!(
-                "the data folder's path is too long for the task service ({}); \
-             use a home folder with a shorter path",
-                socket_path.display()
-            ),
-            _ => e.to_string(),
-        })?;
+        std::os::unix::net::UnixListener::bind(&socket_path).map_err(|e| e.to_string())?;
     Ok((listener, socket_path))
 }
 
@@ -939,20 +950,28 @@ fn set_timeout(stream: &mut Stream, timeout: std::time::Duration) -> std::io::Re
     stream.set_timeout(timeout)
 }
 
-/// The next same-user connection; `None` skips one that failed.
+/// The next same-user connection; `None` skips one that failed. The machine or this process may
+/// be out of file descriptors for a moment, which must not end the service and the step it runs:
+/// only failures that persist for five seconds are returned, as the Windows pipe does.
 #[cfg(unix)]
 fn accept(listener: &mut std::os::unix::net::UnixListener) -> Result<Option<Stream>, String> {
-    let stream = match listener.accept() {
-        Ok((stream, _)) => stream,
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted
-            ) =>
-        {
+    let mut failures = 0;
+    let stream = loop {
+        let error = match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) => error,
+        };
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted
+        ) {
             return Ok(None);
         }
-        Err(error) => return Err(error.to_string()),
+        failures += 1;
+        if failures == 50 {
+            return Err(error.to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     };
     Ok(crate::peer::authenticate_peer(&stream)
         .is_ok()
