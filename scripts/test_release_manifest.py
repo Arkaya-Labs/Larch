@@ -201,6 +201,7 @@ class DevCi(unittest.TestCase):
     def setUp(self):
         # Every workflow has one green run on the tag's commit, and dev moved on since.
         self.status, self.runs, self.green, self.diff = "ahead", {w: [run(1)] for w in rm.DEV_CI}, {}, None
+        self.recent = {}  # runs on any commit of dev
         self.enterContext(mock.patch.object(rm, "api", self.api))
         self.sleep = self.enterContext(mock.patch.object(rm.time, "sleep"))
 
@@ -212,7 +213,8 @@ class DevCi(unittest.TestCase):
         if path == f"compare/{self.OLD}...{self.TAG}":
             return self.diff
         workflow, query = re.fullmatch(r"actions/workflows/([a-z.-]+)/runs\?branch=dev&event=push&(.*)", path).groups()
-        return {"workflow_runs": self.green.get(workflow, []) if "status=success" in query else self.runs.get(workflow, [])}
+        found = self.green if "status=success" in query else self.runs if "head_sha=" + self.TAG in query else self.recent
+        return {"workflow_runs": found.get(workflow, [])}
 
     def test_a_commit_that_passed_on_dev_is_accepted(self):
         for self.status in ("ahead", "identical"):
@@ -227,11 +229,28 @@ class DevCi(unittest.TestCase):
     def test_the_newest_run_decides_and_a_failure_does_not_wait(self):
         self.runs["macos.yml"] = [run(5, conclusion="failure"), run(6)]
         rm.dev_ci(V, "t")
-        for conclusion in ("failure", "cancelled"):
+        # A run another push cancelled before it started has no failed job to run again.
+        for conclusion, again in (("failure", "107 --failed'"), ("cancelled", "107'")):
             self.runs["macos.yml"] = [run(6), run(7, conclusion=conclusion)]
-            with self.assertRaisesRegex(ValueError, f"macos.yml ended as {conclusion} .*gh run rerun 107 --failed.*from=draft"):
+            with self.assertRaisesRegex(ValueError, f"macos.yml ended as {conclusion} .*gh run rerun {again}.*from=draft"):
                 rm.wait_dev_ci(V, "t", 60)
+        # Nor does it wait for another workflow that is still going.
+        self.runs["ci.yml"] = [run(3, status="in_progress", conclusion=None)]
+        with self.assertRaisesRegex(ValueError, "macos.yml ended as cancelled"):
+            rm.wait_dev_ci(V, "t", 60)
         self.sleep.assert_not_called()
+
+    def test_a_release_stops_before_its_builds_only_for_a_run_that_has_ended_badly(self):
+        self.runs["ci.yml"] = [run(3, status="queued", conclusion=None)]
+        self.assertIn("ci.yml is still running", rm.dev_ci_so_far(V, "t", "build"))
+        self.runs["ci.yml"] = []  # a tag pushed with its merge can be here before the runs are listed
+        self.assertIn("no green run", rm.dev_ci_so_far(V, "t", "build"))
+        self.runs["macos.yml"] = [run(4, conclusion="cancelled")]
+        with self.assertRaisesRegex(ValueError, "macos.yml ended as cancelled .*from=build"):
+            rm.dev_ci_so_far(V, "t", "build")
+        self.status = "diverged"
+        with self.assertRaisesRegex(ValueError, "not on dev"):
+            rm.dev_ci_so_far(V, "t", "build")
 
     def test_a_run_still_going_is_waited_for_until_the_time_is_up(self):
         self.runs["backend-builds.yml"] = [run(2, status="in_progress", conclusion=None)]
@@ -248,6 +267,12 @@ class DevCi(unittest.TestCase):
         self.green = {w: [run(1, sha=self.OLD)] for w in ("macos.yml", "backend-builds.yml")}
         self.diff = {"status": "ahead", "files": [{"filename": "README.md"}, {"filename": "docs/install.md"}]}
         self.assertIn("only docs changed", rm.dev_ci(V, "t")[1])
+        # The code commit before it can still be running.
+        green, self.green = self.green, {}
+        self.recent = {w: [run(1, sha=self.OLD, status="in_progress", conclusion=None)] for w in green}
+        with self.assertRaisesRegex(rm.Pending, "macos.yml is still running on bbbbbbbbbbbb"):
+            rm.dev_ci(V, "t")
+        self.green, self.recent = green, {}
         for extra in ({"filename": "crates/larch/src/main.rs"}, {"filename": "crates/larch/README.md"},
                       {"filename": "docs/build.rs", "previous_filename": "crates/larch/build.rs"},
                       {"filename": "crates/larch/build.rs", "previous_filename": "docs/build.rs"}):
@@ -377,6 +402,14 @@ class Workflow(unittest.TestCase):
                 self.assertEqual(sorted(needs), sorted(order[:order.index(stage)]))
                 self.assertIn("!contains(needs.*.result, 'cancelled')", re.search(r"(?m)^    if: (.*)$", self.JOBS[stage])[1])
 
+
+    def test_the_tag_is_checked_before_the_builds_and_again_before_the_draft(self):
+        self.assertRegex(self.JOBS["version"], r"(?s)actions: read\n.*--on-dev --from \"\$FROM\"\n.*--open-draft\n")
+        self.assertRegex(self.JOBS["draft"], r"(?s)actions: read\n.*--dev-ci 180\n.*--unstage\n.*--upload\n")
+
+    def test_a_tag_has_one_release_run_at_a_time(self):
+        self.assertIn("\nconcurrency:\n", self.TEXT)
+        self.assertIn("\n  group: release-${{ inputs.tag || github.ref_name }}\n  cancel-in-progress: false\n", self.TEXT)
 
     def outputs(self, flavours):
         """Run the version job's own script on a rules.json that declares `flavours`; returns its outputs."""

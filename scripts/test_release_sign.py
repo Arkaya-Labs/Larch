@@ -37,6 +37,7 @@ class FakeGitHub:
         flavours = flavours or {"x86_64-unknown-linux-gnu": ["cpu", "cuda"], "x86_64-pc-windows-msvc": ["cpu"],
                                 "aarch64-apple-darwin": ["cpu"]}
         self.blobs, self.inventory, self.channels, self.ref, self.next = {}, {}, {}, None, 1
+        self.local_tag = "tagged"
         self.release = {"id": 7, "tag_name": "v" + V, "draft": True, "prerelease": False, "assets": [],
                         "upload_url": "https://uploads.github.com/repos/x/releases/7/assets{?name}"}
         components = {"cli": {}, "setup": {}}
@@ -89,6 +90,8 @@ class FakeGitHub:
         if path.startswith("releases/assets/") and method == "DELETE":
             self.release["assets"] = [a for a in self.release["assets"] if str(a["id"]) != path.split("/")[-1]]
             return None
+        if path == "commits/v" + V:
+            return {"sha": "tagged"}
         if path == "releases/7" and method == "PATCH":
             self.release.update(body)
             return self.release
@@ -132,6 +135,7 @@ def signing(gh):
     stack.enter_context(mock.patch.object(rs, "disk_image", lambda path: gh.image))
     stack.enter_context(mock.patch.object(rs, "sign", lambda path, key, comment, primary: pathlib.Path(str(path) + ".minisig").write_text(comment)))
     # The fake version has no tag: the checkout's scripts stand in for the tag's.
+    stack.enter_context(mock.patch.object(rs, "local_tag", lambda version: gh.local_tag))
     stack.enter_context(mock.patch.object(rs, "installers", lambda version, temp: [r.ROOT / "scripts" / n for n in rs.INSTALLERS]))
     return stack
 
@@ -226,7 +230,23 @@ class Shipped(unittest.TestCase):
                 self.assertEqual([p.read_bytes() for p in rs.installers(V, out)], [b"tagged\r\n"] * 2)
                 with self.assertRaises(rs.subprocess.CalledProcessError):
                     rs.installers("9.9.9", out)
+                commit = r.output("git", "-C", str(root), "rev-parse", "HEAD").strip()
+                self.assertEqual((rs.local_tag(V), rs.local_tag("9.9.9")), (commit, None))
 
+    def test_a_local_tag_that_is_not_githubs_is_refused_before_signing(self):
+        # `git fetch --tags` keeps the old one after a tag was moved, and with it the old install scripts.
+        for old in ("elsewhere", None):
+            gh = FakeGitHub()
+            gh.local_tag = old
+            with self.subTest(old=old), tempfile.TemporaryDirectory() as temp, signing(gh):
+                key = pathlib.Path(temp) / "primary.key"
+                key.write_text("secret")
+                record = gate_record(pathlib.Path(temp) / "gates.md", {"cpu-m8", "clean-windows", "clean-linux", "clean-macos"})
+                args = argparse.Namespace(version=V, channel="stable", replace=False, allow_older=False, gate_record=record, secret_key=key)
+                for command in (rs.candidate, rs.publish):
+                    with self.assertRaisesRegex(ValueError, "git fetch --force origin refs/tags/v1.2.3"):
+                        command(args)
+                self.assertEqual((gh.channels, gh.release["draft"]), ({}, True))
 
     def test_a_file_that_differs_from_the_manifest_is_refused_before_signing(self):
         archive = f"cli-x86_64-unknown-linux-gnu-cpu-{V}.tar.zst"
@@ -375,6 +395,12 @@ class CandidateThenPublish(unittest.TestCase):
                          "larch-installer-x86_64-unknown-linux-gnu", "larch-installer-aarch64-apple-darwin.dmg", f"cli-x86_64-unknown-linux-gnu-cuda-{V}.tar.zst"):
                 self.assertEqual(sums[name], hashlib.sha256(gh.asset(name)).hexdigest(), name)
 
+            # Again, as after an answer that was lost: it is finished, and nothing is signed a second time.
+            before = (dict(gh.channels), list(gh.release["assets"]))
+            rs.publish(args)
+            self.assertEqual((gh.channels, gh.release["assets"]), before)
+            # Not finished: the public files are not the ones the channel names.
+            gh.add("manifest.json", gh.asset("manifest.json") + b" ")
             with self.assertRaisesRegex(ValueError, "draft or a candidate"):
                 rs.publish(args)
 
@@ -429,10 +455,13 @@ class CutOff(unittest.TestCase):
                 self.assertEqual((self.gh.release["draft"], self.gh.release["prerelease"]), state)
             command(self.args)
             self.assertEqual(json.loads(self.gh.channels[pointer])["version"], V)
-        # Once its channel names it, a release is finished; a candidate never takes a published one back.
-        for command in (rs.publish, rs.candidate):
-            with self.assertRaisesRegex(ValueError, "draft or a candidate"):
-                command(self.args)
+        # Once its channel names it, a release is finished; a candidate never takes a published one back,
+        # and publish signs it again for nobody.
+        with self.assertRaisesRegex(ValueError, "draft or a candidate"):
+            rs.candidate(self.args)
+        self.args.replace = True
+        with self.assertRaisesRegex(ValueError, "draft or a candidate"):
+            rs.publish(self.args)
 
     def test_a_version_is_signed_again_with_other_files_only_on_request(self):
         rs.candidate(self.args)

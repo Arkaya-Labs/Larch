@@ -34,6 +34,8 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      # The tag's check reads the workflow runs of its commit on dev.
+      actions: read
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
@@ -82,12 +84,13 @@ jobs:
           with Path(os.environ['GITHUB_OUTPUT']).open('a') as stream:
             for key, value in out.items(): stream.write(key+'='+(value if isinstance(value, str) else json.dumps(value))+'\n')
           PY
-      # Its tests are checked last, in the draft job, so the builds overlap with a dev push's CI.
-      - name: Refuse a tag that is not on dev
+      # A run of dev's CI that is still going is waited for in the draft job, so the builds overlap with it.
+      - name: Refuse a tag that is not on dev or already failed there
         env:
           RELEASES_WRITE: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
-        run: python3 scripts/release-manifest.py --version "$VERSION" --on-dev
+          FROM: ${{ inputs.from || 'build' }}
+        run: python3 scripts/release-manifest.py --version "$VERSION" --on-dev --from "$FROM"
       # The jobs below hand files to each other as this draft's assets, not as Actions artifacts:
       # one release outgrows the artifact quota. A re-tag starts from an empty draft; a dispatch from a
       # later stage keeps it, so a packaging fix on dev re-runs only that stage and the ones after it.
