@@ -33,6 +33,11 @@ use crate::{
     workers::Workers,
 };
 
+/// The version of what decides which entries a text gives: this module's prompt and checks, and
+/// the sums and dates they read. Raise it when a change to them would drop, keep or read an entry
+/// otherwise: the store then reads the sources read before it again (`SourceRecord::checks`).
+pub const CHECKS: u32 = 1;
+
 /// Every worker's system prompt. The excerpt is the worker's prompt, as ask-docs renders it
 /// (`Excerpt::render`): its file and section, then each line after its number.
 pub const SYSTEM: &str = "You read one excerpt from the user's money documents: a statement, \

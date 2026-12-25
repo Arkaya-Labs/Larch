@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use super::{
-    Dropped, Entry, EntryId, ID_HEX, Kind, Origin, Source, Summary, Unread,
+    Dropped, Entry, EntryId, ID_HEX, Kind, Origin, Source, Summary, Unread, extract::CHECKS,
     summary::summarize_months,
 };
 
@@ -67,6 +67,11 @@ pub struct SourceRecord {
     /// nothing is read again once another reader is in use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reader: Option<String>,
+    /// The version of the checks its entries passed (`extract::CHECKS`): a source read under an
+    /// older one is read again, as entries it wrongly let through would stand for as long as the
+    /// text did not change. 0 for a record from before records named it.
+    #[serde(default)]
+    pub checks: u32,
 }
 
 /// A source as a refresh finds it.
@@ -221,8 +226,8 @@ impl Store {
     }
 
     /// The sources of `seen` that a refresh reads, with the SHA-256 of their text: those with a
-    /// text not read yet, changed, last read with an error or a failure, `torn`, or found empty
-    /// by another reader (`read_by`).
+    /// text not read yet, changed, last read with an error or a failure, `torn`, read under
+    /// older checks (`SourceRecord::checks`), or found empty by another reader (`read_by`).
     pub fn stale(&self, seen: &[Seen]) -> Vec<(Origin, String)> {
         (seen.iter())
             .filter_map(|s| {
@@ -232,6 +237,7 @@ impl Store {
                     &r.sha256 == sha256
                         && r.error.is_none()
                         && r.failed.is_none()
+                        && r.checks >= CHECKS
                         && !self.torn.contains(&s.origin)
                         && !self.empty_from_another(r)
                 });
@@ -463,6 +469,7 @@ impl Next {
             error,
             failed: None,
             reader: self.reader.clone(),
+            checks: CHECKS,
         });
         self.entries.extend(read.entries);
     }
