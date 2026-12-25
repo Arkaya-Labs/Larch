@@ -21,6 +21,7 @@
 //! controllers, f32 in the file, run in f32 (`gemm_ex`), as llama.cpp keeps them. Linear layers take
 //! `mmvq` in slices of 16 rows (quant weights) or `gemm` (f16 copies of float weights).
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -524,9 +525,10 @@ const BF16_TYPE: u32 = gguf::BF16;
 
 impl Inkling {
     /// Loads an `inkling2_loop` GGUF onto `dev` with scratch for `max_rows` rows a step, checking
-    /// every hyperparameter, tensor name, shape, type and byte count against llama.cpp's loader. A type
-    /// larch has no dtype for is `UnsupportedQuant`; NVFP4 experts load everywhere but run only on the
-    /// CPU devices for now (a GPU answers their first op `Unsupported`).
+    /// every hyperparameter, tensor name, shape, type and byte count against llama.cpp's loader.
+    /// A tensor this port does not read is `BadGguf(TENSOR)`. A type larch has no dtype for is
+    /// `UnsupportedQuant`; NVFP4 experts load everywhere but run only on the CPU devices for now (a GPU
+    /// answers their first op `Unsupported`).
     pub fn load(
         path: &Path,
         dev: &Device,
@@ -770,6 +772,13 @@ impl Inkling {
                 gain,
                 forget,
             });
+        }
+
+        // Every tensor is read or the file is refused: a `.scale` of a weight other than the experts
+        // would be left out of its products, and the logits be wrong with no error.
+        let read: HashSet<&str> = plan.iter().map(|p| p.0.as_str()).collect();
+        if let Some(t) = (g.tensors.iter()).find(|t| !read.contains(t.name.as_str())) {
+            return Err(LoadError::BadGguf(code::TENSOR, g.data_offset + t.offset));
         }
 
         // The upload: each copied tensor read from the file, widened or narrowed to its device float
