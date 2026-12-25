@@ -1130,4 +1130,5 @@ fn inkling_reports_its_file_wrap() {
         let model = Inkling::load(&path, &dev, &s, ROWS).unwrap();
         assert_eq!(model.file_mapped(), metal, "device {ordinal}");
     }
+    std::fs::remove_file(&path).unwrap();
 }
