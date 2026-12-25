@@ -1202,6 +1202,7 @@ fn inkling_image_chat_is_llama_cpps() {
     let lines = std::fs::read_to_string(var("LARCH_VISION_PROMPTS")).unwrap();
     const MEDIA: &str = "<__media__>";
     let mark = "\u{FFFC}";
+    assert_eq!(lines.lines().count(), d.prompts.len(), "chats and prompts");
     for (i, (line, p)) in lines.lines().zip(&d.prompts).enumerate() {
         let j: serde_json::Value = serde_json::from_str(line).unwrap();
         let messages: Vec<ToolMessage> = (j["messages"].as_array().unwrap().iter())
