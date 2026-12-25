@@ -7348,7 +7348,7 @@ fn a_follow_up_about_a_linked_document_is_not_refused() {
         a.read_documents(l, &AtomicBool::new(false), &mut |_| {}, &mut || {})
             .unwrap()
     };
-    read(&mut agent, &[url.clone()]);
+    read(&mut agent, std::slice::from_ref(&url));
     fake.say("It is about rivers.");
     events(agent.turn("what is it about?").unwrap());
     read(&mut agent, &[]);
