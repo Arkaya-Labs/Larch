@@ -1058,6 +1058,34 @@ fn a_steps_attempts_add_up_and_its_rate_needs_every_count() {
     assert_eq!(model.name("run", "s1"), "s1");
 }
 
+/// "Edit steps" writes each step's instruction; one that calls a tool has none to write.
+#[test]
+fn steps_that_call_a_tool_are_not_offered_for_editing() {
+    let mut model = Model::default();
+    let written = record("run", 3, "succeeded");
+    let planned = Record {
+        has_initial_graph: false,
+        ..written.clone()
+    };
+    model.replace(vec![planned.clone()]);
+    assert!(model.can_edit_steps(&written), "its ids are its text");
+    assert!(!model.can_edit_steps(&planned), "no step says what it does");
+    assert!(model.can_edit_steps(&goal_only()));
+    let mut names: std::collections::BTreeMap<_, _> =
+        [("collect".to_string(), "Collect the notes".to_string())].into();
+    model.set_names("run", names.clone());
+    assert!(!model.can_edit_steps(&planned), "summarize calls a tool");
+    names.insert("summarize".into(), "Sum them up".into());
+    model.set_names("run", names);
+    assert!(model.can_edit_steps(&planned));
+    let mut joined = planned;
+    joined.nodes.push(StepNode {
+        kind: "join",
+        ..step("join", &["collect", "summarize"])
+    });
+    assert!(model.can_edit_steps(&joined), "a join is no step to write");
+}
+
 #[test]
 fn a_steps_time_reads_in_its_largest_units() {
     use tasks_model::duration;

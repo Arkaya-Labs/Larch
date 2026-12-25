@@ -2422,7 +2422,9 @@ fn step_detail(s: &Ecl, record: &Record, th: &Theme, cx: &mut Context<Ecl>) -> D
         .filter(|n| n.kind == "step")
         .map(|n| s.tasks.name(&record.id, &n.id).to_owned())
         .collect();
-    let can_edit = (ended || unstarted) && crate::tasks_model::can_author(s.tasks.capabilities);
+    let can_edit = (ended || unstarted)
+        && crate::tasks_model::can_author(s.tasks.capabilities)
+        && s.tasks.can_edit_steps(record);
     let can_chat = ended && (record.result.is_some() || !record.results.is_empty());
     let can_review = s.tasks.to_review(record);
     let can_rerun = ended

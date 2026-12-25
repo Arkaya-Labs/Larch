@@ -933,6 +933,20 @@ impl Model {
             .map_or(step, String::as_str)
     }
 
+    /// Whether run `r`'s steps can be written out as a new task's. The service names no
+    /// instruction for a planned step that calls a tool: written as its id, it would become a
+    /// step the model only talks about.
+    pub fn can_edit_steps(&self, r: &Record) -> bool {
+        let names = self.names.get(&r.id).filter(|names| !names.is_empty());
+        match names {
+            Some(names) => (r.nodes.iter())
+                .filter(|n| n.kind == "step")
+                .all(|n| names.contains_key(&n.id)),
+            // Not planned yet: the steps the user wrote, whose ids are their text, or none.
+            None => r.has_initial_graph || r.nodes.is_empty(),
+        }
+    }
+
     /// A run's steps' time and tokens, by step.
     pub fn timings(&self, run_id: &str) -> std::collections::BTreeMap<String, StepTiming> {
         self.attempts
