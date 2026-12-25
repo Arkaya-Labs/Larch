@@ -331,7 +331,7 @@ const NAMES_START: [&str; 40] = [
 /// Words that say what kind of thing a name's thing is, which name none of their own.
 // ponytail: a word list, as "Cayman" alone must still be a "Porsche Cayman"; add the word a brief
 // kept wrong pages for
-const GENERIC: [&str; 40] = [
+const GENERIC: [&str; 41] = [
     "tower",
     "bridge",
     "river",
@@ -343,6 +343,7 @@ const GENERIC: [&str; 40] = [
     "street",
     "road",
     "house",
+    "home",
     "building",
     "hall",
     "museum",
@@ -4298,6 +4299,7 @@ mod tests {
             "Harbor Tower",
             "Eiffel Tower facts\nThe tower opened in 1889."
         ));
+        assert!(!keeps("Google Home", "A smart home\nHow to wire a home."));
         assert!(keeps(
             "Harbor Tower",
             "Facts\nThe Harbor Tower opened in 1931."
