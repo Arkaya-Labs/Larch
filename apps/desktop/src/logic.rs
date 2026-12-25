@@ -1305,6 +1305,12 @@ fn block_start(t: &str) -> bool {
         || math_open(t).is_some()
 }
 
+/// Whether a table's header and the rule under it start at `lines[i]`.
+fn table_at(lines: &[&str], i: usize) -> bool {
+    lines[i].contains('|')
+        && (lines.get(i + 1)).is_some_and(|n| TABLE_SEP.is_match(n) && n.contains(['|', ':']))
+}
+
 /// A table row's cells: split on `|` outside code, its outer pipes dropped.
 fn cells(line: &str) -> Vec<String> {
     let t = line.trim();
@@ -1316,7 +1322,7 @@ fn cells(line: &str) -> Vec<String> {
     };
     let mut out = vec![String::new()];
     let (mut code, mut esc) = (false, false);
-    for c in t.chars() {
+    for (i, c) in t.char_indices() {
         let cell = out.last_mut().expect("one cell at least");
         match c {
             '|' if !code && !esc => out.push(String::new()),
@@ -1325,7 +1331,8 @@ fn cells(line: &str) -> Vec<String> {
                 cell.push('|');
             }
             '`' => {
-                code = !code;
+                // Code opens only where it closes: "Ctrl+`" is a key.
+                code = !code && t[i + 1..].contains('`');
                 cell.push(c);
             }
             _ => cell.push(c),
@@ -1401,11 +1408,7 @@ pub fn md_blocks(text: &str) -> Vec<Block> {
             out.push(Block::Quote(quote));
             continue;
         }
-        if t.contains('|')
-            && lines
-                .get(i + 1)
-                .is_some_and(|n| TABLE_SEP.is_match(n) && n.contains(['|', ':']))
-        {
+        if table_at(&lines, i) {
             let head = cells(t);
             let align = cells(lines[i + 1])
                 .iter()
@@ -1443,7 +1446,7 @@ pub fn md_blocks(text: &str) -> Vec<Block> {
                     }
                     break;
                 }
-                if k > i && block_start(ln.trim_start()) {
+                if k > i && (block_start(ln.trim_start()) || table_at(&lines, k)) {
                     break;
                 }
                 if let Some(m) = LI.captures(ln) {
@@ -1483,12 +1486,7 @@ pub fn md_blocks(text: &str) -> Vec<Block> {
                 break;
             }
             // A table starts under the line before it, not under the paragraph.
-            if k > i
-                && ln.contains('|')
-                && lines
-                    .get(k + 1)
-                    .is_some_and(|n| TABLE_SEP.is_match(n) && n.contains(['|', ':']))
-            {
+            if k > i && table_at(&lines, k) {
                 break;
             }
             para.push(ln.to_owned());
@@ -2552,6 +2550,26 @@ mod tests {
                 Block::Para(vec!["Next".into()])
             ]
         );
+    }
+
+    /// A table right under a list step is a table, and the list goes on after it.
+    #[test]
+    fn a_table_under_a_list_step_is_a_table() {
+        let b = md_blocks("1. Compare:\n   | a | b |\n   |---|---|\n   | 1 | 2 |\n2. Pick one");
+        let [
+            Block::List(first),
+            Block::Table { head, rows, .. },
+            Block::List(next),
+        ] = &b[..]
+        else {
+            panic!("{b:?}")
+        };
+        assert_eq!(first[0].text, "Compare:");
+        assert_eq!((head.len(), rows.len()), (2, 1));
+        assert_eq!(next[0].mark.as_deref(), Some("2."));
+        // A lone backtick in a row is a key, not the start of code.
+        assert_eq!(cells("| Ctrl+` | Toggle |"), ["Ctrl+`", "Toggle"]);
+        assert_eq!(cells("| `a|b` | ` | c |"), ["`a|b`", "`", "c"]);
     }
 
     /// Only web addresses open on a click; brackets in an address stay in it.
