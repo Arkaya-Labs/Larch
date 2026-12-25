@@ -1,6 +1,7 @@
 // larch_buffer_wrap_host on GPU 0 over page-locked host memory (larch_buffer_alloc_host): mmvq_id over a wrapped range
 // of Q4_K and Q8_0 experts writes the same bytes as the same call over a device copy of them, and freeing the wrap
-// leaves the host buffer whole. A malloc'd pointer and a range past the host buffer are UNSUPPORTED. 77 (skip) where
+// leaves the host buffer whole. A wrap is read only: an upload or a buffer_copy into it is INVALID_ARG and changes
+// nothing. A malloc'd pointer and a range past the host buffer are UNSUPPORTED. 77 (skip) where
 // there is no GPU or it keeps no host buffers, or (Metal, others) wraps only what it wraps already.
 #include <cstdio>
 #include <cstdlib>
@@ -86,6 +87,9 @@ int main() {
     larch_buffer* bad = nullptr;
     CHECK(larch_buffer_wrap_host(dev, plain.data(), plain.size(), &bad) == LARCH_ERR_UNSUPPORTED);
     CHECK(larch_buffer_wrap_host(dev, h + at, held - at + 1, &bad) == LARCH_ERR_UNSUPPORTED);
+    CHECK(larch_upload(s, wrapped, 0, plain.data(), 64) == LARCH_ERR_INVALID_ARG);
+    CHECK(larch_buffer_copy(s, copy, 64, wrapped, 0, 64) == LARCH_ERR_INVALID_ARG);
+    OK(larch_stream_sync(s));
     larch_buffer_free(wrapped);
     CHECK(std::memcmp(h + at, w.data(), w.size()) == 0);  // the host buffer outlives its wrap, whole
     larch_buffer_free(io_buf);

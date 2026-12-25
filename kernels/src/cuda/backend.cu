@@ -30,7 +30,8 @@ larch_status status_of(cudaError_t e) {
     // failure or timeout, device assert, misaligned address, illegal instruction, invalid PC. The
     // rest of the range is peer access, host registration and cooperative launch, which it never
     // calls. A range because hipify has no HIP names for several, and HIP keeps CUDA's numbers.
-    default: return e >= 700 && e < 800 ? LARCH_ERR_DEVICE_LOST : LARCH_ERR_DRIVER;
+    // 226, a contained hardware error, is as sticky, and by number too: hipify fails on a name it does not know.
+    default: return (e >= 700 && e < 800) || e == 226 ? LARCH_ERR_DEVICE_LOST : LARCH_ERR_DRIVER;
   }
 }
 
@@ -383,7 +384,8 @@ static larch_status stream_sync(larch_stream* vs) {
 static larch_status upload(larch_stream* vs, larch_buffer* vb, uint64_t off, const void* src, uint64_t bytes) {
   auto* s = static_cast<stream*>(vs);
   const buffer* b = in_range(s, vb, off, src, bytes);
-  if (!b) return vv_fail(LARCH_ERR_INVALID_ARG, "upload: bad buffer, source or range");
+  if (!b || b->wrapped)
+    return vv_fail(LARCH_ERR_INVALID_ARG, "upload: bad buffer, source or range, or a read-only wrapped buffer");
   if (cudaError_t e = cudaSetDevice(s->ordinal)) return fail(e, "cudaSetDevice");
   if (larch_status st = not_capturing(s, "upload")) return st;
   if (bytes && pinned_holds(src, bytes)) {
@@ -432,7 +434,8 @@ static larch_status buffer_copy(larch_stream* vs, const larch_buffer* vsrc, uint
   auto* s = static_cast<stream*>(vs);
   const buffer* src = in_range(s, vsrc, src_off, nullptr, 0);
   const buffer* dst = in_range(s, vdst, dst_off, nullptr, 0);
-  if (!src || !dst) return vv_fail(LARCH_ERR_INVALID_ARG, "buffer_copy: not this device's buffers");
+  if (!src || !dst || dst->wrapped)
+    return vv_fail(LARCH_ERR_INVALID_ARG, "buffer_copy: not this device's buffers, or a read-only wrapped target");
   if (!bytes) return LARCH_OK;
   if (cudaError_t e = cudaSetDevice(s->ordinal)) return fail(e, "cudaSetDevice");
   if (cudaError_t e = cudaMemcpyAsync(dst->ptr + dst_off, src->ptr + src_off, bytes, cudaMemcpyDeviceToDevice, s->s))
