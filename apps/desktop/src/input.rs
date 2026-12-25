@@ -231,9 +231,11 @@ impl TextInput {
         else {
             return 0;
         };
+        // Kept inside the paragraph's rows: past the last, gpui answers with its first byte.
+        let last = self.line_height * (line.wrap_boundaries().len() as f32 + 0.5);
         let i = line
             .closest_index_for_position(
-                point(local.x, (local.y - *top).max(px(0.))),
+                point(local.x, (local.y - *top).clamp(px(0.), last)),
                 self.line_height,
             )
             .unwrap_or_else(|e| e);
@@ -241,6 +243,8 @@ impl TextInput {
         floor_char(&self.text, start + i.min(line.len()))
     }
 
+    /// The row above or below the cursor; past the first row the text's start, past the last its
+    /// end.
     fn vertical(&mut self, down: bool, cx: &mut Context<Self>) {
         let Some(p) = self.position(self.cursor()) else {
             return;
@@ -254,6 +258,8 @@ impl TextInput {
             };
         let o = if y < px(0.) {
             0
+        } else if y > height(&self.lines, self.line_height) {
+            self.text.len()
         } else {
             self.index_at(point(
                 b.left() + p.x - self.scroll_x,
@@ -1015,6 +1021,137 @@ pub fn bindings() -> Vec<gpui::KeyBinding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page that scrolls, with one field in a box on it.
+    struct Page {
+        field: Entity<TextInput>,
+        /// The box's height: the field's own rows when None.
+        tall: Option<Pixels>,
+        scroll: gpui::ScrollHandle,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("page")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .text_size(px(10.))
+                .line_height(px(20.))
+                // The test window's letters are 6 px wide: 20 to a row.
+                .child(
+                    div()
+                        .w(px(124.))
+                        .when_some(self.tall, |d, h| d.h(h))
+                        .child(self.field.clone()),
+                )
+                .child(div().h(px(5000.)))
+        }
+    }
+
+    type Cx<'a> = &'a mut gpui::VisualTestContext;
+
+    /// A window with the keys on one field that holds `text`, its caret at the end; one in a
+    /// `tall` box fills it.
+    fn shown<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        multiline: bool,
+        tall: Option<f32>,
+        text: &str,
+    ) -> (Entity<Page>, Entity<TextInput>, Cx<'a>) {
+        cx.update(|cx| cx.bind_keys(bindings()));
+        let th = Theme::light(crate::prefs::Prefs::default().light);
+        let (page, cx) = cx.add_window_view(|w, cx| {
+            let field = cx.new(|cx| TextInput::new(cx, "", multiline, 3, th));
+            field.update(cx, |i, cx| {
+                i.fill = tall.is_some();
+                i.set_text(text, cx);
+            });
+            w.focus(&field.focus_handle(cx));
+            Page {
+                field,
+                tall: tall.map(px),
+                scroll: gpui::ScrollHandle::new(),
+            }
+        });
+        let field = page.update(cx, |p, _| p.field.clone());
+        (page, field, cx)
+    }
+
+    /// Presses `keys`, written with `M` for this system's command key and `W` for its word key.
+    fn press(cx: Cx, keys: &str) {
+        let (m, w) = if cfg!(target_os = "macos") {
+            ("cmd", "alt")
+        } else {
+            ("ctrl", "ctrl")
+        };
+        cx.simulate_keystrokes(&keys.replace('M', m).replace('W', w));
+    }
+
+    /// The field's text with `|` at its caret and `[` at the other end of a selection.
+    fn state(field: &Entity<TextInput>, cx: Cx) -> String {
+        field.update(cx, |i, _| {
+            let mut t = i.text.clone();
+            let (caret, other) = match i.reversed {
+                true => (i.sel.start, i.sel.end),
+                false => (i.sel.end, i.sel.start),
+            };
+            t.insert(caret, '|');
+            if other != caret {
+                t.insert(other + usize::from(other > caret), '[');
+            }
+            t
+        })
+    }
+
+    /// The middle of the character at byte `o` of the field's text, in the window.
+    fn on(field: &Entity<TextInput>, o: usize, cx: Cx) -> Point<Pixels> {
+        field.update(cx, |i, _| {
+            let (p, b) = (i.position(o).unwrap(), i.bounds.unwrap());
+            point(
+                b.left() + p.x + px(3.) - i.scroll_x,
+                b.top() + p.y + px(10.) - i.scroll,
+            )
+        })
+    }
+
+    /// Down past the last row goes to the end of the text and Up past the first to its start;
+    /// between them a row at a time, wrapped rows too.
+    #[gpui::test]
+    fn up_and_down_past_the_text_go_to_its_ends(cx: &mut gpui::TestAppContext) {
+        let (_page, field, cx) = shown(cx, true, None, "hello world");
+        press(cx, "down");
+        assert_eq!(state(&field, cx), "hello world|");
+        press(cx, "left left down");
+        assert_eq!(state(&field, cx), "hello world|");
+        press(cx, "left left up");
+        assert_eq!(state(&field, cx), "|hello world");
+
+        // Rows of 20: "aaaa … dddd ", "eeee … hhhh ", "iiii".
+        let long = "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii";
+        field.update(cx, |i, cx| i.set_text(long, cx));
+        cx.run_until_parked();
+        press(cx, "left left down");
+        assert_eq!(state(&field, cx), format!("{long}|"));
+        press(cx, "left left up");
+        assert_eq!(state(&field, cx), long.replace("eeee", "ee|ee"));
+        press(cx, "down down");
+        assert_eq!(state(&field, cx), format!("{long}|"));
+    }
+
+    /// A click below the last line lands on that line, not at its start.
+    #[gpui::test]
+    fn a_click_below_the_text_lands_on_its_last_line(cx: &mut gpui::TestAppContext) {
+        let (_page, field, cx) = shown(cx, true, Some(200.), "one\ntwo words");
+        let mut at = on(&field, "one\ntwo".len(), cx);
+        at.y += px(100.);
+        cx.simulate_click(at - point(px(2.), px(0.)), Default::default());
+        assert_eq!(state(&field, cx), "one\ntwo| words");
+        at.x += px(90.);
+        cx.simulate_click(at, Default::default());
+        assert_eq!(state(&field, cx), "one\ntwo words|");
+    }
 
     /// A one-line field follows its cursor sideways, by no more than it must, and not at all while
     /// its text fits.
