@@ -66,9 +66,10 @@ pub fn making_left(frac: f64, secs: f64) -> String {
         return pct;
     }
     let left = secs * (1. - frac) / frac;
-    match left < 90. {
-        true => format!("{pct} · {left:.0} s left"),
-        false => format!("{pct} · {:.0} min left", left / 60.),
+    match left {
+        ..90. => format!("{pct} · {left:.0} s left"),
+        ..7200. => format!("{pct} · {:.0} min left", left / 60.),
+        _ => format!("{pct} · {:.0} h left", left / 3600.),
     }
 }
 
@@ -96,7 +97,7 @@ pub fn gb(b: u64) -> String {
 
 /// A count as "2.1M", "640k" or "12".
 pub fn fmt_k(n: u64) -> String {
-    if n >= 1_000_000 {
+    if n >= 999_500 {
         format!("{:.1}M", n as f64 / 1e6)
     } else if n >= 1000 {
         format!("{}k", (n as f64 / 1e3).round())
@@ -427,7 +428,7 @@ re!(
     SOURCE,
     r#"^\[(\d+)\]\s+(.*?)(https?://\S+?)(?:,?\s+["“]([\s\S]*)["”])?\s*$"#
 );
-re!(HEADING, r"^(#{1,4})\s+(.+)$");
+re!(HEADING, r"^(#{1,6})\s+(.+?)(?:\s+#+)?\s*$");
 re!(PAPER, r"^\[(\d+)\]\s+(.+?)( \(key parts read\))?$");
 re!(
     WARN,
@@ -1304,7 +1305,7 @@ fn math_block(lines: &[&str], i: usize, unclosed: &mut bool) -> Option<(String, 
 
 fn block_start(t: &str) -> bool {
     fence(t).is_some()
-        || HEADING.is_match(t) && t.chars().take_while(|c| *c == '#').count() <= 4
+        || HEADING.is_match(t)
         || RULE.is_match(t)
         || QUOTE.is_match(t)
         || math_open(t).is_some()
@@ -1768,6 +1769,7 @@ mod tests {
         assert_eq!(super::making_left(0.01, 5.), "1 %");
         assert_eq!(super::making_left(0.5, 30.), "50 % · 30 s left");
         assert_eq!(super::making_left(0.25, 120.), "25 % · 6 min left");
+        assert_eq!(super::making_left(0.1, 2000.), "10 % · 5 h left");
         assert!(!super::FASTER_NOTE.to_lowercase().contains("repack"));
         assert!(
             !super::FASTER_NOTE.contains('%'),
@@ -2452,6 +2454,15 @@ mod tests {
             }
         );
         assert_eq!(b[4], Block::List(vec![li(0, Some("1."), "first")]));
+        assert_eq!(
+            md_blocks("text\n##### Five\n###### Six ##\n## Learn C#"),
+            [
+                Block::Para(vec!["text".into()]),
+                Block::Heading(5, "Five".into()),
+                Block::Heading(6, "Six".into()),
+                Block::Heading(2, "Learn C#".into()),
+            ]
+        );
         let split = md_blocks("3. three\n4. four");
         assert_eq!(
             split[0],
@@ -2895,6 +2906,10 @@ mod tests {
         assert_eq!(gb(14_066_017_894), "13.1 GB");
         assert_eq!(fmt_k(2_100_000), "2.1M");
         assert_eq!(fmt_k(640_400), "640k");
+        assert_eq!(
+            (fmt_k(999_499), fmt_k(999_500)),
+            ("999k".into(), "1.0M".into())
+        );
         assert_eq!(fmt_v(0.85), "0.85");
         assert_eq!(fmt_v(1024.), "1024");
         assert_eq!(ago(0, 7_300_000), "2 h ago");
