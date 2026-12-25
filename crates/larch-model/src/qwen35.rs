@@ -156,6 +156,70 @@ impl Hybrid {
         self.recurrent.iter().filter(|&&r| r).count() as u32
     }
 
+    /// A load on a device without the Gated DeltaNet ops (HIP so far) is refused here with
+    /// `UnsupportedArch`, not at its first step, whose error ends the engine: one row of zeros through
+    /// `larch_gdn_conv` and `larch_gdn`, at the layers' own widths, in buffers freed after.
+    pub(super) fn refuse_unsupported(
+        &self,
+        eps: f32,
+        dev: &Device,
+        s: &Stream,
+    ) -> Result<(), LoadError> {
+        if self.gdn_layers() == 0 {
+            return Ok(());
+        }
+        let (ch, v) = (self.channels(), i64::from(self.v_heads));
+        let zeros = |bytes: u64| {
+            let b = Buffer::alloc(dev, bytes)?;
+            s.upload(&b, 0, &vec![0u8; bytes as usize])?;
+            Ok::<_, KError>(b)
+        };
+        let ran = (|| {
+            let (conv, ssm) = self.slot_bytes();
+            let (conv, ssm) = (zeros(conv)?, zeros(ssm)?);
+            let state = GdnState {
+                conv: &conv,
+                ssm: &ssm,
+                n_slots: 1,
+                n_layers: 1,
+                kernel: self.kernel,
+                k_heads: self.k_heads,
+                v_heads: self.v_heads,
+                head_dim: self.head_dim,
+            };
+            let kernel = i64::from(self.kernel);
+            let (x, w, row) = (
+                zeros(DType::F16.bytes(ch as u64))?,
+                zeros(DType::F32.bytes((ch * kernel) as u64))?,
+                zeros(DType::F32.bytes(v as u64))?,
+            );
+            let (qkv, out) = (zeros(x.bytes())?, zeros(x.bytes())?);
+            let (slot, len) = (zeros(4)?, zeros(4)?);
+            s.upload(&len, 0, &1i32.to_le_bytes())?;
+            let (x, w) = (
+                Tensor::new(&x, 0, DType::F16, &[1, ch])?,
+                Tensor::new(&w, 0, DType::F32, &[ch, kernel])?,
+            );
+            let qkv = Tensor::new(&qkv, 0, DType::F16, &[1, ch])?;
+            let out = Tensor::new(&out, 0, DType::F16, &[1, self.v_dim()])?;
+            let (rows, vector) = (
+                Tensor::new(&row, 0, DType::F32, &[1, v])?,
+                Tensor::new(&row, 0, DType::F32, &[v])?,
+            );
+            let slot = Tensor::new(&slot, 0, DType::I32, &[1])?;
+            let len = Tensor::new(&len, 0, DType::I32, &[1])?;
+            ops::gdn_conv(s, &x, &w, &state, 0, &slot, &len, None, &qkv)?;
+            ops::gdn(
+                s, &qkv, &rows, &rows, &vector, &vector, eps, &state, 0, &slot, &len, None, &out,
+            )?;
+            s.sync()
+        })();
+        match ran {
+            Err(KError::Unsupported) => Err(LoadError::UnsupportedArch),
+            r => r.map_err(backend),
+        }
+    }
+
     /// Bytes of one slot of one layer: conv (f16) and ssm (f32).
     fn slot_bytes(&self) -> (u64, u64) {
         let hd = u64::from(self.head_dim);
