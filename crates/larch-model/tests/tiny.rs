@@ -2766,3 +2766,47 @@ fn nvfp4_outside_inkling_is_refused() {
     .err();
     assert_eq!(err, Some(LoadError::UnsupportedQuant(40)));
 }
+
+/// A bias no load applies (the attention output's, the feed-forward's, the output's) refuses the
+/// file, which would answer wrongly without it, in every arch's trunk and in the MTP block a load
+/// takes. One past the layers a load takes, a vision tower's or an unknown tensor does not.
+#[test]
+fn a_bias_no_load_applies_is_refused() {
+    let with = |file: &[u8], name: &str| {
+        edit_bytes(file, |_, t| {
+            t.push((name.into(), vec![32], 0, [0, 0, 0x80, 0x3f].repeat(32)))
+        })
+    };
+    let refused = Some(LoadError::UnsupportedArch);
+    let hybrids = [Arch::Qwen35, Arch::Qwen35Moe, Arch::Qwen4];
+    for arch in ARCHS.into_iter().chain(hybrids) {
+        let file = tiny::gguf(arch, 1);
+        for (name, taken) in [
+            ("blk.0.attn_output.bias", false),
+            ("blk.1.ffn_down.bias", false),
+            ("output.bias", false),
+            ("output_norm.bias", false),
+            ("blk.2.attn_output.bias", true),
+            ("v.blk.0.attn_out.bias", true),
+            ("blk.0.no_such_tensor.weight", true),
+        ] {
+            let err = load(&with(&file, name), "bias").err();
+            assert_eq!(err, refused.filter(|_| !taken), "{arch:?} {name}");
+        }
+    }
+    for arch in hybrids {
+        let file = with(&tiny::gguf_mtp(arch, 1), "blk.2.nextn.eh_proj.bias");
+        assert!(
+            load(&file, "mtp-bias").is_ok(),
+            "{arch:?} without its block"
+        );
+        let block = |file: &[u8]| {
+            load_by(file, "mtp-bias", |p, d, s| {
+                Transformer::load_mtp(p, d, s, MAX_ROWS, Placement::default())
+            })
+            .err()
+        };
+        assert_eq!(block(&tiny::gguf_mtp(arch, 1)), None, "{arch:?}");
+        assert_eq!(block(&file), refused, "{arch:?} with its block");
+    }
+}

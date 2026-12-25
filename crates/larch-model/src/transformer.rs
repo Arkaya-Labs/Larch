@@ -1412,6 +1412,26 @@ fn used_spans(g: &Gguf, layers: u32) -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// The first bias in `g`, of its first `layers` layers or of the output, that no load applies.
+/// llama.cpp adds the ones a `llama` file may hold (attention output, feed-forward), so a load that
+/// passed over it would give wrong logits and no error; any other file with a bias its graph has no
+/// place for, llama.cpp refuses. Other tensors a load passes over (a drafter's, a vision tower's)
+/// change no logits.
+fn unused_bias(g: &Gguf, layers: u32) -> Option<&gguf::TensorInfo> {
+    g.tensors.iter().find(|t| {
+        let Some(name) = t.name.strip_suffix(".bias") else {
+            return false;
+        };
+        match name.strip_prefix("blk.").and_then(|r| r.split_once('.')) {
+            Some((i, rest)) => {
+                i.parse::<u32>().is_ok_and(|i| i < layers)
+                    && !matches!(rest, "attn_q" | "attn_k" | "attn_v" | "ssm_dt")
+            }
+            None => name.starts_with("output"),
+        }
+    })
+}
+
 /// LARCH_ROUTE_SHARE=1: every eager step logs its MoE routes and prints how far its rows share
 /// experts ([`Transformer::print_route_share`]). A measuring switch: it reads each step's routes
 /// back as the step ends, one more wait a step, so its timings are not a plain run's.
@@ -2018,6 +2038,10 @@ impl Transformer {
         let nextn = mtp
             && cfg.arch.hybrid()
             && g.tensor(&format!("blk.{n}.nextn.eh_proj.weight")).is_some();
+        if let Some(t) = unused_bias(&g, n + u32::from(nextn)) {
+            eprintln!("larch: {}: no support for this bias", t.name);
+            return Err(LoadError::UnsupportedArch);
+        }
         // Whole host layers or split ones, never both: they share the host experts' buffer.
         let host_layers = match plan {
             None => moe.map_or(0, |_| place.cpu_expert_layers.min(cfg.n_layers)),
