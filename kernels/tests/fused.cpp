@@ -309,7 +309,8 @@ static void moe_in(int shared, int64_t rows, bool planes = false, uint64_t gate_
   if (gate_at && f == LARCH_ERR_UNSUPPORTED)
     refused(name, all(got) == before);
   else
-    judge(name, f, us, all(want), all(got), rows > 8 || (sh && iq(shared)));  // the router's gemm
+    // The router's gemm; h's rows in the 48 KB of shared memory a CUDA block may have, less norm_proj_k's own.
+    judge(name, f, us, all(want), all(got), rows > 8 || 2 * rows * D >= 48 * 1024 || (sh && iq(shared)));
   release();
 }
 
@@ -791,6 +792,14 @@ int main() {
       moe_in(t, r);
       moe_in_unnormed(t, r);
       for (const int gate : {0, 2}) proj_add(t, gate, r);
+    }
+  // ... rows that fill a CUDA block's 48 KB of shared memory to the byte, which must run or be refused, never fail the
+  // launch, and the row count below, which must run ...
+  EXPERTS = 8, SLOTS = 4;
+  for (const int64_t r : {4, 6, 8})
+    for (const int64_t rows : {r - 1, r}) {
+      D = 24576 / r;
+      moe_in(-1, rows);
     }
   // ... an odd N: 255 expert columns for gate and up, 255 output rows for proj_add ...
   D = 512, EF = 255, SF = 256, EXPERTS = 8, SLOTS = 4;
