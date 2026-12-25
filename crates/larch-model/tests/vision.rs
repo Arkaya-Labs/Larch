@@ -417,10 +417,27 @@ fn pixels_cut_tiles_then_the_overview() {
     assert_eq!(px.patches.len(), 7 * 1024 * 588);
     // A uniform image normalizes to one value per channel everywhere, padding aside.
     let grey = Pixels::new(&Rgb::filled(300, 200, [128, 128, 128]), &c);
-    let v = (128.0f32 / 255.0 - 0.485) / 0.229;
+    let norm = |v: u8| (f32::from(v) / 255.0 - 0.485) / 0.229;
     assert_eq!(grey.tiles, 1);
     assert!(grey.patches[..196].iter().all(|&h| h == grey.patches[0]));
-    assert!((half(v) - v).abs() < 1e-3);
+    let red = f16_to_f32(grey.patches[0]);
+    assert!((red - norm(128)).abs() < 1e-3, "{red}");
+    // 3 x 2 tiles, each of its own shade: row by row, each row left to right, then the overview,
+    // whose first and last patches are the image's corners.
+    let mut img = Rgb::filled(3 * 448, 2 * 448, [0; 3]);
+    for (i, p) in img.data.chunks_exact_mut(3).enumerate() {
+        let (x, y) = (i % (3 * 448) / 448, i / (3 * 448) / 448);
+        p.fill(40 * (3 * y + x) as u8);
+    }
+    let px = Pixels::new(&img, &c);
+    let tiles: Vec<&[u16]> = px.patches.chunks_exact(1024 * 588).collect();
+    assert_eq!((px.tiles, tiles.len()), (7, 7));
+    let ends = |t: &[u16]| [t[0], t[1023 * 588]].map(f16_to_f32);
+    for (t, shades) in (0..6).map(|i| [40 * i; 2]).chain([[0, 200]]).enumerate() {
+        for (got, want) in ends(tiles[t]).into_iter().zip(shades.map(norm)) {
+            assert!((got - want).abs() < 1e-3, "tile {t}: {got}, not {want}");
+        }
+    }
     // 10000 x 10 and 1 x 1 are fine.
     assert_eq!(Pixels::new(&pattern(1, 1), &c).tiles, 1);
     assert_eq!(
