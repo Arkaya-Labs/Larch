@@ -2018,31 +2018,55 @@ fn section(text: &str, line: u32) -> Vec<String> {
 /// `answer` with each citation of fact numbers ("[2]", "[1, 3]") written as their sources
 /// ("[lease.md:14]"), and how many numbers named no fact of `cited`: those are dropped, and a
 /// citation of only such numbers goes.
-// ponytail: numbers and commas only; a range "[1-3]" stays as text, read it when the audit log
-// shows answers that cite so
 pub fn cite(answer: &str, cited: &[Cited]) -> (String, usize) {
     citations(answer, |n| cited.get(n.checked_sub(1)?).map(Cited::source))
 }
 
-/// `answer` with each number of each citation ("[2]", "[1, 3]") as `f` writes it, and how many
-/// numbers `f` dropped (`None`): a citation of only such numbers goes.
+/// The most numbers a range citation names: a wider one is no citation.
+const RANGE: usize = 10;
+
+/// The numbers a citation's text `inner` names: "2", "1, 3", or the range "1-3", written with a
+/// hyphen or an en dash. None when it is no citation: other text, a range that runs backwards, is
+/// wider than `RANGE` or has a number of three digits ("[2019-21]").
+fn cited_numbers(inner: &str) -> Option<Vec<usize>> {
+    let mut numbers = Vec::new();
+    for part in inner.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        if let Some((a, b)) = part.split_once(['-', '\u{2013}']) {
+            let number = |n: &str| {
+                let n = n.trim();
+                let short = matches!(n.len(), 1 | 2) && n.bytes().all(|b| b.is_ascii_digit());
+                short.then(|| n.parse::<usize>().ok())?
+            };
+            let (a, b) = (number(a)?, number(b)?);
+            if a == 0 || b < a || b - a >= RANGE {
+                return None;
+            }
+            numbers.extend(a..=b);
+            continue;
+        }
+        for n in part.split(' ').filter(|n| !n.is_empty()) {
+            if !n.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            // One too long for a number names no source, as 0 names none.
+            numbers.push(n.parse().unwrap_or(0));
+        }
+    }
+    (!numbers.is_empty()).then_some(numbers)
+}
+
+/// `answer` with each number of each citation ("[2]", "[1, 3]", "[1-3]") as `f` writes it, and how
+/// many numbers `f` dropped (`None`): a citation of only such numbers goes.
 pub(crate) fn citations(
     answer: &str,
     mut f: impl FnMut(usize) -> Option<String>,
 ) -> (String, usize) {
     bracketed(answer, |inner| {
-        let numbers = !inner.is_empty()
-            && inner.chars().any(|c| c.is_ascii_digit())
-            && inner
-                .chars()
-                .all(|c| c.is_ascii_digit() || c == ',' || c == ' ');
-        if !numbers {
-            return None;
-        }
+        let numbers = cited_numbers(inner)?;
         let mut sources = Vec::new();
         let mut unknown = 0;
-        for n in inner.split([',', ' ']).filter(|n| !n.is_empty()) {
-            match n.parse::<usize>().ok().and_then(&mut f) {
+        for n in numbers {
+            match f(n) {
                 Some(s) => sources.push(s),
                 None => unknown += 1,
             }
@@ -2054,13 +2078,20 @@ pub(crate) fn citations(
 /// `answer` with the text of each `[...]` that `f` reads as a citation replaced by what `f` gives
 /// for it, and the sum of the counts `f` gives of what it dropped. `f` gets the text inside the
 /// brackets and returns `None` for one that is no citation, which stays as it is, or the new text
-/// and the count dropped; a citation whose new text is empty goes, with the space before it.
+/// and the count dropped; a citation whose new text is empty goes, with the space before it. Code
+/// stays as it is: the "[2]" of `items[2]` is no citation.
 pub(crate) fn bracketed(
     answer: &str,
     mut f: impl FnMut(&str) -> Option<(String, usize)>,
 ) -> (String, usize) {
     let (mut out, mut rest, mut unknown) = (String::new(), answer, 0);
-    while let Some(open) = rest.find('[') {
+    while let Some(open) = rest.find(['[', '`']) {
+        if rest[open..].starts_with('`') {
+            let end = open + code(&rest[open..]);
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+            continue;
+        }
         let Some(close) = rest[open..].find(']').map(|c| open + c) else {
             break;
         };
@@ -2082,6 +2113,23 @@ pub(crate) fn bracketed(
     }
     out.push_str(rest);
     (out, unknown)
+}
+
+/// The bytes of the code `text` starts with, a span or a fenced block with its backticks: to the
+/// next run of as many of them. An open fence runs to the end, as a reader of the Markdown shows
+/// it; an open span is only its backticks.
+fn code(text: &str) -> usize {
+    let ticks = |t: &str| t.len() - t.trim_start_matches('`').len();
+    let run = ticks(text);
+    let mut at = run;
+    while let Some(next) = text[at..].find('`').map(|i| at + i) {
+        let n = ticks(&text[next..]);
+        at = next + n;
+        if n == run {
+            return at;
+        }
+    }
+    if run >= 3 { text.len() } else { run }
 }
 
 /// The ask-docs skill: gather, rank, workers, the line check, then the answer.

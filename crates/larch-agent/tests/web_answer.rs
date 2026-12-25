@@ -367,6 +367,46 @@ fn a_week_with_too_few_hits_is_topped_up_from_any_date() {
     assert_eq!(fetched, ["/a", "/b", "/c"]);
 }
 
+/// "The best films of last year" are not this week's news, though the week has hits enough to fill
+/// every page read.
+#[test]
+fn a_question_about_last_year_does_not_search_the_past_week_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = Site::new(&[("/week", MD, NEWS_PAGE), ("/year", MD, NEWS_PAGE)]);
+    let asked = Arc::default();
+    let mut tools = Registry::builtin();
+    let week: Vec<String> = (0..10).map(|i| site.url(&format!("/week?{i}"))).collect();
+    tools.replace(Box::new(WeekSearch {
+        week: hits(&week),
+        any: hits(&[site.url("/year")]),
+        asked: Arc::clone(&asked),
+    }));
+    let fake = Fake::new(32768);
+    fake.say(NOT_FOUND);
+    let workers = Workers {
+        max_workers: 1,
+        prefix_cache: false,
+    };
+    let skill = WebAnswer {
+        reader: Reader::Plain,
+        ..WebAnswer::default()
+    };
+    (skill.run_with(
+        &fake.larch,
+        &ctx(tmp.path()),
+        workers,
+        "What were the best films of last year?",
+        &tools,
+        Seen::default(),
+        &AtomicBool::default(),
+    ))
+    .unwrap();
+    let asked = asked.lock().unwrap().clone();
+    assert!(!asked.is_empty());
+    assert!(asked.iter().all(|a| a.get("recent").is_none()), "{asked:?}");
+    assert_eq!(site.asked(), ["/year"]);
+}
+
 /// The built-in tools with a search that returns `search`.
 fn registry(search: &str) -> Registry {
     let mut tools = Registry::builtin();
@@ -1712,7 +1752,7 @@ fn a_number_from_the_question_the_date_or_a_pages_own_form_gets_no_note() {
         (
             game,
             asked,
-            "Texas beat Ole Miss 34-27 [1], as both pages say [1-2] [1\u{2013}2].".into(),
+            "Texas beat Ole Miss 34-27 [1], as the page says [1-1] [1\u{2013}1].".into(),
         ),
         // A list's markers are lone digits, which the check leaves out.
         (
@@ -1729,6 +1769,11 @@ fn a_number_from_the_question_the_date_or_a_pages_own_form_gets_no_note() {
     .filter(|(_, notes)| !notes.is_empty())
     .collect();
     assert!(noted.is_empty(), "{noted:#?}");
+    // A range that names a page there is not is a citation dropped, not a number.
+    assert_eq!(
+        say(game, asked, "Texas won 34-27 [1-2]."),
+        "_1 citation named no page and was dropped._"
+    );
     // A number no page, hit, question or date holds still gets its note, and so does one the
     // answer derives from the page's.
     assert_eq!(

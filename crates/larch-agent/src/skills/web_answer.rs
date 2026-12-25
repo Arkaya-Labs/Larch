@@ -496,7 +496,7 @@ impl WebAnswer {
         log.progress = progress;
         let today = run::today();
         let day = dates::iso(&today).expect("run::today is YYYY-MM-DD");
-        let asked = dates::relative(question, day);
+        let asked = days_named(question, day);
         // The reading turn's prompt is prefilled as its pages come in, when the cache keeps it.
         let resolved = resolved(question, asked);
         let (_, _, p) = self.reading(ctx, day);
@@ -624,7 +624,7 @@ impl WebAnswer {
         // A stop seen only inside the turn still lets the engine start the turn's prefill.
         stopped(stop)?;
         let day = dates::iso(today).expect("today is YYYY-MM-DD");
-        let asked = dates::relative(question, day);
+        let asked = days_named(question, day);
         let resolved = resolved(question, asked);
         let older = match asked {
             Some(days) => since(&mut pages, days, log)?,
@@ -757,7 +757,7 @@ impl WebAnswer {
         };
         let n = hits.iter().position(|h| of(h, &page.1)).map(|i| i + 1);
         let day = dates::iso(today).expect("today is YYYY-MM-DD");
-        let resolved = resolved(question, dates::relative(question, day));
+        let resolved = resolved(question, days_named(question, day));
         let budget = budget(ONE_PAGE_THINKING_VAR, ONE_PAGE_THINKING);
         let read = self.read_pages(
             larch,
@@ -1001,11 +1001,7 @@ impl WebAnswer {
         // The cards the answer cites, numbered in the order it first cites them.
         let cards = [noted(&cards), snippet_cards].concat();
         let mut sources: Vec<(&Card, &(PathBuf, Page))> = Vec::new();
-        let said = match self.short {
-            true => ranges_out(a.text.trim()),
-            false => a.text.trim().to_string(),
-        };
-        let (text, unknown) = citations(&said, |n| {
+        let (text, unknown) = citations(a.text.trim(), |n| {
             let card = cards.get(n.checked_sub(1)?)?;
             let page = match card.n.checked_sub(read.len() + 1) {
                 Some(i) => snippets.get(i)?,
@@ -1221,7 +1217,7 @@ impl WebAnswer {
         let hits = &hits[..hits.len().min(SNIPPET_HITS)];
         let results: Vec<(PathBuf, Page)> = hits.iter().map(snippet_page).collect();
         let dated: Vec<Option<i64>> = (hits.iter())
-            .map(|h| dates::first_day(&h.snippet, today))
+            .map(|h| day_written(&h.snippet, today))
             .collect();
         // A stable sort: `None` first, in rank order.
         let mut shown: Vec<usize> = (0..hits.len()).collect();
@@ -1556,7 +1552,10 @@ impl WebAnswer {
         let mut found = Vec::new();
         for query in &queries {
             let args = json!({"query": query, "n": MAX_PAGES});
-            if !asks_latest(question) {
+            // The days asked about may be older than the week's results: "the best films of last
+            // year" is not this week's news.
+            let week = asked.is_none_or(|(first, _)| first >= today - 7);
+            if !(week && asks_latest(question)) {
                 found.push(search(args)?);
                 continue;
             }
@@ -1740,7 +1739,7 @@ fn fresh<'h>(
     // the latest, a snippet of the past week, which the latest search asks for, comes too.
     let latest = asks_latest(question);
     let fresh = |h: &&Hit| {
-        dates::first_day(&h.snippet, today).is_some_and(|d| {
+        day_written(&h.snippet, today).is_some_and(|d| {
             d <= today + 1 && (newest.is_none_or(|n| d > n) || latest && d >= today - 7)
         })
     };
@@ -2045,6 +2044,33 @@ fn read_of(pages: &[(PathBuf, Page)], today: i64) -> Vec<&(PathBuf, Page)> {
         .collect()
 }
 
+/// The days a relative date in `question` names (`dates::relative`), its words that only look like
+/// one left out: the last year of something else ("the last year of WWII", "the last night of the
+/// Proms"), and the names of a paper and of two shows.
+fn days_named(question: &str, today: i64) -> Option<Range> {
+    static NO_DAYS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\b(?i:last (?:night|weekend|week|month|year) of)\b|\bUSA Today\b|\b[Tt]he (?:Today|Tonight) [Ss]how\b",
+        )
+        .expect("a valid pattern")
+    });
+    // Another word in its place, so the words around it make no date of their own.
+    dates::relative(&NO_DAYS.replace_all(question, "of"), today)
+}
+
+/// The first day written in `text` (`dates::first_day`), where the verb after a number is no month:
+/// "the iPhone 18 may get" is not 18 May.
+fn day_written(text: &str, today: i64) -> Option<i64> {
+    static VERB: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b([0-9]{1,2}) may\b( [0-9]{4}\b)?").expect("a valid pattern")
+    });
+    let text = VERB.replace_all(text, |c: &regex::Captures| match c.get(2) {
+        Some(_) => c[0].to_owned(),
+        None => format!("{} might", &c[1]),
+    });
+    dates::first_day(&text, today)
+}
+
 /// `question` as the readers get it: with the days a relative date in it names (`asked`)
 /// written out, as a page can hold several Saturdays' games.
 fn resolved(question: &str, asked: Option<Range>) -> String {
@@ -2055,13 +2081,18 @@ fn resolved(question: &str, asked: Option<Range>) -> String {
 }
 
 /// Drops the `pages` published before `days`, unless every page is: then it keeps them all and
-/// gives the line that says so, which opens the answer.
+/// gives the line that says so, which opens the answer. A Wikipedia page is kept: its date is the
+/// day it was created, and its text goes on.
 fn since(
     pages: &mut Vec<(PathBuf, Page)>,
     days: Range,
     log: &mut Log,
 ) -> Result<Option<String>, SkillError> {
-    let old = |p: &Page| before(p.published.clone(), days);
+    let wiki = |p: &Page| {
+        let host = host(&p.final_url);
+        host == "wikipedia.org" || host.ends_with(".wikipedia.org")
+    };
+    let old = |p: &Page| before(p.published.clone(), days) && !wiki(p);
     let dropped: Vec<&str> = (pages.iter())
         .filter(|(_, p)| old(p))
         .map(|(_, p)| p.final_url.as_str())
@@ -2088,11 +2119,17 @@ fn since(
     Ok(Some(line))
 }
 
-/// `days` written out for a search: the day, else the month and year of the last.
+/// `days` written out for a search: the day, the year when they run past a month (a relative date
+/// names no other such days), else the month and year of the last.
 fn search_words((first, last): Range) -> String {
     let day = dates::written(last);
     match first == last {
         true => day,
+        // "December 2025" would find a month's figures, not "last year"'s.
+        false if last - first > 31 => {
+            let (year, _) = dates::year_month(last);
+            year.to_string()
+        }
         false => {
             let mut words = day.split(' ');
             let month = words.next().unwrap_or_default();
@@ -2204,7 +2241,7 @@ pub(crate) fn order<'a>(
         let day = |url: &str| {
             let hit = hits.iter().find(|h| h.url == url)?;
             (fetch::published("", url).and_then(|d| dates::iso(&d)))
-                .or_else(|| dates::first_day(&format!("{} {}", hit.title, hit.snippet), today))
+                .or_else(|| day_written(&format!("{} {}", hit.title, hit.snippet), today))
         };
         urls.sort_by_cached_key(|u| match day(u) {
             // After tomorrow: last of all, in rank order.
@@ -2223,15 +2260,39 @@ pub(crate) fn order<'a>(
 /// Words that ask for the newest of something ("the latest game", "the current price").
 const LATEST: [&str; 4] = ["latest", "newest", "recent", "current"];
 
+/// Words before "current" that make it a flow, not the present ("how does direct current work").
+const FLOWS: [&str; 9] = [
+    "direct",
+    "alternating",
+    "electric",
+    "electrical",
+    "eddy",
+    "ocean",
+    "rip",
+    "river",
+    "water",
+];
+
 /// Whether `question` asks for the newest of something: it has a `LATEST` word, or "last" before
-/// another word ("the last game"); a "last" that ends it is a verb ("does the battery last").
+/// another word ("the last game"); a "last" that ends it is a verb ("does the battery last"), and
+/// one with a capital inside a sentence is a name's ("The Last Supper").
 pub fn asks_latest(question: &str) -> bool {
-    let words: Vec<String> = (question.split(|c: char| !c.is_alphanumeric()))
+    let words: Vec<&str> = (question.split(|c: char| !c.is_alphanumeric()))
         .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
         .collect();
-    (words.iter().enumerate())
-        .any(|(i, w)| LATEST.contains(&w.as_str()) || (w == "last" && i + 1 < words.len()))
+    // A question whose every word has a capital marks no name with one.
+    let titled = !words.iter().any(|w| w.starts_with(char::is_lowercase));
+    (words.iter().enumerate()).any(|(i, w)| {
+        let before = i.checked_sub(1).map(|b| words[b].to_lowercase());
+        match w.to_lowercase().as_str() {
+            "current" => !before.is_some_and(|b| FLOWS.contains(&b.as_str())),
+            "last" => {
+                let named = !titled && i > 0 && *w == "Last";
+                i + 1 < words.len() && !named
+            }
+            w => LATEST.contains(&w),
+        }
+    })
 }
 
 /// `pick_dated` with no days asked about: a research round's hits.
@@ -2499,30 +2560,6 @@ fn quotes(answer: &str, min: usize) -> Vec<(&str, Vec<usize>)> {
 /// Half a citation at the end of an answer cut at its limit: "[", "[2", "[1, ", "[1-".
 static HALF_CITATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s*\[[0-9,\s\-\u{2013}]*$").expect("a valid pattern"));
-
-/// A citation of a range of pages, "[1-3]" or "[1–3]", which `citations` does not read.
-static RANGE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\[([0-9]{1,2})\s*[\-\u{2013}]\s*([0-9]{1,2})\]").expect("a valid pattern")
-});
-
-/// `answer` with each range citation written out ("[1-3]" as "[1, 2, 3]"); one that runs
-/// backwards or over `MAX_PAGES` stays, and `citations` drops it with a note.
-fn ranges_out(answer: &str) -> String {
-    let out = RANGE.replace_all(answer, |c: &regex::Captures| {
-        let (a, b): (usize, usize) = (c[1].parse().unwrap_or(0), c[2].parse().unwrap_or(0));
-        match a >= 1 && a <= b && b - a < MAX_PAGES {
-            true => format!(
-                "[{}]",
-                (a..=b)
-                    .map(|n| n.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            false => c[0].to_string(),
-        }
-    });
-    out.into_owned()
-}
 
 /// A year a question or an answer names: 1800 to 2099.
 static YEAR: LazyLock<Regex> =
@@ -3747,6 +3784,87 @@ mod tests {
     }
 
     #[test]
+    fn words_that_only_look_like_a_date_name_no_days() {
+        let today = dates::iso("2026-12-24").unwrap();
+        for question in [
+            "what happened in the last year of WWII",
+            "symptoms in the last week of pregnancy",
+            "who conducted the last night of the Proms",
+            "who owns USA Today",
+            "who hosts the Today show",
+        ] {
+            assert_eq!(days_named(question, today), None, "{question}");
+        }
+        let year = (dates::iso("2025-01-01"), dates::iso("2025-12-31"));
+        let year = (year.0.unwrap(), year.1.unwrap());
+        assert_eq!(days_named("the best films of last year", today), Some(year));
+        assert_eq!(days_named("weather today", today), Some((today, today)));
+        // A year is searched as one, not as its last month.
+        assert_eq!(search_words(year), "2025");
+        assert_eq!(search_words((today - 7, today - 1)), "December 2026");
+        assert_eq!(search_words((today, today)), "December 24 2026");
+        for (text, day) in [
+            ("The iPhone 18 may get a bigger battery", None),
+            ("Posted 18 may 2026", dates::iso("2026-05-18")),
+            ("18 May: the iPhone 18 may slip", dates::iso("2026-05-18")),
+        ] {
+            assert_eq!(day_written(text, today), day, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_wikipedia_page_is_not_dropped_by_the_day_it_was_created() {
+        let day = dates::iso("2026-10-24").unwrap();
+        let of = |url: &str, published: &str| {
+            let (_, p) = page(1, "text");
+            let p = Page {
+                url: url.into(),
+                final_url: url.into(),
+                published: Some(published.into()),
+                ..p
+            };
+            (key(url), p)
+        };
+        let wiki = "https://en.wikipedia.org/wiki/2026_Texas_Longhorns_football_team";
+        let mut pages = vec![
+            of(wiki, "2024-01-09"),
+            of("https://a.example/old", "2024-01-09"),
+            of("https://b.example/new", "2026-10-25"),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolCtx {
+            allowed: vec![],
+            data_dir: dir.path().into(),
+            source: "test".into(),
+        };
+        let mut log = Log::new(&ctx, NAME);
+        assert_eq!(since(&mut pages, (day, day), &mut log).unwrap(), None);
+        let left: Vec<&str> = pages.iter().map(|(_, p)| p.url.as_str()).collect();
+        assert_eq!(left, [wiki, "https://b.example/new"]);
+    }
+
+    #[test]
+    fn code_is_no_citation_and_a_range_is_renumbered_with_the_rest() {
+        let next = |answer: &str| citations(answer, |n| (n < 5).then(|| (n + 1).to_string()));
+        for code in [
+            "Use `items[2]` and ``a`[1]``.",
+            "Run:\n```c\nint a[1]; int b[3][4];\n```\n",
+            "Run:\n```\nx[1]",
+        ] {
+            assert_eq!(next(code), (code.to_owned(), 0));
+        }
+        assert_eq!(next("`x[2]` is it [2].").0, "`x[2]` is it [3].");
+        assert_eq!(next("A lone ` and [1]").0, "A lone ` and [2]");
+        assert_eq!(
+            next("Won [3]. Also [1-2, 4]."),
+            ("Won [4]. Also [2, 3, 5].".into(), 0)
+        );
+        for text in ["the [2019-21] season", "[3-1]", "[0-5]", "[a-2]", "[1-]"] {
+            assert_eq!(next(text), (text.to_owned(), 0));
+        }
+    }
+
+    #[test]
     fn a_lone_last_asks_for_no_latest_but_one_before_a_word_does() {
         for (question, latest) in [
             ("how long does the iPhone 17 battery last", false),
@@ -3754,6 +3872,11 @@ mod tests {
             ("who won the last game", true),
             ("What happened last week?", true),
             ("what is the latest iPhone", true),
+            ("What Was The Score Of The Last Game", true),
+            ("what is the current price of gold", true),
+            ("how does direct current work", false),
+            ("who painted The Last Supper", false),
+            ("is The Last of Us worth playing", false),
         ] {
             assert_eq!(asks_latest(question), latest, "{question}");
         }
@@ -4230,7 +4353,10 @@ metres tall.\n\nSearch result: Texas beat Ohio 34-27 on Oct 31.";
             "United 2-1 [1]."
         );
         assert_eq!(
-            ranges_out("Won [1-3] and [2\u{2013}2]. Lost [3-1]."),
+            citations("Won [1-3] and [2\u{2013}2]. Lost [3-1].", |n| Some(
+                n.to_string()
+            ))
+            .0,
             "Won [1, 2, 3] and [2]. Lost [3-1]."
         );
     }
