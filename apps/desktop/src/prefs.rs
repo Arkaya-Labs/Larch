@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::theme::{Dark, Light};
 
@@ -73,6 +74,13 @@ pub struct Prefs {
     /// Ask Larch Setup at launch and once a day whether a newer release is out. It only asks;
     /// installing waits for a click.
     pub updates: bool,
+    /// What a newer version saved that this one does not know, saved again as it was: a return to
+    /// an older version loses none of it.
+    #[serde(flatten)]
+    rest: Map<String, Value>,
+    /// The file could be neither read nor set aside, so it is not saved over while Larch is open.
+    #[serde(skip)]
+    hold: bool,
 }
 
 fn tour_seen() -> u32 {
@@ -115,6 +123,8 @@ impl Default for Prefs {
             archived: Vec::new(),
             welcomed: 0,
             updates: true,
+            rest: Map::new(),
+            hold: false,
         }
     }
 }
@@ -122,6 +132,18 @@ impl Default for Prefs {
 /// Where the settings live.
 pub fn path(data: &Path) -> PathBuf {
     data.join("desktop.json")
+}
+
+/// A name for a copy of the settings file `p` that no earlier copy has: `desktop.json.bad`, then
+/// `desktop.json.bad2` and so on.
+fn free(p: &Path) -> PathBuf {
+    let mut aside = p.with_extension("json.bad");
+    let mut n = 1;
+    while aside.exists() {
+        n += 1;
+        aside = p.with_extension(format!("json.bad{n}"));
+    }
+    aside
 }
 
 impl Prefs {
@@ -147,35 +169,70 @@ impl Prefs {
         self.sound = d.sound;
     }
 
-    /// The saved settings; defaults for a missing file. A file that does not parse is reported and
-    /// kept aside, never overwritten in silence; its user is not new, so the welcome stays away.
+    /// The saved settings; defaults for a missing file, and for each value that does not read. A
+    /// file this drops anything of is reported and kept aside first, never overwritten in silence;
+    /// its user is not new, so the welcome stays away.
     pub fn load(data: &Path) -> (Prefs, Option<String>) {
         let p = path(data);
-        match std::fs::read(&p) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Prefs::default(), None),
-            Err(e) => (
+        let bytes = match std::fs::read(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Prefs::default(), None),
+            // A backup or an antivirus may have it open for a moment.
+            Err(_) => {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                std::fs::read(&p)
+            }
+            read => read,
+        };
+        let aside = free(&p);
+        let (mut prefs, why, kept) = match bytes
+            .map_err(|e| format!("Your window settings could not be read ({e}), so they"))
+            .and_then(|b| {
+                serde_json::from_slice(&b)
+                    .map_err(|e| format!("Your window settings did not parse ({e}), so they"))
+            }) {
+            Err(why) => (
                 Prefs::returning(),
-                Some(format!("Could not read {}: {e}", p.display())),
+                why,
+                std::fs::rename(&p, &aside).map_err(|e| e.to_string()),
             ),
-            Ok(b) => match serde_json::from_slice(&b) {
-                Ok(v) => (v, None),
-                Err(e) => {
-                    let aside = p.with_extension("json.bad");
-                    let kept = std::fs::rename(&p, &aside).is_ok();
-                    (
-                        Prefs::returning(),
-                        Some(format!(
-                            "Your window settings did not parse ({e}), so they are back to defaults{}.",
-                            if kept {
-                                format!("; the old file is {}", aside.display())
-                            } else {
-                                String::new()
-                            }
-                        )),
-                    )
+            Ok(saved) => {
+                let (prefs, unread) = Prefs::of(saved);
+                if unread.is_empty() {
+                    return (prefs, None);
                 }
-            },
+                let why = format!(
+                    "Some window settings did not read ({}), so those",
+                    unread.join(", ")
+                );
+                // Copied, as the other settings are still in it, and saved without those at once:
+                // the next start has nothing to report or to keep.
+                let kept = (std::fs::copy(&p, &aside).map_err(|e| e.to_string()))
+                    .and_then(|_| prefs.save(data));
+                (prefs, why, kept)
+            }
+        };
+        prefs.hold = kept.is_err();
+        let end = match kept {
+            Ok(()) => format!("are back to defaults; the old file is {}.", aside.display()),
+            Err(_) => "are at their defaults for now. The file stays as it is, and nothing is \
+                       saved over it until you open Larch again."
+                .into(),
+        };
+        (prefs, Some(format!("{why} {end}")))
+    }
+
+    /// The settings in `saved`, and the names of those whose value this version does not know,
+    /// which are at their defaults.
+    fn of(mut saved: Map<String, Value>) -> (Prefs, Vec<String>) {
+        let read = |m: Map<String, Value>| serde_json::from_value::<Prefs>(Value::Object(m));
+        let unread: Vec<String> = (saved.iter())
+            .filter(|(k, v)| read(Map::from_iter([((*k).clone(), (*v).clone())])).is_err())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &unread {
+            saved.remove(k);
         }
+        (read(saved).unwrap_or_else(|_| Prefs::returning()), unread)
     }
 
     /// Defaults for someone whose settings file exists but could not be used.
@@ -189,6 +246,12 @@ impl Prefs {
     /// Saves the settings, through a temporary file so a crash never leaves half a file.
     pub fn save(&self, data: &Path) -> Result<(), String> {
         let p = path(data);
+        if self.hold {
+            return Err(format!(
+                "Window settings are not saved until you open Larch again: {} could not be read.",
+                p.display()
+            ));
+        }
         let tmp = p.with_extension("json.tmp");
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
         // Synced before the rename: a power loss must not leave an empty file under the real name.
@@ -232,6 +295,59 @@ mod tests {
         assert_eq!(fresh.text_size, 14);
         assert!(err.unwrap().contains("did not parse"));
         assert!(d.join("desktop.json.bad").exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A value this version does not know (a theme of a newer one, after a return to this one)
+    /// falls back alone, with the file as it was kept aside; a setting it does not know is saved
+    /// again as it was.
+    #[test]
+    fn a_newer_versions_settings_lose_only_the_value_that_does_not_read() {
+        let d = std::env::temp_dir().join(format!("ecl-prefs-newer-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let newer = r#"{"dark":"Aurora","light":"Porcelain","name":"Sam","pinned":["c1"],"tray":{"on":true}}"#;
+        std::fs::write(path(&d), newer).unwrap();
+        // The copy of an earlier fault stays as it is.
+        std::fs::write(d.join("desktop.json.bad"), "first").unwrap();
+        let (p, err) = Prefs::load(&d);
+        assert_eq!((p.dark, p.light), (Dark::Night, Light::Porcelain));
+        assert_eq!((p.name.as_str(), p.pinned.len()), ("Sam", 1));
+        let err = err.unwrap();
+        assert!(err.contains("(dark)"), "{err}");
+        assert!(err.contains("desktop.json.bad2"), "{err}");
+        let read = |name: &str| std::fs::read_to_string(d.join(name)).unwrap();
+        assert_eq!(read("desktop.json.bad"), "first");
+        assert_eq!(read("desktop.json.bad2"), newer);
+        let saved: Value = serde_json::from_str(&read("desktop.json")).unwrap();
+        assert_eq!(saved["tray"]["on"], true);
+        assert_eq!(saved["name"], "Sam");
+        // It reads whole from then on.
+        assert_eq!(Prefs::load(&d).1, None);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Settings that exist but cannot be read are kept: set aside before anything is saved, and
+    /// where that fails too, not saved over.
+    #[test]
+    fn settings_that_cannot_be_read_are_never_saved_over() {
+        let d = std::env::temp_dir().join(format!("ecl-prefs-unread-{}", std::process::id()));
+        // A folder in the file's place: there, and not readable as a file.
+        std::fs::create_dir_all(path(&d)).unwrap();
+        std::fs::write(path(&d).join("mark"), "").unwrap();
+        let (p, err) = Prefs::load(&d);
+        let err = err.unwrap();
+        assert!(err.contains("could not be read"), "{err}");
+        assert!(d.join("desktop.json.bad").join("mark").exists());
+        p.save(&d).unwrap();
+        std::fs::write(path(&d), r#"{"name":"Sam"}"#).unwrap();
+        // Neither read nor moved: a path through a file.
+        #[cfg(unix)]
+        {
+            let (held, err) = Prefs::load(&path(&d));
+            assert!(err.unwrap().contains("nothing is saved over it"));
+            assert!(held.save(&d).is_err());
+            assert_eq!(Prefs::load(&d).0.name, "Sam");
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 
