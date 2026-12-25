@@ -3091,10 +3091,10 @@ impl Ecl {
                 s.go_on(Ok(()), cx)
             },
             // A refusal (a reply being written) comes before any health event: without this the
-            // window says "Loading a model" until the next load.
+            // window says "Loading a model" until the next load, behind the launch screen at launch.
             move |s, e, cx| {
                 s.say(e.clone());
-                s.loading = None;
+                (s.loading, s.boot) = (None, None);
                 s.st.health = was;
                 s.refresh(cx);
                 s.loads -= 1;
@@ -8916,6 +8916,9 @@ mod tests {
             assert!(s.boot.as_ref().is_some_and(|b| b.0 == "a.gguf"));
         });
         cx.run_until_parked();
+        // It does not load. No health event comes in this test, as when the core refuses a load
+        // before it starts one: the launch screen goes all the same.
+        app.update_in(cx, |s, _, _| assert!(s.boot.is_none()));
         std::fs::remove_dir_all(dir).ok();
     }
 
