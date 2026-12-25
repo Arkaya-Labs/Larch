@@ -320,12 +320,44 @@ fn encoder_matches_the_graph_written_out() {
                 .fold(0.0, f64::max);
             // f16 activations at every linear input, the layer scales folded into f16 weights and the
             // pre LayerNorm's f16 rows, against f64: a wrong patch, channel, position row, rope pair or
-            // CLS row would each move a row far past this.
+            // CLS row would each move a row far past this (4 times the worst clean row's).
             assert!(
-                cos > 0.9995 && max < 0.05 * nw / (DM as f64).sqrt() + 1e-2,
+                cos > 0.9995 && max < 0.01 * nw / (DM as f64).sqrt(),
                 "{iw}x{ih} row {r}: cos {cos}, max {max}"
             );
         }
+    }
+}
+
+/// The layers' GELU and the merger's are the exact one, not its tanh approximation. On random weights
+/// f16 rounding hides the difference, so every weight here is 0 but a path of the GELUs alone, read in
+/// their negative tails, where the two differ by up to a tenth: each layer adds GELU(p) to every row, p
+/// from -1 to -3 over the channels, and an output is GELU(8 x) of one channel.
+#[test]
+fn the_gelu_is_the_exact_one() {
+    let mut t = Tiny::inkling(DM as u32, 0x1417);
+    for (name, dims, v, _) in t.tensors.iter_mut() {
+        let cols = dims[0] as usize;
+        v.fill(0.0);
+        match name.rsplit_once("blk.").map_or(&name[..], |(_, n)| &n[2..]) {
+            "ffn_up.bias" => (0..E).for_each(|r| v[r] = -1.0 - r as f32 / 64.0),
+            "ffn_down.weight" => (0..E).for_each(|r| v[r * cols + r] = 1.0),
+            "ls2.weight" => v.fill(1.0),
+            "mm.1.weight" => (0..E).for_each(|r| v[r * cols + r] = 8.0),
+            "mm.2.weight" => (0..DM).for_each(|r| v[r * cols + r * E / DM] = 1.0),
+            _ => {}
+        }
+    }
+    let (dev, s, v) = load(&t.gguf(), DM as u32).unwrap();
+    let img = pattern(16, 16);
+    let got = encode(&v, &s, &dev, &InklingPixels::new(&img, v.config()));
+    let want = reference(&t, &img).concat();
+    assert_eq!(got.len(), want.len());
+    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+        // f16 rounding moves an output by up to 1.6e-3 of itself, the approximation in either place by
+        // 3e-2 or more.
+        let off = (f64::from(*g) / w - 1.0).abs();
+        assert!(off < 5e-3, "output {i}: {g}, not {w}");
     }
 }
 
