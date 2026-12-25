@@ -1280,6 +1280,8 @@ pub struct Transformer {
     refuse_fused: bool,
     /// [`Transformer::refuse_h2_fused`]: the entries CUDA's H2 route refuses answer UNSUPPORTED.
     refuse_h2: bool,
+    /// [`Transformer::fused_calls`].
+    fused_calls: Cell<u64>,
     /// The SSD expert store ([`ExpertPlan::store`]), whose buffer [`store::STORE_BASE`] offsets index.
     store: Option<store::Store>,
 }
@@ -3338,6 +3340,7 @@ impl Transformer {
             fused_on: fused_defaults(device_backend, props.arch_code),
             refuse_fused: false,
             refuse_h2: false,
+            fused_calls: Cell::new(0),
             store,
         };
         t.refuse_unsupported(dev, s)?;
@@ -3482,6 +3485,13 @@ impl Transformer {
         self.refuse_h2 = refuse;
     }
 
+    /// The fused entries that ran since the load, so a test that compares fused with unfused sees
+    /// that the two took different paths.
+    #[doc(hidden)]
+    pub fn fused_calls(&self) -> u64 {
+        self.fused_calls.get()
+    }
+
     /// Runs the shared expert inside the routed experts' passes where it may, as Metal does by default
     /// ([`Fused::moe_shared`]), so a test reaches that path on the CPU devices, which run its sequence.
     #[doc(hidden)]
@@ -3499,7 +3509,7 @@ impl Transformer {
         if self.refuse_fused || (h2 && self.refuse_h2) {
             Err(KError::Unsupported)
         } else {
-            call()
+            call().inspect(|()| self.fused_calls.set(self.fused_calls.get() + 1))
         }
     }
 

@@ -539,6 +539,9 @@ fn fused_entries_give_the_unfused_logits() {
                     out.extend(run.step(&[Part::decode(0, 3 + i as i32, t)]));
                 }
                 out.extend(run.step(&[Part::decode(0, 5, toks[5]), Part::decode(1, 0, toks[0])]));
+                // Without this the arms could run the same ops and agree.
+                let ran = run.model.fused_calls();
+                assert_eq!(ran > 0, fused && !refuse, "{arch:?}: {ran} fused calls");
                 out
             };
             let what = format!("{arch:?} on {ordinal}, {host} host layers");
@@ -906,6 +909,14 @@ fn fused_mix_steps_give_the_unfused_logits() {
                 out.extend(run.step(&[Part::decode(0, 3 + i as i32, t)]));
             }
             out.extend(run.step(&[Part::decode(0, 5, toks[5]), Part::decode(1, 0, toks[0])]));
+            let (ran, on) = (run.model.fused_calls(), (hc_fuse || fused) && !refuse);
+            // The CPU devices have every fused call; a GPU's backend may lack the mix steps.
+            let fine = if on {
+                ran > 0 || ordinal == 0
+            } else {
+                ran == 0
+            };
+            assert!(fine, "{hc_fuse} {fused} {refuse}: {ran} fused calls");
             out
         };
         for fused in [false, true] {
