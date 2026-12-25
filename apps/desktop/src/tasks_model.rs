@@ -334,6 +334,24 @@ impl Record {
             && !self.unresolved_effects
     }
 
+    /// What to do about an action whose outcome the service never learned (it answered with an
+    /// error, or was cut off). Nothing checks it for the user, and the service refuses Retry and
+    /// Delete for as long as it is open.
+    pub fn unsure(&self) -> Option<&'static str> {
+        match self.status.as_str() {
+            _ if !self.unresolved_effects => None,
+            "waiting" | "paused" => Some(
+                "Larch can't tell if this step's action went through. Check for yourself. Then \
+                 press Stop, and Run again only if you still need it.",
+            ),
+            "cancelled" => Some(
+                "Larch can't tell if this step's action went through. Check for yourself before \
+                 you press Run again. This task can't be deleted.",
+            ),
+            _ => None,
+        }
+    }
+
     /// The core pauses a ready run, or one waiting on a decision or a child; a failed attempt's
     /// wait is neither, and the card carries no plain child wait, so Pause is not offered there.
     pub fn can_pause(&self) -> bool {

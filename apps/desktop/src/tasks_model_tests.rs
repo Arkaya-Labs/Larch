@@ -774,6 +774,29 @@ fn only_an_ordinary_failed_attempt_offers_retry() {
     }
 }
 
+/// The service never checks an action it lost track of, so the page says to check it, and names
+/// only controls the run then has: Stop while it waits, Run again once stopped, never Retry.
+#[test]
+fn an_action_with_an_unknown_outcome_says_what_the_user_can_do() {
+    let mut run = Record {
+        attempt_failure: Some("the server timed out".into()),
+        ..record("run", 5, "waiting")
+    };
+    assert_eq!(run.unsure(), None, "a plain failure has Retry");
+    run.unresolved_effects = true;
+    assert!(!run.can_retry());
+    let waiting = run.unsure().unwrap();
+    assert!(waiting.contains("press Stop") && !waiting.contains("Retry"));
+    run.status = "running".into();
+    assert_eq!(run.unsure(), None, "the action is still under way");
+    run.status = "cancelled".into();
+    let stopped = run.unsure().unwrap();
+    assert!(!stopped.contains("Stop") && stopped.contains("can't be deleted"));
+    let mut model = Model::default();
+    model.capabilities.deletes = true;
+    assert!(!model.can_delete(&run));
+}
+
 #[test]
 fn steps_read_their_state_from_the_committed_run() {
     let mut run = Record {

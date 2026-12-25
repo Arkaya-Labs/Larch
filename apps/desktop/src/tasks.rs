@@ -2241,14 +2241,6 @@ fn step_detail(s: &Ecl, record: &Record, th: &Theme, cx: &mut Context<Ecl>) -> D
                 .text_color(th.lose)
                 .child(format!("The last attempt failed: {reason}")),
         );
-        if record.unresolved_effects {
-            out = out.child(
-                div()
-                    .text_size(u(13.))
-                    .text_color(th.ink3)
-                    .child("An action's outcome is still being checked; retry once it settles."),
-            );
-        }
         if s.tasks.capabilities.controls && record.can_retry() {
             let r = record.clone();
             out = out.child(div().flex().child(button(
@@ -2259,6 +2251,14 @@ fn step_detail(s: &Ecl, record: &Record, th: &Theme, cx: &mut Context<Ecl>) -> D
                 cx.listener(move |s, _, _, cx| control(s, r.clone(), Control::Resume, cx)),
             )));
         }
+    }
+    if let Some(what_to_do) = record.unsure() {
+        out = out.child(
+            div()
+                .text_size(u(14.))
+                .text_color(th.ink2)
+                .child(what_to_do),
+        );
     }
     let ended = matches!(record.status.as_str(), "succeeded" | "failed" | "cancelled");
     let unstarted = record.status == "paused" && !s.tasks.user_paused(record);
