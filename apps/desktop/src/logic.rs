@@ -1223,10 +1223,19 @@ re!(
 re!(TABLE_SEP, r"^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$");
 re!(QUOTE, r"^\s{0,3}> ?");
 
-/// A line that opens a display formula: the formula, and whether it closed on the line.
+/// Whether `t`, between two `$$`, stands between price levels (`$$–$$`, `($$) and ($$)`) and is
+/// no formula.
+fn between_prices(t: &str) -> bool {
+    t.starts_with(')')
+        || t.ends_with('(')
+        || !t.contains(|c: char| c.is_alphanumeric() || c == '\\')
+}
+
+/// A line that opens a display formula: the formula, and whether it closed on the line. Three
+/// dollars or more are a price level, and so are the `$$` beside them.
 fn math_open(t: &str) -> Option<(String, bool)> {
     let t = t.trim();
-    let (open, close) = if t.starts_with("$$") {
+    let (open, close) = if t.starts_with("$$") && !t.contains("$$$") {
         ("$$", "$$")
     } else if t.starts_with(r"\[") {
         (r"\[", r"\]")
@@ -1237,6 +1246,7 @@ fn math_open(t: &str) -> Option<(String, bool)> {
     match rest.find(close) {
         // `$$x$$ and more` is a line of text with math in it.
         Some(i) if !rest[i + close.len()..].trim().is_empty() => None,
+        Some(i) if open == "$$" && between_prices(rest[..i].trim()) => None,
         Some(i) => Some((rest[..i].to_owned(), true)),
         None => Some((rest.to_owned(), false)),
     }
@@ -1257,12 +1267,21 @@ fn math_block(lines: &[&str], i: usize) -> Option<(String, String, usize)> {
     } else {
         r"\]"
     };
+    // A legend's `$$ = moderate` opens nothing: a formula begun on the `$$` line has no blank line.
+    let begun = close == "$$" && !first.trim().is_empty();
     let mut body = vec![first];
     for (j, l) in lines.iter().enumerate().skip(i + 1) {
+        if begun && l.trim().is_empty() || close == "$$" && l.contains("$$$") {
+            return None;
+        }
         if let Some(k) = l.find(close) {
             body.push(l[..k].to_owned());
+            let tex = body.join("\n").trim().to_owned();
+            if close == "$$" && between_prices(&tex) {
+                return None;
+            }
             let after = l[k + close.len()..].trim().to_owned();
-            return Some((body.join("\n").trim().to_owned(), after, j + 1));
+            return Some((tex, after, j + 1));
         }
         body.push((*l).to_owned());
     }
@@ -1550,8 +1569,23 @@ pub fn spans(s: &str) -> Vec<(String, Span)> {
                 && !t
                     .chars()
                     .all(|c| c.is_ascii_digit() || c == '.' || c == ',');
-            let words = padded && !token && !t.contains(['\\', '^', '_', '=', '{', '+', '<', '>']);
-            if price || words || tex.len() > 300 {
+            let words = !token && !t.contains(['\\', '^', '_', '=', '{', '+', '<', '>']);
+            // Price levels are not math either: `$$–$$$`, `($$) and ($$)`, `$$ and $$`. A dollar
+            // more on either side makes a longer run, which delimits nothing.
+            let (opens, closes) = (
+                s[at..whole.start()].ends_with('$'),
+                s[whole.end()..].starts_with('$'),
+            );
+            let level = if m.get(9).is_some() {
+                let spaced = t.starts_with(char::is_whitespace) || t.ends_with(char::is_whitespace);
+                let word = |w: &str| w.chars().filter(|c| c.is_alphabetic()).count() > 2;
+                opens || closes || between_prices(t) || spaced && words && t.split(' ').any(word)
+            } else if m.get(11).is_some() {
+                opens || t.starts_with(')') || t.ends_with('(') || closes && between_prices(t)
+            } else {
+                padded && (opens || closes)
+            };
+            if price || padded && words || level || tex.len() > 300 {
                 push(whole.as_str(), Span::Plain);
             } else {
                 let tex = tex.as_str();
@@ -2566,6 +2600,53 @@ mod tests {
         // Long inline math stays as written.
         let long = format!("${}$", "x+".repeat(200) + "x");
         assert_eq!(spans(&long), [(long.clone(), Span::Plain)]);
+    }
+
+    /// Price levels are text, in a line and as a legend's lines; a formula beside them still
+    /// shows.
+    #[test]
+    fn price_levels_are_not_maths() {
+        for s in [
+            "Price: $$–$$$ per person",
+            "Price: $–$$ per person",
+            "Luigi's ($$) and Mario's ($$)",
+            "Luigi's ($) and Mario's ($$)",
+            "Luigi's $$ and Mario's $$",
+            "$$, Mario's $$",
+            "Cheap $$ and pricey $$$",
+            "$ = cheap, $$ = moderate, $$$ = expensive",
+            "$$–$$$$ and $$$",
+        ] {
+            assert_eq!(spans(s), [(s.into(), Span::Plain)]);
+        }
+        let math = |s: &str| -> Vec<String> {
+            (spans(s).into_iter())
+                .filter(|(_, k)| matches!(k, Span::Math(_)))
+                .map(|(t, _)| t)
+                .collect()
+        };
+        assert_eq!(math("so $$x$$, $$ a - b $$"), ["x", "a − b"]);
+        assert_eq!(math(r"is $$ \frac{a}{b} $$ here"), ["a/b"]);
+        assert_eq!(math("at $$–$$$, with $x$ and $x$$y$"), ["x", "x", "y"]);
+        assert_eq!(math("the $+$ sign"), [crate::math::unicode("+")]);
+        let legend = "$$ = moderate\n$$$ = expensive\n\nTry Luigi's ($$).";
+        let para = |l: &[&str]| Block::Para(l.iter().map(|l| (*l).into()).collect());
+        assert_eq!(
+            md_blocks(legend),
+            [
+                para(&["$$ = moderate", "$$$ = expensive"]),
+                para(&["Try Luigi's ($$)."])
+            ]
+        );
+        assert_eq!(
+            md_blocks("$$ = moderate\n\nTry Luigi's $$ place"),
+            [para(&["$$ = moderate"]), para(&["Try Luigi's $$ place"])]
+        );
+        assert_eq!(md_blocks("$$–$$"), [para(&["$$–$$"])]);
+        assert_eq!(
+            md_blocks("$$ a = 1 \\\\\nb = 2 $$"),
+            [Block::Math("a = 1 \\\\\nb = 2".into())]
+        );
     }
 
     #[test]
