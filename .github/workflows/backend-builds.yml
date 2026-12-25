@@ -187,7 +187,7 @@ jobs:
       # Tests first: the workspace build unifies features (cuprum turns on larch-records/schema)
       # and relinks release\larch*, so the build after it leaves the -p binaries that ship.
       # Not on a PR: ci.yml runs the same tests on the CPU reference there. Not in a release either:
-      # the tag's commit already passed them on its PR and its dev push.
+      # the tag's commit passed them on its push to dev, which release.yml's draft job checks.
       # nextest as in ci.yml: it gives the tests with a time limit the machine to themselves
       # (.config/nextest.toml). It runs no doctests, so cargo test runs those.
       - uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
@@ -318,7 +318,7 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       # Tests first, as on Windows: the build after them leaves the -p binaries that ship.
       # Not on a PR: ci.yml runs the same tests on the CPU reference there. Not in a release either:
-      # the tag's commit already passed them on its PR and its dev push.
+      # the tag's commit passed them on its push to dev, which release.yml's draft job checks.
       # nextest as in ci.yml: it gives the tests with a time limit the machine to themselves
       # (.config/nextest.toml). It runs no doctests, so cargo test runs those.
       - uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7

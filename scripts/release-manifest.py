@@ -432,6 +432,74 @@ def release_by_tag(tag, token):
         page += 1
 
 
+# The workflows a push to dev runs, which test a release's commit: release.yml repeats only part of their tests.
+DEV_CI = ("ci.yml", "macos.yml", "backend-builds.yml")
+# A push to dev that changes only these runs no macos.yml or backend-builds.yml: their paths-ignore lists.
+DOCS_ONLY = re.compile(r"[^/]+\.md|docs/.*|LICENSE|NOTICE|\.github/(ISSUE_TEMPLATE/.*|PULL_REQUEST_TEMPLATE\.md)")
+
+
+class Pending(ValueError):
+    """A dev CI run of the tagged commit has not finished yet."""
+
+
+def on_dev(version, token):
+    """The tag's commit, refused unless it is on dev: only a commit there was reviewed and ran dev's CI."""
+    sha = api("commits/v" + version, token)["sha"]
+    if api(f"compare/{sha}...dev", token)["status"] not in ("ahead", "identical"):
+        raise ValueError(f"v{version} ({sha[:12]}) is not on dev: merge it there and tag a commit of dev")
+    return sha
+
+
+def docs_only(diff):
+    """Whether a compare answer moves forward and changes only docs; GitHub lists at most 300 files."""
+    files = diff.get("files", [])
+    return diff["status"] in ("ahead", "identical") and len(files) < 300 and all(
+        DOCS_ONLY.fullmatch(f["filename"]) and DOCS_ONLY.fullmatch(f.get("previous_filename", f["filename"])) for f in files)
+
+
+def dev_ci(version, token):
+    """Refuse a tag whose commit is not on dev or whose push to dev did not pass every DEV_CI workflow.
+
+    A workflow that a docs-only push skipped needs a green run on an earlier dev commit since which only
+    docs changed. Returns one line per workflow naming the run that vouches for it."""
+    sha = on_dev(version, token)
+    resume = f"then resume with: gh workflow run release.yml -f tag=v{version} -f from=draft"
+    lines = []
+    for workflow in DEV_CI:
+        path = f"actions/workflows/{workflow}/runs?branch=dev&event=push"
+        runs = api(f"{path}&head_sha={sha}&per_page=20", token)["workflow_runs"]
+        if runs:
+            run = max(runs, key=lambda found: found["run_number"])
+            if run["status"] != "completed":
+                raise Pending(f"{workflow} is still running on {sha[:12]}, {run['html_url']}: wait until it is green, {resume}")
+            if run["conclusion"] != "success":
+                raise ValueError(f"{workflow} ended as {run['conclusion']} on {sha[:12]}, {run['html_url']}: fix dev and tag a new commit, "
+                                 f"or if the commit was not at fault, run 'gh run rerun {run['id']} --failed' until it is green, {resume}")
+            lines.append(f"{workflow}: {run['html_url']}")
+            continue
+        for run in api(f"{path}&status=success&per_page=30", token)["workflow_runs"]:
+            if docs_only(api(f"compare/{run['head_sha']}...{sha}", token)):
+                lines.append(f"{workflow}: {run['html_url']} (only docs changed since {run['head_sha'][:12]})")
+                break
+        else:
+            raise ValueError(f"{workflow} has no green run of a push to dev for {sha[:12]}: wait for it or fix dev, {resume}")
+    return lines
+
+
+def wait_dev_ci(version, token, minutes):
+    """dev_ci(), waiting up to `minutes` for runs still going: a tag pushed right after its merge gets
+    here before the slowest dev build is done."""
+    deadline = time.monotonic() + minutes * 60
+    while True:
+        try:
+            return dev_ci(version, token)
+        except Pending as pending:
+            if time.monotonic() >= deadline:
+                raise
+            print(str(pending).partition(": wait")[0] + "; checking again in 2 minutes", flush=True)
+            time.sleep(120)
+
+
 def upload(release, path, token):
     """Replace one draft asset while streaming its bytes. A failed try is repeated from the release's
     current assets: it may have deleted the old file already, or left a half-uploaded one in its place."""
@@ -842,6 +910,8 @@ def main():
     parser.add_argument("--open-draft", action="store_true")
     parser.add_argument("--stage", type=Path, nargs="+")
     parser.add_argument("--unstage", action="store_true")
+    parser.add_argument("--on-dev", action="store_true", help="refuse a tag whose commit is not on dev")
+    parser.add_argument("--dev-ci", type=int, metavar="MINUTES", help="refuse a tag whose commit did not pass dev's CI, waiting this long for runs still going")
     args = parser.parse_args()
     if not valid_version(args.version) or not re.fullmatch(r"[A-Za-z0-9_-]+", args.channel):
         parser.error("invalid version or channel")
@@ -853,6 +923,10 @@ def main():
         build(args)
     elif args.runtimes:
         runtimes(args)
+    elif args.on_dev:
+        on_dev(args.version, os.environ["RELEASES_WRITE"])
+    elif args.dev_ci is not None:
+        print("\n".join(wait_dev_ci(args.version, os.environ["RELEASES_WRITE"], args.dev_ci)))
     elif args.open_draft:
         open_draft(args.version, os.environ["RELEASES_WRITE"], fresh=True)
     elif args.stage:
