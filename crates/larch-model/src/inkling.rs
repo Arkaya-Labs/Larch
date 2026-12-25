@@ -525,8 +525,8 @@ impl Inkling {
     /// Loads an `inkling2_loop` GGUF onto `dev` with scratch for `max_rows` rows a step, checking
     /// every hyperparameter, tensor name, shape, type and byte count against llama.cpp's loader.
     /// A tensor this port does not read is `BadGguf(TENSOR)`. A type larch has no dtype for is
-    /// `UnsupportedQuant`; NVFP4 experts load everywhere but run only on the CPU devices for now (a GPU
-    /// answers their first op `Unsupported`).
+    /// `UnsupportedQuant`; a device without this model's ops is `Backend(Unsupported)` before any upload,
+    /// not at the first request.
     pub fn load(
         path: &Path,
         dev: &Device,
@@ -539,6 +539,10 @@ impl Inkling {
         if max_rows == 0 {
             return Err(LoadError::Backend(KError::InvalidArg.code()));
         }
+        // A GPU backend has this model's ops or none of them (CUDA and HIP so far): one stands for all.
+        let probe = Buffer::alloc(dev, 4).map_err(backend)?;
+        let one = t32(&probe, &[1, 1]).map_err(backend)?;
+        ops::softcap(s, &one, 1.0, &one).map_err(backend)?;
         let (d, hd) = (i64::from(ink.d_model), i64::from(ink.head_dim));
         let (qd, kvd) = (i64::from(ink.heads) * hd, i64::from(ink.kv_heads) * hd);
         let (h, kvh, rel) = (
