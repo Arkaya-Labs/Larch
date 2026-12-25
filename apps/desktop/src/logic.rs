@@ -1512,7 +1512,22 @@ pub enum Span {
     Link(String),
     /// Inline math, as Unicode (`math::unicode`), and its TeX source.
     Math(String),
+    /// Marks inside one another, the outermost first: `**[a](url)**` is bold and a link.
+    Nested(Vec<Span>),
 }
+
+impl Span {
+    /// The marks on the span's text, one unless they nest.
+    pub fn marks(&self) -> &[Span] {
+        match self {
+            Span::Nested(marks) => marks,
+            mark => std::slice::from_ref(mark),
+        }
+    }
+}
+
+/// How deep marks nest; deeper ones show as written, so no reply can overflow the stack.
+const MARK_DEPTH: usize = 4;
 
 // Emphasis has no space just inside its marks (CommonMark): `5 * 3 * 2`, `*.log and *.tmp` and
 // `x ** 2` keep their stars. It may hold the other kind, code and spaced stars: `*a **b***`,
@@ -1523,13 +1538,18 @@ re!(
         r"(`{2,}[^\n]+?`{2,}|`[^`\n]+`)",
         r"|(^|[\s(])(\*(?:\*\*[^*\n]+\*\*|[^*\s])(?:(?:`[^`\n]+`|\*\*|\s\*\s|[^*\n])*[^*\s](?:\*\*)?)?\*|_[^_\s](?:[^_\n]*[^_\s])?_)([\s).,;:!?]|$)",
         r"|\*\*(\*?[^*\s](?:(?:`[^`\n]+`|\s\*\*\s|\*?[^*\n])*\*?[^*\s])?\*?)\*\*",
-        r"|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|~~([^~\n]+)~~",
+        r#"|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\)|~~([^~\n]+)~~"#,
         r"|\$\$([^$\n]+)\$\$|\\\((.+?)\\\)|\\\$|\$([^\s$](?:[^$\n]*[^\s$\\])?)\$|\$[ \t]+([^\s$](?:[^$\n]*[^\s$\\])?)[ \t]+\$"
     )
 );
 
 /// A line split into spans: inline code, bold, italics, struck text, links and inline math.
 pub fn spans(s: &str) -> Vec<(String, Span)> {
+    spans_at(s, 0)
+}
+
+/// `spans` of `s`, which stands inside `depth` marks.
+fn spans_at(s: &str, depth: usize) -> Vec<(String, Span)> {
     let mut out: Vec<(String, Span)> = Vec::new();
     let mut push = |t: &str, k: Span| {
         if t.is_empty() {
@@ -1540,11 +1560,25 @@ pub fn spans(s: &str) -> Vec<(String, Span)> {
             _ => out.push((t.to_owned(), k)),
         }
     };
+    // What stands inside `mark`, each part with its own marks too.
+    let inside = |s: &str, mark: Span| -> Vec<(String, Span)> {
+        if depth == MARK_DEPTH {
+            return vec![(s.to_owned(), mark)];
+        }
+        (spans_at(s, depth + 1).into_iter())
+            .map(|(t, k)| match (&mark, k) {
+                (Span::Plain, k) => (t, k),
+                (_, Span::Plain) => (t, mark.clone()),
+                (_, k) => (t, Span::Nested([mark.marks(), k.marks()].concat())),
+            })
+            .collect()
+    };
     let mut at = 0;
-    for m in INLINE.captures_iter(s) {
+    while let Some(m) = INLINE.captures_at(s, at) {
         let whole = m.get(0).expect("whole match");
         push(&s[at..whole.start()], Span::Plain);
         let g = |i: usize| m.get(i).map_or("", |g| g.as_str());
+        let (mut parts, mut end) = (Vec::new(), whole.end());
         if m.get(1).is_some() {
             // Two backticks or more hold code with a backtick in it, with a space at each end.
             let code = g(1).trim_matches('`');
@@ -1552,19 +1586,17 @@ pub fn spans(s: &str) -> Vec<(String, Span)> {
             push(bare.unwrap_or(code), Span::Code);
         } else if m.get(3).is_some() {
             push(g(2), Span::Plain);
-            push(&g(3)[1..g(3).len() - 1], Span::Italic);
-            push(g(4), Span::Plain);
+            parts = inside(&g(3)[1..g(3).len() - 1], Span::Italic);
+            // The space after it may stand before the next one: `*a* *b*`.
+            end = m.get(4).expect("matched").start();
         } else if m.get(5).is_some() {
-            push(g(5), Span::Bold);
+            parts = inside(g(5), Span::Bold);
         } else if m.get(6).is_some() {
             // Only a web page opens on a click: a model (or a page it read) can write any address,
             // and `file:`, `ms-settings:` or a program's path would open or run it.
-            match web_url(g(7)) {
-                Some(url) => push(g(6), Span::Link(url)),
-                None => push(g(6), Span::Plain),
-            }
+            parts = inside(g(6), web_url(g(7)).map_or(Span::Plain, Span::Link));
         } else if m.get(8).is_some() {
-            push(g(8), Span::Strike);
+            parts = inside(g(8), Span::Strike);
         } else if let Some(tex) = m.get(9).or(m.get(10)).or(m.get(11)).or(m.get(12)) {
             // `$20/$30` is two prices: a `$…$` right before a digit is not math. Models also pad
             // math with spaces (`$ x^2 + 5 $`, `$ n $`); padded, it is math when it is one token
@@ -1606,7 +1638,8 @@ pub fn spans(s: &str) -> Vec<(String, Span)> {
             // `\$`: a dollar sign.
             push("$", Span::Plain);
         }
-        at = whole.end();
+        parts.into_iter().for_each(|(t, k)| push(&t, k));
+        at = end;
     }
     push(&s[at..], Span::Plain);
     out
@@ -2611,6 +2644,76 @@ mod tests {
         // Long inline math stays as written.
         let long = format!("${}$", "x+".repeat(200) + "x");
         assert_eq!(spans(&long), [(long.clone(), Span::Plain)]);
+    }
+
+    /// Marks inside one another each count, whichever is outside.
+    #[test]
+    fn marks_nest() {
+        use Span::*;
+        let link = |u: &str| Link(u.into());
+        let both = |a: Span, b: Span| Nested(vec![a, b]);
+        let x = "https://x.org/";
+        for (s, want) in [
+            (
+                "**[Docs](https://x.org)**",
+                vec![("Docs", both(Bold, link(x)))],
+            ),
+            ("[**b**](https://x.org)", vec![("b", both(link(x), Bold))]),
+            ("**`foo`**", vec![("foo", both(Bold, Code))]),
+            ("***x***", vec![("x", both(Italic, Bold))]),
+            ("**$x^2$**", vec![("x²", both(Bold, Math("x^2".into())))]),
+            ("~~*a*~~", vec![("a", both(Strike, Italic))]),
+            (
+                "**a *b* c**",
+                vec![("a ", Bold), ("b", both(Bold, Italic)), (" c", Bold)],
+            ),
+            ("*a **b***", vec![("a ", Italic), ("b", both(Italic, Bold))]),
+            ("***a* b**", vec![("a", both(Bold, Italic)), (" b", Bold)]),
+            // The space between two italic words serves both.
+            (
+                "*a* *b* _c_",
+                vec![
+                    ("a", Italic),
+                    (" ", Plain),
+                    ("b", Italic),
+                    (" ", Plain),
+                    ("c", Italic),
+                ],
+            ),
+            ("[a](https://x.org \"title\")", vec![("a", link(x))]),
+            ("[**a**](file:///x)", vec![("a", Bold)]),
+            (
+                "*[**`c`**](https://x.org)*",
+                vec![("c", Nested(vec![Italic, link(x), Bold, Code]))],
+            ),
+        ] {
+            let want: Vec<(String, Span)> =
+                want.into_iter().map(|(t, k)| (t.to_owned(), k)).collect();
+            assert_eq!(spans(s), want, "{s}");
+        }
+    }
+
+    /// Marks that open thousands of times stay within a small stack (Windows' main thread has
+    /// 1 MB).
+    #[test]
+    fn nested_marks_need_little_stack() {
+        for s in [
+            "**a *b ".repeat(5000),
+            format!("{}x{}", "*".repeat(5000), "*".repeat(5000)),
+            format!("{}x{}", "_*".repeat(5000), "*_".repeat(5000)),
+            format!(
+                "{}x{}",
+                "~~**[_".repeat(5000),
+                "_](https://x.org)**~~".repeat(5000)
+            ),
+        ] {
+            let read = std::thread::Builder::new()
+                .stack_size(256 << 10)
+                .spawn(move || spans(&s).len())
+                .expect("a thread")
+                .join();
+            assert!(read.expect("no overflow") > 0);
+        }
     }
 
     /// Code between triple backticks on one line is a code span: it opens no block, so it and the

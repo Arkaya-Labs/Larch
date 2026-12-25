@@ -4313,30 +4313,41 @@ pub fn rich(
     let mut runs = Vec::new();
     let mut links = Vec::new();
     let mut maths = Vec::new();
-    let run = |len: usize, f: gpui::Font, color: Rgba, k: &Span| TextRun {
+    let run = |len: usize, f: gpui::Font, color: Rgba, marks: &[Span]| TextRun {
         len,
         font: f,
         color: color.into(),
-        background_color: (*k == Span::Code).then(|| th.sunk.into()),
-        underline: matches!(k, Span::Link(_)).then(|| gpui::UnderlineStyle {
-            thickness: px(1.),
-            color: Some(fade(th.accent, 0.5)),
-            wavy: false,
+        background_color: marks.contains(&Span::Code).then(|| th.sunk.into()),
+        underline: (marks.iter().any(|m| matches!(m, Span::Link(_)))).then(|| {
+            gpui::UnderlineStyle {
+                thickness: px(1.),
+                color: Some(fade(th.accent, 0.5)),
+                wavy: false,
+            }
         }),
-        strikethrough: (*k == Span::Strike).then(|| gpui::StrikethroughStyle {
-            thickness: px(1.),
-            color: Some(th.ink2.into()),
-        }),
+        strikethrough: marks
+            .contains(&Span::Strike)
+            .then(|| gpui::StrikethroughStyle {
+                thickness: px(1.),
+                color: Some(th.ink2.into()),
+            }),
     };
     for (s, k) in logic::spans(line) {
         let start = text.len();
         text.push_str(&s);
-        match &k {
-            Span::Math(tex) => {
+        let marks = k.marks();
+        let url = marks.iter().find_map(|m| match m {
+            Span::Link(url) => Some(url),
+            _ => None,
+        });
+        let linked = |end: usize| url.map(|u| (start..end, u.clone()));
+        let ink = if url.is_some() { th.accent } else { th.ink };
+        match marks.last() {
+            Some(Span::Math(tex)) => {
                 // Drawn where Unicode loses the formula's shape and it fits a row: dots hold
                 // its room in the line, unseen, and the formula is painted over them.
                 let drawn = ((draw_math && math::lossy(tex, &s))
-                    .then(|| math::inline(tex, th.ink.into())))
+                    .then(|| math::inline(tex, ink.into())))
                 .flatten()
                 .map(|f| {
                     (
@@ -4359,8 +4370,9 @@ pub fn rich(
                         held,
                         font("Figtree"),
                         gpui::transparent_black().into(),
-                        &k,
+                        marks,
                     ));
+                    links.extend(linked(text.len()));
                     continue;
                 }
                 // TeX sets variables in italics and a function's name (`sin`) upright.
@@ -4374,32 +4386,25 @@ pub fn rich(
                     } else {
                         font("KaTeX_Main")
                     };
-                    runs.push(run(word.len(), f, th.ink, &k));
+                    runs.push(run(word.len(), f, ink, marks));
                     at += word.len();
                 }
                 debug_assert_eq!(at, s.len());
+                links.extend(linked(text.len()));
                 continue;
             }
-            Span::Link(url) => links.push((start..text.len(), url.clone())),
-            _ => {}
+            _ => links.extend(linked(text.len())),
         }
-        let mut f = font(if k == Span::Code {
-            "JetBrains Mono"
-        } else {
-            "Figtree"
-        });
-        match k {
-            Span::Bold => f.weight = FontWeight::SEMIBOLD,
-            Span::Italic => f.style = gpui::FontStyle::Italic,
-            _ => {}
+        let code = marks.contains(&Span::Code);
+        let mut f = font(if code { "JetBrains Mono" } else { "Figtree" });
+        if marks.contains(&Span::Bold) {
+            f.weight = FontWeight::SEMIBOLD;
         }
-        let color = match k {
-            Span::Code => th.ink2,
-            Span::Link(_) => th.accent,
-            Span::Strike => th.ink2,
-            _ => th.ink,
-        };
-        runs.push(run(s.len(), f, color, &k));
+        if marks.contains(&Span::Italic) {
+            f.style = gpui::FontStyle::Italic;
+        }
+        let dim = url.is_none() && (code || marks.contains(&Span::Strike));
+        runs.push(run(s.len(), f, if dim { th.ink2 } else { ink }, marks));
     }
     (text, runs, links, maths)
 }
@@ -8723,6 +8728,25 @@ mod tests {
         assert!(runs.iter().all(|r| r.color != gpui::transparent_black()));
         // Math Unicode says exactly is text either way.
         assert!(rich(&th, "$x^2$", true).3.is_empty());
+    }
+
+    /// A mark inside another keeps both: a bold link opens and is bold, and so do its code and
+    /// maths.
+    #[test]
+    fn a_link_inside_other_marks_opens_and_keeps_their_look() {
+        let th = Theme::dark(crate::prefs::Prefs::default().dark);
+        let (text, runs, links, _) = rich(&th, "**See [the `Docs`](https://x.org)**", true);
+        assert_eq!(text, "See the Docs");
+        let url = "https://x.org/".to_owned();
+        assert_eq!(links, [(4..8, url.clone()), (8..12, url.clone())]);
+        assert!(runs.iter().all(|r| r.font.weight == FontWeight::SEMIBOLD));
+        assert_eq!(runs[2].font.family.as_ref(), "JetBrains Mono");
+        assert!(runs[2].underline.is_some() && runs[2].background_color.is_some());
+        assert_eq!(runs[2].color, th.accent.into());
+        // A drawn formula in a link opens it too.
+        let (text, _, links, maths) = rich(&th, r"[so $\frac{a}{b}$](https://x.org)", true);
+        assert_eq!(maths.len(), 1);
+        assert_eq!(links, [(0..3, url.clone()), (3..text.len(), url)]);
     }
 
     /// A saved message's images come back by reference, in order, for `chat_image` to read; a
