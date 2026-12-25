@@ -56,7 +56,8 @@ fn sections_and_workflow_card_keep_the_shared_definition() {
     let now = model.in_tab(Tab::Now);
     assert_eq!(
         now.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-        ["one", "two"]
+        ["two", "one"],
+        "the one that waits for the user is first"
     );
     assert_eq!(now[0].goal, "Find evidence");
     assert_eq!(
@@ -133,6 +134,41 @@ fn authoring_and_actions_never_infer_autonomous_grants() {
         tasks_model::command(&record("one", 8, "running"), "cmd-1", Control::Pause, caps).unwrap();
     assert_eq!(command.expected_revision, 8);
     assert_eq!(command.command_id, "cmd-1");
+}
+
+#[test]
+fn a_repeated_step_is_named_by_its_place_in_the_builder() {
+    let draft = |steps: &[&str]| {
+        let steps = steps.iter().map(|s| (*s).to_owned()).collect();
+        Draft::new("Find evidence", steps, "disabled")
+    };
+    // The empty second field is still the second step on the page.
+    assert_eq!(
+        draft(&["collect", " ", "sum up", "collect "]).unwrap_err(),
+        "Step 4 repeats step 1. Change one of them."
+    );
+    assert_eq!(
+        draft(&["collect", " ", "", "sum up"]).unwrap().steps,
+        ["collect", "sum up"]
+    );
+}
+
+/// What the update prompt counts: a restart stops no task that is only saved or paused.
+#[test]
+fn only_a_run_under_way_counts_as_running() {
+    let mut model = Model::default();
+    model.replace(vec![
+        record("draft", 0, "paused"),
+        record("paused", 4, "paused"),
+        record("asks", 4, "waiting"),
+    ]);
+    assert_eq!(model.running(), 0);
+    model.replace(vec![
+        record("draft", 0, "paused"),
+        record("between", 5, "ready"),
+        record("step", 5, "running"),
+    ]);
+    assert_eq!(model.running(), 2);
 }
 
 #[test]
@@ -359,12 +395,16 @@ fn start_offers_nothing_without_controls_or_once_started() {
 }
 
 #[test]
-fn a_start_the_workflow_overtook_says_it_refreshed() {
-    for stale in ["stale or inactive start request", "revision conflict"] {
-        assert_eq!(tasks_model::start_error(stale.into()), tasks_model::CHANGED);
+fn a_click_the_task_overtook_says_it_refreshed() {
+    for stale in [
+        "stale or inactive start request",
+        "revision conflict",
+        "unknown schedule or stale revision",
+    ] {
+        assert_eq!(tasks_model::refusal(stale.into()), tasks_model::CHANGED);
     }
     let other = "activity execution is not configured";
-    assert_eq!(tasks_model::start_error(other.into()), other);
+    assert_eq!(tasks_model::refusal(other.into()), other);
 }
 
 #[path = "tasks_pending_tests.rs"]
@@ -641,6 +681,7 @@ fn an_event_gap_turns_off_only_that_run() {
         .apply_events("good", &[(1, "resumed".into())])
         .unwrap();
     assert!(model.run_error("bad").is_some() && model.run_error("good").is_none());
+    assert!(!model.run_error("bad").unwrap().contains("  "), "one line");
     assert!(model.connected && model.needs_resync() && !model.behind());
     model
         .apply_events(
@@ -774,6 +815,29 @@ fn only_an_ordinary_failed_attempt_offers_retry() {
     }
 }
 
+/// The service never checks an action it lost track of, so the page says to check it, and names
+/// only controls the run then has: Stop while it waits, Run again once stopped, never Retry.
+#[test]
+fn an_action_with_an_unknown_outcome_says_what_the_user_can_do() {
+    let mut run = Record {
+        attempt_failure: Some("the server timed out".into()),
+        ..record("run", 5, "waiting")
+    };
+    assert_eq!(run.unsure(), None, "a plain failure has Retry");
+    run.unresolved_effects = true;
+    assert!(!run.can_retry());
+    let waiting = run.unsure().unwrap();
+    assert!(waiting.contains("press Stop") && !waiting.contains("Retry"));
+    run.status = "running".into();
+    assert_eq!(run.unsure(), None, "the action is still under way");
+    run.status = "cancelled".into();
+    let stopped = run.unsure().unwrap();
+    assert!(!stopped.contains("Stop") && stopped.contains("can't be deleted"));
+    let mut model = Model::default();
+    model.capabilities.deletes = true;
+    assert!(!model.can_delete(&run));
+}
+
 #[test]
 fn steps_read_their_state_from_the_committed_run() {
     let mut run = Record {
@@ -800,6 +864,10 @@ fn steps_read_their_state_from_the_committed_run() {
     assert_eq!(run.step_state("summarize"), StepState::NeedsYou);
     run.status = "cancelled".into();
     assert_eq!(run.progress(), [StepState::Done, StepState::Stopped]);
+    assert_eq!(run.focus_step(None), Some("summarize"), "the reason is its");
+    assert_eq!(run.failure(), Some("timed out"), "a Stop keeps the reason");
+    run.started.pop();
+    assert_eq!(run.progress(), [StepState::Done, StepState::NotRun]);
     run.skipped = vec!["summarize".into()];
     assert_eq!(run.step_state("summarize"), StepState::Skipped);
     let fresh = record("p", 0, "paused");
@@ -845,14 +913,14 @@ fn the_center_opens_the_selected_run_or_the_tabs_first_and_a_schedules_runs_newe
         from("d1", 100),
         from("d2", 200),
     ]);
-    assert_eq!(model.current().map(|r| r.id.as_str()), Some("a"));
-    model.selected = Some("b".into());
     assert_eq!(model.current().map(|r| r.id.as_str()), Some("b"));
+    model.selected = Some("a".into());
+    assert_eq!(model.current().map(|r| r.id.as_str()), Some("a"));
     model.tab = Tab::Done;
     assert_eq!(
         model.current().map(|r| r.id.as_str()),
-        Some("d1"),
-        "b is not on Done"
+        Some("d2"),
+        "a is not on Done"
     );
     let runs: Vec<_> = model
         .runs_of("digest")
@@ -864,27 +932,132 @@ fn the_center_opens_the_selected_run_or_the_tabs_first_and_a_schedules_runs_newe
 }
 
 #[test]
+fn the_lists_show_the_newest_run_first_and_the_center_opens_it() {
+    let mut model = Model::default();
+    let ids = |m: &Model, tab| {
+        let ids: Vec<_> = m.in_tab(tab).iter().map(|r| r.id.clone()).collect();
+        ids
+    };
+    // The service lists runs by id, so by age among the app's own.
+    model.replace(vec![
+        record("desktop-1000-0", 9, "succeeded"),
+        record("desktop-2000-1", 9, "cancelled"),
+        record("desktop-9000-2", 9, "running"),
+        record("desktop-9500-3", 9, "waiting"),
+        record("desktop-9900-4", 9, "running"),
+        Record {
+            origin: Some(("digest".into(), 5)),
+            ..record("schedule:6:digest:x", 9, "succeeded")
+        },
+    ]);
+    assert_eq!(
+        ids(&model, Tab::Done),
+        ["schedule:6:digest:x", "desktop-2000-1", "desktop-1000-0"]
+    );
+    // The one that waits for the user, then the newest.
+    assert_eq!(
+        ids(&model, Tab::Now),
+        ["desktop-9500-3", "desktop-9900-4", "desktop-9000-2"]
+    );
+    // Saved first and run last: its result is the newest one.
+    let last = Attempt {
+        step: "collect".into(),
+        started_ms: 7_000,
+        finished_ms: 8_000,
+        tokens: None,
+    };
+    model.set_attempts("desktop-1000-0", vec![last]);
+    model.tab = Tab::Done;
+    assert_eq!(ids(&model, Tab::Done)[0], "desktop-1000-0");
+    assert_eq!(
+        model.current().map(|r| r.id.as_str()),
+        Some("desktop-1000-0")
+    );
+}
+
+/// Stop and Mark done take a run off Now. The page showed the next run there, with its own Stop
+/// under the user's second click.
+#[test]
+fn the_open_run_stays_open_when_it_leaves_its_list() {
+    let shown = |m: &Model| (m.tab, m.current().map(|r| r.id.clone()));
+    let at = |tab, id: &str| (tab, Some(id.to_owned()));
+    let mut model = Model::default();
+    let runs = |a, b, c| {
+        vec![
+            record("a", 1, a),
+            record("b", 1, b),
+            record("desktop-5-0", 1, c),
+        ]
+    };
+    model.replace(runs("running", "running", "running")[..2].to_vec());
+    assert_eq!(shown(&model), at(Tab::Now, "a"));
+    // A newer run arrives: the one shown was never clicked, and stays all the same.
+    model.replace(runs("running", "running", "running"));
+    assert_eq!(shown(&model), at(Tab::Now, "a"));
+    model.replace(runs("cancelled", "running", "running"));
+    assert_eq!(shown(&model), at(Tab::Done, "a"));
+    // Mark done, on a run opened by hand and on the list's first.
+    model.tab = Tab::Now;
+    model.selected = Some("b".into());
+    model.replace(runs("cancelled", "succeeded", "running"));
+    assert_eq!(shown(&model), at(Tab::Now, "b"), "it waits for review");
+    model.mark_done("b");
+    assert_eq!(shown(&model), at(Tab::Done, "b"));
+    // Run again files the old run and stays on the new one, listed only by the next snapshot.
+    model.tab = Tab::Now;
+    model.selected = Some("again".into());
+    model.mark_done("desktop-5-0");
+    model.replace(runs("cancelled", "succeeded", "succeeded"));
+    assert_eq!(model.selected.as_deref(), Some("again"));
+    let mut next = runs("cancelled", "succeeded", "succeeded");
+    next.push(record("again", 1, "running"));
+    model.replace(next);
+    assert_eq!(shown(&model), at(Tab::Now, "again"));
+    // A run gone from the service gives way to the list's first.
+    model.replace(runs("cancelled", "succeeded", "running"));
+    assert_eq!(shown(&model), at(Tab::Now, "desktop-5-0"));
+}
+
+#[test]
 fn a_calendar_block_shows_its_run_or_whether_it_is_still_to_come() {
     use tasks_model::block_state;
-    assert_eq!(
-        block_state(true, 10, 20, Some("succeeded")),
-        BlockState::Ran
-    );
-    assert_eq!(
-        block_state(true, 10, 20, Some("failed")),
-        BlockState::Stopped
-    );
-    assert_eq!(
-        block_state(false, 10, 20, Some("cancelled")),
-        BlockState::Stopped
-    );
-    assert_eq!(
-        block_state(true, 10, 20, Some("waiting")),
-        BlockState::Running
-    );
-    assert_eq!(block_state(true, 10, 20, None), BlockState::Missed);
-    assert_eq!(block_state(true, 30, 20, None), BlockState::Upcoming);
-    assert_eq!(block_state(false, 30, 20, None), BlockState::Paused);
+    let state = |enabled, at, run| block_state(enabled, at, 20, None, run);
+    assert_eq!(state(true, 10, Some("succeeded")), BlockState::Ran);
+    assert_eq!(state(true, 10, Some("failed")), BlockState::Stopped);
+    assert_eq!(state(false, 10, Some("cancelled")), BlockState::Stopped);
+    assert_eq!(state(true, 10, Some("waiting")), BlockState::Running);
+    assert_eq!(state(true, 10, None), BlockState::Missed);
+    assert_eq!(state(true, 30, None), BlockState::Upcoming);
+    assert_eq!(state(false, 30, None), BlockState::Paused);
+    // Due at 15 and behind a step still running at 20: late, not missed.
+    let late = |enabled, at| block_state(enabled, at, 20, Some(15), None);
+    assert_eq!(late(true, 15), BlockState::Upcoming);
+    assert_eq!(late(true, 14), BlockState::Missed);
+    assert_eq!(late(false, 15), BlockState::Missed, "off starts nothing");
+}
+
+/// Two schedules at one time were drawn on top of each other, and only the last took a click.
+#[test]
+fn blocks_that_overlap_stand_side_by_side() {
+    use tasks_model::columns;
+    let at = |hours: &[f32]| -> Vec<(usize, usize)> {
+        let starts: Vec<u32> = hours.iter().map(|h| (h * 60.) as u32).collect();
+        let columns = columns(&starts, 77);
+        // Blocks that share a column never touch, and each fits in its share of the day.
+        for (i, a) in starts.iter().enumerate() {
+            assert!(columns[i].0 < columns[i].1);
+            for (j, b) in starts.iter().enumerate().filter(|(j, _)| *j != i) {
+                assert!(columns[i].0 != columns[j].0 || a.abs_diff(*b) >= 77);
+                assert!(a.abs_diff(*b) >= 77 || columns[i].1 == columns[j].1);
+            }
+        }
+        columns
+    };
+    assert!(at(&[]).is_empty());
+    assert_eq!(at(&[9., 9.]), [(0, 2), (1, 2)]);
+    assert_eq!(at(&[9., 12.]), [(0, 1), (0, 1)]);
+    // Listed by schedule, not by time; 11:00 fits under 9:00 but still shares 10:00's width.
+    assert_eq!(at(&[11., 9., 10., 18.]), [(0, 2), (0, 2), (1, 2), (0, 1)]);
 }
 
 #[test]
@@ -898,6 +1071,35 @@ fn activity_keeps_only_the_latest_committed_events() {
         recent,
         (10 - tasks_model::RECENT_EVENTS as u64..10).collect::<Vec<_>>()
     );
+}
+
+/// Several pasted lines are several steps; a line broken by hand, or a single pasted line, is not.
+#[test]
+fn a_pasted_list_is_one_step_a_line() {
+    use tasks_model::pasted_steps;
+    let steps = |was, now| pasted_steps(was, now).map(|s| s.join("|"));
+    assert_eq!(
+        steps("", "Find it\n\n  Read it\nSum up\n").as_deref(),
+        Some("Find it|  Read it|Sum up")
+    );
+    // In the middle of a text, over a selection, and after a break typed by hand.
+    assert_eq!(steps("ad", "ab\ncd").as_deref(), Some("ab|cd"));
+    assert_eq!(steps("a--d", "ab\nc\nd").as_deref(), Some("ab|c|d"));
+    assert_eq!(steps("a\nb", "a\nbc\nd").as_deref(), Some("a\nbc|d"));
+    assert_eq!(steps("né", "né é\né").as_deref(), Some("né é|é"));
+    for (was, now) in [
+        ("", "one line\n"),
+        ("Write:", "Write:\n"),
+        ("Write:\n", "Write:\n- a"),
+        ("a\nb\nc", "a"),
+        ("a\nb", "a\nb"),
+    ] {
+        assert_eq!(steps(was, now), None, "{was:?} to {now:?}");
+    }
+    let lines = |n| "a line\n".repeat(n);
+    let most = tasks_model::PASTED_STEPS;
+    assert_eq!(pasted_steps("", &lines(most)).map(|s| s.len()), Some(most));
+    assert_eq!(pasted_steps("", &lines(most + 1)), None, "a whole document");
 }
 
 #[test]
@@ -916,7 +1118,9 @@ fn a_typed_time_of_day_reads_in_either_clock() {
     ] {
         assert_eq!(parse_clock(text), Ok(want), "{text}");
     }
-    for text in ["", "24:00", "7:60", "13 pm", "0 am", "noon", "7:4x"] {
+    for text in [
+        "", "24:00", "7:60", "13 pm", "0 am", "noon", "7:4x", "7:5", "7:5 pm", "7:", "7:045",
+    ] {
         assert!(parse_clock(text).is_err(), "{text}");
     }
     assert_eq!(
@@ -981,6 +1185,34 @@ fn a_steps_attempts_add_up_and_its_rate_needs_every_count() {
     assert_eq!(model.name("run", "s1"), "s1");
 }
 
+/// "Edit steps" writes each step's instruction; one that calls a tool has none to write.
+#[test]
+fn steps_that_call_a_tool_are_not_offered_for_editing() {
+    let mut model = Model::default();
+    let written = record("run", 3, "succeeded");
+    let planned = Record {
+        has_initial_graph: false,
+        ..written.clone()
+    };
+    model.replace(vec![planned.clone()]);
+    assert!(model.can_edit_steps(&written), "its ids are its text");
+    assert!(!model.can_edit_steps(&planned), "no step says what it does");
+    assert!(model.can_edit_steps(&goal_only()));
+    let mut names: std::collections::BTreeMap<_, _> =
+        [("collect".to_string(), "Collect the notes".to_string())].into();
+    model.set_names("run", names.clone());
+    assert!(!model.can_edit_steps(&planned), "summarize calls a tool");
+    names.insert("summarize".into(), "Sum them up".into());
+    model.set_names("run", names);
+    assert!(model.can_edit_steps(&planned));
+    let mut joined = planned;
+    joined.nodes.push(StepNode {
+        kind: "join",
+        ..step("join", &["collect", "summarize"])
+    });
+    assert!(model.can_edit_steps(&joined), "a join is no step to write");
+}
+
 #[test]
 fn a_steps_time_reads_in_its_largest_units() {
     use tasks_model::duration;
@@ -995,10 +1227,6 @@ fn a_steps_time_reads_in_its_largest_units() {
 #[test]
 fn a_run_that_newly_needs_the_user_or_fails_is_told_once() {
     let mut model = Model::default();
-    assert!(
-        model.alerts(&[record("a", 1, "waiting")]).is_empty(),
-        "not on the first load"
-    );
     model.replace(vec![record("a", 1, "running"), record("b", 1, "running")]);
     let next = [record("a", 2, "waiting"), record("b", 2, "failed")];
     let alerts = model.alerts(&next);
@@ -1015,6 +1243,60 @@ fn a_run_that_newly_needs_the_user_or_fails_is_told_once() {
             .alerts(&[record("a", 3, "waiting"), record("b", 2, "failed")])
             .is_empty()
     );
+}
+
+/// A run cut off by a quit waits for the user from then on: the next start says so, once.
+#[test]
+fn a_start_tells_once_of_the_runs_that_wait_for_the_user() {
+    struct Service;
+    impl Host for Service {
+        fn snapshot(&self) -> Result<Vec<Record>, String> {
+            let goal = "Morning paper digest".into();
+            Ok(vec![
+                record("old", 2, "failed"),
+                Record {
+                    goal,
+                    ..record("cut", 5, "waiting")
+                },
+                record("also", 3, "waiting"),
+            ])
+        }
+    }
+    let mut model = Model::default();
+    let one = [record("cut", 5, "waiting"), record("old", 2, "failed")];
+    assert_eq!(
+        model.alerts(&one),
+        [("A task needs you", "Find evidence".to_owned())]
+    );
+    let told = model.refresh(&Service).unwrap();
+    assert_eq!(
+        told,
+        [("Tasks need you", "Morning paper digest (and 1 more)".into())]
+    );
+    assert!(model.refresh(&Service).unwrap().is_empty());
+    model.resync();
+    assert!(model.refresh(&Service).unwrap().is_empty(), "not a start");
+}
+
+#[test]
+fn a_schedule_names_the_run_that_holds_it_back() {
+    let mut model = Model::default();
+    let run = |id: &str, at, status| Record {
+        origin: Some(("digest".into(), at)),
+        ..record(id, 1, status)
+    };
+    let held = |model: &Model| model.held_by("digest").map(|r| r.id.clone());
+    model.replace(vec![
+        run("mon", 100, "succeeded"),
+        run("tue", 200, "waiting"),
+        run("wed", 300, "waiting"),
+        record("other", 1, "waiting"),
+    ]);
+    assert_eq!(held(&model).as_deref(), Some("tue"));
+    model.replace(vec![run("mon", 100, "running"), run("tue", 200, "paused")]);
+    assert_eq!(held(&model).as_deref(), Some("tue"));
+    model.replace(vec![run("mon", 100, "running")]);
+    assert_eq!(held(&model), None);
 }
 
 #[test]

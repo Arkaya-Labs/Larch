@@ -34,13 +34,16 @@ pub const TOO_OLD: &str = "This task service is too old to start tasks.";
 pub const NO_MODEL: &str = "Load a model to start this task.";
 /// See [`TOO_OLD`].
 pub const REPEATING: &str = "The app cannot start a task with a repeating step.";
-/// A start the workflow's revision overtook; the page refreshes after it.
+/// A click on a task that moved on since it was shown; the page refreshes after it.
 pub const CHANGED: &str = "This task changed; refreshed.";
 
-/// The service's refusal of a start, with a stale one said as the refresh that follows it.
-pub fn start_error(error: String) -> String {
+/// The service's refusal as the page says it: one for a revision the task has left behind is
+/// said as the refresh that follows every command.
+pub fn refusal(error: String) -> String {
     match error.as_str() {
-        "stale or inactive start request" | "revision conflict" => CHANGED.into(),
+        "stale or inactive start request"
+        | "revision conflict"
+        | "unknown schedule or stale revision" => CHANGED.into(),
         _ => error,
     }
 }
@@ -77,8 +80,10 @@ pub enum StepState {
     Paused,
     /// A condition took it off the path.
     Skipped,
-    /// The run ended before it finished.
+    /// The run ended while it was under way, or after it failed.
     Stopped,
+    /// The run ended before it started.
+    NotRun,
     Upcoming,
 }
 
@@ -96,16 +101,53 @@ pub enum BlockState {
     Missed,
 }
 
-/// An occurrence at `at` with the run it started, if any (both in unix seconds).
-pub fn block_state(enabled: bool, at: i64, now: i64, run_status: Option<&str>) -> BlockState {
+/// An occurrence at `at` with the run it started, if any (all in unix seconds). `owed` is the
+/// first past one the service still owes a run: its worker makes runs only between steps, so one
+/// that comes due under a long step is still to come.
+pub fn block_state(
+    enabled: bool,
+    at: i64,
+    now: i64,
+    owed: Option<i64>,
+    run_status: Option<&str>,
+) -> BlockState {
+    let past = at <= now && !(enabled && owed.is_some_and(|first| at >= first));
     match run_status {
         Some("succeeded") => BlockState::Ran,
         Some("failed" | "cancelled") => BlockState::Stopped,
         Some(_) => BlockState::Running,
-        None if at <= now => BlockState::Missed,
+        None if past => BlockState::Missed,
         None if enabled => BlockState::Upcoming,
         None => BlockState::Paused,
     }
+}
+
+/// Where a day's calendar blocks go side by side, each as its column and how many share the
+/// width, given the minutes they start at and the minutes `tall` a block draws. Blocks that would
+/// cover each other get columns of their own; the rest keep the day's whole width.
+pub fn columns(starts: &[u32], tall: u32) -> Vec<(usize, usize)> {
+    let mut order: Vec<usize> = (0..starts.len()).collect();
+    order.sort_by_key(|i| starts[*i]);
+    let mut out = vec![(0, 1); starts.len()];
+    // Where each column of the group ends, and the blocks in the group so far.
+    let (mut ends, mut group): (Vec<u32>, Vec<usize>) = Default::default();
+    for i in order {
+        let start = starts[i];
+        if ends.iter().all(|end| *end <= start) {
+            ends.clear();
+            group.clear();
+        }
+        let column = ends.iter().position(|end| *end <= start);
+        let column = column.unwrap_or(ends.len());
+        ends.resize(ends.len().max(column + 1), 0);
+        ends[column] = start + tall;
+        out[i].0 = column;
+        group.push(i);
+        for j in &group {
+            out[*j].1 = ends.len();
+        }
+    }
+    out
 }
 
 /// How the Scheduled tab lays out its occurrences.
@@ -314,6 +356,17 @@ pub fn child_recovery_explanation(
 }
 
 impl Record {
+    /// When the run was made, in unix milliseconds: its occurrence for a schedule's, else the time
+    /// the app put in its id (`tasks::id`). 0 for a run made outside the app.
+    fn made_ms(&self) -> i64 {
+        match &self.origin {
+            Some((_, at)) => at.saturating_mul(1000),
+            None => (self.id.strip_prefix("desktop-"))
+                .and_then(|rest| rest.split('-').next()?.parse().ok())
+                .unwrap_or(0),
+        }
+    }
+
     pub fn recovery_explanation(&self) -> Option<String> {
         let recovery = self.recovery.as_ref()?;
         child_recovery_explanation(
@@ -334,6 +387,32 @@ impl Record {
             && !self.unresolved_effects
     }
 
+    /// Why the last attempt failed, while the run waits on that and after a Stop: stopping the run
+    /// does not take the reason away. (A failed run says why in its result.)
+    pub fn failure(&self) -> Option<&str> {
+        self.attempt_failure.as_deref().filter(|_| {
+            matches!(self.status.as_str(), "waiting" | "cancelled") && self.recovery.is_none()
+        })
+    }
+
+    /// What to do about an action whose outcome the service never learned (it answered with an
+    /// error, or was cut off). Nothing checks it for the user, and the service refuses Retry and
+    /// Delete for as long as it is open.
+    pub fn unsure(&self) -> Option<&'static str> {
+        match self.status.as_str() {
+            _ if !self.unresolved_effects => None,
+            "waiting" | "paused" => Some(
+                "Larch can't tell if this step's action went through. Check for yourself. Then \
+                 press Stop, and Run again only if you still need it.",
+            ),
+            "cancelled" => Some(
+                "Larch can't tell if this step's action went through. Check for yourself before \
+                 you press Run again. This task can't be deleted.",
+            ),
+            _ => None,
+        }
+    }
+
     /// The core pauses a ready run, or one waiting on a decision or a child; a failed attempt's
     /// wait is neither, and the card carries no plain child wait, so Pause is not offered there.
     pub fn can_pause(&self) -> bool {
@@ -349,8 +428,10 @@ impl Record {
             StepState::Done
         } else if has(&self.skipped) {
             StepState::Skipped
-        } else if terminal {
+        } else if terminal && has(&self.started) {
             StepState::Stopped
+        } else if terminal {
+            StepState::NotRun
         } else if self.status == "waiting" && self.decision.as_ref().is_some_and(|d| d.step == id) {
             StepState::NeedsYou
         } else if !has(&self.started) {
@@ -437,7 +518,7 @@ impl Record {
     }
 
     /// The step the detail panel opens on: `picked` while it is one of this run's, else the one
-    /// that needs attention, the one running, the last finished, or the first.
+    /// that needs attention or was stopped, the one running, the last finished, or the first.
     pub fn focus_step(&self, picked: Option<&str>) -> Option<&str> {
         if let Some(node) = picked.and_then(|p| self.nodes.iter().find(|n| n.id == p)) {
             return Some(&node.id);
@@ -454,7 +535,7 @@ impl Record {
                 .copied()
                 .find(|id| want.contains(&self.step_state(id)))
         };
-        find(&[StepState::NeedsYou, StepState::Failed])
+        find(&[StepState::NeedsYou, StepState::Failed, StepState::Stopped])
             .or_else(|| find(&[StepState::Running, StepState::Paused]))
             .or_else(|| {
                 order
@@ -515,15 +596,17 @@ impl Draft {
         if !matches!(planning, "disabled" | "initial" | "adaptive") {
             return Err("Unknown planning policy.".into());
         }
-        let steps: Vec<_> = steps
-            .into_iter()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let mut unique = std::collections::BTreeSet::new();
-        if steps.iter().any(|s| !unique.insert(s.clone())) {
-            return Err("Step identifiers must be unique.".into());
+        let mut steps: Vec<_> = steps.iter().map(|s| s.trim().to_owned()).collect();
+        // Numbered as the builder numbers its fields, before the empty ones go.
+        for (i, step) in steps.iter().enumerate().filter(|(_, s)| !s.is_empty()) {
+            if let Some(first) = steps[..i].iter().position(|s| s == step) {
+                let (this, first) = (i + 1, first + 1);
+                return Err(format!(
+                    "Step {this} repeats step {first}. Change one of them."
+                ));
+            }
         }
+        steps.retain(|s| !s.is_empty());
         if steps.is_empty() && planning == "disabled" {
             return Err("Add starting steps or choose a planning policy.".into());
         }
@@ -545,6 +628,41 @@ impl Draft {
     }
 }
 
+/// The planning a saved key gets today. Nothing revises a plan yet, so "adaptive" plans once, as
+/// "initial" does, and is shown and edited as that until something does.
+pub fn planning_now(key: &str) -> &str {
+    if key == "adaptive" { "initial" } else { key }
+}
+
+/// The most lines one paste turns into steps; a longer text is one step's material, not a list.
+pub const PASTED_STEPS: usize = 50;
+
+/// The step fields one edit of a field makes when it pastes a list, one a line, given the field's
+/// text before (`was`) and after (`now`): the text around the paste stays with the first and the
+/// last. None for any other edit, so a line broken by hand stays inside its step.
+pub fn pasted_steps(was: &str, now: &str) -> Option<Vec<String>> {
+    fn shared(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
+        a.zip(b)
+            .take_while(|(a, b)| a == b)
+            .map(|(a, _)| a.len_utf8())
+            .sum()
+    }
+    let start = shared(was.chars(), now.chars());
+    let end = shared(was[start..].chars().rev(), now[start..].chars().rev());
+    let pasted = &now[start..now.len() - end];
+    let lines = (pasted.lines()).filter(|l| !l.trim().is_empty()).count();
+    if !(2..=PASTED_STEPS).contains(&lines) {
+        return None;
+    }
+    let mut steps: Vec<String> = pasted.split('\n').map(str::to_owned).collect();
+    steps[0].insert_str(0, &now[..start]);
+    if let Some(last) = steps.last_mut() {
+        last.push_str(&now[now.len() - end..]);
+    }
+    steps.retain(|s| !s.trim().is_empty());
+    Some(steps)
+}
+
 /// A time of day as people type it ("7:45", "07:45", "7:45 pm", "6pm", "18:30"), as (hour, minute).
 pub fn parse_clock(text: &str) -> Result<(u32, u32), String> {
     // The field's "7:45 am" is a placeholder: left empty, it said `"" is not a time of day`.
@@ -560,7 +678,11 @@ pub fn parse_clock(text: &str) -> Result<(u32, u32), String> {
             None => (lower.as_str(), None),
         },
     };
-    let (h, m) = digits.split_once(':').unwrap_or((digits, "0"));
+    let (h, m) = digits.split_once(':').unwrap_or((digits, "00"));
+    // "7:5" is as likely 7:50 cut short as 7:05.
+    if m.len() != 2 {
+        return Err(bad());
+    }
     let (h, m): (u32, u32) = (h.parse().map_err(|_| bad())?, m.parse().map_err(|_| bad())?);
     let h = match half {
         Some(_) if !(1..=12).contains(&h) => return Err(bad()),
@@ -641,6 +763,29 @@ pub fn retry_child_request(
     })
 }
 
+/// What the composer's fields hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewTask {
+    pub goal: String,
+    pub steps: Vec<String>,
+    /// One criterion per line, as typed.
+    pub done_when: String,
+    pub planning: String,
+    pub repeat: bool,
+    /// The weekdays it repeats on: bit 0 is Monday.
+    pub days: u8,
+    pub time: String,
+}
+
+/// An edit of a saved task or schedule, which borrows the new task's fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edit {
+    /// What it opened on: opened on the same again, it goes on where the user left it.
+    pub opened: NewTask,
+    /// The new task the fields held before, put back when the edit closes.
+    pub aside: NewTask,
+}
+
 pub trait Host {
     fn snapshot(&self) -> Result<Vec<Record>, String>;
 }
@@ -660,6 +805,8 @@ pub struct Model {
     /// The service answered with revisions older than this view holds, as after a backup restore.
     behind: bool,
     loaded: bool,
+    /// A snapshot was shown since the app started; a resync, unlike a start, repeats no notice.
+    told: bool,
     pub tab: Tab,
     /// The run or schedule open in the center; None opens the tab's first.
     pub selected: Option<String>,
@@ -667,6 +814,8 @@ pub struct Model {
     pub step: Option<String>,
     /// The new-task composer is open in the center.
     pub composing: bool,
+    /// Set while the composer's fields hold an edit, also behind another view.
+    pub edit: Option<Edit>,
     /// The week the calendar shows, in weeks from this one.
     pub week: i32,
     /// The day the Day view shows, in days from today.
@@ -689,18 +838,29 @@ pub const RECENT_EVENTS: usize = 6;
 
 impl Model {
     /// What to tell the user, as a title and the run's goal, when `records` replaces this view: a
-    /// run that newly needs them, and one that newly failed. Nothing on the first load, so a start
-    /// does not repeat what was already shown.
+    /// run that newly needs them, and one that newly failed. The first load after a start tells
+    /// in one notice of the runs already waiting: one cut off by the last quit waits from then on
+    /// and holds back its schedule.
     pub fn alerts(&self, records: &[Record]) -> Vec<(&'static str, String)> {
+        let needs = |r: &Record| r.category == Category::NeedsYou;
         if !self.loaded {
-            return Vec::new();
+            let waiting: Vec<_> = (records.iter())
+                .filter(|r| needs(r) && !self.told)
+                .collect();
+            return match waiting[..] {
+                [] => vec![],
+                [run] => vec![("A task needs you", run.goal.clone())],
+                [run, ..] => {
+                    let more = waiting.len() - 1;
+                    vec![("Tasks need you", format!("{} (and {more} more)", run.goal))]
+                }
+            };
         }
         let was = |id: &str| self.records.iter().find(|r| r.id == id);
         records
             .iter()
             .filter_map(|new| {
                 let old = was(&new.id);
-                let needs = |r: &Record| r.category == Category::NeedsYou;
                 let failed = |r: &Record| r.status == "failed";
                 if needs(new) && !old.is_some_and(needs) {
                     Some(("A task needs you", new.goal.clone()))
@@ -713,7 +873,10 @@ impl Model {
             .collect()
     }
 
+    /// Show `records` instead. The run open in the center stays open while it exists, and its tab
+    /// goes with it: another run's Stop took the place of the one just pressed.
     pub fn replace(&mut self, records: Vec<Record>) {
+        let open = self.current().map(|r| r.id.clone());
         self.records = records;
         // A run gone from the service takes its history with it.
         let live: std::collections::BTreeSet<&str> =
@@ -733,9 +896,17 @@ impl Model {
                     .collect(),
             );
         }
+        // A run just started is selected before the service lists it: that one is left alone.
+        if self.tab != Tab::Scheduled && (self.selected.is_none() || self.selected == open) {
+            let kept = open.and_then(|id| self.records.iter().find(|r| r.id == id));
+            let kept = kept.map(|r| (r.id.clone(), self.tab_of(r)));
+            self.tab = kept.as_ref().map_or(self.tab, |(_, tab)| *tab);
+            self.selected = kept.map(|(id, _)| id);
+        }
         self.error = None;
         self.behind = false;
         self.loaded = true;
+        self.told = true;
         self.connected = true;
     }
 
@@ -747,10 +918,12 @@ impl Model {
             selected: self.selected.take(),
             step: self.step.take(),
             composing: self.composing,
+            edit: self.edit.take(),
             week: self.week,
             day: self.day,
             view: self.view,
             reviewed: self.reviewed.take(),
+            told: self.told,
             ..Self::default()
         };
     }
@@ -793,6 +966,20 @@ impl Model {
             .map_or(step, String::as_str)
     }
 
+    /// Whether run `r`'s steps can be written out as a new task's. The service names no
+    /// instruction for a planned step that calls a tool: written as its id, it would become a
+    /// step the model only talks about.
+    pub fn can_edit_steps(&self, r: &Record) -> bool {
+        let names = self.names.get(&r.id).filter(|names| !names.is_empty());
+        match names {
+            Some(names) => (r.nodes.iter())
+                .filter(|n| n.kind == "step")
+                .all(|n| names.contains_key(&n.id)),
+            // Not planned yet: the steps the user wrote, whose ids are their text, or none.
+            None => r.has_initial_graph || r.nodes.is_empty(),
+        }
+    }
+
     /// A run's steps' time and tokens, by step.
     pub fn timings(&self, run_id: &str) -> std::collections::BTreeMap<String, StepTiming> {
         self.attempts
@@ -808,26 +995,46 @@ impl Model {
         &self.schedules
     }
 
-    /// How many runs are running now.
+    /// How many runs are under way now, which a restart would stop: not saved or paused ones,
+    /// which the service files with them.
     pub fn running(&self) -> usize {
         (self.records.iter())
-            .filter(|r| r.category == Category::Running)
+            .filter(|r| matches!(r.status.as_str(), "ready" | "running"))
             .count()
     }
 
-    /// The runs a tab lists, in the service's order.
+    /// The list a run is in.
+    pub fn tab_of(&self, r: &Record) -> Tab {
+        if r.category == Category::History && !self.to_review(r) {
+            Tab::Done
+        } else {
+            Tab::Now
+        }
+    }
+
+    /// The runs a tab lists, newest first: today's result is on top, not under every older one.
+    /// On Now the runs that wait for the user come before those, or newer ones would bury them.
     pub fn in_tab(&self, tab: Tab) -> Vec<&Record> {
-        self.records
-            .iter()
-            .filter(|r| match tab {
-                Tab::Now => {
-                    matches!(r.category, Category::Running | Category::NeedsYou)
-                        || self.to_review(r)
-                }
-                Tab::Done => r.category == Category::History && !self.to_review(r),
-                Tab::Scheduled => false,
-            })
-            .collect()
+        let mut runs: Vec<&Record> = (self.records.iter())
+            .filter(|r| self.tab_of(r) == tab)
+            .collect();
+        // Done goes by when a run's last step ended; Now by when it was made, which holds still.
+        runs.sort_by_cached_key(|r| {
+            let steps = self.attempts.get(&r.id).filter(|_| tab == Tab::Done);
+            let ended = steps.and_then(|a| a.iter().map(|a| a.finished_ms).max());
+            let at = ended.unwrap_or_else(|| r.made_ms());
+            std::cmp::Reverse((r.category == Category::NeedsYou, at))
+        });
+        runs
+    }
+
+    /// The runs waiting on the user, newest first.
+    pub fn needs_you(&self) -> Vec<&Record> {
+        let mut runs: Vec<&Record> = (self.records.iter())
+            .filter(|r| r.category == Category::NeedsYou)
+            .collect();
+        runs.sort_by_key(|r| std::cmp::Reverse(r.made_ms()));
+        runs
     }
 
     /// A run that ended on its own and waits on Now until the user files it as done.
@@ -845,8 +1052,16 @@ impl Model {
         }
     }
 
-    /// File a finished run under Done.
+    /// File a finished run under Done, where it stays open if it is.
     pub fn mark_done(&mut self, run_id: &str) {
+        let open = match &self.selected {
+            Some(id) => id == run_id,
+            None => self.current().is_some_and(|r| r.id == run_id),
+        };
+        if open && self.tab == Tab::Now {
+            self.selected = Some(run_id.to_owned());
+            self.tab = Tab::Done;
+        }
         self.reviewed
             .get_or_insert_with(Default::default)
             .insert(run_id.to_owned());
@@ -907,6 +1122,13 @@ impl Model {
         runs
     }
 
+    /// The schedule's oldest run that goes on only once the user acts: until it has ended, the
+    /// schedule starts no other (unless its runs may go side by side).
+    pub fn held_by(&self, schedule_id: &str) -> Option<&Record> {
+        (self.runs_of(schedule_id).into_iter().rev())
+            .find(|r| matches!(r.status.as_str(), "waiting" | "paused"))
+    }
+
     /// Apply a committed event page atomically; an incomplete page never advances the cursor.
     /// A gap is kept against that run alone, so the other runs keep their controls.
     pub fn apply_events(&mut self, run_id: &str, events: &[(u64, String)]) -> Result<(), String> {
@@ -918,7 +1140,8 @@ impl Model {
                 continue;
             }
             if cursor.checked_add(1) != Some(*revision) {
-                let error = "This run's event history has a gap, so its steps are hidden and                              it cannot be started from here.";
+                let error = "This run's event history has a gap, so its steps are hidden and \
+                             it cannot be started from here.";
                 self.run_errors.insert(run_id.to_owned(), error.into());
                 return Err(error.into());
             }

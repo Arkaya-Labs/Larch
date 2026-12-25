@@ -1,15 +1,16 @@
 //! The files of a chat, shown beside it: which ones it has (what the agent wrote and what the user
 //! attached) and one of them, read for the panel. A file is read only when it is opened, off the
 //! UI thread, and one is held at a time; its lines are drawn as they scroll into view. A small text file can be
-//! edited in place and saved; nothing else here writes. Lines selected in a file, or a box drawn
-//! on a picture, can be added to the next message.
+//! edited in place and saved, and an edit the app quits under is kept in the data folder; nothing
+//! else here writes. Lines selected in a file, or a box drawn on a picture, can be added to the
+//! next message.
 // ponytail: no syntax colours and no file watcher. An open file is read again when a write_file
 // ends or the window comes forward; colours need a highlighter, which the app does not carry yet.
 
 use std::cell::Cell;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -22,6 +23,7 @@ use gpui::{
     Subscription, UniformListScrollHandle, Window, canvas, div, img, prelude::FluentBuilder, px,
     uniform_list,
 };
+use larch_agent::folio::{self, Doc};
 
 use crate::images;
 use crate::input::{Submitted, TextInput};
@@ -33,6 +35,9 @@ use crate::ui::*;
 
 /// The most of a text file the panel reads and shows.
 pub const MAX_TEXT: usize = 2 << 20;
+/// The most characters of one line that are drawn: gpui shapes a line whole on the UI thread, which
+/// takes seconds on a line of a megabyte (a minified JSON file). The line itself is kept whole.
+const MAX_LINE: usize = 10_000;
 /// A Markdown file this long or longer shows as its source: `ui::markdown` lays a text out whole
 /// on every frame.
 const MAX_MARKDOWN: usize = 64 << 10;
@@ -174,6 +179,21 @@ pub fn lines_of(text: &str) -> (Vec<SharedString>, usize) {
     (lines, widest)
 }
 
+/// The part of line `l` that is drawn: its first `MAX_LINE` characters.
+fn drawn(l: &str) -> &str {
+    l.char_indices().nth(MAX_LINE).map_or(l, |(i, _)| &l[..i])
+}
+
+/// A selection's end `at` (a line and a byte in what is drawn of it) as a place in the line
+/// itself: the end of a line drawn cut is the end of the whole line, so Copy and a quote take the
+/// rest too.
+fn in_line(lines: &[SharedString], at: (usize, usize)) -> (usize, usize) {
+    match lines.get(at.0) {
+        Some(l) if at.1 >= drawn(l).len() => (at.0, l.len().max(at.1)),
+        _ => at,
+    }
+}
+
 fn is_svg(p: &Path) -> bool {
     (p.extension().and_then(|e| e.to_str())).is_some_and(|e| e.eq_ignore_ascii_case("svg"))
 }
@@ -260,7 +280,8 @@ fn unread(e: std::io::Error) -> String {
 const NOT_TEXT: &str = "This file is not text, so it cannot be shown here.";
 
 fn text_body(p: &Path, mut bytes: Vec<u8>, cut: bool) -> Body {
-    if bytes[..bytes.len().min(8192)].contains(&0) {
+    // A PDF need not hold a zero byte early on, and its bytes are never what to read.
+    if bytes.starts_with(b"%PDF-") || bytes[..bytes.len().min(8192)].contains(&0) {
         return Body::No(NOT_TEXT.into());
     }
     // A cut may fall inside a line, or inside a character: the last whole line ends the view.
@@ -278,6 +299,47 @@ fn text_body(p: &Path, mut bytes: Vec<u8>, cut: bool) -> Body {
     }
 }
 
+/// The files of the chat that the core would name `name` as documents: an attached file goes by
+/// its own name, and one in an attached folder by its path from there, after the folder's own
+/// name when more than that folder is attached (`ask_docs::documents`).
+fn files_named(attached: &[String], name: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for a in attached.iter().map(Path::new) {
+        let own = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !a.is_dir() {
+            out.extend((own == name).then(|| a.to_owned()));
+            continue;
+        }
+        let under = name.strip_prefix(own).and_then(|n| n.strip_prefix('/'));
+        for rel in [Some(name), under].into_iter().flatten() {
+            let file = a.join(rel.split('/').collect::<PathBuf>());
+            out.extend(file.is_file().then_some(file));
+        }
+    }
+    // A folder and a file in it, both attached, name one file.
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The document of the chat that is the file at `path`; None when that is not certain, so that
+/// one file's text never shows as another's. A `Doc` has no path, only a name, so exactly one
+/// must have the file's name and that name must fit no other file. The core also keeps the name
+/// a document was first read by, whatever is attached now, so the bytes must be the same too.
+fn document<'a>(docs: &'a [Doc], attached: &[String], path: &str) -> Option<&'a Doc> {
+    let path = Path::new(path);
+    let mut named = (docs.iter()).filter_map(|d| {
+        let files = files_named(attached, &d.name);
+        files.iter().any(|f| f == path).then_some((d, files.len()))
+    });
+    let (doc, 1) = named.next()? else {
+        return None;
+    };
+    // Listed twice, by a folder and by itself, it is one document still.
+    let one = named.all(|(d, _)| d.index == doc.index);
+    (one && folio::sha(path).is_ok_and(|s| s == doc.sha256)).then_some(doc)
+}
+
 fn picture(p: &Path) -> Body {
     let read = bounded(p, images::MAX_BYTES)
         .map_err(unread)
@@ -289,7 +351,7 @@ fn picture(p: &Path) -> Body {
             if bytes.len() > images::MAX_BYTES {
                 return Err("That image is larger than 32 MB.".into());
             }
-            images::preview(format, bytes)
+            images::whole(format, bytes)
         });
     match read {
         Ok(i) => Body::Image(i),
@@ -507,6 +569,58 @@ pub fn load_edit(path: &str) -> Result<(String, bool), String> {
     endings(text)
 }
 
+/// The folder in the data folder that keeps the edits a quit left unsaved.
+const UNSAVED: &str = "unsaved";
+
+/// Writes `text`, an edit of the file at `path` that was never saved, to a file of its own in
+/// the data folder. The user's file is not touched: they never said to save. Theirs alone to
+/// read, as it may hold what the file's own permissions kept from others.
+fn keep_unsaved(data: &Path, path: &str, text: &str) -> std::io::Result<()> {
+    let dir = data.join(UNSAVED);
+    std::fs::create_dir_all(&dir)?;
+    // The name's end, with the extension: a long name after the date may be longer than allowed.
+    let name = logic::base_name(path);
+    let skip = name.chars().count().saturating_sub(50);
+    let name: String = name.chars().skip(skip).collect();
+    let at = chrono::Local::now().format("%Y-%m-%d-%H%M%S%3f");
+    let mut options = std::fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(dir.join(format!("{at}-{name}")))?;
+    file.write_all(text.as_bytes())?;
+    // The computer may be shutting down.
+    file.sync_all()
+}
+
+/// The newest edit that a quit left unsaved (`keep_unsaved`). Every start tells of it until the
+/// user moves or deletes the file, since a toast is easily missed.
+pub fn unsaved_edit(data: &Path) -> Option<PathBuf> {
+    let files = std::fs::read_dir(data.join(UNSAVED)).ok()?.flatten();
+    // By its date, which leaves out what a file manager puts in a folder it shows.
+    let dated = |name: &str| name.starts_with(|c: char| c.is_ascii_digit());
+    (files.filter(|f| dated(&f.file_name().to_string_lossy())))
+        .map(|f| f.path())
+        .max()
+}
+
+/// Whether a quit has something to ask first (`Ecl::asks_to_end`): the window then comes forward
+/// and asks, and quits on a yes. For a Quit that reached no window, as with it minimised.
+pub fn quit_asks(cx: &mut App) -> bool {
+    let windows = cx.windows().into_iter();
+    windows.filter_map(|w| w.downcast::<Ecl>()).any(|w| {
+        let asks = w.update(cx, |s, w, cx| {
+            let asks = s.asks_to_end(cx);
+            if asks {
+                w.activate_window();
+                s.ask_to_end("Quit", w, cx, |_, cx| cx.quit());
+            }
+            asks
+        });
+        asks.unwrap_or(false)
+    })
+}
+
 /// The editor's colours: light ink and a gold caret on the night sky, as the lines are shown.
 pub fn editor_theme(th: &Theme) -> Theme {
     Theme {
@@ -688,10 +802,9 @@ pub fn quoted(th: &Theme, i: usize, q: &Quote, cx: &mut Context<Ecl>) -> Statefu
             .text_color(th.accent)
             .child(label)
     };
-    div()
-        .id(("quoted", i))
-        .w_full()
-        .max_w(u(620.))
+    let card = div()
+        .debug_selector(|| "quoted".into())
+        .flex_basis(u(620.))
         .min_w_0()
         .flex()
         .flex_col()
@@ -742,7 +855,15 @@ pub fn quoted(th: &Theme, i: usize, q: &Quote, cx: &mut Context<Ecl>) -> Statefu
                 .text_size(u(12.))
                 .line_height(u(18.))
                 .child(q.text.clone()),
-        )
+        );
+    // At most 620 wide by shrinking from that basis, as the chat's column does (`chat_page`): the
+    // message was measured too short under `w_full().max_w(..)`.
+    div()
+        .id(("quoted", i))
+        .w_full()
+        .flex()
+        .justify_end()
+        .child(card)
 }
 
 /// Left, top, width and height.
@@ -812,6 +933,11 @@ pub struct Panel {
     boxing: bool,
     /// The number of the newest read begun; only that read's result is taken (`takes`).
     reads: u64,
+    /// The file and the chat of that read while it runs: a second one of the same waits for it,
+    /// since on a drive that does not answer each would hold another worker thread for good.
+    reading: Option<(String, Option<String>)>,
+    /// A read was asked for meanwhile, so the file is read once more when this one ends.
+    again: bool,
 }
 
 impl Panel {
@@ -871,6 +997,12 @@ impl Ecl {
     fn read_file(&mut self, path: String, if_stale: bool, cx: &mut Context<Self>) {
         let was = (self.file.shown.clone()).filter(|s| if_stale && s.path == path);
         let (core, chat) = (self.core.clone(), self.open.clone());
+        let this_file = Some((path.clone(), chat.clone()));
+        if self.file.reading == this_file {
+            self.file.again = true;
+            return;
+        }
+        (self.file.reading, self.file.again) = (this_file, false);
         self.file.reads += 1;
         let (number, of, beside) = (self.file.reads, path.clone(), chat.clone());
         let task = cx.background_spawn(async move {
@@ -881,11 +1013,12 @@ impl Ecl {
             // A PDF or another document of the chat: the text its questions read.
             if matches!(&shown.body, Body::No(why) if why == NOT_TEXT)
                 && let (Some(core), Some(chat)) = (core, chat)
-                && let Ok(docs) = core.documents(&chat)
-                && let Some(d) = docs.into_iter().find(|d| d.name == path)
+                && let (Ok(attached), Ok(docs)) = (core.attachments(&chat), core.documents(&chat))
+                && let Some(d) = document(&docs, &attached, &path)
             {
                 let (lines, widest) = lines_of(&d.text);
-                shown.extracted = true;
+                // The document's whole text, however little of the file itself was read.
+                (shown.extracted, shown.cut) = (true, false);
                 shown.body = Body::Text {
                     lines: Arc::new(lines),
                     widest,
@@ -894,10 +1027,14 @@ impl Ecl {
             Some(shown)
         });
         cx.spawn(async move |this, cx| {
-            let Some(shown) = task.await else { return };
+            let shown = task.await;
             this.update(cx, |s, cx| {
                 // Another file, chat or read may have come while this one was read.
-                if s.file.takes(number, &of, &beside, &s.open) {
+                let ours = s.file.takes(number, &of, &beside, &s.open);
+                if ours {
+                    s.file.reading = None;
+                }
+                if let (true, Some(shown)) = (ours, shown) {
                     // A selection was in the lines this replaces.
                     if s.sel.holds(select::FILE) {
                         s.sel.clear();
@@ -906,6 +1043,9 @@ impl Ecl {
                     (s.file.boxed, s.file.boxing) = (None, false);
                     s.file.shown = Some(shown);
                     cx.notify();
+                }
+                if ours && s.file.again {
+                    s.read_file(of, true, cx);
                 }
             })
             .ok();
@@ -925,6 +1065,23 @@ impl Ecl {
     /// save still running, which must end before the edit can.
     pub fn file_held(&self, cx: &App) -> bool {
         self.file_dirty(cx) || self.file.edit.as_ref().is_some_and(|e| e.saving)
+    }
+
+    /// Keeps an edit that is not saved as the app quits (`keep_unsaved`): macOS's Dock > Quit, a
+    /// log out or a restart ends the app without a question it could ask. After a yes to "Quit
+    /// without saving?" there is no edit left to keep.
+    pub fn keep_edit(&self, cx: &App) {
+        let (Some(e), Some(i)) = (&self.file.edit, &self.file.editor) else {
+            return;
+        };
+        // The demo saves nothing.
+        if self.core.is_none() || !self.file_dirty(cx) {
+            return;
+        }
+        let text = e.on_disk(&i.read(cx).text);
+        if let Err(why) = keep_unsaved(&self.data, &e.path, &text) {
+            eprintln!("cannot keep the unsaved edit of {}: {why}", e.path);
+        }
     }
 
     /// `file_held`, saying so in a toast: what keeps the panel, and the chat it is beside, from
@@ -963,13 +1120,45 @@ impl Ecl {
 
     /// Loads the file again in place of the edit, when it changed on disk. The edit is replaced
     /// only once the file has loaded: one that is gone, too large or no longer text leaves what
-    /// was typed in the editor, unsaved, and says why.
+    /// was typed in the editor, unsaved, and says why. Changes that are not saved are replaced
+    /// only after the user says so.
     pub fn reload_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.file.edit.as_ref().is_some_and(|e| e.saving) {
+        let Some(e) = &self.file.edit else { return };
+        let id = e.id;
+        if e.saving {
             self.file_unsaved(cx);
-        } else if let Some(id) = self.file.edit.as_ref().map(|e| e.id) {
+        } else if self.file_dirty(cx) {
+            let answer = self.ask_drop("Reload", window, cx);
+            cx.spawn_in(window, async move |this, cx| {
+                if answer.await == Ok(0) {
+                    // Loaded over the edit asked about alone, and not one a save has taken up.
+                    this.update_in(cx, |s, w, cx| s.load_editor(Some(id), w, cx))
+                        .ok();
+                }
+            })
+            .detach();
+        } else {
             self.load_editor(Some(id), window, cx);
         }
+    }
+
+    /// Asks whether to drop the edit's changes, with `verb` on the button that does (answer 0).
+    fn ask_drop(
+        &self,
+        verb: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> futures::channel::oneshot::Receiver<usize> {
+        let path = self.file.edit.as_ref().map_or("", |e| &e.path);
+        // Short, so the line fits the narrow prompt gpui draws itself off macOS.
+        let name = middle(logic::base_name(path), 20);
+        window.prompt(
+            PromptLevel::Warning,
+            &format!("{verb} without saving?"),
+            Some(&format!("{name} is not saved.")),
+            &[verb, "Keep editing"],
+            cx,
+        )
     }
 
     /// Reads the panel's file for the editor off the UI thread: to begin an edit, or over edit
@@ -1111,25 +1300,18 @@ impl Ecl {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        let (id, name) = match &self.file.edit {
+        let id = match &self.file.edit {
             Some(e) if e.saving => {
                 self.file_unsaved(cx);
                 return;
             }
-            // Short, so the line fits the narrow prompt gpui draws itself off macOS.
-            Some(e) if self.file_dirty(cx) => (e.id, middle(logic::base_name(&e.path), 20)),
+            Some(e) if self.file_dirty(cx) => e.id,
             _ => {
                 self.file.edit = None;
                 return then(self, window, cx);
             }
         };
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &format!("{verb} without saving?"),
-            Some(&format!("{name} is not saved.")),
-            &[verb, "Keep editing"],
-            cx,
-        );
+        let answer = self.ask_drop(verb, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             if answer.await == Ok(0) {
                 this.update_in(cx, |s, w, cx| {
@@ -1159,7 +1341,8 @@ impl Ecl {
         let ((a, i), (b, j)) = self.sel.span(select::FILE)?;
         let (lines, text) = match &shown.body {
             Body::Text { lines, .. } => {
-                let (range, text) = Quote::of_lines(lines, (a.2, i), (b.2, j));
+                let (a, b) = (in_line(lines, (a.2, i)), in_line(lines, (b.2, j)));
+                let (range, text) = Quote::of_lines(lines, a, b);
                 // A document's text has no lines of its own to name.
                 ((!shown.extracted).then_some(range), text)
             }
@@ -1421,7 +1604,10 @@ impl Ecl {
     pub fn file_copied(&self) -> Option<String> {
         let ((a, i), (b, j)) = self.sel.span(select::FILE)?;
         match &self.file.shown.as_ref()?.body {
-            Body::Text { lines, .. } => Some(picked(lines, (a.2, i), (b.2, j))),
+            Body::Text { lines, .. } => {
+                let (a, b) = (in_line(lines, (a.2, i)), in_line(lines, (b.2, j)));
+                Some(picked(lines, a, b))
+            }
             _ => None,
         }
     }
@@ -1699,9 +1885,13 @@ impl Ecl {
             }
             (None, None) => (self.file_note(th, "Reading…"), String::new(), ""),
             (None, Some(s)) => {
-                let right = match (s.cut, s.extracted) {
-                    (true, _) => "The first 2 MB is shown",
-                    (_, true) => "The text Larch read from this file",
+                let long = matches!(&s.body, Body::Text { lines, widest }
+                    if (lines.get(*widest)).is_some_and(|l| drawn(l).len() < l.len()));
+                let right = match (s.cut, long, s.extracted) {
+                    (true, true, _) => "The first 2 MB is shown, long lines cut",
+                    (true, ..) => "The first 2 MB is shown",
+                    (_, true, _) => "Long lines are cut here. Copy takes them whole.",
+                    (.., true) => "The text Larch read from this file",
                     _ => "",
                 };
                 match &s.body {
@@ -1872,7 +2062,11 @@ impl Ecl {
             range
                 .map(|n| {
                     let key: Key = (select::FILE, 0, n);
-                    let line = lines[n].clone();
+                    let line = match drawn(&lines[n]) {
+                        l if l.len() < lines[n].len() => l.to_owned().into(),
+                        _ => lines[n].clone(),
+                    };
+                    let more = line.len() < lines[n].len();
                     div()
                         .h(u(LINE))
                         .flex()
@@ -1892,6 +2086,14 @@ impl Ecl {
                             s.sel
                                 .styled(key, if line.is_empty() { " ".into() } else { line }),
                         )
+                        .when(more, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .text_color(th2.gold)
+                                    .child(" … line cut here"),
+                            )
+                        })
                         .child(div().flex_none().w(u(16.)))
                 })
                 .collect::<Vec<_>>()
@@ -1989,6 +2191,53 @@ mod tests {
         assert_eq!(lines_of("").0.len(), 1);
     }
 
+    /// Only the start of a very long line is drawn; Copy and a quote still take all of it.
+    #[test]
+    fn a_very_long_line_is_drawn_cut_and_copied_whole() {
+        let long = "é".repeat(MAX_LINE + 500);
+        let (lines, widest) = lines_of(&format!("short\n{long}\nlast\n"));
+        assert_eq!(widest, 1);
+        assert_eq!(drawn(&lines[0]), "short");
+        assert_eq!(drawn(&lines[1]).chars().count(), MAX_LINE);
+        let end = drawn(&lines[1]).len();
+        // Selected to where the drawn part ends, the line is taken to its own end.
+        let at = |at| in_line(&lines, at);
+        assert_eq!(picked(&lines, at((1, 0)), at((1, end))), long);
+        assert_eq!(Quote::of_lines(&lines, at((1, 0)), at((1, end))).1, long);
+        assert_eq!(
+            picked(&lines, at((0, 2)), at((1, end))),
+            format!("ort\n{long}")
+        );
+        // Short of that it is what was selected, and other lines are as they were.
+        assert_eq!(picked(&lines, at((1, 2)), at((1, 6))), "éé");
+        assert_eq!([at((0, 5)), at((2, 1))], [(0, 5), (2, 1)]);
+    }
+
+    /// The same in the window: the panel lays out the start alone, and the line selected there is
+    /// copied whole.
+    #[gpui::test]
+    fn the_panel_draws_the_start_of_a_very_long_line(cx: &mut gpui::TestAppContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        let file = std::env::temp_dir().join(format!("larch-long-{}.json", std::process::id()));
+        let long = "x".repeat(MAX_LINE * 3);
+        std::fs::write(&file, &long).unwrap();
+        app.update_in(cx, |s, _, cx| {
+            s.open_chat("moe".into(), cx);
+            s.open_file(file.to_str().unwrap().into(), cx);
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, _| {
+            let line = s.sel.layout((select::FILE, 0, 0)).expect("the line shows");
+            assert_eq!(line.len(), MAX_LINE);
+            let at = line.bounds().origin + gpui::point(px(2.), px(2.));
+            // A triple click takes the line.
+            assert!(s.sel.down(at, 3, false));
+            assert_eq!(s.file_copied().map(|t| t.len()), Some(long.len()));
+        });
+        std::fs::remove_file(&file).unwrap();
+    }
+
     #[test]
     fn copy_takes_the_selected_lines_from_the_file() {
         let lines = ["first", "", "thïrd", "last"].map(SharedString::from);
@@ -2032,6 +2281,130 @@ mod tests {
         std::fs::write(&path, b"short\n").unwrap();
         assert!(s.stale());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An attached document's text shows in the panel under each name the core gives it, and never
+    /// for another file.
+    #[test]
+    fn a_document_is_shown_only_for_its_own_file() {
+        let dir = std::env::temp_dir().join(format!("larch-file-doc-{}", std::process::id()));
+        let at = |rel: &str| dir.join(rel).display().to_string();
+        for (rel, text) in [
+            ("a/r.pdf", "one"),
+            ("b/r.pdf", "two"),
+            ("b/sub/r.pdf", "three"),
+        ] {
+            std::fs::create_dir_all(dir.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(rel), text).unwrap();
+        }
+        let doc = |index: usize, name: &str, rel: &str| {
+            let sha = folio::sha(&dir.join(rel)).unwrap();
+            folio::source::doc(
+                index,
+                name,
+                &sha,
+                folio::Rep::Text,
+                format!("text of {rel}"),
+            )
+        };
+        let shown = |docs: &[Doc], attached: &[&str], rel: &str| {
+            let attached: Vec<String> = attached.iter().map(|a| at(a)).collect();
+            document(docs, &attached, &at(rel)).map(|d| d.text.clone())
+        };
+        let text = |rel: &str| Some(format!("text of {rel}\n"));
+
+        // One file; a folder alone; and a folder beside another attachment, by its own name.
+        let own = [doc(0, "r.pdf", "a/r.pdf")];
+        assert_eq!(shown(&own, &["a/r.pdf"], "a/r.pdf"), text("a/r.pdf"));
+        let sub = [doc(0, "sub/r.pdf", "b/sub/r.pdf")];
+        assert_eq!(shown(&sub, &["b/"], "b/sub/r.pdf"), text("b/sub/r.pdf"));
+        let both = [
+            doc(0, "r.pdf", "a/r.pdf"),
+            doc(1, "b/sub/r.pdf", "b/sub/r.pdf"),
+        ];
+        assert_eq!(
+            shown(&both, &["a/r.pdf", "b/"], "b/sub/r.pdf"),
+            text("b/sub/r.pdf")
+        );
+        // The folder and the file in it, which the core lists as one document twice.
+        let twice = [both[1].clone(), both[1].clone()];
+        assert_eq!(
+            shown(&twice, &["b/", "b/sub/r.pdf"], "b/sub/r.pdf"),
+            text("b/sub/r.pdf")
+        );
+
+        // Two attached files of one name: neither shows, whichever the documents are.
+        let pair = [doc(0, "r.pdf", "a/r.pdf"), doc(1, "r.pdf", "b/r.pdf")];
+        for docs in [&pair[..], &pair[..1], &pair[1..]] {
+            assert_eq!(shown(docs, &["a/r.pdf", "b/r.pdf"], "a/r.pdf"), None);
+            assert_eq!(shown(docs, &["a/r.pdf", "b/r.pdf"], "b/r.pdf"), None);
+        }
+        // The core kept the name `sub/r.pdf` was first attached by: its text is not `b/r.pdf`'s.
+        let kept = [doc(0, "r.pdf", "b/sub/r.pdf")];
+        assert_eq!(shown(&kept, &["b/"], "b/r.pdf"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A PDF attached to a chat opens in the panel as the text the core read from it, not as its
+    /// bytes, though its first 8 KB hold no zero byte; and as the whole of it, though the file is
+    /// larger than the panel reads.
+    #[gpui::test]
+    fn an_attached_pdf_shows_its_text(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("larch-file-pdf-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("papers")).unwrap();
+        let file = dir.join("papers/report.pdf");
+        std::fs::write(&file, one_page_pdf("Rent is five dollars")).unwrap();
+        let path = std::fs::canonicalize(&file).unwrap().display().to_string();
+        let device = larch_app::default_device().unwrap();
+        let core = Arc::new(larch_app::App::new(dir.join("data"), device, |_| {}).unwrap());
+        let chat = core.new_chat(None).unwrap();
+        core.attach(&chat, &path).unwrap();
+
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        app.update_in(cx, |s, _, cx| {
+            (s.core, s.data) = (Some(core), dir.join("data"));
+            s.open = Some(chat);
+            s.open_file(path, cx);
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, _| {
+            let shown = s.file.shown.as_ref().expect("the file was read");
+            assert!(shown.extracted && !shown.cut);
+            assert!(shown.bytes > MAX_TEXT as u64);
+            assert_eq!(shown.text().unwrap().trim(), "Rent is five dollars");
+        });
+        // The core may still hold a file of its own open, which Windows does not delete.
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A PDF of one page with `line` on it, larger than `MAX_TEXT`.
+    fn one_page_pdf(line: &str) -> Vec<u8> {
+        let stream = format!("BT /F1 12 Tf 72 720 Td ({line}) Tj ET");
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R \
+             /Resources << /Font << /F1 3 0 R >> >> >>"
+                .to_owned(),
+            format!(
+                "<< /Length {} >>\nstream\n{stream}\nendstream",
+                stream.len()
+            ),
+        ];
+        let mut out = String::from("%PDF-1.4\n");
+        let mut table = String::from("0000000000 65535 f \n");
+        for (i, o) in objects.iter().enumerate() {
+            table += &format!("{:010} 00000 n \n", out.len());
+            out += &format!("{} 0 obj\n{o}\nendobj\n", i + 1);
+        }
+        out += &format!("%{}\n", "x".repeat(MAX_TEXT));
+        let xref = out.len();
+        out += &format!(
+            "xref\n0 6\n{table}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+        );
+        out.into_bytes()
     }
 
     #[test]
@@ -2431,6 +2804,218 @@ mod tests {
         assert_eq!(edit.reload(load_edit(&path)), Ok("theirs\n".into()));
         assert_eq!(kept(&edit), ("theirs\n".into(), false, false));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The window with the file at `path` open and being edited: `typed` in the editor, over
+    /// `was`, and changed on disk since.
+    fn editing<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        path: &str,
+        was: &str,
+        typed: &str,
+    ) -> (Entity<Ecl>, &'a mut gpui::VisualTestContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        app.update_in(cx, |s, _, cx| {
+            s.open_file(path.into(), cx);
+            let th = editor_theme(&Theme::light(s.prefs.light));
+            let editor = cx.new(|cx| TextInput::new(cx, "", true, 1, th));
+            editor.update(cx, |i, cx| i.set_text(typed, cx));
+            s.file.editor = Some(editor);
+            s.file.edit = Some(Edit {
+                id: 1,
+                path: path.into(),
+                crlf: false,
+                was: was.into(),
+                saving: false,
+                conflict: true,
+            });
+        });
+        cx.run_until_parked();
+        (app, cx)
+    }
+
+    /// A quit that no window took still asks about an unsaved edit, and one with nothing unsaved
+    /// goes on.
+    #[gpui::test]
+    fn a_quit_with_no_window_in_front_asks_too(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = editing(cx, &full("notes.txt"), "as loaded", "mine");
+        assert!(cx.cx.update(quit_asks));
+        let asked = cx.pending_prompt().map(|(question, _)| question);
+        assert_eq!(asked.as_deref(), Some("Quit without saving?"));
+        cx.simulate_prompt_answer("Keep editing");
+        cx.run_until_parked();
+        assert!(app.update_in(cx, |s, _, cx| s.file_dirty(cx)));
+
+        app.update_in(cx, |s, _, _| s.file.edit = None);
+        assert!(!cx.cx.update(quit_asks) && !cx.has_pending_prompt());
+    }
+
+    /// "Restart Larch", on the screen shown once the GPU has stopped, asks about an unsaved edit.
+    #[gpui::test]
+    fn a_restart_after_a_failure_asks_too(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = editing(cx, &full("notes.txt"), "as loaded", "mine");
+        app.update(cx, |s, cx| {
+            s.failed = Some("The GPU does not answer.".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let button = cx.debug_bounds("restart").expect("it is drawn");
+        cx.simulate_click(button.center(), Default::default());
+        let asked = cx.pending_prompt().map(|(question, _)| question);
+        assert_eq!(asked.as_deref(), Some("Restart without saving?"));
+        cx.simulate_prompt_answer("Keep editing");
+        cx.run_until_parked();
+        assert!(app.update_in(cx, |s, _, cx| s.file_dirty(cx)));
+    }
+
+    /// An app ended without a question keeps an unsaved edit in a file of its own, and the next
+    /// starts tell of it. The file being edited is left alone.
+    #[gpui::test]
+    fn an_edit_a_quit_leaves_unsaved_is_kept(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("larch-file-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, data) = (dir.join("notes.txt"), dir.join("data"));
+        std::fs::write(&file, "as loaded\r\n").unwrap();
+        let device = larch_app::default_device().unwrap();
+        let core = Arc::new(larch_app::App::new(data.clone(), device, |_| {}).unwrap());
+        let (app, cx) = editing(cx, file.to_str().unwrap(), "as loaded\n", "mine\n");
+        app.update_in(cx, |s, _, _| {
+            (s.core, s.data) = (Some(core), data.clone());
+            s.file.edit.as_mut().unwrap().crlf = true;
+        });
+        assert_eq!(unsaved_edit(&data), None);
+        // What a platform calls as the app ends, a question or not.
+        cx.cx.update(|cx| cx.shutdown());
+
+        let kept = unsaved_edit(&data).expect("the edit was kept");
+        assert!(kept.starts_with(data.join(UNSAVED)));
+        assert!(kept.to_str().unwrap().ends_with("-notes.txt"));
+        assert_eq!(std::fs::read(&kept).unwrap(), b"mine\r\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&kept).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"as loaded\r\n");
+        // Told of again until the user is done with it, and then no more.
+        assert_eq!(unsaved_edit(&data).as_ref(), Some(&kept));
+        std::fs::remove_file(&kept).unwrap();
+        std::fs::write(data.join(UNSAVED).join(".DS_Store"), "").unwrap();
+        assert_eq!(unsaved_edit(&data), None);
+
+        // The longest name a file can have still gets a file.
+        keep_unsaved(&data, &format!("/w/{}.txt", "é".repeat(120)), "x").unwrap();
+        let long = unsaved_edit(&data).unwrap();
+        assert_eq!(long.extension().and_then(|e| e.to_str()), Some("txt"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Reload asks before it replaces what was typed, and a file that can no longer be read
+    /// leaves it even after a yes.
+    #[gpui::test]
+    fn reload_asks_before_it_drops_what_was_typed(cx: &mut gpui::TestAppContext) {
+        let file = std::env::temp_dir().join(format!("larch-reload-{}.txt", std::process::id()));
+        std::fs::write(&file, "theirs\n").unwrap();
+        let (app, cx) = editing(cx, file.to_str().unwrap(), "as loaded\n", "mine\n");
+        let text = |s: &Ecl, cx: &App| s.file.editor.as_ref().unwrap().read(cx).text.clone();
+        let reload = |cx: &mut gpui::VisualTestContext, answer: &str| {
+            app.update_in(cx, |s, w, cx| s.reload_file(w, cx));
+            cx.run_until_parked();
+            assert!(cx.has_pending_prompt(), "asks first");
+            cx.simulate_prompt_answer(answer);
+            cx.run_until_parked();
+            app.update_in(cx, |s, _, cx| (text(s, cx), s.file_dirty(cx)))
+        };
+        assert_eq!(reload(cx, "Keep editing"), ("mine\n".into(), true));
+        std::fs::rename(&file, file.with_extension("gone")).unwrap();
+        assert_eq!(reload(cx, "Reload"), ("mine\n".into(), true));
+        std::fs::rename(file.with_extension("gone"), &file).unwrap();
+        assert_eq!(reload(cx, "Reload"), ("theirs\n".into(), false));
+        // With nothing typed there is nothing to ask.
+        std::fs::write(&file, "later\n").unwrap();
+        app.update_in(cx, |s, w, cx| s.reload_file(w, cx));
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(app.update_in(cx, |s, _, cx| text(s, cx)), "later\n");
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// Undo in the editor back to the text as loaded leaves nothing to save, and Redo is a change
+    /// again. A file loaded over the edit starts afresh: Undo does not bring the old text back.
+    #[gpui::test]
+    fn undo_in_the_editor_keeps_unsaved_right(cx: &mut gpui::TestAppContext) {
+        let file = std::env::temp_dir().join(format!("larch-undo-{}.txt", std::process::id()));
+        std::fs::write(&file, "as loaded\n").unwrap();
+        cx.update(|cx| cx.bind_keys(crate::input::bindings()));
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        app.update_in(cx, |s, _, cx| {
+            s.open_chat("moe".into(), cx);
+            s.open_file(file.to_str().unwrap().into(), cx);
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, w, cx| s.edit_file(w, cx));
+        cx.run_until_parked();
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        let mut after = |keys: &str| {
+            cx.simulate_keystrokes(&keys.replace('M', m));
+            app.update_in(cx, |s, _, cx| {
+                let text = s.file.editor.as_ref().unwrap().read(cx).text.clone();
+                (text, s.file_dirty(cx))
+            })
+        };
+        assert_eq!(after("M-a x"), ("x".into(), true));
+        assert_eq!(after("M-z"), ("as loaded\n".into(), false));
+        assert_eq!(after("M-shift-z"), ("x".into(), true));
+        assert_eq!(after("M-z"), ("as loaded\n".into(), false));
+        std::fs::write(&file, "theirs\n").unwrap();
+        app.update_in(cx, |s, w, cx| s.reload_file(w, cx));
+        cx.run_until_parked();
+        for keys in ["M-z", "M-shift-z"] {
+            cx.simulate_keystrokes(&keys.replace('M', m));
+            app.update_in(cx, |s, _, cx| {
+                let text = &s.file.editor.as_ref().unwrap().read(cx).text;
+                assert_eq!(text, "theirs\n");
+                assert!(!s.file_dirty(cx));
+            });
+        }
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// Coming back to the window while the file is still being read starts no second read beside
+    /// the first: one more follows it, for what may have changed meanwhile.
+    #[gpui::test]
+    fn a_file_still_being_read_is_not_read_beside_itself(cx: &mut gpui::TestAppContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        let file = std::env::temp_dir().join(format!("larch-again-{}.txt", std::process::id()));
+        std::fs::write(&file, "ours\n").unwrap();
+        let path = file.to_str().unwrap().to_owned();
+        app.update_in(cx, |s, _, cx| {
+            let before = s.file.reads;
+            s.open_file(path.clone(), cx);
+            for _ in 0..5 {
+                s.refresh_file(cx);
+            }
+            s.open_file(path.clone(), cx);
+            assert_eq!(s.file.reads, before + 1);
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, cx| {
+            assert_eq!(s.file.reads, 2, "one read more, after the first");
+            assert!(s.file.reading.is_none() && s.file.shown.is_some());
+            // Another file does not wait for this one, and a read that has ended holds nothing.
+            s.refresh_file(cx);
+            s.open_file(full("larch-no-such-file"), cx);
+            assert_eq!(s.file.reads, 4);
+        });
+        std::fs::remove_file(&file).unwrap();
     }
 
     /// Only the newest read, for the file and chat now open, is taken when it ends.

@@ -51,6 +51,9 @@ struct Piece {
     /// Bytes of `text` that only hold room for something drawn over them (an inline formula),
     /// and what a copy takes in their place.
     stands_for: Vec<(Range<usize>, String)>,
+    /// What a copy writes before a list item or a table cell (`leads`); None for a line of its
+    /// own.
+    lead: Option<String>,
     /// Set once the layout is prepainted: every TextLayout query before that panics.
     ready: Rc<Cell<bool>>,
 }
@@ -65,6 +68,9 @@ pub struct Selection {
     bg: Cell<Hsla>,
     anchor: Option<(Key, usize)>,
     head: Option<(Key, usize)>,
+    /// The two ends of the word a double click took, or the piece a triple did: a drag from it
+    /// keeps it whole.
+    whole: Option<((Key, usize), (Key, usize))>,
     /// The left button went down on text and is still held.
     pub dragging: bool,
 }
@@ -93,9 +99,13 @@ impl Selection {
     /// in it. For text whose pieces are not all rendered (a file's lines), which `copied` cannot
     /// read whole.
     pub fn span(&self, place: usize) -> Option<((Key, usize), (Key, usize))> {
+        self.ends().filter(|_| self.holds(place))
+    }
+
+    /// The two ends of the selection, the earlier first.
+    fn ends(&self) -> Option<((Key, usize), (Key, usize))> {
         let (a, h) = (self.anchor?, self.head?);
-        self.holds(place)
-            .then_some(if a <= h { (a, h) } else { (h, a) })
+        Some(if a <= h { (a, h) } else { (h, a) })
     }
 
     /// `text` in `runs`, registered at `key`, its selected part on `bg`.
@@ -179,6 +189,7 @@ impl Selection {
             text,
             layout,
             stands_for: Vec::new(),
+            lead: None,
             ready: ready.clone(),
         });
         div()
@@ -198,6 +209,14 @@ impl Selection {
     pub fn stands_for(&self, key: Key, parts: Vec<(Range<usize>, String)>) {
         if let Some(p) = (self.pieces.borrow_mut().iter_mut()).rfind(|p| p.key == key) {
             p.stands_for = parts;
+        }
+    }
+
+    /// Says what a copy writes before the piece registered at `key` this frame: the new line and
+    /// number of a list item, the tab between two cells of a row.
+    pub fn leads(&self, key: Key, lead: String) {
+        if let Some(p) = (self.pieces.borrow_mut().iter_mut()).rfind(|p| p.key == key) {
+            p.lead = Some(lead);
         }
     }
 
@@ -221,9 +240,11 @@ impl Selection {
             _ => (i, i),
         };
         // Shift extends a selection in the same place only.
-        if !(shift && self.anchor.is_some_and(|(k, _)| place(k) == place(key))) {
+        let extends = shift && self.anchor.is_some_and(|(k, _)| place(k) == place(key));
+        if !extends {
             self.anchor = Some((key, a));
         }
+        self.whole = (clicks > 1 && !extends).then_some(((key, a), (key, h)));
         self.head = Some((key, h));
         self.dragging = true;
         true
@@ -236,7 +257,12 @@ impl Selection {
             return;
         };
         if let Some((key, i, _)) = self.at(p, Some(place(start))) {
-            self.head = Some((key, i));
+            let mut head = (key, i);
+            if let Some(whole) = self.whole {
+                let (anchor, end) = reach(whole, head);
+                (self.anchor, head) = (Some(anchor), end);
+            }
+            self.head = Some(head);
         }
     }
 
@@ -247,16 +273,35 @@ impl Selection {
             .and_then(|(key, _, _)| (place(key) == 0).then_some(key.0))
     }
 
-    /// The selected text, its pieces on lines of their own; None when nothing is selected.
+    /// The selected text, its pieces on lines of their own, list items with their numbers and
+    /// table rows with tabs between their cells; None when nothing is selected.
     pub fn copied(&self) -> Option<String> {
-        let pieces = self.pieces.borrow();
-        let parts: Vec<String> = (pieces.iter())
-            .filter_map(|p| {
-                self.range(p.key, &p.text)
-                    .map(|r| shown(&p.text, &p.stands_for, r))
-            })
-            .collect();
-        (!parts.is_empty()).then(|| parts.join("\n"))
+        let ((from, _), (to, _)) = self.ends()?;
+        let (mut out, mut first) = (String::new(), true);
+        for p in (self.pieces.borrow().iter()).filter(|p| (from..=to).contains(&p.key)) {
+            let r = self.range(p.key, &p.text);
+            // An empty cell keeps its place in the row.
+            if r.is_none() && !(p.lead.is_some() && p.text.is_empty()) {
+                continue;
+            }
+            let r = r.unwrap_or_default();
+            // Words picked inside one item, or from its middle on, go without its number.
+            let lead = p.lead.as_deref().unwrap_or("\n");
+            if !first {
+                out += lead;
+            } else if r.start == 0 && from != to {
+                out += lead.trim_start();
+            }
+            first = false;
+            let text = shown(&p.text, &p.stands_for, r);
+            // A cell's own line breaks would start new rows.
+            out += &(if p.lead.is_some() {
+                text.replace('\n', " ")
+            } else {
+                text
+            });
+        }
+        (!out.is_empty()).then_some(out)
     }
 
     /// The piece under `p` and the byte there; `within` a place, the nearest of its pieces above
@@ -278,8 +323,7 @@ impl Selection {
 
     /// The bytes of the piece at `key` the selection covers, on its char boundaries.
     fn range(&self, key: Key, text: &str) -> Option<Range<usize>> {
-        let (a, h) = (self.anchor?, self.head?);
-        let (a, b) = if a <= h { (a, h) } else { (h, a) };
+        let (a, b) = self.ends()?;
         if key < a.0 || key > b.0 {
             return None;
         }
@@ -341,8 +385,18 @@ fn highlight(runs: Vec<TextRun>, r: Range<usize>, bg: Hsla) -> Vec<TextRun> {
     out
 }
 
+/// The two ends of a selection dragged to `head` from what a double click took, `from` to `to`:
+/// all of that stays in it, whichever side the drag goes.
+pub fn reach<T: Ord>((from, to): (T, T), head: T) -> (T, T) {
+    if head < from {
+        (to, head)
+    } else {
+        (from, head.max(to))
+    }
+}
+
 /// The word around byte `i`: what lies between the whitespace on either side.
-fn word(text: &str, i: usize) -> (usize, usize) {
+pub fn word(text: &str, i: usize) -> (usize, usize) {
     let start = text[..i].rfind(char::is_whitespace).map_or(0, |w| {
         w + text[w..].chars().next().map_or(1, char::len_utf8)
     });
@@ -370,6 +424,97 @@ mod tests {
         (lens.iter())
             .flat_map(|&n| plain(&"x".repeat(n), gpui::font("Figtree"), gpui::black()))
             .collect()
+    }
+
+    /// A window that shows `text` as a reply, thread item 0.
+    struct Reply {
+        sel: Selection,
+        text: &'static str,
+    }
+
+    impl gpui::Render for Reply {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            self.sel.restart(gpui::red());
+            let th = crate::theme::Theme::dark(crate::prefs::Prefs::default().dark);
+            crate::ui::markdown(&th, &self.sel, 0, self.text)
+        }
+    }
+
+    impl Reply {
+        /// The middle of the character at byte `i` of the piece at `key`.
+        fn on(&self, key: Key, i: usize) -> Point<Pixels> {
+            let l = self.sel.layout(key).expect("rendered");
+            let (at, next) = (l.position_for_index(i), l.position_for_index(i + 1));
+            let (at, next) = (at.expect("in the text"), next.expect("in the text"));
+            gpui::point((at.x + next.x) / 2., at.y + l.line_height() / 2.)
+        }
+    }
+
+    /// The mouse moves a little before a double click's button is up: the word stays whole, and a
+    /// drag beyond it adds to it on either side.
+    #[gpui::test]
+    fn a_drag_from_a_double_click_keeps_its_word(cx: &mut gpui::TestAppContext) {
+        let (reply, cx) = cx.add_window_view(|_, _| Reply {
+            sel: Selection::default(),
+            text: "say hello there",
+        });
+        reply.update(cx, |r, _| {
+            let key = (0, 0, 0);
+            let copied = |r: &Reply| r.sel.copied().unwrap_or_default();
+            r.sel.down(r.on(key, 6), 2, false);
+            assert_eq!(copied(r), "hello");
+            r.sel.drag(r.on(key, 7));
+            assert_eq!(copied(r), "hello");
+            r.sel.drag(r.on(key, 12));
+            assert_eq!(copied(r), "hello th");
+            r.sel.drag(r.on(key, 1));
+            assert_eq!(copied(r), "ay hello");
+            r.sel.down(r.on(key, 6), 3, false);
+            r.sel.drag(r.on(key, 7));
+            assert_eq!(copied(r), "say hello there");
+            // A plain press after it selects from where it lands.
+            r.sel.down(r.on(key, 6), 1, false);
+            r.sel.drag(r.on(key, 8));
+            assert_eq!(copied(r), "ll");
+        });
+    }
+
+    /// A copy over a list and a table keeps their numbers and rows; one inside an item takes its
+    /// words alone.
+    #[gpui::test]
+    fn a_copy_keeps_list_numbers_and_table_rows(cx: &mut gpui::TestAppContext) {
+        let (reply, cx) = cx.add_window_view(|_, _| Reply {
+            sel: Selection::default(),
+            text: "Do:\n\n1. one\n2. **two**\n   - sub\n\n| a | b | c |\n|---|---|---|\n\
+                   | | | x<br>y |\n| 1 | | 2 |\n\nend.",
+        });
+        reply.update(cx, |r, _| {
+            let copied = |r: &mut Reply, from: (Key, usize), to: (Key, usize)| {
+                r.sel.down(r.on(from.0, from.1), 1, false);
+                r.sel.drag(r.on(to.0, to.1));
+                r.sel.copied()
+            };
+            assert_eq!(
+                copied(r, ((0, 0, 0), 0), ((0, 3, 0), 3)).as_deref(),
+                Some("Do:\n1. one\n2. two\n   - sub\na\tb\tc\n\t\tx y\n1\t\t2\nend")
+            );
+            let (one, two) = ((0, 1, 0), (0, 1, 1));
+            assert_eq!(
+                copied(r, (one, 0), (two, 1)).as_deref(),
+                Some("1. one\n2. t")
+            );
+            assert_eq!(copied(r, (one, 1), (two, 1)).as_deref(), Some("ne\n2. t"));
+            assert_eq!(copied(r, (one, 0), (one, 2)).as_deref(), Some("on"));
+            assert_eq!(copied(r, (one, 0), (one, 0)), None);
+            // From a cell with nothing in it, the rest of its row keeps its columns.
+            r.sel.anchor = Some(((0, 2, 3), 0));
+            r.sel.head = Some(((0, 2, 5), 1));
+            assert_eq!(r.sel.copied().as_deref(), Some("\t\tx"));
+        });
     }
 
     fn shape(runs: &[TextRun]) -> Vec<(usize, bool)> {

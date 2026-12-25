@@ -3,7 +3,7 @@
 //! pages.rs.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -205,6 +205,8 @@ pub struct Chip {
     pub image: Arc<gpui::Image>,
     pub tokens: Option<u32>,
     pub sending: bool,
+    /// Its place among the pictures added: they join in this order, whichever is read first.
+    pub number: u64,
 }
 
 /// A piece of a chat.
@@ -319,6 +321,8 @@ pub struct Thread {
     pub title: String,
     pub items: Vec<Item>,
     pub live: bool,
+    /// Its message was sent with no model loaded and goes out once one is (`Ecl::with_model`).
+    waits: bool,
     pub ask: Option<Ask>,
     pub files: Vec<String>,
     pub repo: Option<PathBuf>,
@@ -341,6 +345,7 @@ impl Thread {
             title: title.to_owned(),
             items: Vec::new(),
             live: false,
+            waits: false,
             ask: None,
             files: Vec::new(),
             repo: None,
@@ -362,6 +367,15 @@ impl Thread {
             Item::Steps(s) => Some(s),
             _ => None,
         })
+    }
+
+    /// The newest step goes from `from` to `to`, if that is where it stands: a call runs, waits
+    /// for the user's OK, and runs again after it.
+    fn turn_step(&mut self, from: StepState, to: StepState) {
+        let last = self.last_steps().and_then(|s| s.last_mut());
+        if let Some(s) = last.filter(|s| s.st == from) {
+            s.st = to;
+        }
     }
 
     fn steps(&mut self) -> &mut Vec<Step> {
@@ -408,13 +422,14 @@ impl Thread {
             .map_or(0, |at| at + 1)
     }
 
-    /// Marks the step of the call `name` that just returned `summary` done, failed or declined.
+    /// Marks the step of the call `name` that just returned `summary` done, failed or declined:
+    /// the first one open, as calls that run at once (a reply's searches) end in their order.
     fn tool_result(&mut self, name: String, summary: String) {
         // The step may sit before what its call showed since: its helpers, its readers' text.
         let reply = self.reply();
         let found = (self.items[reply..].iter_mut().rev()).find_map(|it| match it {
             Item::Steps(steps) => {
-                let i = steps.iter().rposition(|s| {
+                let i = steps.iter().position(|s| {
                     s.name == name
                         && matches!(s.st, StepState::Run | StepState::Wait | StepState::Stop)
                 })?;
@@ -524,6 +539,9 @@ impl Thread {
         if !self.live {
             return Mood::Ready;
         }
+        if self.waits {
+            return Mood::Load;
+        }
         if self.crew().is_some() {
             return Mood::Work;
         }
@@ -622,6 +640,8 @@ pub enum Act {
     Faster(String),
     /// Switch the model at this path to its faster version.
     UseFaster(String),
+    /// Show the file at this path in the system's file manager.
+    Reveal(PathBuf),
 }
 
 /// A short message at the bottom, with at most one button.
@@ -646,7 +666,11 @@ impl Toast {
 pub struct Mcp {
     pub servers: Vec<McpServerStatus>,
     pub found: Vec<crate::mcp::Card>,
+    /// Where the registry goes on for the search that gave `found`, and that search's words.
     pub cursor: Option<String>,
+    query: String,
+    /// Bumped by each search, as `Hf::searches`: an older one that answers last is dropped.
+    searches: u64,
     pub loading: bool,
     pub searched: bool,
     pub err: Option<String>,
@@ -665,6 +689,19 @@ pub struct Mcp {
     pub trusting: Option<String>,
     /// "Connect an app" presets being looked up and installed, by registry name.
     pub connecting: HashSet<&'static str>,
+}
+
+impl Mcp {
+    /// A new search's number, words and cursor: `typed` from the start, or `more` of the list
+    /// shown, by the words that gave it, as the box may have been edited since.
+    fn ask(&mut self, more: bool, typed: &str) -> (u64, String, Option<String>) {
+        self.searches += 1;
+        let (q, cursor) = match more {
+            true => (self.query.clone(), self.cursor.clone()),
+            false => (typed.to_owned(), None),
+        };
+        (self.searches, q, cursor)
+    }
 }
 
 /// Hugging Face search and what is known of each repo.
@@ -697,6 +734,8 @@ pub struct Hf {
 /// The window.
 pub struct Ecl {
     pub core: Option<Arc<larch_app::App>>,
+    /// Why there is no core; none under `--demo`, which starts none.
+    start_err: Option<String>,
     /// The Dashboard's months, sources and refresh, read from the core (dashboard.rs); empty
     /// under `--demo`.
     pub dashboard: crate::dashboard_model::Model,
@@ -763,9 +802,12 @@ pub struct Ecl {
     pub open: Option<String>,
     /// The next message's images, in the order they were added.
     pub chips: Vec<Chip>,
-    /// The composer's draft: New Chat starts another, so an image still being read for the one it
-    /// left does not join it.
-    pub draft: u64,
+    /// The images still being read for the next message, by `Chip::number`. Each has a place in
+    /// the composer, and the message waits for them. Leaving the chat lets go of them, so one
+    /// that ends late joins no other message.
+    pub reading: Vec<u64>,
+    /// Images added so far, the newest's `Chip::number`.
+    images_added: u64,
     /// What the composer held for each place it left (None is Home), back when that place opens.
     drafts: HashMap<Option<String>, Held>,
     /// Half a device pixel, which `mid` moves a glyph down by (see there).
@@ -825,6 +867,10 @@ pub struct Ecl {
     tok_s_dirty: bool,
     /// The model being loaded and since when, to time it.
     pub loading: Option<(String, Instant)>,
+    /// Loads asked of the core that have not ended.
+    loads: usize,
+    /// Messages sent with no model loaded, each with its chat: they go on as the loads end.
+    after_load: Vec<(String, AfterLoad)>,
     /// The launch screen while the last model loads again: its name and the expected load in ms.
     pub boot: Option<(String, f64)>,
     /// The launch has yet to load the last model (once, after the first model list).
@@ -869,25 +915,38 @@ pub struct Ecl {
 
 type Res<T> = Result<T, String>;
 
+/// What a message waiting for a model does once one is loaded, or with why none is.
+type AfterLoad = Box<dyn FnOnce(&mut Ecl, Res<()>, &mut Context<Ecl>)>;
+
 /// What Settings and the sidebar say after Larch Setup undid an update that did not install.
 pub const FAILED_UPDATE: &str = "The last update did not install and was undone. This version still \
                                  runs, and your chats are kept.";
 
-/// What a restart would stop, as "a reply and 2 task runs"; None when nothing is going.
-fn going(replies: usize, runs: usize) -> Option<String> {
+/// What a restart would stop, as "a reply, 2 task runs and a download"; None when nothing is going.
+fn going(replies: usize, runs: usize, downloads: usize, copies: usize) -> Option<String> {
     let count = |n: usize, one: &str, many: &str| match n {
         0 => None,
         1 => Some(one.to_owned()),
         n => Some(format!("{n} {many}")),
     };
-    let parts: Vec<String> = [
+    let mut parts: Vec<String> = [
         count(replies, "a reply", "replies"),
         count(runs, "a task run", "task runs"),
+        count(downloads, "a model download", "model downloads"),
+        count(
+            copies,
+            "a faster version being made",
+            "faster versions being made",
+        ),
     ]
     .into_iter()
     .flatten()
     .collect();
-    (!parts.is_empty()).then(|| parts.join(" and "))
+    let last = parts.pop()?;
+    Some(match parts.is_empty() {
+        true => last,
+        false => format!("{} and {last}", parts.join(", ")),
+    })
 }
 
 impl Ecl {
@@ -905,6 +964,12 @@ impl Ecl {
             Err(e) => (None, Some(e)),
         };
         let demo = core.is_none() && startup_err.is_none();
+        // First of all at a quit, as the system may end the app during the wait below.
+        cx.on_app_quit(|s, cx| {
+            s.keep_edit(cx);
+            async {}
+        })
+        .detach();
         // A quit stops the task service, so a step mid-effect settles rather than being cut off.
         // Bounded: past 2 s the quit goes on, and the next start recovers the step. App-scoped,
         // not this view's: a title-bar close drops the view before the quit observers run.
@@ -1015,16 +1080,16 @@ impl Ecl {
                 }
             }),
         ];
-        // The title bar's close with an unsaved edit in the file panel asks first, and closes
-        // only on a yes.
+        // The title bar's close asks first about an unsaved edit in the file panel and what is
+        // going, and closes only on a yes.
         let me = cx.entity().downgrade();
         window.on_window_should_close(cx, move |w, cx| {
             me.update(cx, |s, cx| {
-                let dirty = s.file_held(cx);
-                if dirty {
-                    s.ask_unsaved("Close", w, cx, |_, w, _| w.remove_window());
+                let asks = s.asks_to_end(cx);
+                if asks {
+                    s.ask_to_end("Close", w, cx, |w, _| w.remove_window());
                 }
-                !dirty
+                !asks
             })
             .unwrap_or(true)
         });
@@ -1041,6 +1106,7 @@ impl Ecl {
             update_later: false,
             update_failed,
             core,
+            start_err: startup_err.clone(),
             tasks: crate::tasks_model::Model::default(),
             task_goal,
             task_steps: Vec::new(),
@@ -1101,7 +1167,8 @@ impl Ecl {
             threads: HashMap::new(),
             open: None,
             chips: Vec::new(),
-            draft: 0,
+            reading: Vec::new(),
+            images_added: 0,
             drafts: HashMap::new(),
             half: px(0.),
             pics: HashMap::new(),
@@ -1145,6 +1212,8 @@ impl Ecl {
             originals: BTreeSet::new(),
             toast: None,
             loading: None,
+            loads: 0,
+            after_load: Vec::new(),
             boot: None,
             autoload: !demo,
             failed: startup_err.map(|e| format!("{NO_START}: {e}")),
@@ -1172,15 +1241,24 @@ impl Ecl {
             _subs: subs,
         };
         s.tasks.reviewed = s.prefs.reviewed.clone();
-        if let Some(e) = prefs_err {
-            s.say(e);
-        }
+        // One toast shows at a time, so a start with several things to say says them in one.
+        let mut said: Vec<String> = prefs_err.into_iter().collect();
         if s.core.is_some()
             && let Some(why) = larch_app::unused_gpu()
         {
-            s.say(format!("Models run on the CPU, not your GPU: {why}."));
+            said.push(format!("Models run on the CPU, not your GPU: {why}."));
             // Kept for Settings › Advanced, which says it for as long as it holds.
             s.adv.unused_gpu = Some(why);
+        }
+        // An edit the last quit could not ask about.
+        if !demo && let Some(kept) = crate::files::unsaved_edit(&s.data) {
+            let at = crate::pages::home_short(&kept.display().to_string());
+            said.push(format!(
+                "Larch closed before an edit was saved. Your text is in {at} until you move or delete it."
+            ));
+            s.say_act(said.join(" "), "Show in folder", Act::Reveal(kept));
+        } else if !said.is_empty() {
+            s.say(said.join(" "));
         }
         // A new install is welcomed once the core runs, so its answer can be saved. `--demo` has
         // no core and saves nothing; Settings › General replays the tour there.
@@ -1458,30 +1536,86 @@ impl Ecl {
         crate::update::offer(self.install.as_ref()?, self.found.as_ref()?)
     }
 
+    /// What ending the app would stop now, in words: replies, task runs, downloads and faster
+    /// versions being made. None of them goes on by itself at the next start.
+    fn would_stop(&self) -> Option<String> {
+        let replies = self.threads.values().filter(|t| t.live).count();
+        going(
+            replies,
+            self.tasks.running(),
+            self.dls.len(),
+            self.fasters.len(),
+        )
+    }
+
+    /// Asks `question` before `verb` (Quit, Close or Restart) stops `going`, and runs `then` on a
+    /// yes.
+    fn ask_going(
+        &self,
+        question: &str,
+        verb: &str,
+        going: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let doing = match verb {
+            "Quit" => "Quitting",
+            "Close" => "Closing",
+            _ => "Restarting",
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            question,
+            Some(&format!("{doing} now stops {going}.")),
+            &[verb, "Not now"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                this.update_in(cx, then).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Whether the app has something to ask before it ends: an unsaved edit, or what `would_stop`
+    /// says. The demo's replies and downloads are only drawn.
+    pub fn asks_to_end(&self, cx: &App) -> bool {
+        self.file_held(cx) || (self.core.is_some() && self.would_stop().is_some())
+    }
+
+    /// Runs `then`, which ends the app, once the user agrees to what that stops and to drop an
+    /// unsaved edit. The edit comes last: a no to either keeps it.
+    pub fn ask_to_end(
+        &mut self,
+        verb: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Window, &mut App) + 'static,
+    ) {
+        let end = move |s: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
+            s.ask_unsaved(verb, w, cx, move |_, w, cx| then(w, cx))
+        };
+        match self.would_stop().filter(|_| self.core.is_some()) {
+            Some(g) => self.ask_going(&format!("{verb} Larch?"), verb, &g, window, cx, end),
+            None => end(self, window, cx),
+        }
+    }
+
     /// Hands over to Larch Setup, which installs once this app has quit and then opens it again.
-    /// Quitting stops replies and task runs, so it asks first while any is going.
+    /// It asks first while anything is going (`would_stop`).
     pub fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.file_unsaved(cx) {
             return;
         }
-        let replies = self.threads.values().filter(|t| t.live).count();
-        let runs = self.tasks.running();
-        let Some(going) = going(replies, runs) else {
+        let Some(going) = self.would_stop() else {
             return self.update_now(cx);
         };
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            "Restart Larch to update?",
-            Some(&format!("Restarting now stops {going}.")),
-            &["Restart", "Not now"],
-            cx,
-        );
-        cx.spawn(async move |this, cx| {
-            if answer.await == Ok(0) {
-                this.update(cx, |s, cx| s.update_now(cx)).ok();
-            }
-        })
-        .detach();
+        let question = "Restart Larch to update?";
+        self.ask_going(question, "Restart", &going, window, cx, |s, _, cx| {
+            s.update_now(cx)
+        });
     }
 
     fn update_now(&mut self, cx: &mut Context<Self>) {
@@ -1494,8 +1628,18 @@ impl Ecl {
         }
     }
 
+    /// Why nothing runs, for an action taken without a core.
+    fn no_core(&self) -> String {
+        match &self.start_err {
+            Some(e) => format!("Larch did not start: {e}"),
+            None => "This is the demo, so nothing runs. Start Larch without --demo to use your \
+                     models."
+                .into(),
+        }
+    }
+
     /// Runs `f` on the core off the UI thread, then `then` with its result; an error is shown as
-    /// it is. In the demo nothing runs and a toast says so.
+    /// it is. Without a core nothing runs and a toast says why.
     pub fn call<T: Send + 'static>(
         &mut self,
         cx: &mut Context<Self>,
@@ -1514,13 +1658,8 @@ impl Ecl {
         fail: impl FnOnce(&mut Self, String, &mut Context<Self>) + 'static,
     ) {
         let Some(core) = self.core.clone() else {
-            // The demo refuses as the core would, so whatever the caller set up is put back.
-            fail(
-                self,
-                "This is the demo, so nothing runs. Start Larch without --demo to use your models."
-                    .into(),
-                cx,
-            );
+            // Refused as the core would, so whatever the caller set up is put back.
+            fail(self, self.no_core(), cx);
             cx.notify();
             return;
         };
@@ -1568,9 +1707,11 @@ impl Ecl {
     /// Reads the app state and the model list again.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let rev = self.chats_rev;
-        self.call(
+        self.try_call(
             cx,
-            |c| Ok((c.app_state(), c.list_models()?, c.list_chats()?)),
+            |c| {
+                Ok((c.app_state(), c.list_models()?, c.list_chats()?))
+            },
             move |s, (st, models, chats), cx| {
                 let loaded = st.model.is_some() && st.model != s.st.model;
                 if st.health == Health::Failed {
@@ -1579,6 +1720,10 @@ impl Ecl {
                 }
                 s.st = st;
                 s.models = models;
+                // Again after the event: a last sample can come behind it.
+                if s.st.health == Health::Empty {
+                    s.forget_engine();
+                }
                 s.take_chats(chats, rev, cx);
                 if loaded {
                     // Whatever loaded it, the next launch loads it again.
@@ -1591,6 +1736,11 @@ impl Ecl {
                 if std::mem::take(&mut s.autoload) {
                     s.load_last(cx);
                 }
+            },
+            // A message sent before the first list waits for it.
+            |s, e, cx| {
+                s.say(e.clone());
+                s.go_on(Err(e), cx)
             },
         );
     }
@@ -1609,6 +1759,14 @@ impl Ecl {
                 s.mem_on = on;
             },
         );
+    }
+
+    /// The engine is gone, and its speed, memory, settings and changes with it.
+    fn forget_engine(&mut self) {
+        self.last = None;
+        self.samples.clear();
+        self.knobs.clear();
+        self.ledger.new_engine();
     }
 
     fn on_event(&mut self, e: Event, cx: &mut Context<Self>) {
@@ -1642,7 +1800,7 @@ impl Ecl {
                     // timed from here, not from the click: the old engine's shutdown is no part
                     // of the next launch's load.
                     Health::Loading => {
-                        self.ledger.new_engine();
+                        self.forget_engine();
                         if let Some(l) = &mut self.loading {
                             l.1 = Instant::now();
                         }
@@ -1683,6 +1841,7 @@ impl Ecl {
                     Health::Empty => {
                         self.loading = None;
                         self.boot = None;
+                        self.forget_engine();
                     }
                 }
             }
@@ -1927,11 +2086,7 @@ impl Ecl {
                 t.tool_result(name, summary)
             }
             ChatEvent::Confirm { name, args } => {
-                if let Some(s) =
-                    (t.last_steps().and_then(|s| s.last_mut())).filter(|s| s.st == StepState::Run)
-                {
-                    s.st = StepState::Wait;
-                }
+                t.turn_step(StepState::Run, StepState::Wait);
                 t.ask = Some(Ask::Confirm { name, args });
                 ask_now = t.ask_line();
             }
@@ -2122,19 +2277,49 @@ impl Ecl {
             self.add_image(move || Ok(bytes), cx);
         } else {
             let read = cx.background_spawn(async { images::os_clipboard_png() });
-            let draft = self.draft;
+            let number = self.read_begins();
             cx.spawn(async move |this, cx| {
-                if let Some(png) = read.await {
-                    this.update(cx, |s, cx| {
-                        if s.draft == draft {
-                            s.add_image(move || Ok(png), cx)
-                        }
-                    })
-                    .ok();
-                }
+                let png = read.await;
+                this.update(cx, |s, cx| {
+                    if let (true, Some(png)) = (s.read_ends(number), png) {
+                        s.add_image(move || Ok(png), cx)
+                    }
+                    cx.notify();
+                })
+                .ok();
             })
             .detach();
         }
+    }
+
+    /// An image starts to be read for the next message: its number (`Chip::number`).
+    fn read_begins(&mut self) -> u64 {
+        self.images_added += 1;
+        self.reading.push(self.images_added);
+        self.images_added
+    }
+
+    /// Image `number` was read or could not be. False when the message no longer waits for it:
+    /// the user took it off, or left the chat.
+    fn read_ends(&mut self, number: u64) -> bool {
+        let before = self.reading.len();
+        self.reading.retain(|n| *n != number);
+        self.reading.len() < before
+    }
+
+    /// Files dropped on the composer: images join the message; other files attach with + Attach,
+    /// which a toast says.
+    pub fn drop_files(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let (pictures, rest): (Vec<PathBuf>, Vec<PathBuf>) =
+            (paths.iter().cloned()).partition(|p| images::image_path(p));
+        if !rest.is_empty() {
+            self.say(match pictures.is_empty() {
+                true => "Only images can be dropped here. Attach other files with + Attach.",
+                false => "Only the images were added. Attach the other files with + Attach.",
+            });
+        }
+        self.add_image_files(pictures, cx);
+        cx.notify();
     }
 
     /// Image files dropped on the composer or picked with Attach join the next message.
@@ -2146,7 +2331,8 @@ impl Ecl {
 
     /// Adds the image `read` gives to the next message: checked here, converted when its format
     /// is one larch does not decode, then taken by the core (`App::image_add`), which encodes it
-    /// while the user types. A refusal is a toast; the chip shows once the core has it.
+    /// while the user types. A refusal is a toast; the chip shows once the core has it, and until
+    /// then a place for it, which the message waits for.
     pub fn add_image(
         &mut self,
         read: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
@@ -2155,31 +2341,32 @@ impl Ecl {
         self.add_image_then(read, |_| {}, cx);
     }
 
-    /// `add_image`, running `taken` once the image is a chip of the draft it was added to, and
-    /// not when it was refused or that draft has gone.
+    /// `add_image`, running `taken` once the image is a chip of the message it was added to, and
+    /// not when it was refused, taken off or left behind.
     pub fn add_image_then(
         &mut self,
         read: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
         taken: impl FnOnce(&mut Self) + 'static,
         cx: &mut Context<Self>,
     ) {
-        let waiting = self.chips.iter().filter(|c| !c.sending).count();
+        let waiting = self.chips.iter().filter(|c| !c.sending).count() + self.reading.len();
         let (vision, why) = (self.st.vision, self.st.vision_error.clone());
         if let Some(no) = images::refusal(waiting, 0, vision, why.as_deref()) {
             self.say(no);
             cx.notify();
             return;
         }
-        let draft = self.draft;
-        self.call(
+        let number = self.read_begins();
+        self.try_call(
             cx,
             move |c| {
                 let (bytes, format) = images::readable(read()?)?;
                 if let Some(no) = images::refusal(0, bytes.len(), true, None) {
                     return Err(no);
                 }
-                let image = images::preview(format, bytes.clone())?;
-                Ok((c.image_add(&bytes)?, image))
+                // The core first: it refuses a picture that is too large by its header, before
+                // the chip's copy decodes it.
+                Ok((c.image_add(&bytes)?, images::preview(format, bytes)))
             },
             move |s, (info, image), _| {
                 // Older unsent images this one pushed out of the core's memory for drafts go.
@@ -2192,8 +2379,7 @@ impl Ecl {
                         if gone == 1 { " was" } else { "s were" }
                     ));
                 }
-                // Read for a draft New Chat left: it does not join this one.
-                if s.draft != draft {
+                if !s.read_ends(number) {
                     return;
                 }
                 // The same picture again is with the message already.
@@ -2208,13 +2394,25 @@ impl Ecl {
                     s.say(no);
                     return;
                 }
-                s.chips.push(Chip {
+                let image = match image {
+                    Ok(i) => i,
+                    Err(e) => return s.say(e),
+                };
+                let after = (s.chips.iter()).position(|c| !c.sending && c.number > number);
+                let chip = Chip {
                     reference: info.reference,
                     image,
                     tokens: info.tokens,
                     sending: false,
-                });
+                    number,
+                };
+                s.chips.insert(after.unwrap_or(s.chips.len()), chip);
                 taken(s);
+            },
+            move |s, e, _| {
+                if s.read_ends(number) {
+                    s.say(e)
+                }
             },
         );
     }
@@ -2236,7 +2434,7 @@ impl Ecl {
         self.page = Page::Home;
         self.chips.clear();
         self.quotes.clear();
-        self.draft += 1;
+        self.reading.clear();
         self.attach_later.clear();
         self.repo_later = None;
         self.chip = None;
@@ -2254,6 +2452,12 @@ impl Ecl {
         {
             return;
         }
+        // Sent now, the message would go without a picture the user added to it.
+        if !self.reading.is_empty() {
+            self.say("Still reading the picture. Send once it shows here.");
+            cx.notify();
+            return;
+        }
         let typed = self.composer.read(cx).text.trim().to_owned();
         // The message's images: their chips hide from now until the core takes or refuses it.
         let (refs, pics): (Vec<String>, Vec<Pic>) = (self.chips.iter())
@@ -2263,9 +2467,15 @@ impl Ecl {
         if typed.is_empty() && refs.is_empty() && self.quotes.is_empty() {
             return;
         }
+        // Nothing to answer it, and nothing to load unasked: it stays in the message box.
+        let first = || relaunch(&self.prefs, &self.models);
+        if self.empty() && self.loads == 0 && !self.autoload && first().is_none() {
+            self.pick_model(String::new(), cx);
+            return;
+        }
         let chip = self.chip.take();
         // Everything the send consumes, put back whole if the core refuses it.
-        let draft = Draft {
+        let mut draft = Draft {
             typed: typed.clone(),
             chip,
             attach: std::mem::take(&mut self.attach_later),
@@ -2319,7 +2529,13 @@ impl Ecl {
             files: Vec::new(),
             images: pics,
         };
-        let attach = draft.attach.clone();
+        let message = Outgoing {
+            text,
+            attach: draft.attach.clone(),
+            repo: repo.clone(),
+            intent,
+            refs: refs.clone(),
+        };
         for c in &mut self.chips {
             if refs.contains(&c.reference) {
                 c.sending = true;
@@ -2335,30 +2551,17 @@ impl Ecl {
             t.live = true;
             t.task = task.or(t.task);
             t.scroll.scroll_to_bottom();
-            let (failed, shown) = (id.clone(), id.clone());
-            let (sent, unsent) = (refs.clone(), refs.clone());
-            self.try_call(
-                cx,
-                move |c| {
-                    let mut files = None;
-                    for p in &attach {
-                        files = Some(c.attach(&id, p)?.attached);
-                    }
-                    c.agent_send(&id, &text, repo.as_deref(), intent, &refs)?;
-                    Ok(files)
-                },
-                move |s, files, cx| {
-                    if let (Some(t), Some(files)) = (s.threads.get_mut(&shown), files) {
-                        t.files = files;
-                    }
-                    s.sent(&sent, cx)
-                },
-                move |s, e, cx| s.send_failed(&failed, draft, &unsent, e, cx),
-            );
+            let failed = id.clone();
+            let refused = move |s: &mut Self, attached, e, cx: &mut Context<Self>| {
+                // Those are the chat's now: their × there detaches them.
+                draft.attach.drain(..attached);
+                s.send_failed(&failed, draft, &refs, e, cx)
+            };
+            self.deliver(id, message, refused, cx);
         } else {
             if self.core.is_none() {
                 self.images_unsent(&refs);
-                self.say("This is the demo, so nothing runs. Start Larch without --demo to use your models.");
+                self.say(self.no_core());
                 self.redraft(None, draft, cx);
                 cx.notify();
                 return;
@@ -2372,8 +2575,7 @@ impl Ecl {
                 40,
             );
             self.repo_later = None;
-            let retry = draft.clone();
-            let chat_refs = refs.clone();
+            let (retry, unsent) = (draft.clone(), refs.clone());
             self.try_call(
                 cx,
                 |c| c.new_chat(None),
@@ -2381,48 +2583,123 @@ impl Ecl {
                     let mut t = s.threads.remove(&id).unwrap_or_else(|| Thread::new(&title));
                     t.title = title;
                     t.loaded = true;
-                    t.repo = repo.clone();
+                    t.repo = repo;
                     t.task = task;
                     t.items.insert(0, user);
                     t.live = true;
                     s.threads.insert(id.clone(), t);
+                    // From Home, the chat opens under the message box as it is: a picture added
+                    // since the send, read or not yet, and new text are for its next message.
                     // Home has no file beside it to hold the page; were one there, the new
                     // chat would run in the list and the user stay with the edit.
+                    if s.open.is_none() {
+                        s.open = Some(id.clone());
+                    }
                     if s.set_open(Some(id.clone()), cx) {
                         s.sel.clear();
                         s.page = Page::Chat;
                     }
-                    let (failed, shown) = (id.clone(), id.clone());
-                    let (sent, unsent) = (refs.clone(), refs.clone());
-                    s.try_call(
-                        cx,
-                        move |c| {
-                            let mut files = None;
-                            for p in &attach {
-                                files = Some(c.attach(&id, p)?.attached);
-                            }
-                            c.agent_send(&id, &text, repo.as_deref(), intent, &refs)?;
-                            Ok(files)
-                        },
-                        // The chat lists what this send attached, as an attach in it does.
-                        move |s, files, cx| {
-                            if let (Some(t), Some(files)) = (s.threads.get_mut(&shown), files) {
-                                t.files = files;
-                            }
-                            s.sent(&sent, cx)
-                        },
-                        move |s, e, cx| s.first_send_failed(failed, retry, &unsent, e, cx),
-                    );
+                    let failed = id.clone();
+                    let refused = move |s: &mut Self, _, e, cx: &mut Context<Self>| {
+                        s.first_send_failed(failed, retry, &refs, e, cx)
+                    };
+                    s.deliver(id, message, refused, cx);
                 },
                 move |s, e, cx| {
                     s.say(e);
-                    s.images_unsent(&chat_refs);
+                    s.images_unsent(&unsent);
                     s.redraft(None, draft, cx);
                 },
             );
         }
         window.focus(&self.composer.focus_handle(cx));
         cx.notify();
+    }
+
+    /// Sends `m` in chat `id` once a model is loaded, its files attached first; `refused` gets how
+    /// many of them attached all the same, and why it did not go.
+    fn deliver(
+        &mut self,
+        id: String,
+        m: Outgoing,
+        refused: impl FnOnce(&mut Self, usize, String, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let (chat, sent) = (id.clone(), m.refs.clone());
+        let go = move |s: &mut Self, ready: Res<()>, cx: &mut Context<Self>| {
+            if let Err(e) = ready {
+                return refused(s, 0, e, cx);
+            }
+            let to = id.clone();
+            s.call(
+                cx,
+                move |c| {
+                    let (mut files, mut n) = (None, 0);
+                    for p in &m.attach {
+                        match c.attach(&to, p) {
+                            Ok(a) => (files, n) = (Some(a.attached), n + 1),
+                            Err(e) => return Ok((files, n, Err(e))),
+                        }
+                    }
+                    let r = c.agent_send(&to, &m.text, m.repo.as_deref(), m.intent, &m.refs);
+                    Ok((files, n, r))
+                },
+                move |s, (files, n, r), cx| {
+                    // The chat lists what this send attached, as an attach in it does.
+                    if let (Some(t), Some(files)) = (s.threads.get_mut(&id), files) {
+                        t.files = files;
+                    }
+                    match r {
+                        Ok(()) => s.sent(&sent, cx),
+                        Err(e) => refused(s, n, e, cx),
+                    }
+                },
+            );
+        };
+        self.with_model(chat, Box::new(go), cx);
+    }
+
+    /// The engine is known to hold no model: nothing loads one unless it is asked to.
+    fn empty(&self) -> bool {
+        self.core.is_some() && self.st.model.is_none() && self.st.health == Health::Empty
+    }
+
+    /// Runs `then`, a message to chat `id`, once a model is loaded: now when one is, else as the
+    /// load under way ends or the one this starts. A GPU that stopped is the core's to say.
+    fn with_model(&mut self, id: String, then: AfterLoad, cx: &mut Context<Self>) {
+        if self.core.is_none() {
+            return then(self, Err(self.no_core()), cx);
+        }
+        if self.loads == 0 && !self.empty() {
+            return then(self, Ok(()), cx);
+        }
+        if let Some(t) = self.threads.get_mut(&id) {
+            t.waits = true;
+        }
+        self.after_load.push((id, then));
+        match (self.loads, self.autoload) {
+            // The first list of models starts the load.
+            (0, true) => self.refresh(cx),
+            (0, false) => self.load_last(cx),
+            _ => {}
+        }
+    }
+
+    /// The messages waiting for a model go on once no load is under way: out, or with `Err` back
+    /// to the message box.
+    fn go_on(&mut self, r: Res<()>, cx: &mut Context<Self>) {
+        if self.loads == 0 {
+            for w in std::mem::take(&mut self.after_load) {
+                self.resume(w, r.clone(), cx);
+            }
+        }
+    }
+
+    fn resume(&mut self, (id, then): (String, AfterLoad), r: Res<()>, cx: &mut Context<Self>) {
+        if let Some(t) = self.threads.get_mut(&id) {
+            t.waits = false;
+        }
+        then(self, r, cx)
     }
 
     /// The core took the message carrying `refs`: their chips go (one added meanwhile stays), and
@@ -2456,17 +2733,33 @@ impl Ecl {
     fn first_send_failed(
         &mut self,
         id: String,
-        draft: Draft,
+        mut draft: Draft,
         refs: &[String],
         e: String,
         cx: &mut Context<Self>,
     ) {
         self.threads.remove(&id);
         if self.open.as_deref() == Some(id.as_str()) {
+            // The message box goes back to Home as it is, unless a draft waits there.
+            if !self.drafts.contains_key(&None) && !self.file_held(cx) {
+                self.open = None;
+                self.close_file(cx);
+            }
             self.go(Page::Home, cx);
         }
         self.images_unsent(refs);
         self.say(e);
+        // The chat that showed the message is gone: text typed since joins it, not replaces it.
+        let since = match (&self.open, self.drafts.get_mut(&None)) {
+            (None, _) => self.composer.update(cx, |i, cx| i.take(cx)),
+            (Some(_), Some(h)) => std::mem::take(&mut h.draft.typed),
+            (Some(_), None) => String::new(),
+        };
+        if !since.trim().is_empty() {
+            draft.typed = format!("{}\n\n{since}", draft.typed)
+                .trim_start()
+                .to_owned();
+        }
         // Home's composer, also when an unsaved edit beside the chat kept its page (`set_open`),
         // which has no composer now.
         self.redraft(None, draft, cx);
@@ -2510,7 +2803,9 @@ impl Ecl {
             self.drafts.insert(from, left);
         }
         // An image still being read was for the place just left.
-        self.draft += 1;
+        if !std::mem::take(&mut self.reading).is_empty() {
+            self.say("You left while a picture was being read, so it was not added.");
+        }
         if let Some(h) = self.drafts.remove(&self.open) {
             self.composer
                 .update(cx, |i, cx| i.set_text(&h.draft.typed, cx));
@@ -2561,6 +2856,11 @@ impl Ecl {
             .clone()
             .filter(|id| self.threads.get(id).is_some_and(|t| t.live))
         {
+            // One waiting for a model comes back to the message box: the core knows nothing of it.
+            if let Some(i) = self.after_load.iter().position(|w| w.0 == id) {
+                let w = self.after_load.remove(i);
+                return self.resume(w, Err("Stopped before it was sent.".into()), cx);
+            }
             self.call(cx, move |c| c.cancel(&id), |_, _, _| {});
         }
     }
@@ -2581,6 +2881,9 @@ impl Ecl {
         if matches!(ask, Ask::Packet) {
             set_decided(t, Some(yes));
         }
+        if yes {
+            t.turn_step(StepState::Wait, StepState::Run);
+        }
         let ask_now = ask.clone();
         let back = id.clone();
         // Refused: the ask comes back unanswered, so the user can answer again.
@@ -2589,6 +2892,9 @@ impl Ecl {
                 t.live = false;
                 if matches!(ask, Ask::Packet) {
                     set_decided(t, None);
+                }
+                if yes {
+                    t.turn_step(StepState::Run, StepState::Wait);
                 }
                 t.ask = Some(ask);
             }
@@ -2705,13 +3011,14 @@ impl Ecl {
             Act::DownloadAnyway(repo, file) => self.download(repo, file, true, cx),
             Act::Faster(p) => self.make_faster(p, cx),
             Act::UseFaster(p) => self.use_faster(p, true, cx),
+            Act::Reveal(p) => cx.reveal_path(&p),
         }
     }
 
     /// Undoes a memory save; the outcome replaces the toast or the chat's receipt line.
     pub fn call_undo(&mut self, r: Receipt, cx: &mut Context<Self>) {
         let Some(core) = self.core.clone() else {
-            self.say("This is the demo, so nothing runs.");
+            self.say(self.no_core());
             return;
         };
         let slug = r.slug.clone();
@@ -2747,21 +3054,54 @@ impl Ecl {
         .detach();
     }
 
-    /// At launch, loads the model loaded last time behind the launch screen, when it is still in a
-    /// library, runs, and nothing is loaded yet.
+    /// Loads the model to start with (`relaunch`), at launch or for a message sent with none
+    /// loaded: behind the launch screen, unless a message waits, which shows in its chat. With
+    /// nothing to load unasked, opens the model picker.
     fn load_last(&mut self, cx: &mut Context<Self>) {
         if self.st.model.is_some() || self.st.health == Health::Loading {
-            return;
+            return self.go_on(Ok(()), cx);
         }
+        let last = self.prefs.last_model.clone();
+        // Why the last model is not the one that loads, when it is not.
+        let gone = |l: &String| match listing(&self.models, l) {
+            None => format!("{} is no longer in a library", logic::base_name(l)),
+            Some(m) => format!("This version of Larch does not run {}", m.name),
+        };
         if let Some((path, name, expect)) = relaunch(&self.prefs, &self.models) {
-            self.boot = Some((name, expect));
+            let instead = (last.as_ref().filter(|l| **l != path))
+                .map(|l| format!("{}, so {name} loads instead.", gone(l)));
+            if self.after_load.is_empty() {
+                self.boot = Some((name, expect));
+            }
             self.load_model(path, cx);
-        } else if let Some(last) = &self.prefs.last_model {
-            self.say(format!(
-                "{} is no longer in a library, so nothing was loaded.",
-                logic::base_name(last)
-            ));
+            if let Some(text) = instead {
+                self.say(text);
+            }
+        } else {
+            let why = last.map(|l| format!("{}. ", gone(&l))).unwrap_or_default();
+            // On a first launch Home already offers a first model to download.
+            if why.is_empty() && self.models.is_empty() && self.after_load.is_empty() {
+                return;
+            }
+            self.go_on(Err("Pick a model to start.".into()), cx);
+            self.pick_model(why, cx);
         }
+    }
+
+    /// Opens Models > Library to pick a model in, said after `why`; Home, which offers a first one
+    /// to download, when there is none. The tour keeps the page it is on.
+    fn pick_model(&mut self, why: String, cx: &mut Context<Self>) {
+        let (page, line) = match self.models.is_empty() {
+            true => (Page::Home, "Download a model to start."),
+            false => (Page::Models, "Pick a model to start."),
+        };
+        // Said first: an unsaved edit that keeps the page says so over it.
+        self.say(format!("{why}{line}"));
+        if !matches!(self.tour, Some(crate::tour::At::Stop(_))) {
+            self.mtab = MTab::Library;
+            self.go(page, cx);
+        }
+        cx.notify();
     }
 
     /// A listed model's name (its faster version's too), else its file's.
@@ -2803,6 +3143,7 @@ impl Ecl {
         let was = self.st.health;
         self.loading = Some((target, Instant::now()));
         self.st.health = Health::Loading;
+        self.loads += 1;
         self.try_call(
             cx,
             {
@@ -2816,7 +3157,9 @@ impl Ecl {
                         true => s.originals.remove(&path),
                         false => s.originals.insert(path),
                     };
-                    s.refresh(cx)
+                    s.refresh(cx);
+                    s.loads -= 1;
+                    s.go_on(Ok(()), cx)
                 }
             },
             move |s, e, cx| {
@@ -2831,6 +3174,9 @@ impl Ecl {
                 s.loading = None;
                 s.st.health = was;
                 s.refresh(cx);
+                // With the original, most likely; if it does not run either, the core says so.
+                s.loads -= 1;
+                s.go_on(Ok(()), cx)
             },
         );
     }
@@ -2848,19 +3194,26 @@ impl Ecl {
         let was = self.st.health;
         self.loading = Some((path.clone(), Instant::now()));
         self.st.health = Health::Loading;
+        self.loads += 1;
         // The ledger starts afresh at `Health::Loading`, once the old engine is gone: a refused
         // load leaves it running, with its changes and their Undo.
         self.try_call(
             cx,
             move |c| c.load_model(&path),
-            |s, _, cx| s.refresh(cx),
+            |s, _, cx| {
+                s.refresh(cx);
+                s.loads -= 1;
+                s.go_on(Ok(()), cx)
+            },
             // A refusal (a reply being written) comes before any health event: without this the
-            // window says "Loading a model" until the next load.
+            // window says "Loading a model" until the next load, behind the launch screen at launch.
             move |s, e, cx| {
-                s.say(e);
-                s.loading = None;
+                s.say(e.clone());
+                (s.loading, s.boot) = (None, None);
                 s.st.health = was;
                 s.refresh(cx);
+                s.loads -= 1;
+                s.go_on(Err(e), cx)
             },
         );
     }
@@ -2941,8 +3294,13 @@ impl Ecl {
 
     /// Searches the MCP Registry; an empty search starts with the servers that need no sign-in.
     pub fn mcp_search(&mut self, more: bool, cx: &mut Context<Self>) {
-        let q = self.mcpq_in.read(cx).text.trim().to_owned();
-        let cursor = if more { self.mcp.cursor.clone() } else { None };
+        // The list is about to be replaced, or has this page on its way.
+        if more && self.mcp.loading {
+            return;
+        }
+        let typed = self.mcpq_in.read(cx).text.trim().to_owned();
+        let (search, q, cursor) = self.mcp.ask(more, &typed);
+        let query = q.clone();
         self.mcp.loading = true;
         self.mcp.searched = true;
         if self.mcp.servers.is_empty() {
@@ -2952,24 +3310,13 @@ impl Ecl {
             cx,
             move |c| c.mcp_search(&q, cursor.as_deref()),
             move |s, r, cx| {
-                s.mcp.loading = false;
-                s.mcp.err = None;
-                let cards: Vec<crate::mcp::Card> = r.servers.iter().map(crate::mcp::card).collect();
-                let empty = s.mcpq_in.read(cx).text.trim().is_empty();
-                if more {
-                    s.mcp.found.extend(cards);
-                } else {
-                    s.mcp.found = if empty {
-                        crate::mcp::suggested().into_iter().chain(cards).collect()
-                    } else {
-                        cards
-                    };
-                    s.mcp_close();
-                }
-                s.mcp.cursor = r.next_cursor;
+                s.mcp_found(search, more, query, r);
                 cx.notify();
             },
-            |s, e, cx| {
+            move |s, e, cx| {
+                if s.mcp.searches != search {
+                    return;
+                }
                 s.mcp.loading = false;
                 s.mcp.err = Some(e);
                 if s.mcp.found.is_empty() {
@@ -2979,6 +3326,29 @@ impl Ecl {
             },
         );
         cx.notify();
+    }
+
+    /// Takes the answer to search number `search` for `query`; none but the latest search's, which
+    /// would replace a newer list and close the install form open in it.
+    fn mcp_found(&mut self, search: u64, more: bool, query: String, r: McpSearch) {
+        if self.mcp.searches != search {
+            return;
+        }
+        self.mcp.loading = false;
+        self.mcp.err = None;
+        let cards: Vec<crate::mcp::Card> = r.servers.iter().map(crate::mcp::card).collect();
+        if more {
+            self.mcp.found.extend(cards);
+        } else {
+            self.mcp.found = if query.is_empty() {
+                crate::mcp::suggested().into_iter().chain(cards).collect()
+            } else {
+                cards
+            };
+            self.mcp_close();
+        }
+        self.mcp.cursor = r.next_cursor;
+        self.mcp.query = query;
     }
 
     /// Opens a result's install form: one field per value it asks for, secrets masked.
@@ -3391,6 +3761,9 @@ impl Ecl {
             .filter(|t| t.live)
         {
             t.mood()
+        } else if !self.tasks.needs_you().is_empty() {
+            // After a reply being written, whose state would not show while a task waits for days.
+            Mood::Need
         } else if self.sun.mood == Mood::Done
             && self.sun.since.elapsed() < Duration::from_millis(1150)
         {
@@ -3430,9 +3803,45 @@ impl Ecl {
         v.into_iter()
     }
 
-    /// How many things need the user.
+    /// How many things need the user: chats and tasks.
     pub fn need_count(&self) -> usize {
-        self.needs().count()
+        self.needs().count() + self.tasks.needs_you().len()
+    }
+
+    /// Everything waiting on the user, chats first, for Home's card and the popover.
+    fn need_list(&self) -> Vec<Need> {
+        let chats = self.needs().filter_map(|(id, t)| {
+            let (q, from) = t.ask_line()?;
+            Some(Need {
+                id: id.clone(),
+                task: false,
+                q,
+                from,
+                code: matches!(t.ask, Some(Ask::Code { .. })),
+                quick: t.quick_answer(),
+            })
+        });
+        let tasks = self.tasks.needs_you().into_iter().map(|r| Need {
+            id: r.id.clone(),
+            task: true,
+            q: logic::clip(&r.goal, 140),
+            from: format!("Task · {}", r.headline().to_lowercase()),
+            code: false,
+            quick: false,
+        });
+        chats.chain(tasks).collect()
+    }
+
+    /// Opens the chat or the task `id`, which waits on the user.
+    fn open_need(&mut self, id: String, task: bool, cx: &mut Context<Self>) {
+        if !task {
+            return self.open_chat(id, cx);
+        }
+        self.go(Page::Tasks, cx);
+        self.tasks.tab = crate::tasks_model::Tab::Now;
+        self.tasks.selected = Some(id);
+        self.tasks.step = None;
+        self.tasks.composing = false;
     }
 
     /// The assistant's status line: its state and, while it writes, the speed.
@@ -3528,36 +3937,42 @@ impl Ecl {
                 let live = (open.as_ref().and_then(|id| s.threads.get(id))).is_some_and(|t| t.live);
                 match open {
                     _ if other.is_empty() => {}
-                    Some(id) if !logic::attach_waits(live, None) => {
-                        let later = other.clone();
-                        s.try_call(
-                            cx,
-                            move |c| {
-                                let mut last = None;
-                                for p in &other {
-                                    last = Some(c.attach(&id, p)?);
-                                }
-                                Ok((id, last))
-                            },
-                            |s, (id, a), _| {
-                                if let (Some(t), Some(a)) = (s.threads.get_mut(&id), a) {
-                                    t.files = a.attached;
-                                    s.say(a.line);
-                                }
-                            },
-                            move |s, e, _| {
-                                if logic::attach_waits(false, Some(&e)) {
-                                    s.attach_next(later, true);
-                                } else {
-                                    s.say(e);
-                                }
-                            },
-                        );
-                    }
+                    Some(id) if !logic::attach_waits(live, None) => s.attach_files(id, other, cx),
                     open => s.attach_next(other, open.is_some()),
                 }
             },
             cx,
+        );
+    }
+
+    /// Attaches `paths` to chat `id`. One that cannot be attached is said, and the others show all
+    /// the same: whatever the chat's agent may read has a chip to take it off.
+    pub fn attach_files(&mut self, id: String, paths: Vec<String>, cx: &mut Context<Self>) {
+        self.call(
+            cx,
+            move |c| {
+                let (mut last, mut later, mut failed) = (None, Vec::new(), None);
+                for p in paths {
+                    match c.attach(&id, &p) {
+                        Ok(a) => last = Some(a),
+                        Err(e) if logic::attach_waits(false, Some(&e)) => later.push(p),
+                        Err(e) => failed = failed.or(Some(e)),
+                    }
+                }
+                Ok((id, last, later, failed))
+            },
+            |s, (id, last, later, failed), _| {
+                if let (Some(t), Some(a)) = (s.threads.get_mut(&id), last) {
+                    t.files = a.attached;
+                    s.say(a.line);
+                }
+                if !later.is_empty() {
+                    s.attach_next(later, true);
+                }
+                if let Some(e) = failed {
+                    s.say(e);
+                }
+            },
         );
     }
 
@@ -3603,10 +4018,32 @@ impl Ecl {
     }
 }
 
+/// One thing waiting on the user: a chat's question, or a task (`task`), by its id.
+#[derive(Clone)]
+struct Need {
+    id: String,
+    task: bool,
+    q: String,
+    /// The chat's title, or what the task waits in.
+    from: String,
+    code: bool,
+    /// Home and the popover may answer it (`Thread::quick_answer`).
+    quick: bool,
+}
+
 /// A place's waiting draft and its images.
 struct Held {
     draft: Draft,
     images: Vec<Chip>,
+}
+
+/// A message on its way to the core (`App::agent_send`), with the files to attach before it.
+struct Outgoing {
+    text: String,
+    attach: Vec<String>,
+    repo: Option<PathBuf>,
+    intent: Option<Intent>,
+    refs: Vec<String>,
 }
 
 /// What one send took from the composer.
@@ -3697,28 +4134,28 @@ pub fn loads_download(health: Health, model: Option<&str>, loading: bool) -> boo
     health == Health::Empty && model.is_none() && !loading
 }
 
-/// The model a launch loads again (path, name, expected ms): the last one loaded, while it is still
-/// in a library and runs. With none loaded yet, the one model in Larch's own libraries that runs
-/// and is not too big: the installer's download, which nothing else would load. One that other
-/// programs leave no room for now is tried, and the refusal says to close them. The expected time
-/// is its last load's, else about 1 GB/s from disk plus the engine's start.
+/// The model Larch loads without being asked which (path, name, expected ms): the last one loaded,
+/// while it is still in a library and runs. With none, the one model in Larch's own libraries that
+/// runs and is not too big: the installer's download, which nothing else would load. One that other
+/// programs leave no room for now is tried, and the refusal says to close them. Which of several to
+/// load, or one another app keeps, is the user's pick. The expected time is its last load's, else
+/// about 1 GB/s from disk plus the engine's start.
 pub fn relaunch(prefs: &Prefs, models: &[ModelEntry]) -> Option<(String, String, f64)> {
-    let (last, m) = match &prefs.last_model {
-        Some(last) => (last.clone(), listing(models, last).filter(|m| m.supported)?),
-        None => {
-            let mut own = models.iter().filter(|m| {
-                let big = matches!(m.fit, Fit::TooBig { short, .. } if short != Short::GpuNow);
-                m.source == "Larch" && m.supported && !big
-            });
-            let m = own.next().filter(|_| own.next().is_none())?;
-            (m.path.clone(), m)
-        }
-    };
+    let last = (prefs.last_model.as_ref())
+        .and_then(|l| Some((l, listing(models, l).filter(|m| m.supported)?)));
+    let (path, m) = last.or_else(|| {
+        let mut own = models.iter().filter(|m| {
+            let big = matches!(m.fit, Fit::TooBig { short, .. } if short != Short::GpuNow);
+            m.source == "Larch" && m.supported && !big
+        });
+        let m = own.next().filter(|_| own.next().is_none())?;
+        Some((&m.path, m))
+    })?;
     let expect = prefs
         .load_ms
-        .get(&last)
+        .get(path)
         .map_or(m.size_bytes as f64 / 1e6 + 3000., |&ms| ms as f64);
-    Some((last, m.name.clone(), expect))
+    Some((path.clone(), m.name.clone(), expect))
 }
 
 /// The file a repo's row offers: the best-liked quant that fits in `have` bytes, single files
@@ -3888,13 +4325,12 @@ fn notify(title: &str, body: &str) {
             .env("ECL_B", body)
             .spawn()
     } else {
+        // A question or a goal that starts with "-" is text, not an option.
         std::process::Command::new("notify-send")
-            .args(["-a", "Larch", title, body])
+            .args(["-a", "Larch", "--", title, body])
             .spawn()
     };
-    if let Err(e) = r {
-        eprintln!("cannot show a notification: {e}");
-    }
+    reap(r, "show a notification");
 }
 
 fn chime() {
@@ -3915,8 +4351,15 @@ fn chime() {
             .args(["-i", "message-new-instant"])
             .spawn()
     };
-    if let Err(e) = r {
-        eprintln!("cannot play the chime: {e}");
+    reap(r, "play the chime");
+}
+
+/// Waits on a thread of its own for the process that was started: one nobody waits for stays in
+/// the process list after it ends, until the app quits.
+fn reap(started: std::io::Result<std::process::Child>, what: &str) {
+    match started {
+        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+        Err(e) => eprintln!("cannot {what}: {e}"),
     }
 }
 
@@ -4005,6 +4448,10 @@ pub fn markdown(th: &Theme, sel: &Selection, item: usize, text: &str) -> Div {
                             .line_height(u(24.))
                             .children(items.iter().enumerate().map(|(n, li)| {
                                 let bullet = ["•", "◦", "▪"][li.depth % 3];
+                                let key = (item, i, n);
+                                let words = line(&th, sel, key, &li.text, bg).flex_1().min_w_0();
+                                let number = li.mark.as_deref().unwrap_or("-");
+                                sel.leads(key, format!("\n{}{number} ", "   ".repeat(li.depth)));
                                 div()
                                     .flex()
                                     .gap(u(8.))
@@ -4016,11 +4463,7 @@ pub fn markdown(th: &Theme, sel: &Selection, item: usize, text: &str) -> Div {
                                             .text_color(th.ink3)
                                             .child(li.mark.clone().unwrap_or(bullet.into())),
                                     )
-                                    .child(
-                                        line(&th, sel, (item, i, n), &li.text, bg)
-                                            .flex_1()
-                                            .min_w_0(),
-                                    )
+                                    .child(words)
                             }))
                             .into_any_element()
                     }
@@ -4077,6 +4520,7 @@ pub fn markdown(th: &Theme, sel: &Selection, item: usize, text: &str) -> Div {
                                     let key = (item, i, r * cols + c);
                                     let el = sel.linked(key, t, runs, bg, links);
                                     let el = with_math(el, sel, key, maths);
+                                    sel.leads(key, if c == 0 { "\n" } else { "\t" }.into());
                                     match align.get(c) {
                                         Some(logic::Align::Right) => cell.text_right(),
                                         Some(logic::Align::Center) => cell.text_center(),
@@ -4307,30 +4751,41 @@ pub fn rich(
     let mut runs = Vec::new();
     let mut links = Vec::new();
     let mut maths = Vec::new();
-    let run = |len: usize, f: gpui::Font, color: Rgba, k: &Span| TextRun {
+    let run = |len: usize, f: gpui::Font, color: Rgba, marks: &[Span]| TextRun {
         len,
         font: f,
         color: color.into(),
-        background_color: (*k == Span::Code).then(|| th.sunk.into()),
-        underline: matches!(k, Span::Link(_)).then(|| gpui::UnderlineStyle {
-            thickness: px(1.),
-            color: Some(fade(th.accent, 0.5)),
-            wavy: false,
+        background_color: marks.contains(&Span::Code).then(|| th.sunk.into()),
+        underline: (marks.iter().any(|m| matches!(m, Span::Link(_)))).then(|| {
+            gpui::UnderlineStyle {
+                thickness: px(1.),
+                color: Some(fade(th.accent, 0.5)),
+                wavy: false,
+            }
         }),
-        strikethrough: (*k == Span::Strike).then(|| gpui::StrikethroughStyle {
-            thickness: px(1.),
-            color: Some(th.ink2.into()),
-        }),
+        strikethrough: marks
+            .contains(&Span::Strike)
+            .then(|| gpui::StrikethroughStyle {
+                thickness: px(1.),
+                color: Some(th.ink2.into()),
+            }),
     };
     for (s, k) in logic::spans(line) {
         let start = text.len();
         text.push_str(&s);
-        match &k {
-            Span::Math(tex) => {
+        let marks = k.marks();
+        let url = marks.iter().find_map(|m| match m {
+            Span::Link(url) => Some(url),
+            _ => None,
+        });
+        let linked = |end: usize| url.map(|u| (start..end, u.clone()));
+        let ink = if url.is_some() { th.accent } else { th.ink };
+        match marks.last() {
+            Some(Span::Math(tex)) => {
                 // Drawn where Unicode loses the formula's shape and it fits a row: dots hold
                 // its room in the line, unseen, and the formula is painted over them.
                 let drawn = ((draw_math && math::lossy(tex, &s))
-                    .then(|| math::inline(tex, th.ink.into())))
+                    .then(|| math::inline(tex, ink.into())))
                 .flatten()
                 .map(|f| {
                     (
@@ -4353,8 +4808,9 @@ pub fn rich(
                         held,
                         font("Figtree"),
                         gpui::transparent_black().into(),
-                        &k,
+                        marks,
                     ));
+                    links.extend(linked(text.len()));
                     continue;
                 }
                 // TeX sets variables in italics and a function's name (`sin`) upright.
@@ -4368,32 +4824,25 @@ pub fn rich(
                     } else {
                         font("KaTeX_Main")
                     };
-                    runs.push(run(word.len(), f, th.ink, &k));
+                    runs.push(run(word.len(), f, ink, marks));
                     at += word.len();
                 }
                 debug_assert_eq!(at, s.len());
+                links.extend(linked(text.len()));
                 continue;
             }
-            Span::Link(url) => links.push((start..text.len(), url.clone())),
-            _ => {}
+            _ => links.extend(linked(text.len())),
         }
-        let mut f = font(if k == Span::Code {
-            "JetBrains Mono"
-        } else {
-            "Figtree"
-        });
-        match k {
-            Span::Bold => f.weight = FontWeight::SEMIBOLD,
-            Span::Italic => f.style = gpui::FontStyle::Italic,
-            _ => {}
+        let code = marks.contains(&Span::Code);
+        let mut f = font(if code { "JetBrains Mono" } else { "Figtree" });
+        if marks.contains(&Span::Bold) {
+            f.weight = FontWeight::SEMIBOLD;
         }
-        let color = match k {
-            Span::Code => th.ink2,
-            Span::Link(_) => th.accent,
-            Span::Strike => th.ink2,
-            _ => th.ink,
-        };
-        runs.push(run(s.len(), f, color, &k));
+        if marks.contains(&Span::Italic) {
+            f.style = gpui::FontStyle::Italic;
+        }
+        let dim = url.is_none() && (code || marks.contains(&Span::Strike));
+        runs.push(run(s.len(), f, if dim { th.ink2 } else { ink }, marks));
     }
     (text, runs, links, maths)
 }
@@ -5063,10 +5512,7 @@ impl Ecl {
     }
 
     fn popover(&self, th: &Theme, cx: &mut Context<Self>) -> Div {
-        let needs: Vec<(String, (String, String), bool)> = self
-            .needs()
-            .filter_map(|(id, t)| t.ask_line().map(|l| (id.clone(), l, t.quick_answer())))
-            .collect();
+        let needs = self.need_list();
         let total = needs.len();
         let ix = self.pop_ix.min(total.saturating_sub(1));
         let ink = gpui::rgb(NOTE_INK);
@@ -5088,7 +5534,14 @@ impl Ecl {
                         .child(pop("Nothing needs you right now.".into())),
                 );
         } else {
-            let (id, (q, chat), quick) = needs[ix].clone();
+            let Need {
+                id,
+                task,
+                q,
+                from,
+                quick,
+                ..
+            } = needs[ix].clone();
             let (yes_id, no_id, open_id) = (id.clone(), id.clone(), id.clone());
             body = body
                 .child(
@@ -5105,7 +5558,7 @@ impl Ecl {
                     div()
                         .text_size(u(13.))
                         .text_color(fade(ink, 0.7))
-                        .child(pop(chat)),
+                        .child(pop(from)),
                 )
                 .child(
                     div()
@@ -5129,9 +5582,9 @@ impl Ecl {
                         .child(on_note(button(
                             th,
                             "pop-open",
-                            "Open chat",
+                            if task { "Open task" } else { "Open chat" },
                             Btn::Ghost,
-                            cx.listener(move |s, _, _, cx| s.open_chat(open_id.clone(), cx)),
+                            cx.listener(move |s, _, _, cx| s.open_need(open_id.clone(), task, cx)),
                         )))
                         .when(quick, |d| {
                             d.child(on_note(button(
@@ -5338,13 +5791,18 @@ impl Ecl {
                         div()
                             .flex()
                             .gap(u(8.))
-                            .child(button(
-                                th,
-                                "restart",
-                                "Restart Larch",
-                                Btn::Primary,
-                                |_, _, cx| cx.restart(),
-                            ))
+                            .child(
+                                button(
+                                    th,
+                                    "restart",
+                                    "Restart Larch",
+                                    Btn::Primary,
+                                    cx.listener(|s, _, w, cx| {
+                                        s.ask_to_end("Restart", w, cx, |_, cx| cx.restart())
+                                    }),
+                                )
+                                .debug_selector(|| "restart".into()),
+                            )
                             .child(button(
                                 th,
                                 "dismiss-failed",
@@ -5478,17 +5936,9 @@ impl Ecl {
             .on_click(move |_, w, _| w.focus(&focus))
             // Image files dropped here join the message; other files attach with + Attach.
             .drag_over::<ExternalPaths>(move |st, _, _, _| st.border_color(accent))
-            .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
-                let (pictures, rest): (Vec<PathBuf>, Vec<PathBuf>) =
-                    (paths.paths().iter().cloned()).partition(|p| images::image_path(p));
-                if pictures.is_empty() && !rest.is_empty() {
-                    s.say("Only images can be dropped here. Attach other files with + Attach.");
-                }
-                s.add_image_files(pictures, cx);
-                cx.notify();
-            }))
+            .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| s.drop_files(paths.paths(), cx)))
             .children(self.quote_chips(th, cx))
-            .when(!waiting.is_empty(), |d| {
+            .when(!waiting.is_empty() || !self.reading.is_empty(), |d| {
                 d.child(
                     div()
                         .flex()
@@ -5515,27 +5965,13 @@ impl Ecl {
                                                 .size_full()
                                                 .object_fit(ObjectFit::Cover),
                                         )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!("img-rm-{gone}")))
-                                                .absolute()
-                                                .top(u(3.))
-                                                .right(u(3.))
-                                                .size(u(20.))
-                                                .rounded_full()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .bg(fade(th2.ink, 0.65))
-                                                .cursor_pointer()
-                                                .child(icon("x", 12., th2.app))
-                                                .on_click(cx.listener(move |s, _, _, cx| {
-                                                    (s.chips).retain(|c| {
-                                                        c.sending || c.reference != gone
-                                                    });
-                                                    cx.notify()
-                                                })),
-                                        ),
+                                        .child(img_off(&th2, format!("img-rm-{gone}")).on_click(
+                                            cx.listener(move |s, _, _, cx| {
+                                                (s.chips)
+                                                    .retain(|c| c.sending || c.reference != gone);
+                                                cx.notify()
+                                            }),
+                                        )),
                                 )
                                 .children(c.tokens.map(|n| {
                                     div()
@@ -5543,6 +5979,30 @@ impl Ecl {
                                         .text_color(th2.ink3)
                                         .child(format!("{n} tokens"))
                                 }))
+                        }))
+                        // One still being read holds its place; its × is the way on when a slow
+                        // drive never answers.
+                        .children(self.reading.iter().map(|n| {
+                            let n = *n;
+                            div()
+                                .relative()
+                                .size(u(64.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(u(10.))
+                                .border_1()
+                                .border_color(th2.line)
+                                .bg(th2.sunk)
+                                .text_size(u(11.))
+                                .text_color(th2.ink2)
+                                .child("Reading…")
+                                .child(img_off(&th2, format!("img-wait-{n}")).on_click(
+                                    cx.listener(move |s, _, _, cx| {
+                                        s.read_ends(n);
+                                        cx.notify()
+                                    }),
+                                ))
                         })),
                 )
             })
@@ -5674,7 +6134,7 @@ impl Ecl {
     }
 
     fn home(&self, th: &Theme, cx: &mut Context<Self>) -> Div {
-        let hour = chrono_hour();
+        let hour = chrono::Timelike::hour(&chrono::Local::now());
         // Behind the welcome, the name is still being asked.
         let name = match self.tour {
             Some(crate::tour::At::Welcome) => "",
@@ -5707,60 +6167,61 @@ impl Ecl {
         div()
             .flex()
             .flex_col()
-            .items_center()
             .px(u(40.))
             .pt(u(52.))
+            .debug_selector(|| "home".into())
+            // At most 900 wide by shrinking from a 900 basis, as the chat's column is and for its
+            // reason: under `w_full().max_w(..)` a wide window measured the page too short, and its
+            // end could not be scrolled to.
             .child(
-                div()
-                    .w_full()
-                    .max_w(u(900.))
-                    .flex()
-                    .flex_col()
-                    .gap(u(26.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(u(22.))
-                            .when(self.prefs.sun, |d| {
-                                d.child(tree(self.sun, 84., 225., still, *th, th.app))
-                            })
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(u(6.))
-                                    .child(serif(greet, 46.))
-                                    .child(div().text_size(u(15.)).text_color(th.ink2).child(sub)),
-                            ),
-                    )
-                    .child(self.composer_el(th, cx))
-                    .children(first)
-                    .children(needs)
-                    .children(month)
-                    .child(
-                        div()
-                            .flex()
-                            .gap(u(16.))
-                            .children(cont.map(|c| c.flex_1().min_w_0()))
-                            .when(self.prefs.advanced, |d| {
-                                d.child(self.computer_card(th).flex_1().min_w_0())
-                            }),
-                    ),
+                div().w_full().flex().justify_center().child(
+                    div()
+                        .debug_selector(|| "home-column".into())
+                        .flex_basis(u(900.))
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(u(26.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(u(22.))
+                                .when(self.prefs.sun, |d| {
+                                    d.child(tree(self.sun, 84., 225., still, *th, th.app))
+                                })
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(u(6.))
+                                        .child(serif(greet, 46.))
+                                        .child(
+                                            div().text_size(u(15.)).text_color(th.ink2).child(sub),
+                                        ),
+                                ),
+                        )
+                        .child(self.composer_el(th, cx))
+                        .children(first)
+                        .children(needs)
+                        .children(month)
+                        .child(
+                            div()
+                                .flex()
+                                .gap(u(16.))
+                                .children(cont.map(|c| c.flex_1().min_w_0()))
+                                .when(self.prefs.advanced, |d| {
+                                    d.child(self.computer_card(th).flex_1().min_w_0())
+                                }),
+                        ),
+                ),
             )
     }
 
     fn needs_card(&self, th: &Theme, cx: &mut Context<Self>) -> Option<Div> {
         let th2 = *th;
-        let items: Vec<(String, String, String, bool, bool)> = self
-            .needs()
-            .filter_map(|(id, t)| {
-                let code = matches!(t.ask, Some(Ask::Code { .. }));
-                t.ask_line()
-                    .map(|(q, c)| (id.clone(), q, c, code, t.quick_answer()))
-            })
-            .collect();
+        let items = self.need_list();
         // Shown when empty too, so Home always says whether anything waits on the user.
         if items.is_empty() {
             return Some(
@@ -5789,13 +6250,22 @@ impl Ecl {
             card(th)
                 .child(eyebrow(
                     th,
-                    if self.prefs.advanced {
+                    // The count, too, when the card leaves some out.
+                    if self.prefs.advanced || items.len() > 3 {
                         format!("Needs you · {}", items.len())
                     } else {
                         "Needs you".into()
                     },
                 ))
-                .children(items.into_iter().take(3).map(|(id, q, chat, code, quick)| {
+                .children(items.into_iter().take(3).map(|need| {
+                    let Need {
+                        id,
+                        task,
+                        q,
+                        from,
+                        code,
+                        quick,
+                    } = need;
                     let (a, b, c, o) = (id.clone(), id.clone(), id.clone(), id.clone());
                     row(div())
                         .child(
@@ -5811,16 +6281,16 @@ impl Ecl {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(q),
                                 )
-                                .child(div().text_size(u(12.5)).text_color(th2.ink3).child(chat)),
+                                .child(div().text_size(u(12.5)).text_color(th2.ink3).child(from)),
                         )
                         // What only the chat's card shows is answered there.
                         .when(!quick, |d| {
                             d.child(div().flex().child(button(
                                 &th2,
                                 format!("n-open-{id}"),
-                                "Open chat",
+                                if task { "Open task" } else { "Open chat" },
                                 Btn::Primary,
-                                cx.listener(move |s, _, _, cx| s.open_chat(o.clone(), cx)),
+                                cx.listener(move |s, _, _, cx| s.open_need(o.clone(), task, cx)),
                             )))
                         })
                         .when(quick, |d| {
@@ -5869,8 +6339,13 @@ impl Ecl {
         )
     }
 
+    /// The chat to continue: the newest one not archived.
+    fn last_chat(&self) -> Option<&ChatEntry> {
+        (self.chats.iter()).find(|c| !self.prefs.archived.contains(&c.id))
+    }
+
     fn continue_card(&self, th: &Theme, cx: &mut Context<Self>) -> Option<Div> {
-        let c = self.chats.first()?;
+        let c = self.last_chat()?;
         let id = c.id.clone();
         let last = self.threads.get(&c.id).and_then(|t| {
             t.items.iter().rev().find_map(|i| match i {
@@ -6112,9 +6587,9 @@ impl Ecl {
                 .hover(move |s| s.bg(th2.sunk))
                 .child(icon(ic, 15., c))
                 .child(label.to_owned())
-                .on_click(cx.listener(move |s, _, w, cx| {
+                .on_click(cx.listener(move |s, e, w, cx| {
                     cx.stop_propagation();
-                    f(s, w, cx);
+                    f(s, e, w, cx);
                     cx.notify()
                 }))
         };
@@ -6142,7 +6617,7 @@ impl Ecl {
                 "pin",
                 if pinned { "Unpin" } else { "Pin" },
                 false,
-                Box::new(move |s, _, _| {
+                Box::new(move |s, _, _, _| {
                     s.menu = None;
                     s.toggle_pin(&a)
                 }),
@@ -6152,7 +6627,7 @@ impl Ecl {
                 "rename",
                 "Rename",
                 false,
-                Box::new(move |s, w, cx| {
+                Box::new(move |s, _, w, cx| {
                     s.menu = None;
                     s.start_rename(place, b.clone(), w, cx)
                 }),
@@ -6162,7 +6637,7 @@ impl Ecl {
                 "archive",
                 if archived { "Unarchive" } else { "Archive" },
                 false,
-                Box::new(move |s, _, _| {
+                Box::new(move |s, _, _, _| {
                     s.menu = None;
                     s.toggle_archive(&c)
                 }),
@@ -6176,18 +6651,7 @@ impl Ecl {
                     "Delete"
                 },
                 true,
-                Box::new(move |s, _, cx| {
-                    if s.armed.as_deref() != Some(d.as_str()) {
-                        s.armed = Some(d.clone());
-                        return;
-                    }
-                    (s.armed, s.menu) = (None, None);
-                    // Its file's unsaved edit would be left with no chat.
-                    if s.open.as_deref() == Some(d.as_str()) && s.file_unsaved(cx) {
-                        return;
-                    }
-                    s.delete_chat(d.clone(), cx)
-                }),
+                Box::new(move |s, e, _, cx| s.delete_clicked(&d, e, cx)),
             ));
         let idc = id.to_owned();
         div()
@@ -6357,12 +6821,26 @@ impl Ecl {
         );
     }
 
+    /// A click on Delete in chat `id`'s menu: the second one deletes it.
+    fn delete_clicked(&mut self, id: &str, e: &gpui::ClickEvent, cx: &mut Context<Self>) {
+        if !crate::pages::confirmed(self, id, e) {
+            return;
+        }
+        self.menu = None;
+        // Its file's unsaved edit would be left with no chat.
+        if self.open.as_deref() == Some(id) && self.file_unsaved(cx) {
+            return;
+        }
+        self.delete_chat(id.to_owned(), cx)
+    }
+
     fn delete_chat(&mut self, id: String, cx: &mut Context<Self>) {
         self.call(
             cx,
             move |c| c.delete_chat(&id).map(|()| id),
             |s, id, cx| {
                 s.threads.remove(&id);
+                s.after_load.retain(|w| w.0 != id);
                 s.chats.retain(|c| c.id != id);
                 // An unsaved edit beside the chat keeps its page, which shows the file alone
                 // (`chat_page`) until the edit is saved or discarded.
@@ -6467,6 +6945,7 @@ impl Ecl {
                         .flex()
                         .flex_col()
                         .items_end()
+                        .debug_selector(|| "sent".into())
                         .gap(u(8.))
                         .when(!quotes.is_empty(), |d| {
                             d.child(
@@ -7700,27 +8179,6 @@ fn step_row(th: &Theme, sel: &Selection, (i, n): (usize, usize), s: &Step) -> Di
         )
 }
 
-/// The local hour, from the OS clock and zone.
-fn chrono_hour() -> u32 {
-    // The zone offset is the OS's; without a time crate, `date` reads it.
-    static HOUR: std::sync::OnceLock<(Instant, u32)> = std::sync::OnceLock::new();
-    let (at, h) = *HOUR.get_or_init(|| {
-        let out = if cfg!(windows) {
-            no_window(&mut std::process::Command::new("powershell"))
-                .args(["-NoProfile", "-Command", "(Get-Date).Hour"])
-                .output()
-        } else {
-            std::process::Command::new("date").arg("+%H").output()
-        };
-        let h = out
-            .ok()
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
-            .unwrap_or(((now_ms() / 3_600_000) % 24) as u32);
-        (Instant::now(), h)
-    });
-    (h + (at.elapsed().as_secs() / 3600) as u32) % 24
-}
-
 impl Focusable for Ecl {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -7944,11 +8402,11 @@ impl Render for Ecl {
             .track_focus(&self.focus)
             .on_action(cx.listener(|s, _: &NewChat, w, cx| s.new_chat(w, cx)))
             .on_action(cx.listener(|s, _: &SaveFile, _, cx| s.save_file(false, cx)))
-            // A quit with an unsaved edit in the file panel asks first; any other goes on to
-            // the app's own handler.
+            // A quit with something to ask about asks first; any other goes on to the app's own
+            // handler.
             .on_action(cx.listener(|s, _: &Quit, w, cx| {
-                if s.file_held(cx) {
-                    s.ask_unsaved("Quit", w, cx, |_, _, cx| cx.quit())
+                if s.asks_to_end(cx) {
+                    s.ask_to_end("Quit", w, cx, |_, cx| cx.quit())
                 } else {
                     cx.propagate()
                 }
@@ -8018,6 +8476,23 @@ impl Render for Ecl {
     }
 }
 
+/// The × in the corner of an image in the composer, which takes it off the message.
+fn img_off(th: &Theme, id: String) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(id))
+        .absolute()
+        .top(u(3.))
+        .right(u(3.))
+        .size(u(20.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(fade(th.ink, 0.65))
+        .cursor_pointer()
+        .child(icon("x", 12., th.app))
+}
+
 /// Adds `id` to `v`, or takes it out if there.
 fn toggle(v: &mut Vec<String>, id: &str) {
     match v.iter().position(|x| x == id) {
@@ -8029,7 +8504,7 @@ fn toggle(v: &mut Vec<String>, id: &str) {
 }
 
 /// What a chat menu item does.
-type MenuAct = dyn Fn(&mut Ecl, &mut Window, &mut Context<Ecl>);
+type MenuAct = dyn Fn(&mut Ecl, &gpui::ClickEvent, &mut Window, &mut Context<Ecl>);
 
 #[cfg(test)]
 mod tests {
@@ -8187,6 +8662,74 @@ mod tests {
         assert_eq!(states(&t.items[1]), [StepState::Ok]);
     }
 
+    /// A reply's searches run at once: their calls come together, then their results in the same
+    /// order. Each result lands on its own search.
+    #[test]
+    fn searches_of_one_reply_get_their_own_results() {
+        let step = |q: &str| Step {
+            name: "web_answer".into(),
+            args: serde_json::json!({ "question": q }),
+            now: format!("Searching {q}"),
+            done: format!("Searched {q}"),
+            sum: String::new(),
+            st: StepState::Run,
+            count: 1,
+        };
+        let mut t = Thread::new("Chat");
+        t.live = true;
+        t.items = vec![
+            asked(),
+            Item::Steps(vec![step("a"), step("b"), step("c")]),
+            crew_of(&[StepState::Ok]),
+        ];
+        for q in ["a", "b", "c"] {
+            t.tool_result("web_answer".into(), format!("failed: {q}"));
+        }
+        let Item::Steps(steps) = &t.items[1] else {
+            panic!("the searches are one group");
+        };
+        let shown: Vec<_> = (steps.iter())
+            .map(|s| (s.args["question"].as_str().unwrap_or_default(), &*s.sum))
+            .collect();
+        assert_eq!(
+            shown,
+            [("a", "failed: a"), ("b", "failed: b"), ("c", "failed: c")]
+        );
+    }
+
+    /// Allowed, a step runs and no longer says it waits for the user's OK; when the core refuses
+    /// the answer, it waits again.
+    #[gpui::test]
+    fn an_allowed_step_runs(cx: &mut gpui::TestAppContext) {
+        let (app, dir, cx) = no_model(cx, "allowed", vec![]);
+        let steps = |s: &Ecl| states(&s.threads["c"].items[1]);
+        app.update_in(cx, |s, _, cx| {
+            (s.prefs.notify, s.prefs.sound) = (false, false);
+            let mut t = Thread::new("Chat");
+            t.items = vec![asked()];
+            s.threads.insert("c".into(), t);
+            let args = serde_json::json!({"path": "/tmp/notes.md"});
+            let name = || "write_file".to_owned();
+            let call = ChatEvent::ToolCall {
+                name: name(),
+                args: args.clone(),
+            };
+            s.on_chat("c".into(), call, cx);
+            s.on_chat("c".into(), ChatEvent::Confirm { name: name(), args }, cx);
+            assert_eq!(steps(s), [StepState::Wait]);
+            s.answer("c".into(), true, None, cx);
+            assert_eq!(steps(s), [StepState::Run]);
+            assert_eq!(s.threads["c"].mood(), Mood::Work);
+        });
+        // With no model loaded the core takes no answer.
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, _| {
+            assert!(s.threads["c"].ask.is_some());
+            assert_eq!(steps(s), [StepState::Wait]);
+        });
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// A turn that ends (or is cancelled) stops its helpers still waiting or working; one that
     /// failed or finished keeps its state.
     #[test]
@@ -8278,10 +8821,218 @@ mod tests {
     /// A restart to update asks only while something is going, and names what it would stop.
     #[test]
     fn a_restart_to_update_names_what_it_would_stop() {
-        assert_eq!(going(0, 0), None);
-        assert_eq!(going(1, 0).as_deref(), Some("a reply"));
-        assert_eq!(going(0, 3).as_deref(), Some("3 task runs"));
-        assert_eq!(going(2, 1).as_deref(), Some("2 replies and a task run"));
+        let going = |r, t, d, c| going(r, t, d, c).unwrap_or_default();
+        assert_eq!(going(0, 0, 0, 0), "");
+        assert_eq!(going(1, 0, 0, 0), "a reply");
+        assert_eq!(going(0, 3, 0, 0), "3 task runs");
+        assert_eq!(going(2, 1, 0, 0), "2 replies and a task run");
+        assert_eq!(going(0, 0, 1, 0), "a model download");
+        assert_eq!(
+            going(1, 0, 2, 1),
+            "a reply, 2 model downloads and a faster version being made"
+        );
+    }
+
+    /// A restart asks for a running download too: it does not go on by itself afterwards.
+    #[gpui::test]
+    fn a_restart_asks_while_a_model_downloads(cx: &mut gpui::TestAppContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        app.update_in(cx, |s, w, cx| {
+            s.dls.clear();
+            let d = Dl {
+                repo: "acme/m".into(),
+                file: "m.gguf".into(),
+                got: 1,
+                total: 2,
+                bps: 0.,
+            };
+            s.dls.insert("1".into(), d);
+            s.restart_to_update(w, cx);
+        });
+        let (_, stops) = cx.pending_prompt().expect("it asks");
+        assert!(stops.contains("a model download"), "{stops}");
+    }
+
+    /// With no model loaded, This computer shows no speed, memory use or settings of the last one,
+    /// also when a sample comes after the engine's end.
+    #[gpui::test]
+    fn an_unloaded_models_numbers_go(cx: &mut gpui::TestAppContext) {
+        let (app, dir, cx) = no_model(cx, "numbers", vec![]);
+        app.update_in(cx, |s, _, cx| {
+            let sample = s.last.clone().expect("the demo has a sample");
+            assert!(!s.samples.is_empty() && !s.knobs.is_empty());
+            s.on_event(Event::Health(Health::Empty), cx);
+            assert!(s.last.is_none() && s.samples.is_empty() && s.knobs.is_empty());
+            assert!(s.ledger.changes.is_empty());
+            s.on_event(Event::Sample(sample), cx);
+            s.refresh(cx);
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, _| {
+            assert!(s.last.is_none() && s.samples.is_empty())
+        });
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Only the demo says it is the demo: after a failed start an action says why Larch did not
+    /// start.
+    #[gpui::test]
+    fn a_failed_start_is_not_the_demo(cx: &mut gpui::TestAppContext) {
+        for (core, says) in [
+            (Ok(None), "This is the demo"),
+            (Err("no disk".into()), "Larch did not start: no disk"),
+        ] {
+            let (_events, rx) = futures::channel::mpsc::unbounded();
+            let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(core, false, false, rx, w, cx));
+            app.update_in(cx, |s, w, cx| {
+                s.toast = None;
+                s.load_model("a.gguf".into(), cx);
+                assert!(said(s).starts_with(says), "{}", said(s));
+                s.new_chat(w, cx);
+                s.toast = None;
+                write(s, "hello", w, cx);
+                assert!(said(s).starts_with(says), "{}", said(s));
+                assert_eq!(typed(s, cx), "hello");
+            });
+        }
+    }
+
+    /// A double-click on Delete in a chat's menu asks; only a click after it deletes the chat.
+    #[gpui::test]
+    fn a_double_click_deletes_no_chat(cx: &mut gpui::TestAppContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        let click = |n: usize| {
+            gpui::ClickEvent::Mouse(gpui::MouseClickEvent {
+                down: Default::default(),
+                up: MouseUpEvent {
+                    click_count: n,
+                    ..Default::default()
+                },
+            })
+        };
+        app.update_in(cx, |s, _, cx| {
+            s.menu = Some(("chats", "moe".into()));
+            s.delete_clicked("moe", &click(1), cx);
+            s.delete_clicked("moe", &click(2), cx);
+            assert!(s.menu.is_some() && s.armed.as_deref() == Some("moe"));
+            s.delete_clicked("moe", &click(1), cx);
+            assert!(s.menu.is_none() && s.armed.is_none());
+        });
+    }
+
+    /// On a window wider than their text, Home and a sent quote are as tall as that text drawn at
+    /// its own width: measured at the window's, they came out lines short, and what came last could
+    /// not be scrolled to or lay under the next message.
+    #[gpui::test]
+    fn a_wide_window_measures_text_at_its_own_width(cx: &mut gpui::TestAppContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        let long = "Compare what each paper says ".repeat(12);
+        app.update_in(cx, |s, w, cx| {
+            s.new_chat(w, cx);
+            let mut run = s.tasks.current().expect("the demo has runs").clone();
+            (run.goal, run.status) = (long.clone(), "waiting".into());
+            run.category = crate::tasks_model::Category::NeedsYou;
+            s.tasks.replace(vec![run]);
+        });
+        let at = |w: f32, cx: &mut gpui::VisualTestContext, name: &'static str| {
+            cx.simulate_resize(gpui::size(px(w), px(900.)));
+            app.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            cx.debug_bounds(name).expect("it is drawn")
+        };
+        for w in [1400., 2600.] {
+            let (page, column) = (at(w, cx, "home"), at(w, cx, "home-column"));
+            assert!(
+                column.bottom() <= page.bottom() + px(1.),
+                "{column:?} {page:?}"
+            );
+        }
+        app.update_in(cx, |s, _, cx| {
+            let quote = crate::files::Quote {
+                path: "/w/a.py".into(),
+                lines: Some((1, 1)),
+                text: long,
+            };
+            let mut t = Thread::new("Chat");
+            t.items = vec![Item::User {
+                text: crate::files::quotes_text(&[quote]),
+                files: vec![],
+                images: vec![],
+            }];
+            s.threads.insert("q".into(), t);
+            s.open_chat("q".into(), cx);
+            s.quote_open = Some((0, 0));
+        });
+        let (sent, quoted) = (at(1900., cx, "sent"), at(1900., cx, "quoted"));
+        assert!(
+            quoted.bottom() <= sent.bottom() + px(1.),
+            "{quoted:?} {sent:?}"
+        );
+    }
+
+    /// Home offers to continue the newest chat that is not put away in the archive.
+    #[gpui::test]
+    fn home_continues_no_archived_chat(cx: &mut gpui::TestAppContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        app.update_in(cx, |s, _, _| {
+            let ids: Vec<String> = s.chats.iter().map(|c| c.id.clone()).collect();
+            s.prefs.archived.clear();
+            assert_eq!(s.last_chat().map(|c| &c.id), ids.first());
+            s.prefs.archived = vec![ids[0].clone()];
+            assert_eq!(s.last_chat().map(|c| &c.id), Some(&ids[1]));
+            s.prefs.archived = ids;
+            assert!(s.last_chat().is_none());
+        });
+    }
+
+    /// Quit and the title bar's close say what they would stop, a download with nothing else going
+    /// too, and ask of an unsaved edit after that. The demo has nothing to stop.
+    #[gpui::test]
+    fn a_quit_names_what_it_would_stop(cx: &mut gpui::TestAppContext) {
+        let (app, dir, cx) = no_model(cx, "quit", vec![]);
+        app.update_in(cx, |s, w, cx| {
+            s.threads.clear();
+            s.tasks.replace(vec![]);
+            s.dls.clear();
+            assert!(!s.asks_to_end(cx));
+            s.fasters.insert("a.gguf".into(), (0.5, 60.));
+            assert!(s.asks_to_end(cx));
+            s.ask_to_end("Quit", w, cx, |_, _| panic!("not before a yes"));
+        });
+        let asked = (
+            "Quit Larch?",
+            "Quitting now stops a faster version being made.",
+        );
+        let (title, stops) = cx.pending_prompt().expect("it asks");
+        assert_eq!((&*title, &*stops), asked);
+        cx.simulate_prompt_answer("Not now");
+        cx.run_until_parked();
+        assert!(cx.cx.update(crate::files::quit_asks));
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Not now");
+        app.update_in(cx, |s, _, cx| {
+            s.core = None;
+            assert!(!s.asks_to_end(cx));
+        });
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A helper process that has ended does not stay in the process list.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_ended_helper_is_waited_for() {
+        let child = std::process::Command::new("true").spawn().unwrap();
+        let entry = format!("/proc/{}", child.id());
+        reap(Ok(child), "run it");
+        let gone = (0..500).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            !Path::new(&entry).exists()
+        });
+        assert!(gone, "{entry} is still there");
     }
 
     /// An MCP tool's confirm names its server and tool; a built-in's keeps its own question.
@@ -8327,82 +9078,307 @@ mod tests {
         assert!(!loads_download(Health::Failed, None, false));
     }
 
-    /// A launch loads the last model again only while it is listed and runs, timed by its last load.
-    #[test]
-    fn a_launch_reloads_the_last_model_that_still_runs() {
-        let entry = |path: &str, supported| ModelEntry {
+    fn entry(path: &str, source: &str) -> ModelEntry {
+        ModelEntry {
             name: path.into(),
             arch: "llama".into(),
             path: path.into(),
             quant: "Q4_K_M".into(),
             size_bytes: 5_000_000_000,
-            supported,
+            supported: true,
             fit: Fit::Unknown,
-            source: String::new(),
+            source: source.into(),
             library: String::new(),
             vision: false,
             faster: None,
-        };
+        }
+    }
+
+    /// The settings of someone who used the model at `path` last.
+    fn last(path: &str) -> Prefs {
         let mut p = Prefs::default();
-        let models = [entry("a.gguf", true), entry("b.gguf", false)];
-        assert_eq!(relaunch(&p, &models), None);
-        // Never loaded one: the one runnable model in Larch's own library (the installer's) loads.
-        let own = |path: &str, supported| ModelEntry {
-            source: "Larch".into(),
-            ..entry(path, supported)
-        };
-        let fresh = [
-            own("i.gguf", true),
-            own("x.gguf", false),
-            entry("hf.gguf", true),
-        ];
-        assert_eq!(
-            relaunch(&p, &fresh),
-            Some(("i.gguf".into(), "i.gguf".into(), 8000.))
-        );
-        // Two of its own, or one too big for this computer: which to load is the user's pick.
-        assert_eq!(
-            relaunch(&p, &[own("i.gguf", true), own("j.gguf", true)]),
-            None
-        );
-        let big = |short| ModelEntry {
-            fit: Fit::TooBig {
-                need_bytes: 2,
-                have_bytes: 1,
-                short,
-            },
-            ..own("i.gguf", true)
-        };
-        assert_eq!(relaunch(&p, &[big(Short::Gpu)]), None);
-        assert_eq!(relaunch(&p, &[big(Short::Memory)]), None);
-        // One that fits once another program closes is tried: the refusal says so.
-        assert!(relaunch(&p, &[big(Short::GpuNow)]).is_some());
-        p.last_model = Some("a.gguf".into());
+        p.last_model = Some(path.into());
+        p
+    }
+
+    const TOO_BIG: Fit = Fit::TooBig {
+        need_bytes: 2,
+        have_bytes: 1,
+        short: Short::Gpu,
+    };
+
+    /// A launch loads the last model again only while it is listed and runs, timed by its last
+    /// load; a model too big now still loads, as it did last time.
+    #[test]
+    fn a_launch_reloads_the_last_model_that_still_runs() {
+        let mut b = entry("b.gguf", "");
+        b.supported = false;
+        let models = [entry("a.gguf", ""), b];
+        let mut p = last("a.gguf");
         assert_eq!(
             relaunch(&p, &models),
             Some(("a.gguf".into(), "a.gguf".into(), 8000.))
         );
         p.load_ms.insert("a.gguf".into(), 4200);
         assert_eq!(relaunch(&p, &models).unwrap().2, 4200.);
-        p.last_model = Some("b.gguf".into());
-        assert_eq!(relaunch(&p, &models), None);
-        p.last_model = Some("gone.gguf".into());
-        assert_eq!(relaunch(&p, &models), None);
+        assert_eq!(relaunch(&last("b.gguf"), &models), None);
+        assert_eq!(relaunch(&last("gone.gguf"), &models), None);
+        let mut a = entry("a.gguf", "");
+        a.fit = TOO_BIG;
+        assert!(relaunch(&last("a.gguf"), &[a]).is_some());
         // A faster version, which is not listed, loads again through its original's entry.
-        let mut a = entry("a.gguf", true);
+        let mut a = entry("a.gguf", "");
         a.faster = Some(Faster {
             copy: Some("a.faster.gguf".into()),
             building: false,
         });
-        p.last_model = Some("a.faster.gguf".into());
         assert_eq!(
             listing(std::slice::from_ref(&a), "a.faster.gguf").map(|m| &m.path),
             Some(&a.path)
         );
         assert_eq!(
-            relaunch(&p, &[a]),
+            relaunch(&last("a.faster.gguf"), &[a]),
             Some(("a.faster.gguf".into(), "a.gguf".into(), 8000.))
         );
+    }
+
+    /// With no last model to load, or one that is gone, Larch starts with the one model of its own
+    /// that runs and fits. Two of them, one too big for this computer, or another app's: the user
+    /// picks.
+    #[test]
+    fn a_first_launch_picks_among_larchs_own_models() {
+        let picked = |p: &Prefs, models: &[ModelEntry]| relaunch(p, models).map(|m| m.0);
+        let new = Prefs::default();
+        let own = |path: &str| entry(path, "Larch");
+        let mut models = vec![own("m/a"), own("m/b"), entry("o/z", "Ollama")];
+        assert_eq!(picked(&new, &models), None);
+        // One that does not run, or is too big, leaves the other.
+        models[0].supported = false;
+        assert_eq!(picked(&new, &models).as_deref(), Some("m/b"));
+        models[0].supported = true;
+        models[0].fit = TOO_BIG;
+        assert_eq!(picked(&new, &models).as_deref(), Some("m/b"));
+        // The last model used comes first, another app's too, and gives way once it is gone.
+        assert_eq!(picked(&last("o/z"), &models).as_deref(), Some("o/z"));
+        assert_eq!(picked(&last("m/x"), &models).as_deref(), Some("m/b"));
+        assert_eq!(picked(&new, &models[2..]), None);
+        let big = |short| {
+            let (need_bytes, have_bytes) = (2, 1);
+            let fit = Fit::TooBig {
+                need_bytes,
+                have_bytes,
+                short,
+            };
+            picked(&new, &[ModelEntry { fit, ..own("m/a") }])
+        };
+        assert_eq!((big(Short::Gpu), big(Short::Memory)), (None, None));
+        // One that fits once another program closes is tried: the refusal says so.
+        assert_eq!(big(Short::GpuNow).as_deref(), Some("m/a"));
+    }
+
+    /// The window over a real core with no model loaded and `models` listed.
+    fn no_model<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        name: &str,
+        models: Vec<ModelEntry>,
+    ) -> (Entity<Ecl>, PathBuf, &'a mut gpui::VisualTestContext) {
+        let dir = std::env::temp_dir().join(format!("larch-{name}-{}", std::process::id()));
+        let device = larch_app::default_device().unwrap();
+        let core = larch_app::App::new(dir.clone(), device, |_| {}).unwrap();
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        app.update_in(cx, |s, w, cx| {
+            s.new_chat(w, cx);
+            s.st = core.app_state();
+            (s.core, s.data) = (Some(Arc::new(core)), dir.clone());
+            (s.chats, s.toast) = (Vec::new(), None);
+            s.models = models;
+        });
+        (app, dir, cx)
+    }
+
+    fn write(s: &mut Ecl, text: &str, w: &mut Window, cx: &mut Context<Ecl>) {
+        s.composer.update(cx, |i, cx| i.set_text(text, cx));
+        s.send(w, cx);
+    }
+
+    fn typed(s: &Ecl, cx: &App) -> String {
+        s.composer.read(cx).text.clone()
+    }
+
+    fn said(s: &Ecl) -> &str {
+        s.toast.as_ref().map_or("", |t| &t.text)
+    }
+
+    /// A message sent with no model loaded waits in its chat for the load it starts, and goes to
+    /// the core once a model is there. Stopped meanwhile, it is back in the message box.
+    #[gpui::test]
+    fn a_message_sent_with_no_model_waits_for_one(cx: &mut gpui::TestAppContext) {
+        let (app, dir, cx) = no_model(cx, "waits", vec![]);
+        // A load is under way, as after a click in Models.
+        app.update_in(cx, |s, w, cx| {
+            s.loads = 1;
+            write(s, "hello", w, cx);
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, cx| {
+            let t = &s.threads[s.open.as_ref().expect("its chat is open")];
+            assert!(t.live && t.mood() == Mood::Load);
+            assert!(matches!(&t.items[..], [Item::User { text, .. }] if text == "hello"));
+            assert_eq!(typed(s, cx), "");
+            s.stop_reply(cx);
+            assert_eq!(typed(s, cx), "hello");
+            assert_eq!(said(s), "Stopped before it was sent.");
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, w, cx| write(s, "hello again", w, cx));
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, cx| {
+            assert_eq!((typed(s, cx).as_str(), s.after_load.len()), ("", 1));
+            s.loads = 0;
+            s.go_on(Ok(()), cx);
+        });
+        cx.run_until_parked();
+        // It reached the core, which has no model in this test.
+        app.update_in(cx, |s, _, cx| {
+            assert_eq!(said(s), "Load a model first.");
+            assert_eq!(typed(s, cx), "hello again");
+        });
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The load a message starts can fail: the text is back in the message box and the reason is
+    /// said. With no model of Larch's own, the message stays there and the user picks one.
+    #[gpui::test]
+    fn a_message_whose_model_does_not_load_comes_back(cx: &mut gpui::TestAppContext) {
+        let broken = std::env::temp_dir().join("larch-no-such-model.gguf");
+        let broken = broken.display().to_string();
+        let (app, dir, cx) = no_model(cx, "comes-back", vec![entry(&broken, "Larch")]);
+        app.update_in(cx, |s, w, cx| {
+            write(s, "hello", w, cx);
+            assert_eq!(typed(s, cx), "");
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, w, cx| {
+            assert_eq!(typed(s, cx), "hello");
+            assert!(said(s).starts_with("Cannot load"), "{}", said(s));
+            assert!(s.boot.is_none() && s.after_load.is_empty() && s.loads == 0);
+            s.st.health = Health::Empty;
+            s.models = vec![entry("z.gguf", "Ollama")];
+            s.send(w, cx);
+            assert_eq!(typed(s, cx), "hello");
+            assert_eq!(said(s), "Pick a model to start.");
+            assert!(s.page == Page::Models && s.mtab == MTab::Library);
+        });
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A task that waits on the user counts as a chat's question does, and its row opens it.
+    #[gpui::test]
+    fn a_waiting_task_needs_you_on_home(cx: &mut gpui::TestAppContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        app.update_in(cx, |s, w, cx| {
+            s.new_chat(w, cx);
+            s.threads.clear();
+            let mut run = s.tasks.current().expect("the demo has runs").clone();
+            (run.id, run.goal) = ("desktop-7-a".into(), "Sort the invoices".into());
+            (run.status, run.category) = ("waiting".into(), crate::tasks_model::Category::NeedsYou);
+            let mut done = run.clone();
+            (done.id, done.category) = ("b".into(), crate::tasks_model::Category::History);
+            s.tasks.replace(vec![done, run]);
+            assert_eq!(s.need_count(), 1);
+            assert_eq!(s.mood(w, cx), Mood::Need);
+            let needs = s.need_list();
+            assert_eq!(needs[0].q, "Sort the invoices");
+            assert!(needs[0].task && !needs[0].quick);
+            s.open_need(needs[0].id.clone(), true, cx);
+            assert!(s.page == Page::Tasks);
+            assert_eq!(s.tasks.current().map(|r| &*r.id), Some("desktop-7-a"));
+        });
+    }
+
+    /// A send that attaches two files, the second of which fails, leaves the first attached: it
+    /// shows as the chat's own, so its × detaches it, and only the second still waits.
+    #[gpui::test]
+    fn a_failed_send_shows_what_it_attached(cx: &mut gpui::TestAppContext) {
+        let (app, dir, cx) = no_model(cx, "attach-later", vec![]);
+        let (a, b) = (dir.join("a.txt"), dir.join("gone.txt"));
+        std::fs::write(&a, "text").unwrap();
+        let name = |p: &PathBuf| p.display().to_string();
+        let id = app.update_in(cx, |s, w, cx| {
+            let id = s.core.as_ref().unwrap().new_chat(None).unwrap();
+            s.open_chat(id.clone(), cx);
+            // The core, not the wait for a model, takes this send.
+            s.st.health = Health::Ready;
+            s.attach_later = vec![name(&a), name(&b)];
+            write(s, "compare them", w, cx);
+            id
+        });
+        cx.run_until_parked();
+        let files = |s: &Ecl| -> Vec<String> {
+            let base = |f: &String| logic::base_name(f).to_owned();
+            s.threads[&id].files.iter().map(base).collect()
+        };
+        app.update_in(cx, |s, _, cx| {
+            assert_eq!(files(s), ["a.txt"]);
+            assert_eq!(s.attach_later, [name(&b)]);
+            assert_eq!(typed(s, cx), "compare them");
+            s.unattach(s.threads[&id].files[0].clone(), true, cx);
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, _| assert!(files(s).is_empty()));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// What is added to the message box while a first message is on its way stays in it: a picture
+    /// still being read too, as the chat opens, and as a refused message goes back to Home.
+    #[gpui::test]
+    fn what_is_added_after_a_first_send_stays_in_the_box(cx: &mut gpui::TestAppContext) {
+        let (app, dir, cx) = no_model(cx, "after-send", vec![]);
+        app.update_in(cx, |s, w, cx| {
+            (s.loads, s.st.vision) = (1, true);
+            write(s, "hello", w, cx);
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::from(image::GrayImage::new(8, 8))
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            s.add_image(move || Ok(png.into_inner()), cx);
+            s.composer.update(cx, |i, cx| i.set_text("and this?", cx));
+            assert_eq!((s.reading.len(), s.open.is_none()), (1, true));
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, cx| {
+            assert!(s.open.is_some() && s.reading.is_empty());
+            assert_eq!((s.chips.len(), &*typed(s, cx)), (1, "and this?"));
+            s.loads = 0;
+            s.go_on(Err("No room.".into()), cx);
+            assert!(s.open.is_none() && s.page == Page::Home);
+            assert_eq!((s.chips.len(), said(s)), (1, "No room."));
+            assert_eq!(typed(s, cx), "hello\n\nand this?");
+        });
+        cx.run_until_parked();
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// At launch a last model that is gone gives way to one of Larch's own, which is said.
+    #[gpui::test]
+    fn a_launch_says_which_model_it_loads_instead(cx: &mut gpui::TestAppContext) {
+        let (app, dir, cx) = no_model(cx, "instead", vec![entry("a.gguf", "Larch")]);
+        app.update_in(cx, |s, _, cx| {
+            s.prefs.last_model = Some("/m/gone.gguf".into());
+            s.load_last(cx);
+            assert_eq!(
+                said(s),
+                "gone.gguf is no longer in a library, so a.gguf loads instead."
+            );
+            assert!(s.boot.as_ref().is_some_and(|b| b.0 == "a.gguf"));
+        });
+        cx.run_until_parked();
+        // It does not load. No health event comes in this test, as when the core refuses a load
+        // before it starts one: the launch screen goes all the same.
+        app.update_in(cx, |s, _, _| assert!(s.boot.is_none()));
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// The row offers the best-liked quant that fits, single files first, else the smallest; never a
@@ -8599,6 +9575,36 @@ mod tests {
         });
     }
 
+    /// An MCP search that answers after a newer one changes nothing: not the list, nor the install
+    /// form open in it. "Show more" goes on with the search that gave the list, whatever the box
+    /// says by then.
+    #[gpui::test]
+    fn an_mcp_search_that_answers_late_is_dropped(cx: &mut gpui::TestAppContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        let page = |name: &str| McpSearch {
+            servers: vec![serde_json::json!({"server": {"name": name}})],
+            next_cursor: Some(format!("after {name}")),
+        };
+        app.update_in(cx, |s, _, cx| {
+            let (git, q, _) = s.mcp.ask(false, "git");
+            let (notion, q2, cursor) = s.mcp.ask(false, "notion");
+            assert_eq!((q2.as_str(), cursor), ("notion", None));
+            s.mcp_found(notion, false, q2, page("com.acme/notion"));
+            s.mcp_open(0, cx);
+            s.mcp_found(git, false, q, page("com.acme/git"));
+            assert_eq!(s.mcp.found[0].id, "com.acme/notion");
+            assert_eq!(s.mcp.open, Some(0));
+            // The box edited, more of the list shown is still more of "notion".
+            let (more, q, cursor) = s.mcp.ask(true, "mail");
+            assert_eq!(q, "notion");
+            assert_eq!(cursor.as_deref(), Some("after com.acme/notion"));
+            s.mcp_found(more, true, q, page("com.acme/notion-2"));
+            assert_eq!(s.mcp.found.len(), 2);
+            assert_eq!(s.mcp.open, Some(0));
+        });
+    }
+
     /// Saved tool results fold into one run of steps; a paper request shows as its question.
     #[test]
     fn saved_chats_read_as_the_live_ones() {
@@ -8735,6 +9741,25 @@ mod tests {
         assert!(runs.iter().all(|r| r.color != gpui::transparent_black()));
         // Math Unicode says exactly is text either way.
         assert!(rich(&th, "$x^2$", true).3.is_empty());
+    }
+
+    /// A mark inside another keeps both: a bold link opens and is bold, and so do its code and
+    /// maths.
+    #[test]
+    fn a_link_inside_other_marks_opens_and_keeps_their_look() {
+        let th = Theme::dark(crate::prefs::Prefs::default().dark);
+        let (text, runs, links, _) = rich(&th, "**See [the `Docs`](https://x.org)**", true);
+        assert_eq!(text, "See the Docs");
+        let url = "https://x.org/".to_owned();
+        assert_eq!(links, [(4..8, url.clone()), (8..12, url.clone())]);
+        assert!(runs.iter().all(|r| r.font.weight == FontWeight::SEMIBOLD));
+        assert_eq!(runs[2].font.family.as_ref(), "JetBrains Mono");
+        assert!(runs[2].underline.is_some() && runs[2].background_color.is_some());
+        assert_eq!(runs[2].color, th.accent.into());
+        // A drawn formula in a link opens it too.
+        let (text, _, links, maths) = rich(&th, r"[so $\frac{a}{b}$](https://x.org)", true);
+        assert_eq!(maths.len(), 1);
+        assert_eq!(links, [(0..3, url.clone()), (3..text.len(), url)]);
     }
 
     /// A saved message's images come back by reference, in order, for `chat_image` to read; a

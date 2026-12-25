@@ -1,7 +1,7 @@
 //! Models (Library, Discover, This computer), Tools (MCP, Connect apps) and Settings (with Memory).
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    AnyElement, App, Bounds, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
     MouseMoveEvent, ParentElement, PathBuilder, PathPromptOptions, Pixels, Rgba, SharedString,
     Stateful, StatefulInteractiveElement, Styled, Window, canvas, div, fill, linear_color_stop,
     linear_gradient, point, prelude::FluentBuilder, px, size,
@@ -41,6 +41,28 @@ pub(crate) fn click(
         cx.notify()
     })
 }
+
+/// Whether click `e` confirms what `key` stands for; the first click only arms it. The second click
+/// of a double-click does neither: the armed button takes the same place, so it would confirm a
+/// question nobody has read.
+pub fn confirmed(s: &mut Ecl, key: &str, e: &ClickEvent) -> bool {
+    if s.armed.as_deref() != Some(key) {
+        s.armed = Some(key.to_owned());
+        return false;
+    }
+    if e.click_count() > 1 {
+        return false;
+    }
+    s.armed = None;
+    true
+}
+
+/// What Settings › Privacy says of the network: each case docs/privacy.md lists.
+const ONLINE: &str = "Chats, memory and models are kept on this computer. Larch goes online to \
+                      check for updates, to find and download models, to search the web and read \
+                      pages for a reply or a task, and to list and use the outside tools and apps \
+                      you add. A web search sends its words to the search provider; an outside tool \
+                      gets what the model sends it, which can include text from your chat.";
 
 /// A page's side margin, in `u`.
 const PAGE_X: f32 = 40.;
@@ -677,12 +699,11 @@ fn model_card(s: &Ecl, th: &Theme, m: &ModelEntry, cx: &mut Context<Ecl>) -> Div
                                     (false, _) => "Delete",
                                 },
                                 if armed { Btn::Danger } else { Btn::Ghost },
-                                click(cx, move |s, cx| {
-                                    if s.armed.as_deref() != Some(del.as_str()) {
-                                        s.armed = Some(del.clone());
+                                cx.listener(move |s, e, _, cx| {
+                                    cx.notify();
+                                    if !confirmed(s, &del, e) {
                                         return;
                                     }
-                                    s.armed = None;
                                     let p = del.clone();
                                     let name = logic::base_name(&del).to_owned();
                                     s.call(
@@ -707,9 +728,14 @@ fn model_card(s: &Ecl, th: &Theme, m: &ModelEntry, cx: &mut Context<Ecl>) -> Div
                                 format!("load-{}", m.path),
                                 "Load",
                                 Btn::Outline,
-                                click(cx, move |s, cx| match has_copy {
-                                    true => s.use_faster(path.clone(), true, cx),
-                                    false => s.load_model(path.clone(), cx),
+                                cx.listener(move |s, e: &ClickEvent, _, cx| {
+                                    cx.notify();
+                                    match has_copy {
+                                        // A double-click on the trash icon, whose place this took.
+                                        _ if armed && e.click_count() > 1 => {}
+                                        true => s.use_faster(path.clone(), true, cx),
+                                        false => s.load_model(path.clone(), cx),
+                                    }
                                 }),
                             ))
                         })
@@ -730,6 +756,28 @@ fn model_card(s: &Ecl, th: &Theme, m: &ModelEntry, cx: &mut Context<Ecl>) -> Div
         )
 }
 
+/// A download with more than this fetched asks before Cancel, which deletes it all.
+const MUCH: u64 = 1_000_000_000;
+
+/// A download's numbers: "42 % · 3.1 of 7.4 GB · 25 MB/s · 3 min left".
+fn fetched(d: &Dl) -> String {
+    if d.total == 0 {
+        return "Connecting to Hugging Face…".into();
+    }
+    let left = (d.bps > 0. && d.total > d.got).then(|| {
+        let secs = (d.total - d.got) as f64 / d.bps;
+        format!(" · {}", logic::time_left(secs))
+    });
+    format!(
+        "{:.0} % · {} of {} · {:.0} MB/s{}",
+        d.got as f64 / d.total as f64 * 100.,
+        logic::gb(d.got).trim_end_matches(" GB"),
+        logic::gb(d.total),
+        d.bps / 1e6,
+        left.unwrap_or_default()
+    )
+}
+
 /// The running downloads, one line each, on both Models tabs; None when nothing downloads.
 fn downloads_el(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Option<Div> {
     if s.dls.is_empty() {
@@ -741,14 +789,6 @@ fn downloads_el(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Option<Div> {
         } else {
             0.
         };
-        let left = (d.bps > 0. && d.total > d.got).then(|| {
-            let s = (d.total - d.got) as f64 / d.bps;
-            if s < 90. {
-                format!(" · {s:.0} s left")
-            } else {
-                format!(" · {:.0} min left", s / 60.)
-            }
-        });
         let stem = logic::base_name(&d.file).trim_end_matches(".gguf");
         let quant = QUANT_TAIL
             .find(stem)
@@ -758,6 +798,9 @@ fn downloads_el(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Option<Div> {
             .trim_end_matches(['-', '_', '.'])
             .replace(['-', '_'], " ");
         let id = id.clone();
+        let key = format!("cancel-{id}");
+        let much = d.got > MUCH;
+        let armed = much && s.armed.as_deref() == Some(key.as_str());
         div()
             .flex()
             .items_center()
@@ -791,25 +834,22 @@ fn downloads_el(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Option<Div> {
                     .min_w_0()
                     .text_size(u(13.))
                     .text_color(th.ink2)
-                    .child(if d.total > 0 {
-                        format!(
-                            "{:.0} % · {} of {} · {:.0} MB/s{}",
-                            frac * 100.,
-                            logic::gb(d.got).trim_end_matches(" GB"),
-                            logic::gb(d.total),
-                            d.bps / 1e6,
-                            left.unwrap_or_default()
-                        )
-                    } else {
-                        "Connecting to Hugging Face…".into()
-                    }),
+                    .child(fetched(d)),
             )
             .child(button(
                 th,
-                format!("cancel-{id}"),
-                "Cancel",
-                Btn::Ghost,
-                click(cx, move |s, cx| {
+                key.clone(),
+                if armed {
+                    format!("Delete the {} fetched?", logic::gb(d.got))
+                } else {
+                    "Cancel".into()
+                },
+                if armed { Btn::Danger } else { Btn::Ghost },
+                cx.listener(move |s, e, _, cx| {
+                    cx.notify();
+                    if much && !confirmed(s, &key, e) {
+                        return;
+                    }
                     let id = id.clone();
                     s.call(cx, move |c| c.cancel_download(&id), |_, _, _| {})
                 }),
@@ -1789,7 +1829,7 @@ fn mcp_server_row(s: &Ecl, th: &Theme, srv: &McpServerStatus, cx: &mut Context<E
         McpTransport::Stdio { env, .. } => env.keys().cloned().collect(),
         McpTransport::Http { headers, .. } => headers.keys().cloned().collect(),
     };
-    let what = crate::mcp::describe(&srv.transport, &secrets);
+    let what = crate::mcp::describe(&srv.source, &srv.transport, &secrets);
     // A program's start may wait minutes (npx and uvx install it first): said, so "Connecting…"
     // does not read as stuck.
     let installs = (busy || srv.status == "connecting")
@@ -1867,13 +1907,11 @@ fn mcp_server_row(s: &Ecl, th: &Theme, srv: &McpServerStatus, cx: &mut Context<E
             "Remove"
         },
         Btn::Danger,
-        click(cx, move |s, cx| {
-            if s.armed.as_deref() != Some(key.as_str()) {
-                s.armed = Some(key.clone());
-                return;
+        cx.listener(move |s, e, _, cx| {
+            if confirmed(s, &key, e) {
+                s.mcp_remove(i.clone(), cx)
             }
-            s.armed = None;
-            s.mcp_remove(i.clone(), cx)
+            cx.notify();
         }),
     ));
     // Built where it shows, after the lines above it: a page's text registers in reading order.
@@ -2224,7 +2262,7 @@ fn mcp_result(s: &Ecl, th: &Theme, i: usize, c: &crate::mcp::Card, cx: &mut Cont
             .map(|x| x.name.clone())
             .collect();
         let what = match crate::mcp::plan(c, o, &answers, &[]) {
-            Ok(server) => crate::mcp::describe(&server.transport, &secrets),
+            Ok(server) => crate::mcp::describe(&server.source, &server.transport, &secrets),
             Err(e) => e.join(" "),
         };
         for (inp, (_, f)) in o.inputs.iter().zip(&s.mcp.answers) {
@@ -2698,13 +2736,12 @@ pub fn engine(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
                         ),
                     )
                 }))
-                .children(sm.map(|x| {
+                // Only a limit is known: no cap also stands for a GPU whose power is not measured.
+                .children(sm.and_then(|x| x.power_cap).map(|p| {
                     kv(
                         &th2,
                         "Power",
-                        x.power_cap.map_or("Full".into(), |p| {
-                            format!("{:.0} W, held below {:.0} W", p.limit_w, p.full_w)
-                        }),
+                        format!("{:.0} W, held below {:.0} W", p.limit_w, p.full_w),
                     )
                 }))
                 .children(sm.map(|x| kv(&th2, "Queue wait", format!("{:.0} ms", x.queue_wait_ms))))
@@ -3600,7 +3637,7 @@ pub fn settings(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
                     })),
                 ).child(div().text_size(u(13.5)).text_color(th.ink2).child("A document's read is saved on this computer, so its answers stay fast after a restart.")),
             ))
-            .child(setrow(th, "Where your data is", div().flex_1().flex().flex_col().gap(u(4.)).child(div().text_size(u(14.)).text_color(th.ink2).child("Chats, memory and models stay on this computer. Larch only goes online to search and download models, and to fetch pages the assistant cites.")).child(mono(s.st.data_dir.clone()).text_size(u(12.5)).text_color(th.ink3)))),
+            .child(setrow(th, "Where your data is", div().flex_1().flex().flex_col().gap(u(4.)).child(div().text_size(u(14.)).text_color(th.ink2).child(ONLINE)).child(mono(s.st.data_dir.clone()).text_size(u(12.5)).text_color(th.ink3)))),
         STab::Shortcuts => {
             let m = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
             div().flex().flex_col().children(SHORTCUTS.iter().map(|(k, what)| setrow(&th2, what, div().flex().gap(u(6.)).children(k.split(" … ").map(|k| tag(&th2, logic::keys(k, m)))))))
@@ -3617,6 +3654,62 @@ pub fn settings(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
         selects(out, cx)
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod confirm_tests {
+    use super::*;
+
+    /// A double-click arms Delete and stops there; a click after it deletes. Another button's
+    /// click arms that one instead.
+    #[gpui::test]
+    fn a_double_click_does_not_confirm(cx: &mut gpui::TestAppContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        let click = |n: usize| {
+            ClickEvent::Mouse(gpui::MouseClickEvent {
+                down: Default::default(),
+                up: gpui::MouseUpEvent {
+                    click_count: n,
+                    ..Default::default()
+                },
+            })
+        };
+        app.update_in(cx, |s, _, _| {
+            assert!(!confirmed(s, "a", &click(1)));
+            assert!(!confirmed(s, "a", &click(2)));
+            assert_eq!(s.armed.as_deref(), Some("a"));
+            assert!(!confirmed(s, "b", &click(1)));
+            assert!(confirmed(s, "b", &click(1)));
+            assert_eq!(s.armed, None);
+            // The keyboard's click has no double.
+            let enter = ClickEvent::Keyboard(Default::default());
+            assert!(!confirmed(s, "a", &enter));
+            assert!(confirmed(s, "a", &enter));
+        });
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+
+    /// A slow download's time left reads in hours, as a faster version's does.
+    #[test]
+    fn a_long_download_says_hours_left() {
+        let gib = 1u64 << 30;
+        let line = |got: u64, left_secs: f64| {
+            fetched(&Dl {
+                repo: "a/b".into(),
+                file: "b.gguf".into(),
+                got: got * gib,
+                total: 8 * gib,
+                bps: ((8 - got) * gib) as f64 / left_secs,
+            })
+        };
+        assert_eq!(line(2, 18000.), "25 % · 2.0 of 8.0 GB · 0 MB/s · 5 h left");
+        assert_eq!(line(2, 240.), "25 % · 2.0 of 8.0 GB · 27 MB/s · 4 min left");
     }
 }
 

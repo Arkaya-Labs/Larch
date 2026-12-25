@@ -2,7 +2,8 @@
 use crate::input::{Submitted, TextInput};
 use crate::tasks_model::{
     Attempt, BlockState, CalView, CapabilitySet, Category, ChildRecovery, Control, Decision, Draft,
-    Host, PendingSubmission, Record, ScheduledRecord, Start, StepNode, StepState, Tab, duration,
+    Edit, Host, NewTask, PendingSubmission, Record, ScheduledRecord, Start, StepNode, StepState,
+    Tab, duration,
 };
 use crate::theme::{Theme, fade};
 use crate::tree::{Mood, Tree, tree};
@@ -11,15 +12,15 @@ use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveTime, TimeZone, Timelike
 use gpui::{
     AnyElement, AppContext, Context, Div, Entity, Focusable, FontWeight, Hsla, InteractiveElement,
     IntoElement, ParentElement, Pixels, Rgba, Stateful, StatefulInteractiveElement, Styled, div,
-    prelude::FluentBuilder,
+    prelude::FluentBuilder, relative,
 };
 use larch_app::task::{
     PlanningPolicy, ServiceCapabilities, TASK_API_VERSION, TaskCard, TaskCommand, TaskControl,
     TaskSection,
 };
 use larch_task::graph::NodeKind;
-use larch_task::schedule::{CatchUp, Overlap, Schedule};
-use larch_task::types::RunStatus;
+use larch_task::schedule::{CatchUp, Overlap, Policy, Schedule};
+use larch_task::types::{RunState, RunStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 struct Snapshot(Result<Vec<Record>, String>);
@@ -30,6 +31,7 @@ impl Host for Snapshot {
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+/// A new id. The lists read a run's age from its time.
 fn id() -> String {
     format!(
         "desktop-{}-{}",
@@ -126,8 +128,33 @@ pub(crate) fn capabilities(caps: ServiceCapabilities) -> CapabilitySet {
     }
 }
 
+/// What a step says once the user has said no to its action.
+const REJECTED: &str = "You said no, so this was not done.";
+
+/// A step's result is the service's own record that the user rejected its action, not an answer.
+fn rejected(result: &str) -> bool {
+    serde_json::from_str::<std::collections::BTreeMap<String, String>>(result).is_ok_and(|v| {
+        v.len() == 2
+            && v.contains_key("request_id")
+            && v.get("decision") == Some(&"rejected".into())
+    })
+}
+
 /// A service card as the model shows it; the section is the service's, not re-derived here.
-pub(crate) fn project(card: TaskCard) -> Record {
+pub(crate) fn project(mut card: TaskCard) -> Record {
+    // The service completes a rejected step with that record as its result: shown as it is, the
+    // step read "Done" and the task's result was JSON.
+    for (step, result) in &mut card.step_results {
+        if rejected(result) {
+            *result = REJECTED.into();
+            card.completed_steps.retain(|s| s != step);
+            card.skipped_steps.push(step.clone());
+        }
+    }
+    card.result = card.result.map(|r| match rejected(&r) {
+        true => REJECTED.into(),
+        false => r,
+    });
     let nodes = card.graph.as_ref().map_or_else(Vec::new, |g| {
         g.nodes
             .iter()
@@ -215,11 +242,34 @@ fn every(seconds: u32) -> String {
     }
 }
 
+/// This computer's time zone, where the scheduler knows it.
+fn here() -> Option<chrono_tz::Tz> {
+    iana_time_zone::get_timezone().ok()?.parse().ok()
+}
+
+/// The time zone a rule's time is in, when that is not `here`: saved on a computer that has moved
+/// since, "7:45 am" alone reads as this computer's.
+fn other_zone(rule: &Schedule, here: Option<chrono_tz::Tz>) -> Option<chrono_tz::Tz> {
+    match rule {
+        Schedule::Calendar { timezone, .. } if Some(*timezone) != here => Some(*timezone),
+        _ => None,
+    }
+}
+
 /// A rule in a few words, for the list.
 pub(crate) fn rule_label(rule: &Schedule) -> String {
+    label_from(rule, here())
+}
+
+/// [`rule_label`] on a computer in time zone `here`.
+fn label_from(rule: &Schedule, here: Option<chrono_tz::Tz>) -> String {
     match rule {
         Schedule::Calendar { time, days, .. } => {
-            format!("{} · {}", larch_app::task::weekdays(*days), clock(*time))
+            let label = format!("{} · {}", larch_app::task::weekdays(*days), clock(*time));
+            match other_zone(rule, here) {
+                Some(zone) => format!("{label} ({zone})"),
+                None => label,
+            }
         }
         Schedule::Interval { anchor, seconds } => format!(
             "{} · from {}",
@@ -268,17 +318,20 @@ fn until(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     }
 }
 
+/// When the schedule is next due: past while its run waits for the service's worker.
+fn next_due(item: &ScheduledRecord) -> Option<DateTime<Utc>> {
+    let due = DateTime::parse_from_rfc3339(item.next_due.as_deref()?).ok()?;
+    Some(due.with_timezone(&Utc))
+}
+
 /// When the schedule next runs, or that it is off.
 fn next_label(item: &ScheduledRecord) -> String {
     if !item.enabled {
         return "off".into();
     }
-    item.next_due
-        .as_deref()
-        .and_then(|d| DateTime::parse_from_rfc3339(d).ok())
-        .map_or("nothing due".into(), |d| {
-            format!("next {}", until(d.with_timezone(&Utc), Utc::now()))
-        })
+    next_due(item).map_or("nothing due".into(), |at| {
+        format!("next {}", until(at, Utc::now()))
+    })
 }
 
 pub fn refresh(s: &mut Ecl, cx: &mut Context<Ecl>) {
@@ -413,7 +466,7 @@ fn scheduled(item: larch_app::task::ScheduledCard) -> ScheduledRecord {
 }
 
 /// What a missed occurrence and an overlapping one do, in words: one exhaustive match each.
-pub(crate) fn policy_labels(policy: &larch_task::schedule::Policy) -> (String, String) {
+pub(crate) fn policy_labels(policy: &Policy) -> (String, String) {
     let catch_up = match policy.catch_up {
         CatchUp::Latest => "Run the latest one".into(),
         CatchUp::All { max } => format!("Run each one, up to {max}"),
@@ -468,7 +521,7 @@ fn send_then(
         },
         move |s, error, cx| {
             s.task_busy.answered(&failed, s.task_request);
-            s.say(error);
+            s.say(crate::tasks_model::refusal(error));
             refresh(s, cx);
         },
     );
@@ -510,15 +563,9 @@ pub(crate) fn watch(cx: &mut Context<Ecl>) {
 
 /// The composer's draft as its fields read now.
 fn composed(s: &Ecl, cx: &Context<Ecl>) -> Result<Draft, String> {
-    // A field holds one step; one pasted with line breaks holds one per line.
+    // A field is one step, line breaks and all: a pasted list became a field a line (`step_field`).
     let steps = (s.task_steps.iter())
-        .flat_map(|i| {
-            i.read(cx)
-                .text
-                .lines()
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
+        .map(|i| i.read(cx).text.clone())
         .collect();
     Draft::new(&s.task_goal.read(cx).text, steps, &s.task_planning)
         .map(|d| d.done_when(&s.task_done.read(cx).text))
@@ -572,10 +619,7 @@ fn submit(s: &mut Ecl, cx: &mut Context<Ecl>) {
                 s.tasks.composing = false;
                 // A second click would save a second run; text edited since the save stays.
                 if composed(s, cx).as_ref() == Ok(&saved) {
-                    for i in [&s.task_goal, &s.task_done] {
-                        i.update(cx, |i, cx| i.set_text("", cx));
-                    }
-                    s.task_steps.clear();
+                    empty_composer(s, cx);
                 }
             }
             refresh(s, cx);
@@ -591,35 +635,40 @@ fn submit(s: &mut Ecl, cx: &mut Context<Ecl>) {
     );
 }
 
-/// A calendar rule at `time` on `days`. An edited one keeps its zone, start and rule revision,
-/// so a computer moved to another zone never shifts it; a new one starts today in `here`.
+/// A calendar rule at `time` on `days`. An edited one keeps its zone, so a computer moved to
+/// another zone never shifts it; a new one takes `here`. Every save names the zone rules this app
+/// has: the service refuses a rule that names any others.
 fn calendar_rule(
     kept: Option<&Schedule>,
     here: Option<chrono_tz::Tz>,
+    now: DateTime<Utc>,
     time: NaiveTime,
     days: u8,
 ) -> Option<Schedule> {
-    let (start, timezone, rule_revision) = match kept {
+    let (kept, timezone) = match kept {
         Some(Schedule::Calendar {
             start,
+            time: was,
             timezone,
-            rule_revision,
+            days: on,
             ..
-        }) => (*start, *timezone, rule_revision.clone()),
-        _ => {
-            let here = here?;
-            (
-                Utc::now().with_timezone(&here).date_naive(),
-                here,
-                chrono_tz::IANA_TZDB_VERSION.into(),
-            )
-        }
+        }) => (Some((*start, (*was, *on) == (time, days))), *timezone),
+        _ => (None, here?),
+    };
+    let now = now.with_timezone(&timezone);
+    let today = now.date_naive();
+    let start = match kept {
+        // One set for later than any the app sets is a first day someone chose.
+        Some((start, same)) if same || start > today + chrono::Duration::days(1) => start,
+        // The calendar draws a rule from its first day on. A new time counted from the old first
+        // day showed "No run" on days that ran, as one already past showed it today.
+        _ => today + chrono::Duration::days(i64::from(time < now.time())),
     };
     Some(Schedule::Calendar {
         start,
         time,
         timezone,
-        rule_revision,
+        rule_revision: chrono_tz::IANA_TZDB_VERSION.into(),
         days,
     })
 }
@@ -660,13 +709,11 @@ fn save_schedule(s: &mut Ecl, draft: Draft, cx: &mut Context<Ecl>) {
                     return;
                 }
             };
-            let here = iana_time_zone::get_timezone()
-                .ok()
-                .and_then(|tz| tz.parse::<chrono_tz::Tz>().ok());
             let Some(time) = NaiveTime::from_hms_opt(h, m, 0) else {
                 return;
             };
-            match calendar_rule(kept.as_ref().map(|(rule, _)| rule), here, time, s.task_days) {
+            let rule = kept.as_ref().map(|(rule, _)| rule);
+            match calendar_rule(rule, here(), Utc::now(), time, s.task_days) {
                 Some(rule) => rule,
                 None => {
                     s.say("This computer's time zone is not one the scheduler knows, so a time of day cannot be saved.");
@@ -749,17 +796,18 @@ fn save_schedule(s: &mut Ecl, draft: Draft, cx: &mut Context<Ecl>) {
             } else {
                 "Schedule saved, off. Turn it on when you're ready."
             });
+            // An edit is over once saved; a new schedule's text edited since the save stays.
+            let over = if edited {
+                s.task_editing.as_ref().is_some_and(|e| e.id == selected)
+            } else {
+                composed(s, cx).as_ref() == Ok(&saved)
+            };
+            if over {
+                empty_composer(s, cx);
+            }
             s.tasks.tab = Tab::Scheduled;
             s.tasks.selected = Some(selected);
             s.tasks.composing = false;
-            s.task_editing = None;
-            // Text edited since the save stays.
-            if composed(s, cx).as_ref() == Ok(&saved) {
-                for i in [&s.task_goal, &s.task_done] {
-                    i.update(cx, |i, cx| i.set_text("", cx));
-                }
-                s.task_steps.clear();
-            }
             refresh(s, cx);
         },
         move |s, error, cx| {
@@ -771,7 +819,8 @@ fn save_schedule(s: &mut Ecl, draft: Draft, cx: &mut Context<Ecl>) {
 }
 
 /// A step's field in the builder, holding `text`.
-/// Enter in it adds the next step under it and moves there; Shift+Enter breaks the line.
+/// Enter in it adds the next step under it and moves there; Shift+Enter breaks the line. A list
+/// pasted into it becomes a step a line.
 fn step_field(th: Theme, text: &str, cx: &mut Context<Ecl>) -> Entity<TextInput> {
     let i = cx.new(|cx| TextInput::new(cx, "What should this step do?", true, 4, th));
     i.update(cx, |i, cx| i.set_text(text, cx));
@@ -783,6 +832,29 @@ fn step_field(th: Theme, text: &str, cx: &mut Context<Ecl>) -> Entity<TextInput>
         let next = step_field(s.theme(), "", cx);
         s.task_steps.insert(at, next.clone());
         s.focus_next = Some(next);
+        cx.notify();
+    })
+    .detach();
+    let mut was = text.to_owned();
+    cx.observe(&i, move |s, from, cx| {
+        let before = std::mem::replace(&mut was, from.read(cx).text.clone());
+        // The lines Undo brings back were one step.
+        if from.read(cx).restored() {
+            return;
+        }
+        let Some(mut steps) = crate::tasks_model::pasted_steps(&before, &was) else {
+            return;
+        };
+        let Some(at) = s.task_steps.iter().position(|x| x == &from) else {
+            return;
+        };
+        was = steps.remove(0);
+        from.update(cx, |i, cx| i.set_text(&was, cx));
+        let rest: Vec<_> = (steps.iter())
+            .map(|t| step_field(s.theme(), t, cx))
+            .collect();
+        s.focus_next = rest.last().cloned();
+        s.task_steps.splice(at + 1..at + 1, rest);
         cx.notify();
     })
     .detach();
@@ -800,25 +872,93 @@ fn edit(
     editing: Option<ScheduledRecord>,
     cx: &mut Context<Ecl>,
 ) {
-    s.task_goal.update(cx, |i, cx| i.set_text(goal, cx));
-    let th = s.theme();
-    s.task_steps = steps.iter().map(|t| step_field(th, t, cx)).collect();
-    s.task_done
-        .update(cx, |i, cx| i.set_text(&done_when.join("\n"), cx));
-    s.task_planning = planning.to_owned();
+    let aside = match &s.tasks.edit {
+        Some(edit) => edit.aside.clone(),
+        None => fields(s, cx),
+    };
+    let mut opened = NewTask {
+        goal: goal.into(),
+        steps: steps.to_vec(),
+        done_when: done_when.join("\n"),
+        planning: crate::tasks_model::planning_now(planning).into(),
+        repeat: editing.is_some(),
+        ..aside.clone()
+    };
     if let Some(Schedule::Calendar { time, days, .. }) = editing
         .as_ref()
         .and_then(|e| s.task_rules.get(&e.id))
         .map(|(rule, _)| rule)
     {
-        let text = clock(*time);
-        s.task_time.update(cx, |i, cx| i.set_text(&text, cx));
-        s.task_days = *days;
+        opened.time = clock(*time);
+        opened.days = *days;
     }
-    s.task_repeat = editing.is_some();
-    s.task_editing = editing;
     s.tasks.composing = true;
     cx.notify();
+    // Left by a click on another task and opened again: what was typed is still there.
+    let id = |e: &Option<ScheduledRecord>| e.as_ref().map(|e| e.id.clone());
+    if s.tasks.edit.as_ref().is_some_and(|e| e.opened == opened)
+        && id(&s.task_editing) == id(&editing)
+    {
+        // A run or a click may have moved the schedule on: the save is for it as it is now.
+        s.task_editing = editing;
+        return;
+    }
+    fill(s, opened.clone(), cx);
+    s.task_editing = editing;
+    s.tasks.edit = Some(Edit { opened, aside });
+}
+
+/// What the composer's fields hold now.
+fn fields(s: &Ecl, cx: &Context<Ecl>) -> NewTask {
+    NewTask {
+        goal: s.task_goal.read(cx).text.clone(),
+        steps: (s.task_steps.iter())
+            .map(|i| i.read(cx).text.clone())
+            .collect(),
+        done_when: s.task_done.read(cx).text.clone(),
+        planning: s.task_planning.clone(),
+        repeat: s.task_repeat,
+        days: s.task_days,
+        time: s.task_time.read(cx).text.clone(),
+    }
+}
+
+/// Put `task` in the composer's fields.
+fn fill(s: &mut Ecl, task: NewTask, cx: &mut Context<Ecl>) {
+    let th = s.theme();
+    s.task_steps = (task.steps.iter()).map(|t| step_field(th, t, cx)).collect();
+    for (field, text) in [
+        (&s.task_goal, &task.goal),
+        (&s.task_done, &task.done_when),
+        (&s.task_time, &task.time),
+    ] {
+        field.update(cx, |i, cx| i.set_text(text, cx));
+    }
+    s.task_planning = task.planning;
+    s.task_repeat = task.repeat;
+    s.task_days = task.days;
+}
+
+/// End an edit, if one is open, and put back the new task whose fields it borrowed.
+fn close_edit(s: &mut Ecl, cx: &mut Context<Ecl>) {
+    s.task_editing = None;
+    if let Some(edit) = s.tasks.edit.take() {
+        fill(s, edit.aside, cx);
+    }
+}
+
+/// The composer's text is saved: end the edit it was, or empty the new task's fields.
+fn empty_composer(s: &mut Ecl, cx: &mut Context<Ecl>) {
+    if s.tasks.edit.is_none() {
+        let blank = NewTask {
+            goal: String::new(),
+            steps: Vec::new(),
+            done_when: String::new(),
+            ..fields(s, cx)
+        };
+        fill(s, blank, cx);
+    }
+    close_edit(s, cx);
 }
 
 /// Open the run's goal and results as a chat, to ask about it or carry it on.
@@ -840,6 +980,10 @@ fn open_as_chat(s: &mut Ecl, run_id: String, cx: &mut Context<Ecl>) {
 
 /// Turn a schedule on or off at the revision shown.
 fn toggle_schedule(s: &mut Ecl, item: ScheduledRecord, cx: &mut Context<Ecl>) {
+    if !item.enabled && !s.tasks.capabilities.execution {
+        s.say("Load a model to turn this schedule on.");
+        return;
+    }
     send(s, format!("schedule:{}", item.id), cx, move |app| {
         app.task_service()?
             .enable_schedule(&item.id, item.revision, !item.enabled)?;
@@ -888,12 +1032,9 @@ fn delete_button(
             "Delete"
         },
         Btn::Danger,
-        cx.listener(move |s, _, _, cx| {
-            if s.armed.as_deref() == Some(key.as_str()) {
-                s.armed = None;
+        cx.listener(move |s, e, _, cx| {
+            if crate::pages::confirmed(s, &key, e) {
                 delete(s, cx);
-            } else {
-                s.armed = Some(key.clone());
             }
             cx.notify();
         }),
@@ -963,8 +1104,7 @@ fn start_new(
             service.start_steps(&run_id, &begin, reply.revision)
         } else {
             service.start_goal(&run_id, &begin, reply.revision)
-        }
-        .map_err(crate::tasks_model::start_error)?;
+        }?;
         Ok(())
     };
     send_then(s, key, cx, call, then);
@@ -988,8 +1128,7 @@ fn start(s: &mut Ecl, record: Record, cx: &mut Context<Ecl>) {
         match kind {
             Start::Steps => service.start_steps(&record.id, &command_id, record.revision),
             Start::Goal => service.start_goal(&record.id, &command_id, record.revision),
-        }
-        .map_err(crate::tasks_model::start_error)?;
+        }?;
         Ok(())
     });
 }
@@ -1070,9 +1209,42 @@ fn control(s: &mut Ecl, record: Record, action: Control, cx: &mut Context<Ecl>) 
         control,
     };
     send(s, request.run_id, cx, move |app| {
-        app.task_service()?.control(command)?;
-        Ok(())
+        let service = app.task_service()?;
+        let send = |command| service.control(command).map(drop);
+        if command.control == TaskControl::Cancel {
+            stop(command, send, |id| service.run(id))
+        } else {
+            send(command)
+        }
     });
+}
+
+/// How often a Stop the run moved past is sent again.
+const STOP_TRIES: usize = 3;
+
+/// Stop a run that goes on while the user presses Stop: every step start, step end and tool call
+/// moves its revision, and the service refuses a command for any but the current one. So read the
+/// run again and resend, unless it has ended by itself.
+fn stop(
+    mut command: TaskCommand,
+    send: impl Fn(TaskCommand) -> Result<(), String>,
+    read: impl Fn(&str) -> Result<Option<RunState>, String>,
+) -> Result<(), String> {
+    for _ in 0..STOP_TRIES {
+        match send(command.clone()) {
+            Err(e) if e == "revision conflict" => {}
+            answered => return answered,
+        }
+        let run = read(&command.run_id)?.ok_or("This task is gone.")?;
+        if run.status.terminal() {
+            return Ok(());
+        }
+        command.expected_revision = run.revision;
+    }
+    send(command).map_err(|e| match e.as_str() {
+        "revision conflict" => "This task is still going. Press Stop again.".into(),
+        _ => e,
+    })
 }
 
 /// A committed event in words; events carry no step, so these stay general.
@@ -1116,7 +1288,9 @@ fn tone(th: &Theme, state: StepState) -> Hsla {
         StepState::Running => th.sun.into(),
         StepState::NeedsYou => th.ember.into(),
         StepState::Failed | StepState::Stopped => th.lose.into(),
-        StepState::Paused | StepState::Skipped | StepState::Upcoming => th.ink3.into(),
+        StepState::Paused | StepState::Skipped | StepState::NotRun | StepState::Upcoming => {
+            th.ink3.into()
+        }
     }
 }
 
@@ -1224,14 +1398,7 @@ pub fn chips(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Vec<AnyElement> {
         let next = schedules
             .iter()
             .filter(|x| x.enabled)
-            .filter_map(|x| {
-                Some((
-                    DateTime::parse_from_rfc3339(x.next_due.as_deref()?)
-                        .ok()?
-                        .with_timezone(&Utc),
-                    x,
-                ))
-            })
+            .filter_map(|x| Some((next_due(x)?, x)))
             .min_by_key(|(at, _)| *at);
         if let Some((at, x)) = next {
             out.push(pill(format!(
@@ -1482,8 +1649,8 @@ fn list(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
             .cursor_pointer()
             .hover(move |d| d.bg(fade(th2.accent, 0.9)))
             .on_click(cx.listener(|s, _, _, cx| {
+                close_edit(s, cx);
                 s.tasks.composing = true;
-                s.task_editing = None;
                 cx.notify();
             }))
             .child("+ New task"),
@@ -1678,7 +1845,9 @@ fn list(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
                     item.child(div().flex().gap(u(4.)).mt(u(8.)).children(
                         progress.into_iter().map(|state| {
                             let c = match state {
-                                StepState::Upcoming | StepState::Paused => fade(th.ink3, 0.22),
+                                StepState::Upcoming | StepState::NotRun | StepState::Paused => {
+                                    fade(th.ink3, 0.22)
+                                }
                                 other => tone(th, other).opacity(0.8),
                             };
                             div().flex_1().h(u(6.)).rounded_full().bg(c)
@@ -1922,6 +2091,17 @@ fn canvas(s: &Ecl, record: &Record, th: &Theme, cx: &mut Context<Ecl>) -> Div {
 const RESULT_ITEM: usize = usize::MAX;
 const STEP_ITEM: usize = usize::MAX - 1;
 
+/// What follows a step's output that fills the card's cut, so the first part of a report is not
+/// read as the whole. Only a task that has `ended` opens as a chat.
+fn cut_note(output: &str, ended: bool) -> Option<&'static str> {
+    let cut = output.chars().count() == larch_app::task::RESULT_PREVIEW;
+    cut.then_some(if ended {
+        "Cut here. Open as chat to read all of it."
+    } else {
+        "Cut here. When the task ends, open it as a chat to read all of it."
+    })
+}
+
 /// "Step 3", or "Step 3 · join" for a step that is not a plain one.
 fn step_name(n: usize, kind: &str) -> String {
     if kind == "step" {
@@ -1951,7 +2131,8 @@ fn step_card(
         StepState::Failed => "Failed · retry".into(),
         StepState::Paused => "Paused".into(),
         StepState::Skipped => "Skipped".into(),
-        StepState::Stopped => "Not run".into(),
+        StepState::Stopped => "Stopped".into(),
+        StepState::NotRun => "Not run".into(),
         StepState::Upcoming => match record.waits_on(&node.id) {
             0 => "Next".into(),
             1 => "Waits on 1 step".into(),
@@ -1961,7 +2142,7 @@ fn step_card(
     let color = tone(th, state);
     let quiet = matches!(
         state,
-        StepState::Upcoming | StepState::Stopped | StepState::Skipped | StepState::Paused
+        StepState::Upcoming | StepState::NotRun | StepState::Skipped | StepState::Paused
     );
     let border: Hsla = if state == StepState::Running {
         th.sun.into()
@@ -2138,7 +2319,8 @@ fn step_detail(s: &Ecl, record: &Record, th: &Theme, cx: &mut Context<Ecl>) -> D
                 StepState::Running => Some("Working on it…".into()),
                 StepState::Upcoming => Some("Not started yet.".into()),
                 StepState::Skipped => Some("A condition took this step off the path.".into()),
-                StepState::Stopped => Some("The task ended before this step ran.".into()),
+                StepState::Stopped => Some("This step did not finish.".into()),
+                StepState::NotRun => Some("The task ended before this step ran.".into()),
                 _ => None,
             });
         if let Some(body) = body {
@@ -2152,6 +2334,9 @@ fn step_detail(s: &Ecl, record: &Record, th: &Theme, cx: &mut Context<Ecl>) -> D
                     .border_color(th.line)
                     .child(crate::ui::markdown(th, &s.sel, STEP_ITEM, &body)),
             );
+            if let Some(note) = cut_note(&body, record.category == Category::History) {
+                out = out.child(div().text_size(u(13.)).text_color(th.ink2).child(note));
+            }
         }
     }
     let now = now_ms() / 1000;
@@ -2229,11 +2414,7 @@ fn step_detail(s: &Ecl, record: &Record, th: &Theme, cx: &mut Context<Ecl>) -> D
                 );
         }
     }
-    if let Some(reason) = record
-        .attempt_failure
-        .as_ref()
-        .filter(|_| record.status == "waiting" && record.recovery.is_none())
-    {
+    if let Some(reason) = record.failure() {
         out = out.child(
             div()
                 .mt(u(8.))
@@ -2241,14 +2422,6 @@ fn step_detail(s: &Ecl, record: &Record, th: &Theme, cx: &mut Context<Ecl>) -> D
                 .text_color(th.lose)
                 .child(format!("The last attempt failed: {reason}")),
         );
-        if record.unresolved_effects {
-            out = out.child(
-                div()
-                    .text_size(u(13.))
-                    .text_color(th.ink3)
-                    .child("An action's outcome is still being checked; retry once it settles."),
-            );
-        }
         if s.tasks.capabilities.controls && record.can_retry() {
             let r = record.clone();
             out = out.child(div().flex().child(button(
@@ -2260,6 +2433,14 @@ fn step_detail(s: &Ecl, record: &Record, th: &Theme, cx: &mut Context<Ecl>) -> D
             )));
         }
     }
+    if let Some(what_to_do) = record.unsure() {
+        out = out.child(
+            div()
+                .text_size(u(14.))
+                .text_color(th.ink2)
+                .child(what_to_do),
+        );
+    }
     let ended = matches!(record.status.as_str(), "succeeded" | "failed" | "cancelled");
     let unstarted = record.status == "paused" && !s.tasks.user_paused(record);
     // In the canvas's order: a step's text is its instruction, and a planner's ids are not.
@@ -2269,7 +2450,9 @@ fn step_detail(s: &Ecl, record: &Record, th: &Theme, cx: &mut Context<Ecl>) -> D
         .filter(|n| n.kind == "step")
         .map(|n| s.tasks.name(&record.id, &n.id).to_owned())
         .collect();
-    let can_edit = (ended || unstarted) && crate::tasks_model::can_author(s.tasks.capabilities);
+    let can_edit = (ended || unstarted)
+        && crate::tasks_model::can_author(s.tasks.capabilities)
+        && s.tasks.can_edit_steps(record);
     let can_chat = ended && (record.result.is_some() || !record.results.is_empty());
     let can_review = s.tasks.to_review(record);
     let can_rerun = ended
@@ -2344,7 +2527,8 @@ fn step_detail(s: &Ecl, record: &Record, th: &Theme, cx: &mut Context<Ecl>) -> D
     }
     let mut about = vec![format!(
         "Planning: {}",
-        policy(&record.planning).map_or("unknown", |p| larch_app::task::planning_label(&p))
+        policy(crate::tasks_model::planning_now(&record.planning))
+            .map_or("unknown", |p| larch_app::task::planning_label(&p))
     )];
     let name = |id: &str| (s.mcp.servers.iter().find(|x| x.id == id)).map(|x| x.name.clone());
     about.push(format!(
@@ -2392,12 +2576,15 @@ fn blocks(s: &Ecl, first: NaiveDate, days: i64) -> Vec<Block> {
     ) else {
         return Vec::new();
     };
-    let now = Utc::now().timestamp();
+    let now = Utc::now();
     let mut blocks = Vec::new();
     for item in s.tasks.schedules() {
-        let Some((rule, _)) = s.task_rules.get(&item.id) else {
+        let Some((rule, policy)) = s.task_rules.get(&item.id) else {
             continue;
         };
+        // A run that waits for the user takes the late one's place, unless they queue.
+        let held = policy.overlap == Overlap::Skip && s.tasks.held_by(&item.id).is_some();
+        let owed = owed(rule, policy, next_due(item), now).filter(|_| !held);
         let runs = s.tasks.runs_of(&item.id);
         let ran: Vec<i64> = runs
             .iter()
@@ -2419,7 +2606,8 @@ fn blocks(s: &Ecl, first: NaiveDate, days: i64) -> Vec<Block> {
                 state: crate::tasks_model::block_state(
                     item.enabled,
                     at,
-                    now,
+                    now.timestamp(),
+                    owed,
                     run.map(|r| r.status.as_str()),
                 ),
             });
@@ -2461,6 +2649,35 @@ fn occurrences(rule: &Schedule, ran: &[i64], from: DateTime<Utc>, to: DateTime<U
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// What a run that waits for the user does to its schedule's next times, which `overlap` decides.
+fn held_words(overlap: Option<&Overlap>) -> &'static str {
+    match overlap {
+        Some(Overlap::Parallel { .. }) => "A run waits for you.",
+        Some(Overlap::Queue { .. } | Overlap::BufferLatest) => {
+            "A run waits for you. The next ones are held back until it is finished or stopped."
+        }
+        _ => "A run waits for you. The next times are skipped until it is finished or stopped.",
+    }
+}
+
+/// The first past occurrence (in unix seconds) the service will still make a run for, given when
+/// the rule is `next_due`: none too old for the policy, and only the newest unless it queues or
+/// runs each one.
+fn owed(
+    rule: &Schedule,
+    policy: &Policy,
+    next_due: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<i64> {
+    let fresh = now - chrono::Duration::seconds(policy.freshness_seconds.into());
+    let first = next_due?.max(fresh);
+    let first = match (policy.overlap, policy.catch_up) {
+        (Overlap::Queue { .. } | Overlap::Parallel { .. }, CatchUp::All { .. }) => first,
+        _ => rule.latest_at_or_before(now).ok()??.max(first),
+    };
+    Some(first.timestamp())
 }
 
 /// A block's wash, text, edge and whether its edge is dashed (still to come).
@@ -2658,6 +2875,7 @@ fn grid(
     cx: &mut Context<Ecl>,
 ) -> Div {
     const HOUR: f32 = 36.;
+    const BLOCK: f32 = 46.;
     let first = blocks
         .iter()
         .map(|b| b.minute / 60)
@@ -2767,10 +2985,17 @@ fn grid(
                     );
             }
         }
-        for (n, block) in blocks.iter().enumerate().filter(|(_, b)| b.day == day) {
+        let on_day: Vec<(usize, &Block)> = (blocks.iter().enumerate())
+            .filter(|(_, b)| b.day == day)
+            .collect();
+        let starts: Vec<u32> = on_day.iter().map(|(_, b)| b.minute).collect();
+        let tall = (BLOCK / HOUR * 60.).ceil() as u32;
+        let columns = crate::tasks_model::columns(&starts, tall);
+        for ((n, block), (column, of)) in on_day.into_iter().zip(columns) {
             let (bg, fg, edge, dashed) = block_look(th, block.state);
             let id = block.schedule.clone();
             let picked = open == Some(block.schedule.as_str());
+            let share = 1. / of as f32;
             let time = NaiveTime::from_hms_opt(block.minute / 60, block.minute % 60, 0)
                 .map_or_else(String::new, clock);
             // A week column fits about the goal's first word; the day view has room for all of it.
@@ -2784,46 +3009,50 @@ fn grid(
                     .unwrap_or_default()
                     .to_owned()
             };
+            let shown = div()
+                .id(eid(format_args!("block-{day}-{n}")))
+                .size_full()
+                .px(u(8.))
+                .py(u(5.))
+                .rounded(u(7.))
+                .bg(bg)
+                .text_color(fg)
+                .overflow_hidden()
+                .cursor_pointer()
+                .map(|d| {
+                    if dashed {
+                        d.border_1().border_dashed().border_color(edge)
+                    } else {
+                        d.border_l_4().border_color(edge)
+                    }
+                })
+                .when(picked, |d| d.shadow_sm())
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.tasks.selected = Some(id.clone());
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_size(u(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .child(label),
+                )
+                .child(div().text_size(u(11.5)).opacity(0.85).child(if days == 1 {
+                    format!("{time} · {}", block_word(block.state))
+                } else {
+                    time
+                }));
             col = col.child(
                 div()
-                    .id(eid(format_args!("block-{day}-{n}")))
                     .absolute()
                     .top(u((block.minute as f32 / 60. - first as f32) * HOUR + 2.))
-                    .left(u(5.))
-                    .right(u(5.))
-                    .h(u(46.))
-                    .px(u(8.))
-                    .py(u(5.))
-                    .rounded(u(7.))
-                    .bg(bg)
-                    .text_color(fg)
-                    .overflow_hidden()
-                    .cursor_pointer()
-                    .map(|d| {
-                        if dashed {
-                            d.border_1().border_dashed().border_color(edge)
-                        } else {
-                            d.border_l_4().border_color(edge)
-                        }
-                    })
-                    .when(picked, |d| d.shadow_sm())
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.tasks.selected = Some(id.clone());
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_size(u(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .child(label),
-                    )
-                    .child(div().text_size(u(11.5)).opacity(0.85).child(if days == 1 {
-                        format!("{time} · {}", block_word(block.state))
-                    } else {
-                        time
-                    })),
+                    .h(u(BLOCK))
+                    .left(relative(column as f32 * share))
+                    .w(relative(share))
+                    .px(u(if of == 1 { 5. } else { 2. }))
+                    .child(shown),
             );
         }
         grid = grid.child(col);
@@ -3034,6 +3263,32 @@ fn schedule_detail(s: &Ecl, item: &ScheduledRecord, th: &Theme, cx: &mut Context
                 n => format!("{n} steps"),
             }),
         ));
+    if let Some(run) = s.tasks.held_by(&item.id) {
+        let overlap = s.task_rules.get(&item.id).map(|(_, p)| &p.overlap);
+        let id = run.id.clone();
+        out = out.child(
+            div()
+                .mt(u(16.))
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(u(10.))
+                .text_size(u(14.))
+                .child(div().text_color(th.ember).child(held_words(overlap)))
+                .child(button(
+                    th,
+                    "schedule-held",
+                    "Open the run",
+                    Btn::Outline,
+                    cx.listener(move |s, _, _, cx| {
+                        s.tasks.tab = Tab::Now;
+                        s.tasks.selected = Some(id.clone());
+                        s.tasks.step = None;
+                        cx.notify();
+                    }),
+                )),
+        );
+    }
     let runs = s.tasks.runs_of(&item.id);
     if !runs.is_empty() {
         out = out.child(div().mt(u(16.)).mb(u(4.)).child(eyebrow(th, "Last 5 runs")));
@@ -3050,14 +3305,7 @@ fn schedule_detail(s: &Ecl, item: &ScheduledRecord, th: &Theme, cx: &mut Context
                 "succeeded" => th.ink.into(),
                 _ => th.ink2.into(),
             };
-            let (id, tab) = (
-                run.id.clone(),
-                if run.category == Category::History && !s.tasks.to_review(run) {
-                    Tab::Done
-                } else {
-                    Tab::Now
-                },
-            );
+            let (id, tab) = (run.id.clone(), s.tasks.tab_of(run));
             out = out.child(
                 div()
                     .id(eid(format_args!("sched-run-{}", run.id)))
@@ -3154,13 +3402,14 @@ fn composer(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
     };
     let can_author = crate::tasks_model::can_author(s.tasks.capabilities);
     let editing = s.task_editing.is_some();
-    // A schedule the composer cannot set (an interval, a one-off) keeps its own rule.
-    let fixed = s
-        .task_editing
-        .as_ref()
+    let edited = (s.task_editing.as_ref())
         .and_then(|e| s.task_rules.get(&e.id))
-        .map(|(rule, _)| rule)
-        .filter(|rule| !matches!(rule, Schedule::Calendar { .. }));
+        .map(|(rule, _)| rule);
+    // A schedule the composer cannot set (an interval, a one-off) keeps its own rule.
+    let fixed = edited.filter(|rule| !matches!(rule, Schedule::Calendar { .. }));
+    // The edit keeps the rule's zone, so the time typed is that zone's.
+    let zone = (edited.and_then(|rule| other_zone(rule, here())))
+        .map(|z| div().text_color(th.ink2).child(format!("{z} time")));
     let field = |label: &str, input: AnyElement| {
         div()
             .flex()
@@ -3227,6 +3476,7 @@ fn composer(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                         .when(s.task_repeat, |d| {
                             d.child(div().text_color(th.ink2).child("at"))
                                 .child(div().w(u(120.)).child(boxed(th, s.task_time.clone())))
+                                .children(zone)
                         }),
                 )
                 .when(s.task_repeat, |d| {
@@ -3282,7 +3532,14 @@ fn composer(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
             let days = larch_app::task::weekdays(s.task_days);
             match s.task_time.read(cx).text.trim() {
                 "" => days,
-                at => format!("{days} at {at}"),
+                // As it will be saved: "6" is 6 am.
+                at => match crate::tasks_model::parse_clock(at)
+                    .ok()
+                    .and_then(|(h, m)| NaiveTime::from_hms_opt(h, m, 0))
+                {
+                    Some(time) => format!("{days} at {}", clock(time)),
+                    None => format!("{days} at {at}"),
+                },
             }
         }
         None if s.task_repeat => "Repeats".into(),
@@ -3373,12 +3630,6 @@ fn composer(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                     |s| s.task_planning = "initial".into(),
                 ))
                 .child(choice(
-                    "plan-adaptive",
-                    "Revise as it goes",
-                    s.task_planning == "adaptive",
-                    |s| s.task_planning = "adaptive".into(),
-                ))
-                .child(choice(
                     "plan-disabled",
                     "Just my steps",
                     s.task_planning == "disabled",
@@ -3454,8 +3705,8 @@ fn composer(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                     "Cancel",
                     Btn::Ghost,
                     cx.listener(|s, _, _, cx| {
+                        close_edit(s, cx);
                         s.tasks.composing = false;
-                        s.task_editing = None;
                         cx.notify();
                     }),
                 ))
@@ -3634,48 +3885,357 @@ mod tests {
     }
 
     #[test]
-    fn an_edited_calendar_keeps_its_zone_and_start_on_a_computer_moved_elsewhere() {
-        let york: chrono_tz::Tz = "America/New_York".parse().unwrap();
-        let start = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
-        let saved = Schedule::Calendar {
-            start,
-            time: NaiveTime::from_hms_opt(7, 45, 0).unwrap(),
-            timezone: york,
-            rule_revision: "2025b".into(),
-            days: 0b001_1111,
+    fn an_output_the_card_cut_says_so() {
+        let page = "é".repeat(larch_app::task::RESULT_PREVIEW);
+        assert!(cut_note(&page, true).is_some_and(|n| n.contains("Open as chat")));
+        assert!(cut_note(&page, false).is_some_and(|n| n.contains("When the task ends")));
+        assert_eq!(cut_note(&page[2..], true), None, "all of it");
+    }
+
+    /// The window's app, with nothing behind it.
+    fn app(cx: &mut gpui::TestAppContext) -> (Entity<Ecl>, &mut gpui::VisualTestContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx))
+    }
+
+    /// The builder numbers a field as one step, so it saves as one, however many lines it holds;
+    /// a list pasted into it shows as the steps it makes.
+    #[gpui::test]
+    fn a_step_field_saves_as_one_step_and_a_pasted_list_as_several(cx: &mut gpui::TestAppContext) {
+        use gpui::EntityInputHandler;
+        let (app, cx) = app(cx);
+        let written = "Write a report with:\n- an intro\n- a price table";
+        let goal = "Compare two phones";
+        app.update_in(cx, |s, _, cx| {
+            edit(s, goal, &[written.into()], "initial", &[], None, cx)
+        });
+        cx.run_until_parked();
+        let steps = |cx: &mut gpui::VisualTestContext| {
+            app.update_in(cx, |s, _, cx| composed(s, cx).unwrap().steps)
         };
-        let angeles = "America/Los_Angeles".parse().ok();
-        let eight = NaiveTime::from_hms_opt(8, 0, 0).unwrap();
+        assert_eq!(steps(cx), [written]);
+        let type_in = |cx: &mut gpui::VisualTestContext, text: &str| {
+            app.update_in(cx, |s, w, cx| {
+                let field = s.task_steps[0].clone();
+                field.update(cx, |i, cx| i.replace_text_in_range(None, text, w, cx));
+            });
+            cx.run_until_parked();
+        };
+        type_in(cx, "\n");
+        type_in(cx, "- a photo");
+        assert_eq!(steps(cx), [format!("{written}\n- a photo")]);
+        type_in(cx, " of each\nCheck the prices\nSend it");
         assert_eq!(
-            calendar_rule(Some(&saved), angeles, eight, 0b000_0001),
-            Some(Schedule::Calendar {
-                start,
-                time: eight,
-                timezone: york,
-                rule_revision: "2025b".into(),
-                days: 0b000_0001
-            })
+            steps(cx),
+            [
+                &format!("{written}\n- a photo of each"),
+                "Check the prices",
+                "Send it"
+            ]
         );
+    }
+
+    /// Undo brings a step of several lines back as the one step it was, not as a pasted list.
+    #[gpui::test]
+    fn undo_brings_a_step_back_whole(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(crate::input::bindings()));
+        let (app, cx) = app(cx);
+        let written = "Write a report with:\n- an intro\n- a price table";
+        app.update_in(cx, |s, _, cx| {
+            s.page = crate::ui::Page::Tasks;
+            edit(
+                s,
+                "Compare two phones",
+                &[written.into()],
+                "initial",
+                &[],
+                None,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, w, cx| w.focus(&s.task_steps[0].focus_handle(cx)));
+        let steps =
+            |cx: &mut gpui::VisualTestContext| app.update_in(cx, |s, _, cx| fields(s, cx).steps);
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        cx.simulate_keystrokes(&format!("{m}-a backspace"));
+        assert_eq!(steps(cx), [""]);
+        cx.simulate_keystrokes(&format!("{m}-z"));
+        assert_eq!(steps(cx), [written]);
+        cx.simulate_keystrokes(&format!("{m}-shift-z {m}-z"));
+        assert_eq!(steps(cx), [written]);
+    }
+
+    /// A task saved to revise its plan opens as what it does: it plans first, and saves.
+    #[gpui::test]
+    fn a_task_saved_as_adaptive_opens_as_plan_first(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = app(cx);
+        app.update_in(cx, |s, _, cx| {
+            edit(s, "Find evidence", &[], "adaptive", &[], None, cx);
+            assert_eq!(composed(s, cx).unwrap().planning, "initial");
+            edit(s, "Sort it", &["sort".into()], "disabled", &[], None, cx);
+            assert_eq!(composed(s, cx).unwrap().planning, "disabled");
+        });
+    }
+
+    /// An edit borrows the new task's fields: what was typed there came back as the other task's
+    /// text, and an edit left by a click on another task was lost.
+    #[gpui::test]
+    fn an_edit_gives_the_new_task_back_its_fields(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = app(cx);
+        app.update_in(cx, |s, _, cx| {
+            let typed = NewTask {
+                goal: "Plan a trip".into(),
+                steps: vec!["Find flights".into(), "Find a hotel".into()],
+                done_when: "names a price".into(),
+                planning: "disabled".into(),
+                repeat: false,
+                days: 0b000_0011,
+                time: "6 pm".into(),
+            };
+            fill(s, typed.clone(), cx);
+            let daily = daily();
+            let rule = (saved("UTC", 7, 45), Policy::default());
+            s.task_rules = [("daily".to_owned(), rule)].into();
+            let open = |s: &mut Ecl, item: &ScheduledRecord, cx: &mut Context<Ecl>| {
+                let item = item.clone();
+                edit(
+                    s,
+                    &item.goal,
+                    &item.steps,
+                    &item.planning,
+                    &item.acceptance,
+                    Some(item.clone()),
+                    cx,
+                )
+            };
+            open(s, &daily, cx);
+            let shown = fields(s, cx);
+            assert_eq!(
+                (shown.goal.as_str(), shown.time.as_str(), shown.repeat),
+                ("Find evidence", "7:45 am", true)
+            );
+            // Left for another view, and opened again after a run moved the schedule on.
+            s.task_goal
+                .update(cx, |i, cx| i.set_text("Find more evidence", cx));
+            s.tasks.composing = false;
+            let ran = ScheduledRecord {
+                revision: 3,
+                ..daily.clone()
+            };
+            open(s, &ran, cx);
+            assert_eq!(fields(s, cx).goal, "Find more evidence");
+            assert!(s.tasks.composing);
+            assert_eq!(s.task_editing.as_ref().map(|e| e.revision), Some(3));
+            // Another task's edit takes the fields, and still knows the new task.
+            edit(s, "Tidy up", &["sort".into()], "initial", &[], None, cx);
+            assert_eq!(
+                (fields(s, cx).goal.as_str(), fields(s, cx).repeat),
+                ("Tidy up", false)
+            );
+            assert!(s.task_editing.is_none());
+            close_edit(s, cx);
+            assert_eq!(fields(s, cx), typed, "closed");
+            open(s, &daily, cx);
+            empty_composer(s, cx);
+            assert_eq!(fields(s, cx), typed, "saved");
+            assert!(s.task_editing.is_none());
+            // With no edit open, a save empties the new task and keeps its day and time.
+            empty_composer(s, cx);
+            let empty = NewTask {
+                goal: String::new(),
+                steps: vec![],
+                done_when: String::new(),
+                ..typed
+            };
+            assert_eq!(fields(s, cx), empty);
+        });
+    }
+
+    /// A run whose steps and tool calls move its revision `moves` times, once after each read,
+    /// answers Stop as the service does; says how often it was sent and whether it stopped.
+    fn stop_a_moving_run(moves: u32, ends: bool) -> (Result<(), String>, u32, bool) {
+        use larch_task::types::{Command, CommandEnvelope, WorkflowDefinition};
+        let definition: WorkflowDefinition = serde_json::from_value(serde_json::json!({
+            "version": 1, "goal": "Find evidence", "planning_policy": "initial",
+            "grants": ["mcp.web"],
+        }))
+        .unwrap();
+        let run = std::cell::RefCell::new(RunState::new("run".into(), definition).unwrap());
+        // The page saw revision 0; a tool call has moved the run since.
+        run.borrow_mut().revision = 1;
+        let (sent, moved) = (std::cell::Cell::new(0), std::cell::Cell::new(1));
+        let command = TaskCommand {
+            version: TASK_API_VERSION,
+            run_id: "run".into(),
+            command_id: "stop".into(),
+            expected_revision: 0,
+            control: TaskControl::Cancel,
+        };
+        let send = |c: TaskCommand| {
+            sent.set(sent.get() + 1);
+            let envelope = CommandEnvelope {
+                id: c.command_id,
+                expected_revision: c.expected_revision,
+                command: Command::Cancel,
+            };
+            let (next, _, _) = larch_task::reducer::apply(&run.borrow(), &envelope)?;
+            *run.borrow_mut() = next;
+            Ok(())
+        };
+        let read = |_: &str| {
+            if ends {
+                run.borrow_mut().status = RunStatus::Succeeded;
+            }
+            let shown = run.borrow().clone();
+            if moved.get() < moves {
+                moved.set(moved.get() + 1);
+                run.borrow_mut().revision += 1;
+            }
+            Ok(Some(shown))
+        };
+        let answer = stop(command, send, read);
+        let stopped = run.borrow().status == RunStatus::Cancelled;
+        (answer, sent.get(), stopped)
+    }
+
+    #[test]
+    fn stop_follows_a_run_that_moves_on() {
+        assert_eq!(stop_a_moving_run(1, false), (Ok(()), 2, true));
+        assert_eq!(stop_a_moving_run(3, false), (Ok(()), 4, true));
+        // Past its tries it says the task goes on, rather than that it was stopped.
+        let (answer, sent, stopped) = stop_a_moving_run(9, false);
+        assert!(answer.unwrap_err().contains("still going"));
+        assert_eq!((sent, stopped), (4, false));
+        // A run that ended by itself needs no Stop.
+        assert_eq!(stop_a_moving_run(1, true), (Ok(()), 1, false));
+    }
+
+    /// A schedule that is on, as the list holds it.
+    fn daily() -> ScheduledRecord {
+        ScheduledRecord {
+            id: "daily".into(),
+            revision: 2,
+            goal: "Find evidence".into(),
+            steps: vec!["collect".into()],
+            planning: "initial".into(),
+            scope: vec![],
+            acceptance: vec!["cites each paper".into()],
+            schedule: String::new(),
+            next_due: None,
+            enabled: true,
+            catch_up: String::new(),
+            overlap: String::new(),
+        }
+    }
+
+    /// The service's own words for it were "activity execution is not configured".
+    #[gpui::test]
+    fn turning_a_schedule_on_without_a_model_says_to_load_one(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = app(cx);
+        app.update_in(cx, |s, _, cx| {
+            let off = ScheduledRecord {
+                enabled: false,
+                ..daily()
+            };
+            let said = |s: &Ecl| s.toast.as_ref().map(|t| t.text.contains("Load a model"));
+            s.tasks.capabilities.execution = false;
+            toggle_schedule(s, off.clone(), cx);
+            assert_eq!(said(s), Some(true));
+            // Turning one off needs no model, and with a model both reach the service.
+            toggle_schedule(s, daily(), cx);
+            assert_eq!(said(s), Some(false));
+            s.say("");
+            s.tasks.capabilities.execution = true;
+            toggle_schedule(
+                s,
+                ScheduledRecord {
+                    id: "x".into(),
+                    ..off
+                },
+                cx,
+            );
+            assert_eq!(said(s), Some(false));
+        });
+    }
+
+    /// A daily rule at `h`:`m` from 2 November 2026, saved by an app with older zone rules.
+    fn saved(timezone: &str, h: u32, m: u32) -> Schedule {
+        Schedule::Calendar {
+            start: NaiveDate::from_ymd_opt(2026, 11, 2).unwrap(),
+            time: NaiveTime::from_hms_opt(h, m, 0).unwrap(),
+            timezone: timezone.parse().unwrap(),
+            rule_revision: "2024a".into(),
+            days: larch_task::schedule::EVERY_DAY,
+        }
+    }
+
+    #[test]
+    fn an_edited_calendar_keeps_its_zone_on_a_computer_moved_elsewhere() {
+        let saved = saved("America/New_York", 7, 45);
+        let angeles: Option<chrono_tz::Tz> = "America/Los_Angeles".parse().ok();
+        let now = DateTime::from_timestamp(1_794_580_200, 0).unwrap(); // Fri 13 Nov, 9:30 in New York
+        let at = |h, m| NaiveTime::from_hms_opt(h, m, 0).unwrap();
+        let edit = |time, days| match calendar_rule(Some(&saved), angeles, now, time, days) {
+            Some(Schedule::Calendar {
+                start, timezone, ..
+            }) => (start.day(), timezone.name()),
+            other => panic!("{other:?}"),
+        };
+        // A new goal alone leaves the rule's first day; a new time or day counts from the edit.
+        assert_eq!(edit(at(7, 45), 0b111_1111), (2, "America/New_York"));
+        assert_eq!(edit(at(18, 0), 0b111_1111), (13, "America/New_York"));
+        assert_eq!(edit(at(8, 0), 0b111_1111), (14, "America/New_York"));
+        assert_eq!(edit(at(7, 45), 0b001_1111), (14, "America/New_York"));
         // A new rule takes this computer's zone, and needs one.
         assert!(
-            matches!(calendar_rule(None, angeles, eight, 1), Some(Schedule::Calendar { timezone, .. }) if Some(timezone) == angeles)
+            matches!(calendar_rule(None, angeles, now, at(8, 0), 1), Some(Schedule::Calendar { timezone, .. }) if Some(timezone) == angeles)
         );
-        assert_eq!(calendar_rule(None, None, eight, 1), None);
+        assert_eq!(calendar_rule(None, None, now, at(8, 0), 1), None);
+    }
+
+    /// The list and the editor name a schedule's zone once the computer is in another one.
+    #[test]
+    fn a_schedule_from_another_time_zone_names_it() {
+        let rule = saved("America/New_York", 7, 45);
+        let zone = |name: &str| name.parse::<chrono_tz::Tz>().ok();
+        assert_eq!(
+            label_from(&rule, zone("America/Los_Angeles")),
+            "Every day · 7:45 am (America/New_York)"
+        );
+        let home = zone("America/New_York");
+        assert_eq!(label_from(&rule, home), "Every day · 7:45 am");
+        assert_eq!(other_zone(&rule, home), None);
+        assert_eq!(other_zone(&rule, None), home, "an unknown zone says so");
+    }
+
+    /// The service runs only a rule that names the zone rules it was built with, so an edit must
+    /// not hand an older app's name back to it.
+    #[test]
+    fn an_edit_renews_the_zone_rules_so_the_service_takes_it() {
+        let now = DateTime::from_timestamp(1_794_580_200, 0).unwrap();
+        let saved = saved("America/New_York", 7, 45);
+        assert!(saved.next_at_or_after(now).is_err(), "older zone rules");
+        let time = NaiveTime::from_hms_opt(7, 45, 0).unwrap();
+        let edited = calendar_rule(Some(&saved), None, now, time, 0b111_1111).unwrap();
+        assert!(edited.next_at_or_after(now).unwrap().is_some());
     }
 
     #[test]
     fn runs_from_before_an_edit_stay_on_the_calendar() {
-        let utc: chrono_tz::Tz = "UTC".parse().unwrap();
         let day = |d| NaiveDate::from_ymd_opt(2026, 11, d).unwrap();
         let at = |d, h| day(d).and_hms_opt(h, 0, 0).unwrap().and_utc();
-        // Edited on Friday the 13th: from then, daily at 10:00. It ran Wednesday and Thursday at 9.
-        let rule = Schedule::Calendar {
-            start: day(13),
-            time: NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
-            timezone: utc,
-            rule_revision: "2025b".into(),
-            days: larch_task::schedule::EVERY_DAY,
+        let edit = |kept: Option<&Schedule>, now, h| {
+            let time = NaiveTime::from_hms_opt(h, 0, 0).unwrap();
+            let days = larch_task::schedule::EVERY_DAY;
+            calendar_rule(kept, Some(chrono_tz::UTC), now, time, days).unwrap()
         };
+        // Daily at 9:00 from the 2nd; made 10:00 on Friday the 13th, after two runs that week.
+        let rule = edit(Some(&saved("UTC", 9, 0)), at(13, 8), 10);
         let ran = [
             at(11, 9).timestamp(),
             at(12, 9).timestamp(),
@@ -3685,5 +4245,54 @@ mod tests {
             occurrences(&rule, &ran, at(9, 0), at(16, 0)),
             [at(11, 9), at(12, 9), at(13, 10), at(14, 10), at(15, 10)].map(|t| t.timestamp())
         );
+        // One made in the afternoon for a time in the morning never had that morning's run.
+        let rule = edit(None, at(13, 15), 7);
+        assert_eq!(
+            occurrences(&rule, &[], at(13, 0), at(15, 0)),
+            [at(14, 7).timestamp()]
+        );
+    }
+
+    /// The app's own schedules skip a time that comes due while a run waits; they do not queue it.
+    #[test]
+    fn a_waiting_run_says_what_becomes_of_the_next_times() {
+        let words = held_words(Some(&Policy::default().overlap));
+        assert!(words.contains("skipped") && !words.contains("held back"));
+        assert!(held_words(Some(&Overlap::Queue { max_queued: 5 })).contains("held back"));
+    }
+
+    /// A run that is late because the one worker is busy is still to come. After days with no
+    /// model loaded only the newest one is, and none older than the policy starts.
+    #[test]
+    fn a_late_run_is_owed_until_the_service_has_dealt_with_it() {
+        let at = |d, h| {
+            let day = NaiveDate::from_ymd_opt(2026, 11, d).unwrap();
+            day.and_hms_opt(h, 0, 0).unwrap().and_utc()
+        };
+        let rule = calendar_rule(
+            None,
+            Some(chrono_tz::UTC),
+            at(9, 0),
+            NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+            larch_task::schedule::EVERY_DAY,
+        )
+        .unwrap();
+        let latest = Policy::default();
+        let owes = |policy: &Policy, due, now| owed(&rule, policy, Some(due), now);
+        let nine = |d| Some(at(d, 9).timestamp());
+        assert_eq!(owes(&latest, at(13, 9), at(13, 10)), nine(13));
+        assert_eq!(owes(&latest, at(10, 9), at(13, 10)), nine(13));
+        assert!(owes(&latest, at(14, 9), at(13, 10)) > nine(13), "it ran");
+        let each = Policy {
+            overlap: Overlap::Queue { max_queued: 5 },
+            catch_up: CatchUp::All { max: 5 },
+            freshness_seconds: 3 * 86_400,
+        };
+        assert_eq!(owes(&each, at(11, 9), at(13, 10)), nine(11));
+        assert_eq!(
+            owes(&each, at(9, 9), at(13, 10)),
+            Some(at(10, 10).timestamp())
+        );
+        assert_eq!(owed(&rule, &latest, None, at(13, 10)), None);
     }
 }

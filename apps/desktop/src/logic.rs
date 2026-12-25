@@ -66,10 +66,15 @@ pub fn making_left(frac: f64, secs: f64) -> String {
     if frac < 0.02 || secs <= 0. {
         return pct;
     }
-    let left = secs * (1. - frac) / frac;
-    match left < 90. {
-        true => format!("{pct} · {left:.0} s left"),
-        false => format!("{pct} · {:.0} min left", left / 60.),
+    format!("{pct} · {}", time_left(secs * (1. - frac) / frac))
+}
+
+/// The time left of a download or of a faster version being made: "45 s left", "3 min left".
+pub fn time_left(secs: f64) -> String {
+    match secs {
+        ..90. => format!("{secs:.0} s left"),
+        ..7200. => format!("{:.0} min left", secs / 60.),
+        _ => format!("{:.0} h left", secs / 3600.),
     }
 }
 
@@ -97,7 +102,7 @@ pub fn gb(b: u64) -> String {
 
 /// A count as "2.1M", "640k" or "12".
 pub fn fmt_k(n: u64) -> String {
-    if n >= 1_000_000 {
+    if n >= 999_500 {
         format!("{:.1}M", n as f64 / 1e6)
     } else if n >= 1000 {
         format!("{}k", (n as f64 / 1e3).round())
@@ -478,14 +483,14 @@ macro_rules! re {
         static $name: LazyLock<Regex> = LazyLock::new(|| Regex::new($re).expect("a valid regex"));
     };
 }
-re!(FENCE, r"^\s*(```|~~~)");
+re!(FENCE, r"^\s*(?:`{3,}[^`]*$|~~~)");
 re!(SOURCES, r"(?i)^(?:#{1,4}\s+)?Sources\s*:?\s*$");
 re!(UNVERIFIED, r"(?i)^(?:#{1,4}\s+)?Could not verify\s*:?\s*$");
 re!(
     SOURCE,
     r#"^\[(\d+)\]\s+(.*?)(https?://\S+?)(?:,?\s+["“]([\s\S]*)["”])?\s*$"#
 );
-re!(HEADING, r"^(#{1,4})\s+(.+)$");
+re!(HEADING, r"^(#{1,6})\s+(.+?)(?:\s+#+)?\s*$");
 re!(PAPER, r"^\[(\d+)\]\s+(.+?)( \(key parts read\))?$");
 re!(
     WARN,
@@ -1238,7 +1243,7 @@ pub fn reply_words(text: &str) -> String {
                 let l = line.trim();
                 (l.len() < n || !l.bytes().all(|b| b == ch)).then_some((ch, n))
             }
-            None => (MD_FENCE.captures(line)).map(|f| (f[1].as_bytes()[0], f[1].len())),
+            None => fence(line).map(|(ch, n, _)| (ch, n)),
         };
     }
     match open {
@@ -1357,10 +1362,36 @@ re!(
 re!(TABLE_SEP, r"^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$");
 re!(QUOTE, r"^\s{0,3}> ?");
 
-/// A line that opens a display formula: the formula, and whether it closed on the line.
+/// The code fence `line` opens: its character, its length and its language. Backticks with
+/// another after them on the line hold code in a sentence and open none, as CommonMark has it.
+fn fence(line: &str) -> Option<(u8, usize, String)> {
+    let f = MD_FENCE.captures(line)?;
+    let ch = f[1].as_bytes()[0];
+    let rest = &line[f.get(1)?.end()..];
+    (ch == b'~' || !rest.contains('`')).then(|| (ch, f[1].len(), f[2].to_owned()))
+}
+
+/// Whether `t`, between two `$$`, stands between price levels (`$$–$$`, `($$) and ($$)`) and is
+/// no formula.
+fn between_prices(t: &str) -> bool {
+    t.starts_with(')')
+        || t.ends_with('(')
+        || !t.contains(|c: char| c.is_alphanumeric() || c == '\\')
+}
+
+/// Whether `t`, between two `$$` on lines of their own, is text between price levels and no
+/// formula: it has words and none of a formula's signs.
+fn between_levels(t: &str) -> bool {
+    !t.contains(['\\', '^', '_', '=', '{', '+', '<', '>'])
+        && !t.chars().all(char::is_alphanumeric)
+        && (t.split_whitespace()).any(|w| w.chars().filter(|c| c.is_alphabetic()).count() > 2)
+}
+
+/// A line that opens a display formula: the formula, and whether it closed on the line. Three
+/// dollars or more are a price level, and so are the `$$` beside them.
 fn math_open(t: &str) -> Option<(String, bool)> {
     let t = t.trim();
-    let (open, close) = if t.starts_with("$$") {
+    let (open, close) = if t.starts_with("$$") && !t.contains("$$$") {
         ("$$", "$$")
     } else if t.starts_with(r"\[") {
         (r"\[", r"\]")
@@ -1371,6 +1402,7 @@ fn math_open(t: &str) -> Option<(String, bool)> {
     match rest.find(close) {
         // `$$x$$ and more` is a line of text with math in it.
         Some(i) if !rest[i + close.len()..].trim().is_empty() => None,
+        Some(i) if open == "$$" && between_prices(rest[..i].trim()) => None,
         Some(i) => Some((rest[..i].to_owned(), true)),
         None => Some((rest.to_owned(), false)),
     }
@@ -1380,8 +1412,9 @@ fn math_open(t: &str) -> Option<(String, bool)> {
 /// closing line, and the line after it. None when it never closes: while a reply streams the
 /// formula shows as its source until the close arrives (drawing each partial formula would keep
 /// an image per token), and in a finished reply a stray `$$` stays text rather than turning the
-/// rest of the reply into one formula.
-fn math_block(lines: &[&str], i: usize) -> Option<(String, String, usize)> {
+/// rest of the reply into one formula. `unclosed` is set once no `\]` is left below: a reply
+/// stuck on `\[` is then not read to its end again for each one (a `$$` closes the last).
+fn math_block(lines: &[&str], i: usize, unclosed: &mut bool) -> Option<(String, String, usize)> {
     let (first, closed) = math_open(lines[i])?;
     if closed {
         return Some((first.trim().to_owned(), String::new(), i + 1));
@@ -1391,27 +1424,60 @@ fn math_block(lines: &[&str], i: usize) -> Option<(String, String, usize)> {
     } else {
         r"\]"
     };
+    if close == r"\]" && *unclosed {
+        return None;
+    }
+    // A legend's `$$ = moderate` opens nothing: a formula begun on the `$$` line has no blank
+    // line, but for one that holds TeX.
+    let legend = close == "$$" && !first.trim().is_empty() && !first.contains('\\');
     let mut body = vec![first];
     for (j, l) in lines.iter().enumerate().skip(i + 1) {
+        if legend && l.trim().is_empty() || close == "$$" && l.contains("$$$") {
+            return None;
+        }
         if let Some(k) = l.find(close) {
             body.push(l[..k].to_owned());
+            let tex = body.join("\n").trim().to_owned();
+            if close == "$$" && (between_prices(&tex) || between_levels(&tex)) {
+                return None;
+            }
             let after = l[k + close.len()..].trim().to_owned();
-            return Some((body.join("\n").trim().to_owned(), after, j + 1));
+            return Some((tex, after, j + 1));
         }
         body.push((*l).to_owned());
     }
+    *unclosed |= close == r"\]";
     None
 }
 
 fn block_start(t: &str) -> bool {
-    MD_FENCE.is_match(t)
-        || HEADING.is_match(t) && t.chars().take_while(|c| *c == '#').count() <= 4
+    fence(t).is_some()
+        || HEADING.is_match(t)
         || RULE.is_match(t)
         || QUOTE.is_match(t)
         || math_open(t).is_some()
 }
 
-/// A table row's cells: split on `|` outside code, its outer pipes dropped.
+/// Whether a table's header and the rule under it start at `lines[i]`.
+fn table_at(lines: &[&str], i: usize) -> bool {
+    lines[i].contains('|')
+        && (lines.get(i + 1)).is_some_and(|n| TABLE_SEP.is_match(n) && n.contains(['|', ':']))
+}
+
+/// Where the text before the `<br>` that ends `cell` stops.
+fn before_br(cell: &str) -> Option<usize> {
+    let ends = |tag: &str| {
+        let at = cell.len().checked_sub(tag.len())?;
+        (cell.as_bytes()[at..].eq_ignore_ascii_case(tag.as_bytes())).then_some(at)
+    };
+    let at = ends("<br>")
+        .or_else(|| ends("<br/>"))
+        .or_else(|| ends("<br />"))?;
+    Some(cell[..at].trim_end_matches(' ').len())
+}
+
+/// A table row's cells: split on `|` outside code, its outer pipes dropped, each `<br>` outside
+/// code a new line (Markdown has no other way to break a cell's line).
 fn cells(line: &str) -> Vec<String> {
     let t = line.trim();
     let t = t.strip_prefix('|').unwrap_or(t);
@@ -1422,7 +1488,7 @@ fn cells(line: &str) -> Vec<String> {
     };
     let mut out = vec![String::new()];
     let (mut code, mut esc) = (false, false);
-    for c in t.chars() {
+    for (i, c) in t.char_indices() {
         let cell = out.last_mut().expect("one cell at least");
         match c {
             '|' if !code && !esc => out.push(String::new()),
@@ -1431,9 +1497,18 @@ fn cells(line: &str) -> Vec<String> {
                 cell.push('|');
             }
             '`' => {
-                code = !code;
+                // Code opens only where it closes: "Ctrl+`" is a key.
+                code = !code && t[i + 1..].contains('`');
                 cell.push(c);
             }
+            '>' if !code => {
+                cell.push(c);
+                if let Some(before) = before_br(cell) {
+                    cell.truncate(before);
+                    cell.push('\n');
+                }
+            }
+            ' ' if cell.ends_with('\n') => {}
             _ => cell.push(c),
         }
         esc = c == '\\';
@@ -1447,38 +1522,44 @@ pub fn md_blocks(text: &str) -> Vec<Block> {
     let lines: Vec<&str> = text.split('\n').collect();
     let mut out = Vec::new();
     let mut i = 0;
+    let mut unclosed = false;
     while i < lines.len() {
         let t = lines[i];
         if t.trim().is_empty() {
             i += 1;
             continue;
         }
-        if let Some(f) = MD_FENCE.captures(t) {
-            let (ch, n) = (f[1].as_bytes()[0], f[1].len());
+        if let Some((ch, n, lang)) = fence(t) {
             let mut j = i + 1;
+            // The indent of the list step it stands under is not the code's; code that does not
+            // have it, under a fence that does, stays as written.
+            let indent = &t[..t.len() - t.trim_start().len()];
+            let code = lines[j..].iter().find(|l| !l.trim().is_empty());
+            let indent = match code {
+                Some(l) if l.starts_with(indent) => indent,
+                _ => "",
+            };
             let mut body = Vec::new();
             while j < lines.len() {
                 let l = lines[j].trim();
                 if l.len() >= n && l.bytes().all(|b| b == ch) {
                     break;
                 }
-                body.push(lines[j]);
+                let same = (lines[j].chars().zip(indent.chars())).take_while(|(a, b)| a == b);
+                body.push(&lines[j][same.map(|(c, _)| c.len_utf8()).sum()..]);
                 j += 1;
             }
             let body = body.join("\n");
             // A ```math fence still open shows as code until it closes (`math_block`).
-            out.push(if &f[2] == "math" && j < lines.len() {
+            out.push(if lang == "math" && j < lines.len() {
                 Block::Math(body)
             } else {
-                Block::Code {
-                    lang: f[2].to_owned(),
-                    body,
-                }
+                Block::Code { lang, body }
             });
             i = j + 1;
             continue;
         }
-        if let Some((tex, after, next)) = math_block(&lines, i) {
+        if let Some((tex, after, next)) = math_block(&lines, i, &mut unclosed) {
             out.push(Block::Math(tex));
             if !after.is_empty() {
                 out.push(Block::Para(vec![after]));
@@ -1508,11 +1589,7 @@ pub fn md_blocks(text: &str) -> Vec<Block> {
             out.push(Block::Quote(quote));
             continue;
         }
-        if t.contains('|')
-            && lines
-                .get(i + 1)
-                .is_some_and(|n| TABLE_SEP.is_match(n) && n.contains(['|', ':']))
-        {
+        if table_at(&lines, i) {
             let head = cells(t);
             let align = cells(lines[i + 1])
                 .iter()
@@ -1550,7 +1627,7 @@ pub fn md_blocks(text: &str) -> Vec<Block> {
                     }
                     break;
                 }
-                if k > i && block_start(ln.trim_start()) {
+                if k > i && (block_start(ln.trim_start()) || table_at(&lines, k)) {
                     break;
                 }
                 if let Some(m) = LI.captures(ln) {
@@ -1590,12 +1667,7 @@ pub fn md_blocks(text: &str) -> Vec<Block> {
                 break;
             }
             // A table starts under the line before it, not under the paragraph.
-            if k > i
-                && ln.contains('|')
-                && lines
-                    .get(k + 1)
-                    .is_some_and(|n| TABLE_SEP.is_match(n) && n.contains(['|', ':']))
-            {
+            if k > i && table_at(&lines, k) {
                 break;
             }
             para.push(ln.to_owned());
@@ -1619,15 +1691,68 @@ pub enum Span {
     Link(String),
     /// Inline math, as Unicode (`math::unicode`), and its TeX source.
     Math(String),
+    /// Marks inside one another, the outermost first: `**[a](url)**` is bold and a link.
+    Nested(Vec<Span>),
 }
 
+impl Span {
+    /// The marks on the span's text, one unless they nest.
+    pub fn marks(&self) -> &[Span] {
+        match self {
+            Span::Nested(marks) => marks,
+            mark => std::slice::from_ref(mark),
+        }
+    }
+}
+
+/// How deep marks nest; deeper ones show as written, so no reply can overflow the stack.
+const MARK_DEPTH: usize = 4;
+
+// Emphasis has no space just inside its marks (CommonMark): `5 * 3 * 2`, `*.log and *.tmp` and
+// `x ** 2` keep their stars. It may hold the other kind, code and spaced stars: `*a **b***`,
+// `**5 * 3**`. One slip is common enough to read as meant: `**Total: ** 5`.
 re!(
     INLINE,
-    r"`([^`\n]+)`|\*\*([^*\n]+)\*\*|(^|[\s(])[*_]([^*_\n]+)[*_]([\s).,;:!?]|$)|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|~~([^~\n]+)~~|\$\$([^$\n]+)\$\$|\\\((.+?)\\\)|\\\$|\$([^\s$](?:[^$\n]*[^\s$\\])?)\$|\$[ \t]+([^\s$](?:[^$\n]*[^\s$\\])?)[ \t]+\$"
+    concat!(
+        r"(`{2,}[^\n]+?`{2,}|`[^`\n]+`)",
+        r"|(^|[\s(])(\*(?:\*\*[^*]+\*\*|[^*\s])(?:(?:`[^`\n]+`|\*\*|\s\*\s|[^*])*[^*\s](?:\*\*)?)?\*|_[^_\s](?:[^_]*[^_\s])?_)([\s).,;:!?]|$)",
+        r"|\*\*([^*\s][^*\n]*:[ \t]+|\*?[^*\s](?:(?:`[^`\n]+`|\s\*\*\s|\*?[^*])*\*?[^*\s])?\*?)\*\*",
+        r#"|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\)|~~([^~\n]+)~~"#,
+        r"|\$\$([^$\n]+)\$\$|\\\((.+?)\\\)|\\\$|\$([^\s$](?:[^$\n]*[^\s$\\])?)\$|\$[ \t]+([^\s$](?:[^$\n]*[^\s$\\])?)[ \t]+\$"
+    )
 );
 
 /// A line split into spans: inline code, bold, italics, struck text, links and inline math.
 pub fn spans(s: &str) -> Vec<(String, Span)> {
+    spans_at(s, 0)
+}
+
+/// Whether `t`, between stars, stands between two globs or arguments and is no emphasis:
+/// `a/**/b and c/**/d`, `COUNT(*) not SUM(*)`, `f(**x) or g(**y)`.
+fn between_stars(t: &str) -> bool {
+    let t = t.trim_matches('*');
+    t.starts_with(')') || t.ends_with('(') || t.starts_with('/') && t.ends_with('/')
+}
+
+/// How many backticks `s` opens with, and where the next run of just as many starts on its line:
+/// the code between them may hold runs of another length (CommonMark).
+fn code_end(s: &str) -> (usize, Option<usize>) {
+    let run = |s: &str| s.bytes().take_while(|b| *b == b'`').count();
+    let n = run(s);
+    let s = s.split('\n').next().unwrap_or_default();
+    let mut at = n;
+    while let Some(i) = s[at..].find('`') {
+        at += i;
+        match run(&s[at..]) {
+            m if m == n => return (n, Some(at)),
+            m => at += m,
+        }
+    }
+    (n, None)
+}
+
+/// `spans` of `s`, which stands inside `depth` marks.
+fn spans_at(s: &str, depth: usize) -> Vec<(String, Span)> {
     let mut out: Vec<(String, Span)> = Vec::new();
     let mut push = |t: &str, k: Span| {
         if t.is_empty() {
@@ -1638,28 +1763,58 @@ pub fn spans(s: &str) -> Vec<(String, Span)> {
             _ => out.push((t.to_owned(), k)),
         }
     };
+    // What stands inside `mark`, each part with its own marks too.
+    let inside = |s: &str, mark: Span| -> Vec<(String, Span)> {
+        if depth == MARK_DEPTH {
+            return vec![(s.to_owned(), mark)];
+        }
+        (spans_at(s, depth + 1).into_iter())
+            .map(|(t, k)| match (&mark, k) {
+                (Span::Plain, k) => (t, k),
+                (_, Span::Plain) => (t, mark.clone()),
+                (_, k) => (t, Span::Nested([mark.marks(), k.marks()].concat())),
+            })
+            .collect()
+    };
     let mut at = 0;
-    for m in INLINE.captures_iter(s) {
+    while let Some(m) = INLINE.captures_at(s, at) {
         let whole = m.get(0).expect("whole match");
         push(&s[at..whole.start()], Span::Plain);
         let g = |i: usize| m.get(i).map_or("", |g| g.as_str());
+        let (mut parts, mut end) = (Vec::new(), whole.end());
         if m.get(1).is_some() {
-            push(g(1), Span::Code);
-        } else if m.get(2).is_some() {
-            push(g(2), Span::Bold);
-        } else if m.get(4).is_some() {
-            push(g(3), Span::Plain);
-            push(g(4), Span::Italic);
-            push(g(5), Span::Plain);
+            let from = whole.start();
+            let (n, close) = code_end(&s[from..]);
+            if let Some(close) = close {
+                // Two backticks or more hold code with a backtick in it, a space at each end.
+                let code = &s[from + n..from + close];
+                let bare = code.strip_prefix(' ').and_then(|c| c.strip_suffix(' '));
+                let bare = bare.filter(|c| !c.trim().is_empty());
+                push(bare.unwrap_or(code), Span::Code);
+                end = from + close + n;
+            } else {
+                end = from + n;
+                push(&s[from..end], Span::Plain);
+            }
+        } else if let Some(t) = m.get(3).or(m.get(5)).filter(|t| between_stars(t.as_str())) {
+            // Read on after its opening stars.
+            let t = t.as_str();
+            end = m.get(3).or(m.get(5)).expect("matched").start();
+            end += t.len() - t.trim_start_matches('*').len();
+            push(&s[whole.start()..end], Span::Plain);
+        } else if m.get(3).is_some() {
+            push(g(2), Span::Plain);
+            parts = inside(&g(3)[1..g(3).len() - 1], Span::Italic);
+            // The space after it may stand before the next one: `*a* *b*`.
+            end = m.get(4).expect("matched").start();
+        } else if m.get(5).is_some() {
+            parts = inside(g(5), Span::Bold);
         } else if m.get(6).is_some() {
             // Only a web page opens on a click: a model (or a page it read) can write any address,
             // and `file:`, `ms-settings:` or a program's path would open or run it.
-            match web_url(g(7)) {
-                Some(url) => push(g(6), Span::Link(url)),
-                None => push(g(6), Span::Plain),
-            }
+            parts = inside(g(6), web_url(g(7)).map_or(Span::Plain, Span::Link));
         } else if m.get(8).is_some() {
-            push(g(8), Span::Strike);
+            parts = inside(g(8), Span::Strike);
         } else if let Some(tex) = m.get(9).or(m.get(10)).or(m.get(11)).or(m.get(12)) {
             // `$20/$30` is two prices: a `$…$` right before a digit is not math. Models also pad
             // math with spaces (`$ x^2 + 5 $`, `$ n $`); padded, it is math when it is one token
@@ -1675,8 +1830,23 @@ pub fn spans(s: &str) -> Vec<(String, Span)> {
                 && !t
                     .chars()
                     .all(|c| c.is_ascii_digit() || c == '.' || c == ',');
-            let words = padded && !token && !t.contains(['\\', '^', '_', '=', '{', '+', '<', '>']);
-            if price || words || tex.len() > 300 {
+            let words = !token && !t.contains(['\\', '^', '_', '=', '{', '+', '<', '>']);
+            // Price levels are not math either: `$$–$$$`, `($$) and ($$)`, `$$ and $$`. A dollar
+            // more on either side makes a longer run, which delimits nothing.
+            let (opens, closes) = (
+                s[at..whole.start()].ends_with('$'),
+                s[whole.end()..].starts_with('$'),
+            );
+            let level = if m.get(9).is_some() {
+                let spaced = t.starts_with(char::is_whitespace) || t.ends_with(char::is_whitespace);
+                let word = |w: &str| w.chars().filter(|c| c.is_alphabetic()).count() > 2;
+                opens || closes || between_prices(t) || spaced && words && t.split(' ').any(word)
+            } else if m.get(11).is_some() {
+                opens || t.starts_with(')') || t.ends_with('(') || closes && between_prices(t)
+            } else {
+                padded && (opens || closes)
+            };
+            if price || padded && words || level || tex.len() > 300 {
                 push(whole.as_str(), Span::Plain);
             } else {
                 let tex = tex.as_str();
@@ -1686,7 +1856,8 @@ pub fn spans(s: &str) -> Vec<(String, Span)> {
             // `\$`: a dollar sign.
             push("$", Span::Plain);
         }
-        at = whole.end();
+        parts.into_iter().for_each(|(t, k)| push(&t, k));
+        at = end;
     }
     push(&s[at..], Span::Plain);
     out
@@ -1847,6 +2018,7 @@ mod tests {
         assert_eq!(super::making_left(0.01, 5.), "1 %");
         assert_eq!(super::making_left(0.5, 30.), "50 % · 30 s left");
         assert_eq!(super::making_left(0.25, 120.), "25 % · 6 min left");
+        assert_eq!(super::making_left(0.1, 2000.), "10 % · 5 h left");
         assert!(!super::FASTER_NOTE.to_lowercase().contains("repack"));
         assert!(
             !super::FASTER_NOTE.contains('%'),
@@ -2590,6 +2762,15 @@ mod tests {
             }
         );
         assert_eq!(b[4], Block::List(vec![li(0, Some("1."), "first")]));
+        assert_eq!(
+            md_blocks("text\n##### Five\n###### Six ##\n## Learn C#"),
+            [
+                Block::Para(vec!["text".into()]),
+                Block::Heading(5, "Five".into()),
+                Block::Heading(6, "Six".into()),
+                Block::Heading(2, "Learn C#".into()),
+            ]
+        );
         let split = md_blocks("3. three\n4. four");
         assert_eq!(
             split[0],
@@ -2610,6 +2791,47 @@ mod tests {
                 ("f".into(), Span::Strike),
             ]
         );
+    }
+
+    /// A mark with a space just inside it is a sign, not emphasis, as CommonMark has it: sums,
+    /// globs and SQL keep their stars.
+    #[test]
+    fn spaced_asterisks_are_not_emphasis() {
+        for s in [
+            "Area = 5 * 3 * 2 = 30",
+            "2 * 3 = 6 and 4 * 5 = 20",
+            "x ** 2 + y ** 2",
+            "Delete *.log and *.tmp files",
+            "SELECT * FROM a; then SELECT * FROM b",
+            "a _ b _ c",
+            "still **being written",
+            "still *being written",
+            "**kwargs and **",
+            "include src/**/*.ts and exclude src/**/*.test.ts",
+            "a/**/b and c/**/d",
+            "COUNT(*) not SUM(*)",
+            "f(**kwargs) or g(**opts)",
+        ] {
+            assert_eq!(spans(s), [(s.into(), Span::Plain)]);
+        }
+        let one = |s: &str| spans(s).into_iter().find(|(_, k)| *k != Span::Plain);
+        for (s, want, kind) in [
+            ("**bold**", "bold", Span::Bold),
+            ("**b**", "b", Span::Bold),
+            ("so *it* is", "it", Span::Italic),
+            ("_it_", "it", Span::Italic),
+            ("(_k_)", "k", Span::Italic),
+            ("*i j*", "i j", Span::Italic),
+            ("**a * b**", "a * b", Span::Bold),
+            ("**5*3 = 15**", "5*3 = 15", Span::Bold),
+            ("**x ** 2**", "x ** 2", Span::Bold),
+            ("*a * b*", "a * b", Span::Italic),
+            ("**Total: ** 5", "Total: ", Span::Bold),
+            ("COUNT(*) is **not** SUM", "not", Span::Bold),
+            ("**/usr/bin**", "/usr/bin", Span::Bold),
+        ] {
+            assert_eq!(one(s), Some((want.into(), kind)), "{s}");
+        }
     }
 
     /// Lists nest by indent and count up from the number they start at, as CommonMark does:
@@ -2681,6 +2903,56 @@ mod tests {
                 Block::Para(vec!["Next".into()])
             ]
         );
+    }
+
+    /// A reply stuck on `\[` is parsed once per frame: 40,000 formulas that never close each
+    /// looked through all the lines after them, minutes of work. The bound is far above the second
+    /// or so one pass takes, and far below that.
+    #[test]
+    fn formulas_that_never_close_are_looked_for_once() {
+        let start = std::time::Instant::now();
+        for open in [r"\[ x", "- a\n\\[ x", "$$ x\n"] {
+            assert!(md_blocks(&format!("{open}\n").repeat(40_000)).len() >= 40_000);
+        }
+        assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+        // One that closes after others that do too is still a formula.
+        let b = md_blocks("\\[\na\n\\]\n$$\nb\n$$\n\\[ c\n\n$$ d $$\n\\[ e \\]\n\\[ f");
+        let math = |s: &str| Block::Math(s.into());
+        assert_eq!(
+            b,
+            [
+                math("a"),
+                math("b"),
+                math("c\n\n$$ d $$\n\\[ e"),
+                Block::Para(vec!["\\[ f".into()])
+            ]
+        );
+    }
+
+    /// A table right under a list step is a table, and the list goes on after it.
+    #[test]
+    fn a_table_under_a_list_step_is_a_table() {
+        let b = md_blocks("1. Compare:\n   | a | b |\n   |---|---|\n   | 1 | 2 |\n2. Pick one");
+        let [
+            Block::List(first),
+            Block::Table { head, rows, .. },
+            Block::List(next),
+        ] = &b[..]
+        else {
+            panic!("{b:?}")
+        };
+        assert_eq!(first[0].text, "Compare:");
+        assert_eq!((head.len(), rows.len()), (2, 1));
+        assert_eq!(next[0].mark.as_deref(), Some("2."));
+        // A lone backtick in a row is a key, not the start of code.
+        assert_eq!(cells("| Ctrl+` | Toggle |"), ["Ctrl+`", "Toggle"]);
+        assert_eq!(cells("| `a|b` | ` | c |"), ["`a|b`", "`", "c"]);
+        // `<br>` breaks a cell's line, bold text's too; in code it is the tag's name.
+        assert_eq!(
+            cells("| x <br> y<BR/>z<br /> | `<br>` | a<b> |"),
+            ["x\ny\nz", "`<br>`", "a<b>"]
+        );
+        assert_eq!(spans("**a\nb**"), [("a\nb".into(), Span::Bold)]);
     }
 
     /// Only web addresses open on a click; brackets in an address stay in it.
@@ -2775,11 +3047,213 @@ mod tests {
         assert_eq!(spans(&long), [(long.clone(), Span::Plain)]);
     }
 
+    /// Marks inside one another each count, whichever is outside.
+    #[test]
+    fn marks_nest() {
+        use Span::*;
+        let link = |u: &str| Link(u.into());
+        let both = |a: Span, b: Span| Nested(vec![a, b]);
+        let x = "https://x.org/";
+        for (s, want) in [
+            (
+                "**[Docs](https://x.org)**",
+                vec![("Docs", both(Bold, link(x)))],
+            ),
+            ("[**b**](https://x.org)", vec![("b", both(link(x), Bold))]),
+            ("**`foo`**", vec![("foo", both(Bold, Code))]),
+            ("***x***", vec![("x", both(Italic, Bold))]),
+            ("**$x^2$**", vec![("x²", both(Bold, Math("x^2".into())))]),
+            ("~~*a*~~", vec![("a", both(Strike, Italic))]),
+            (
+                "**a *b* c**",
+                vec![("a ", Bold), ("b", both(Bold, Italic)), (" c", Bold)],
+            ),
+            ("*a **b***", vec![("a ", Italic), ("b", both(Italic, Bold))]),
+            ("***a* b**", vec![("a", both(Bold, Italic)), (" b", Bold)]),
+            // The space between two italic words serves both.
+            (
+                "*a* *b* _c_",
+                vec![
+                    ("a", Italic),
+                    (" ", Plain),
+                    ("b", Italic),
+                    (" ", Plain),
+                    ("c", Italic),
+                ],
+            ),
+            ("[a](https://x.org \"title\")", vec![("a", link(x))]),
+            ("[**a**](file:///x)", vec![("a", Bold)]),
+            (
+                "*[**`c`**](https://x.org)*",
+                vec![("c", Nested(vec![Italic, link(x), Bold, Code]))],
+            ),
+        ] {
+            let want: Vec<(String, Span)> =
+                want.into_iter().map(|(t, k)| (t.to_owned(), k)).collect();
+            assert_eq!(spans(s), want, "{s}");
+        }
+    }
+
+    /// Marks that open thousands of times stay within a small stack (Windows' main thread has
+    /// 1 MB).
+    #[test]
+    fn nested_marks_need_little_stack() {
+        for s in [
+            "**a *b ".repeat(5000),
+            format!("{}x{}", "*".repeat(5000), "*".repeat(5000)),
+            format!("{}x{}", "_*".repeat(5000), "*_".repeat(5000)),
+            format!(
+                "{}x{}",
+                "~~**[_".repeat(5000),
+                "_](https://x.org)**~~".repeat(5000)
+            ),
+        ] {
+            let read = std::thread::Builder::new()
+                .stack_size(256 << 10)
+                .spawn(move || spans(&s).len())
+                .expect("a thread")
+                .join();
+            assert!(read.expect("no overflow") > 0);
+        }
+    }
+
+    /// Code between triple backticks on one line is a code span: it opens no block, so it and the
+    /// text after it stay, here, in a saved reply and in the outline.
+    #[test]
+    fn triple_backticks_closed_on_their_line_open_no_block() {
+        let text = "```{\"a\": 1}``` is the body.\n\nSecond.\n\n## Heading";
+        assert_eq!(
+            md_blocks(text),
+            [
+                Block::Para(vec!["```{\"a\": 1}``` is the body.".into()]),
+                Block::Para(vec!["Second.".into()]),
+                Block::Heading(2, "Heading".into())
+            ]
+        );
+        assert_eq!(parse_answer(text).sections.len(), 1);
+        assert_eq!(
+            spans("```npm install``` installs it, ``a`b`` too"),
+            [
+                ("npm install".into(), Span::Code),
+                (" installs it, ".into(), Span::Plain),
+                ("a`b".into(), Span::Code),
+                (" too".into(), Span::Plain)
+            ]
+        );
+        // Runs of another length neither close it nor vanish.
+        assert_eq!(
+            spans("Use ````` here, or `` ``` `` there"),
+            [
+                ("Use ````` here, or ".into(), Span::Plain),
+                ("```".into(), Span::Code),
+                (" there".into(), Span::Plain)
+            ]
+        );
+        assert_eq!(
+            reply_words("```ls``` lists it.\n<tool_call>\n{\"name\": \"bash\"}"),
+            "```ls``` lists it."
+        );
+        // The fence a reply is still writing, and one whose words hold no backtick, open a block.
+        for open in ["```py", "~~~ `x`\ny", "````md\n```\nx"] {
+            assert!(
+                matches!(&md_blocks(open)[..], [Block::Code { .. }]),
+                "{open}"
+            );
+        }
+    }
+
+    /// Code under a list step loses the step's indent, so a copy runs; its own indent stays.
+    #[test]
+    fn code_in_a_list_step_loses_the_steps_indent() {
+        let b = md_blocks(
+            "- a\n\n  ```py\n  def f():\n      return 1\n\n short\n  ```\n```\n  kept\n```",
+        );
+        let code = |b: &Block| match b {
+            Block::Code { body, .. } => body.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(code(&b[1]), "def f():\n    return 1\n\nshort");
+        assert_eq!(code(&b[2]), "  kept");
+        assert_eq!(code(&md_blocks("\t```\n\tx\n\t\ty")[0]), "x\n\ty");
+        // Only the fence is indented: the code's own indent is all it has.
+        let b = md_blocks("1. Run:\n    ```py\n\ndef f(x):\n    return x\n    ```");
+        assert_eq!(code(&b[1]), "\ndef f(x):\n    return x");
+        assert_eq!(code(&md_blocks("\u{3000}```\n\u{3001}x")[0]), "\u{3001}x");
+    }
+
+    /// Price levels are text, in a line and as a legend's lines; a formula beside them still
+    /// shows.
+    #[test]
+    fn price_levels_are_not_maths() {
+        for s in [
+            "Price: $$–$$$ per person",
+            "Price: $–$$ per person",
+            "Luigi's ($$) and Mario's ($$)",
+            "Luigi's ($) and Mario's ($$)",
+            "Luigi's $$ and Mario's $$",
+            "$$, Mario's $$",
+            "Cheap $$ and pricey $$$",
+            "$ = cheap, $$ = moderate, $$$ = expensive",
+            "$$–$$$$ and $$$",
+        ] {
+            assert_eq!(spans(s), [(s.into(), Span::Plain)]);
+        }
+        let math = |s: &str| -> Vec<String> {
+            (spans(s).into_iter())
+                .filter(|(_, k)| matches!(k, Span::Math(_)))
+                .map(|(t, _)| t)
+                .collect()
+        };
+        assert_eq!(math("so $$x$$, $$ a - b $$"), ["x", "a − b"]);
+        assert_eq!(math(r"is $$ \frac{a}{b} $$ here"), ["a/b"]);
+        assert_eq!(math("at $$–$$$, with $x$ and $x$$y$"), ["x", "x", "y"]);
+        assert_eq!(math("the $+$ sign"), [crate::math::unicode("+")]);
+        let legend = "$$ = moderate\n$$$ = expensive\n\nTry Luigi's ($$).";
+        let para = |l: &[&str]| Block::Para(l.iter().map(|l| (*l).into()).collect());
+        assert_eq!(
+            md_blocks(legend),
+            [
+                para(&["$$ = moderate", "$$$ = expensive"]),
+                para(&["Try Luigi's ($$)."])
+            ]
+        );
+        assert_eq!(
+            md_blocks("$$ = moderate\n\nTry Luigi's $$ place"),
+            [para(&["$$ = moderate"]), para(&["Try Luigi's $$ place"])]
+        );
+        assert_eq!(md_blocks("$$–$$"), [para(&["$$–$$"])]);
+        for formula in [
+            "a = 1 \\\\\nb = 2",
+            "\\begin{aligned}\nx &= 1 \\\\\n\ny &= 2\n\\end{aligned}",
+            "a - b\n- c",
+            "area",
+        ] {
+            assert_eq!(
+                md_blocks(&format!("$$ {formula}\n$$")),
+                [Block::Math(formula.into())]
+            );
+        }
+        for places in [
+            "- Luigi's\n  $$ · Italian\n- Mario's\n  $$ · Italian",
+            "**Luigi's**\n$$\n\n**Mario's**\n$$",
+        ] {
+            let blocks = md_blocks(places);
+            assert!(
+                !blocks.iter().any(|b| matches!(b, Block::Math(_))),
+                "{blocks:?}"
+            );
+        }
+    }
+
     #[test]
     fn numbers_read_as_the_design_writes_them() {
         assert_eq!(gb(14_066_017_894), "13.1 GB");
         assert_eq!(fmt_k(2_100_000), "2.1M");
         assert_eq!(fmt_k(640_400), "640k");
+        assert_eq!(
+            (fmt_k(999_499), fmt_k(999_500)),
+            ("999k".into(), "1.0M".into())
+        );
         assert_eq!(fmt_v(0.85), "0.85");
         assert_eq!(fmt_v(1024.), "1024");
         assert_eq!(ago(0, 7_300_000), "2 h ago");
