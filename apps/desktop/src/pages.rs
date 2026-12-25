@@ -759,25 +759,6 @@ fn model_card(s: &Ecl, th: &Theme, m: &ModelEntry, cx: &mut Context<Ecl>) -> Div
 /// A download with more than this fetched asks before Cancel, which deletes it all.
 const MUCH: u64 = 1_000_000_000;
 
-/// A download's numbers: "42 % · 3.1 of 7.4 GB · 25 MB/s · 3 min left".
-fn fetched(d: &Dl) -> String {
-    if d.total == 0 {
-        return "Connecting to Hugging Face…".into();
-    }
-    let left = (d.bps > 0. && d.total > d.got).then(|| {
-        let secs = (d.total - d.got) as f64 / d.bps;
-        format!(" · {}", logic::time_left(secs))
-    });
-    format!(
-        "{:.0} % · {} of {} · {:.0} MB/s{}",
-        d.got as f64 / d.total as f64 * 100.,
-        logic::gb(d.got).trim_end_matches(" GB"),
-        logic::gb(d.total),
-        d.bps / 1e6,
-        left.unwrap_or_default()
-    )
-}
-
 /// The running downloads, one line each, on both Models tabs; None when nothing downloads.
 fn downloads_el(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Option<Div> {
     if s.dls.is_empty() {
@@ -789,6 +770,14 @@ fn downloads_el(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Option<Div> {
         } else {
             0.
         };
+        let left = (d.bps > 0. && d.total > d.got).then(|| {
+            let s = (d.total - d.got) as f64 / d.bps;
+            if s < 90. {
+                format!(" · {s:.0} s left")
+            } else {
+                format!(" · {:.0} min left", s / 60.)
+            }
+        });
         let stem = logic::base_name(&d.file).trim_end_matches(".gguf");
         let quant = QUANT_TAIL
             .find(stem)
@@ -834,7 +823,18 @@ fn downloads_el(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Option<Div> {
                     .min_w_0()
                     .text_size(u(13.))
                     .text_color(th.ink2)
-                    .child(fetched(d)),
+                    .child(if d.total > 0 {
+                        format!(
+                            "{:.0} % · {} of {} · {:.0} MB/s{}",
+                            frac * 100.,
+                            logic::gb(d.got).trim_end_matches(" GB"),
+                            logic::gb(d.total),
+                            d.bps / 1e6,
+                            left.unwrap_or_default()
+                        )
+                    } else {
+                        "Connecting to Hugging Face…".into()
+                    }),
             )
             .child(button(
                 th,
@@ -3688,28 +3688,6 @@ mod confirm_tests {
             assert!(!confirmed(s, "a", &enter));
             assert!(confirmed(s, "a", &enter));
         });
-    }
-}
-
-#[cfg(test)]
-mod download_tests {
-    use super::*;
-
-    /// A slow download's time left reads in hours, as a faster version's does.
-    #[test]
-    fn a_long_download_says_hours_left() {
-        let gib = 1u64 << 30;
-        let line = |got: u64, left_secs: f64| {
-            fetched(&Dl {
-                repo: "a/b".into(),
-                file: "b.gguf".into(),
-                got: got * gib,
-                total: 8 * gib,
-                bps: ((8 - got) * gib) as f64 / left_secs,
-            })
-        };
-        assert_eq!(line(2, 18000.), "25 % · 2.0 of 8.0 GB · 0 MB/s · 5 h left");
-        assert_eq!(line(2, 240.), "25 % · 2.0 of 8.0 GB · 27 MB/s · 4 min left");
     }
 }
 

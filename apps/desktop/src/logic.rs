@@ -66,15 +66,11 @@ pub fn making_left(frac: f64, secs: f64) -> String {
     if frac < 0.02 || secs <= 0. {
         return pct;
     }
-    format!("{pct} · {}", time_left(secs * (1. - frac) / frac))
-}
-
-/// The time left of a download or of a faster version being made: "45 s left", "3 min left".
-pub fn time_left(secs: f64) -> String {
-    match secs {
-        ..90. => format!("{secs:.0} s left"),
-        ..7200. => format!("{:.0} min left", secs / 60.),
-        _ => format!("{:.0} h left", secs / 3600.),
+    let left = secs * (1. - frac) / frac;
+    match left {
+        ..90. => format!("{pct} · {left:.0} s left"),
+        ..7200. => format!("{pct} · {:.0} min left", left / 60.),
+        _ => format!("{pct} · {:.0} h left", left / 3600.),
     }
 }
 
