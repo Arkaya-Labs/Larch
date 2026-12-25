@@ -480,7 +480,12 @@ fn mutate(
                 why: "maintenance of recorded files; existing backends are preserved".into(),
             }
         } else {
-            detect::choose(&machine, &manifest, flavour)?
+            match &old {
+                Some(r) if !matches!(req, Request::Install { .. }) => {
+                    detect::choose_kept(&machine, &manifest, &r.detect)?
+                }
+                _ => detect::choose(&machine, &manifest, flavour)?,
+            }
         };
         if let Request::Install { cli, app, .. } = &mut req
             && !*cli

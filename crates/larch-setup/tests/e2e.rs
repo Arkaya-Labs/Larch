@@ -160,6 +160,14 @@ fn install_cli_both_update_only_cli_rollback_modify_and_preserve_user_files() {
     let app_file = app_before.dest.join(&app_before.files[0].0);
     let app_bytes = fs::read(&app_file).unwrap();
     f.publish("1.2.4", &app, &setup);
+    // A flavour the user picked over setup's own choice: the update below keeps it as that.
+    let mut asked = f.receipt();
+    asked.detect.why = format!("explicit {FLAVOUR}; the runtime self-test decides");
+    fs::write(
+        f.root.join("receipt.json"),
+        serde_json::to_vec(&asked).unwrap(),
+    )
+    .unwrap();
     let before = fs::read(f.root.join("receipt.json")).unwrap();
     let check = f.good(&["update", "--check", "--json"]);
     let value: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
@@ -178,6 +186,7 @@ fn install_cli_both_update_only_cli_rollback_modify_and_preserve_user_files() {
     f.good(&["update", "--yes"]);
     assert_eq!(f.receipt().components["cli"].version, "1.2.4");
     assert_eq!(f.receipt().components["app"], app_before);
+    assert_eq!(f.receipt().detect.why, asked.detect.why);
     assert_eq!(fs::read(app_file).unwrap(), app_bytes);
     f.good(&["rollback", "cli", "--yes"]);
     assert_eq!(f.receipt().components["cli"].version, "1.2.3");

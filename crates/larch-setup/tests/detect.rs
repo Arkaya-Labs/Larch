@@ -281,3 +281,98 @@ fn current_cpu_host_observation_and_free_space_are_readable() {
     assert!(m.memory > 0);
     assert!(free_space(&std::env::temp_dir()).unwrap() > 0);
 }
+/// A card whose line does not read (a vGPU reports `[N/A]` memory) is left out: it must not stop
+/// every command, uninstall included.
+#[test]
+fn an_unreadable_nvidia_line_leaves_the_other_cards() {
+    let gpus = nvidia_gpus(
+        "0, GRID A100D, [N/A], 580.65, 8.0\n1, NVIDIA GeForce RTX 5070 Ti, 16303, 581.57, 12.0\n",
+    );
+    assert_eq!(gpus.len(), 1);
+    assert!(gpus[0].name.contains("5070"));
+    assert!(nvidia_gpus("No devices were found\n").is_empty());
+}
+/// Windows lists every display adapter: a virtual or driverless one has no driver version, and one
+/// that is not AMD's is no reason to refuse.
+#[test]
+fn windows_adapters_without_a_driver_do_not_stop_detection() {
+    let amd =
+        r#"{"Name":"AMD GPU","PNPDeviceID":"PCI\\VEN_1002&DEV_744C","DriverVersion":"32.0.1.23"}"#;
+    let remote =
+        r#"{"Name":"Remote Display","PNPDeviceID":"ROOT\\DISPLAY\\0000","DriverVersion":null}"#;
+    let nameless = r#"{"Name":null,"PNPDeviceID":null,"DriverVersion":null}"#;
+    let gpus = windows_amd(&format!("[{remote},{nameless},{amd}]"), &BTreeMap::new()).unwrap();
+    assert_eq!(gpus.len(), 1);
+    let driverless =
+        r#"{"Name":"AMD GPU","PNPDeviceID":"PCI\\VEN_1002&DEV_744C","DriverVersion":null}"#;
+    let gpus = windows_amd(driverless, &BTreeMap::new()).unwrap();
+    assert_eq!((gpus.len(), gpus[0].driver.as_deref()), (1, None));
+}
+/// When nvidia-smi does not answer, Windows' own adapter list still shows an NVIDIA card with its
+/// driver, so an update does not swap the CUDA build for the processor build.
+#[test]
+fn windows_names_an_nvidia_card_without_nvidia_smi() {
+    let card = |version: &str| {
+        format!(
+            r#"[{{"Name":"NVIDIA GeForce RTX 5070 Ti","PNPDeviceID":"PCI\\VEN_10DE&DEV_2C05","DriverVersion":"{version}"}}]"#
+        )
+    };
+    let gpus = windows_nvidia(&card("32.0.15.8157")).unwrap();
+    assert_eq!(gpus[0].driver.as_deref(), Some("581.57"));
+    assert!(!gpus[0].verified && gpus[0].cc.is_none());
+    // Windows' own basic driver runs no CUDA.
+    assert!(windows_nvidia(&card("10.0.26100.1")).unwrap().is_empty());
+    let release = support::manifest();
+    let mut m = machine();
+    m.gpus = gpus;
+    assert_eq!(choose(&m, &release, None).unwrap().flavour, "cuda");
+    m.gpus = windows_nvidia(&card("32.0.15.7283")).unwrap();
+    let c = choose(&m, &release, None).unwrap();
+    assert_eq!(c.flavour, "cpu");
+    assert!(c.why.contains("572.83"), "{}", c.why);
+}
+/// An old driver is something the user can fix, so the reason names it and the version needed; a
+/// card this release cannot use gets another reason.
+#[test]
+fn the_reason_tells_an_old_driver_from_an_old_card() {
+    let release = support::manifest();
+    let mut m = machine();
+    m.gpus = nvidia_smi(fixture!("nvidia-3050")).unwrap();
+    m.gpus[0].driver = Some("572.83".into());
+    let why = choose(&m, &release, None).unwrap().why;
+    assert!(
+        why.contains("driver 572.83") && why.contains("580.65"),
+        "{why}"
+    );
+    m.gpus = nvidia_smi(fixture!("nvidia-2080")).unwrap();
+    let why = choose(&m, &release, None).unwrap().why;
+    assert!(!why.contains("driver"), "{why}");
+}
+/// A flavour the user asked for stays through updates and repairs; one setup chose is chosen again.
+#[test]
+fn an_explicit_flavour_is_kept_while_the_release_has_it() {
+    let mut release = support::manifest();
+    let mut m = machine();
+    m.gpus = nvidia_smi(fixture!("nvidia-3050")).unwrap();
+    let recorded = |c: &Choice| larch_setup::txn::Detection {
+        flavour: c.flavour.clone(),
+        gpu: None,
+        why: c.why.clone(),
+    };
+    let asked = recorded(&choose(&m, &release, Some("cpu")).unwrap());
+    let kept = choose_kept(&m, &release, &asked).unwrap();
+    assert_eq!(kept.flavour, "cpu");
+    assert_eq!(
+        choose_kept(&m, &release, &recorded(&kept)).unwrap().flavour,
+        "cpu"
+    );
+    let gpus = std::mem::take(&mut m.gpus);
+    // Still the user's pick on a run that sees no card, where setup would choose the same.
+    assert_eq!(choose_kept(&m, &release, &asked).unwrap().why, asked.why);
+    let chosen = recorded(&choose(&m, &release, None).unwrap());
+    assert_eq!(chosen.flavour, "cpu");
+    m.gpus = gpus;
+    assert_eq!(choose_kept(&m, &release, &chosen).unwrap().flavour, "cuda");
+    release.gated.retain(|f| f != "cpu");
+    assert_eq!(choose_kept(&m, &release, &asked).unwrap().flavour, "cuda");
+}

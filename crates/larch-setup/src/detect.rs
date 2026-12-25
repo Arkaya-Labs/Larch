@@ -2,7 +2,10 @@
 mod platform;
 pub use platform::{detect_machine, free_space};
 
-use crate::manifest::{Error, Manifest, Result};
+use crate::{
+    manifest::{Error, Manifest, Result},
+    txn::Detection,
+};
 use serde::{Deserialize, Serialize};
 use std::{cmp::Ordering, collections::BTreeMap, io, path::Path};
 /// The supported operating-system families.
@@ -160,6 +163,20 @@ pub fn nvidia_smi(csv: &str) -> Result<Vec<Gpu>> {
         })
         .collect()
 }
+/// The cards nvidia-smi describes in full. A line that does not read (a vGPU reports `[N/A]`
+/// memory) leaves its card out instead of failing every command, uninstall included.
+pub fn nvidia_gpus(csv: &str) -> Vec<Gpu> {
+    csv.lines()
+        .filter_map(|line| match nvidia_smi(line) {
+            Ok(gpus) => Some(gpus),
+            Err(e) => {
+                eprintln!("Ignored a graphics card: {e}");
+                None
+            }
+        })
+        .flatten()
+        .collect()
+}
 /// Parses the fallback driver and per-GPU proc files without guessing compute capability.
 pub fn proc_nvidia(version: &str, information: &str) -> Result<Gpu> {
     let driver = version
@@ -248,44 +265,84 @@ pub fn kfd_access(error: Option<io::ErrorKind>) -> KfdAccess {
         _ => KfdAccess::NoDriver,
     }
 }
-/// Parses AMD controller JSON; memory comes only from the registry QWORD inventory.
-pub fn windows_amd(json: &str, qwords: &BTreeMap<String, u64>) -> Result<Vec<Gpu>> {
+/// Windows' display adapters as [name, plug-and-play ID, driver version] for one PCI vendor. The other
+/// adapters are skipped unread: a virtual or driverless one has no driver version, or no name.
+fn windows_adapters(json: &str, vendor: &str) -> Result<Vec<[Option<String>; 3]>> {
     let value: serde_json::Value =
-        serde_json::from_str(json).map_err(|_| bad("Windows AMD JSON", json))?;
+        serde_json::from_str(json).map_err(|_| bad("Windows adapter JSON", json))?;
     let list = match &value {
         serde_json::Value::Array(v) => v.clone(),
         serde_json::Value::Object(_) => vec![value],
         serde_json::Value::Null => return Ok(Vec::new()),
-        _ => return Err(bad("Windows AMD JSON", json)),
+        _ => return Err(bad("Windows adapter JSON", json)),
     };
     let mut out = Vec::new();
     for v in list {
-        let field = |key: &str| {
-            v.get(key)
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| bad("Windows controller", &v.to_string()))
-        };
-        let name = field("Name")?;
-        let pnp = field("PNPDeviceID")?;
-        let version = field("DriverVersion")?;
-        dotted(version).map_err(|_| bad("Windows controller driver", version))?;
-        if !pnp.to_ascii_uppercase().contains("VEN_1002") {
-            continue;
+        if v.get("PNPDeviceID").is_none() {
+            return Err(bad("Windows controller", &v.to_string()));
         }
-        let memory = qwords.get(pnp).copied().unwrap_or(0);
-        out.push(Gpu {
-            vendor: "amd".into(),
-            name: name.into(),
-            memory,
-            driver: Some(version.into()),
-            cc: None,
-            gfx: None,
-            pnp: Some(pnp.into()),
-            verified: false,
-        });
+        let field = |key: &str| v[key].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        let pnp = field("PNPDeviceID");
+        if pnp
+            .as_ref()
+            .is_some_and(|p| p.to_ascii_uppercase().contains(vendor))
+        {
+            out.push([field("Name"), pnp, field("DriverVersion")]);
+        }
     }
     Ok(out)
+}
+/// Parses AMD controller JSON; memory comes only from the registry QWORD inventory.
+pub fn windows_amd(json: &str, qwords: &BTreeMap<String, u64>) -> Result<Vec<Gpu>> {
+    Ok(windows_adapters(json, "VEN_1002")?
+        .into_iter()
+        .map(|[name, pnp, driver]| Gpu {
+            vendor: "amd".into(),
+            name: name.unwrap_or_else(|| "AMD graphics".into()),
+            memory: pnp
+                .as_ref()
+                .and_then(|p| qwords.get(p))
+                .copied()
+                .unwrap_or(0),
+            driver,
+            cc: None,
+            gfx: None,
+            pnp,
+            verified: false,
+        })
+        .collect())
+}
+/// The NVIDIA cards in Windows' own adapter list, for when nvidia-smi does not answer. Without them
+/// an update would see no card and put the processor build in the CUDA build's place. Windows
+/// writes NVIDIA's driver 581.57 as 32.0.15.8157; a card on Windows' own basic driver, whose
+/// version reads otherwise, runs no CUDA and is left out.
+pub fn windows_nvidia(json: &str) -> Result<Vec<Gpu>> {
+    Ok(windows_adapters(json, "VEN_10DE")?
+        .into_iter()
+        .filter_map(|[name, pnp, version]| {
+            let version = version?;
+            let fields: Vec<_> = version.split('.').collect();
+            let [_, _, branch, build] = fields[..] else {
+                return None;
+            };
+            // Two digits in NVIDIA's versions; the basic driver has Windows' build number here.
+            if branch.len() != 2 {
+                return None;
+            }
+            let digits = format!("{}{build:0>4}", branch.get(1..)?);
+            let number = format!("{}.{}", digits.get(..3)?, digits.get(3..)?);
+            Some(Gpu {
+                vendor: "nvidia".into(),
+                name: name.unwrap_or_else(|| "NVIDIA graphics".into()),
+                memory: 0,
+                driver: Some(driver(&number).ok()?),
+                cc: None,
+                gfx: None,
+                pnp,
+                verified: false,
+            })
+        })
+        .collect())
 }
 /// Parses macOS version, memory and the explicit arm64 hardware flag.
 pub fn macos(version: &str, memory: &str, arm64: &str) -> Result<(String, u64, bool)> {
@@ -418,6 +475,22 @@ fn amd_target(gpu: &Gpu, manifest: &Manifest) -> Gpu {
     gpu
 }
 
+/// How `why` starts when the user picked another flavour than setup did, so `choose_kept` knows it from the receipt.
+const EXPLICIT: &str = "explicit ";
+/// `choose` for a change to an installed copy: a flavour the user asked for is kept while the release
+/// has it. Without this an update or a repair picks the GPU build again that this computer failed,
+/// and rolls back every time.
+pub fn choose_kept(machine: &Machine, manifest: &Manifest, recorded: &Detection) -> Result<Choice> {
+    if recorded.why.starts_with(EXPLICIT)
+        && let Ok(kept) = choose(machine, manifest, Some(&recorded.flavour))
+    {
+        return Ok(Choice {
+            why: recorded.why.clone(),
+            ..kept
+        });
+    }
+    choose(machine, manifest, None)
+}
 /// Selects the most suitable gated backend after enforcing the release's OS floors.
 pub fn choose(
     machine: &Machine,
@@ -460,50 +533,67 @@ pub fn choose(
     let mut reason = String::from("no supported GPU found");
     let mut selected = None;
     for gpu in gpus.iter().filter(|g| g.vendor == "nvidia") {
-        let rule = if let Some(cc) = &gpu.cc {
-            let mut found = None;
-            for r in &manifest.gpu_rules {
-                if r.vendor == "nvidia"
-                    && version_at_least(cc, &r.cc_min)?
-                    && r.cc_max_excl
-                        .as_deref()
-                        .map(|max| compare(cc, max).map(|c| c == Ordering::Less))
-                        .transpose()?
-                        .unwrap_or(true)
-                    && gpu
-                        .driver
-                        .as_deref()
-                        .map(|d| version_at_least(d, &r.driver_min))
-                        .transpose()?
-                        .unwrap_or(false)
-                {
-                    found = Some(r);
+        // The rules for this card's compute capability; an unread one is left to the self-test.
+        let mut rules = Vec::new();
+        for r in manifest.gpu_rules.iter().filter(|r| r.vendor == "nvidia") {
+            let fits = match &gpu.cc {
+                Some(cc) => {
+                    version_at_least(cc, &r.cc_min)?
+                        && r.cc_max_excl
+                            .as_deref()
+                            .map(|max| compare(cc, max).map(|c| c == Ordering::Less))
+                            .transpose()?
+                            .unwrap_or(true)
+                }
+                None => true,
+            };
+            if fits {
+                rules.push(r);
+            }
+        }
+        let mut old_driver = None;
+        let mut found = None;
+        for r in &rules {
+            match gpu.driver.as_deref() {
+                Some(d) if version_at_least(d, &r.driver_min)? => {
+                    found = Some(*r);
                     break;
                 }
+                Some(d) if old_driver.is_none() => old_driver = Some((d, &r.driver_min)),
+                _ => {}
             }
-            found.map(|r| (r.flavour.as_str(), r.note.clone()))
-        } else {
-            Some((
-                "cuda",
-                "unverified GPU; the runtime self-test decides".into(),
-            ))
-        };
-        if let Some((flavour, note)) = rule
-            && available(machine, manifest, flavour)
+        }
+        if let Some(rule) = found
+            && available(machine, manifest, &rule.flavour)
         {
+            let note = if gpu.cc.is_some() {
+                &rule.note
+            } else {
+                "unverified GPU; the runtime self-test decides"
+            };
             selected = Some(Choice {
-                flavour: flavour.into(),
+                flavour: rule.flavour.clone(),
                 gpu: Some((*gpu).clone()),
-                why: format!("{}: {flavour} {note}", gpu.name),
+                why: format!("{}: {} {note}", gpu.name, rule.flavour),
             });
             break;
         }
-        reason = format!(
-            "{}: compute capability {} or driver {} is not supported by a gated release",
-            gpu.name,
-            gpu.cc.as_deref().unwrap_or("unknown"),
-            gpu.driver.as_deref().unwrap_or("unknown")
-        );
+        reason = match (&gpu.cc, old_driver) {
+            _ if found.is_some() => format!(
+                "{}: this release has no NVIDIA build for this computer",
+                gpu.name
+            ),
+            (_, Some((driver, minimum))) => format!(
+                "{}: driver {driver} is too old; update it to {minimum} or newer, then run \
+                 larch-setup repair",
+                gpu.name
+            ),
+            (Some(cc), None) if rules.is_empty() => format!(
+                "{}: this release does not support compute capability {cc}",
+                gpu.name
+            ),
+            _ => format!("{}: its version could not be read", gpu.name),
+        };
     }
     if selected.is_none() {
         for gpu in gpus.iter().filter(|g| g.vendor == "amd") {
@@ -570,9 +660,9 @@ pub fn choose(
                         }
                     }),
                 why: if f == "cpu" {
-                    "explicit CPU mode is slow".into()
+                    format!("{EXPLICIT}CPU mode is slow")
                 } else {
-                    format!("explicit {f}; the runtime self-test decides")
+                    format!("{EXPLICIT}{f}; the runtime self-test decides")
                 },
             };
         }
