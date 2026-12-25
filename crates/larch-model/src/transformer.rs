@@ -1521,11 +1521,12 @@ impl<'a> Experts<'a> {
         out: &Tensor,
     ) -> Result<(), KError> {
         let cold = self.cold.as_ref().map(|(c, t)| (c, t));
-        // mmvq_id_i8 takes only dtypes with an INT8 policy (larch.h): Q2_K, NVFP4 and the i-quants have none.
+        // mmvq_id_i8 takes only dtypes with an INT8 policy (larch.h: Q2_K, NVFP4 and the i-quants have none), and
+        // cold experts in the hot ones' dtype alone: any other call is invalid, not UNSUPPORTED.
         let policy = !matches!(
             self.hot.dtype(),
             DType::Q2K | DType::Nvfp4 | DType::IQ4NL | DType::IQ4XS | DType::IQ3S
-        );
+        ) && cold.is_none_or(|(c, _)| c.dtype() == self.hot.dtype());
         if self.i8 && policy && x.shape()[0] >= FUSED_ID_ROWS {
             match ops::mmvq_id_i8(s, &self.hot, cold, x, ids, weights, out) {
                 Err(KError::Unsupported) => {}
@@ -6184,8 +6185,9 @@ mod tests {
     use crate::{Arch, tiny};
     use larch_kernels::CPU;
 
-    /// An INT8 device's experts in a dtype with no INT8 policy (here IQ4_NL) run prompt rows as
-    /// `mmvq_id`, which `mmvq_id_i8` would refuse as an invalid call.
+    /// An INT8 device's experts in a dtype with no INT8 policy (here IQ4_NL), or with cold ones in
+    /// another dtype (`larch repack`'s Q2_K), run prompt rows as `mmvq_id` or `mmvq_id_mixed`:
+    /// `mmvq_id_i8` would refuse them as an invalid call.
     #[test]
     fn experts_without_an_int8_policy_keep_mmvq_id() {
         let dev = Device::open(CPU).unwrap();
@@ -6214,6 +6216,26 @@ mod tests {
             ..Experts::one(w)
         };
         int8.mmvq_id(&s, &x, &i, None, &o).unwrap();
+        // Rows of 256 weights: experts 0 and 1 hot in Q8_0, 2 and 3 cold in Q2_K.
+        let wide = 256i64;
+        let blocks = |bytes: i64| buf(&vec![0u8; (2 * n * bytes) as usize]);
+        let (hb, cb) = (blocks(wide / 32 * 34), blocks(84));
+        let table: Vec<u8> = [0i32, 1, -1, -2]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let tb = buf(&table);
+        let xb = buf(&vec![0u8; (rows * wide * 2) as usize]);
+        let x = Tensor::new(&xb, 0, DType::F16, &[rows, wide]).unwrap();
+        let mixed = Experts {
+            hot: Tensor::new(&hb, 0, DType::Q8_0, &[2 * n, wide]).unwrap(),
+            cold: Some((
+                Tensor::new(&cb, 0, DType::Q2K, &[2 * n, wide]).unwrap(),
+                Tensor::new(&tb, 0, DType::I32, &[e]).unwrap(),
+            )),
+            i8: true,
+        };
+        mixed.mmvq_id(&s, &x, &i, None, &o).unwrap();
     }
 
     /// INT8 experts run calls of [`FUSED_ID_ROWS`] rows or more (prompt chunks) as `mmvq_id_i8` and
