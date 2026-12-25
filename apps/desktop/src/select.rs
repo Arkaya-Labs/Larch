@@ -258,10 +258,9 @@ impl Selection {
         };
         if let Some((key, i, _)) = self.at(p, Some(place(start))) {
             let mut head = (key, i);
-            if let Some((from, to)) = self.whole {
-                let before = head < from;
-                self.anchor = Some(if before { to } else { from });
-                head = if before { head } else { head.max(to) };
+            if let Some(whole) = self.whole {
+                let (anchor, end) = reach(whole, head);
+                (self.anchor, head) = (Some(anchor), end);
             }
             self.head = Some(head);
         }
@@ -386,8 +385,18 @@ fn highlight(runs: Vec<TextRun>, r: Range<usize>, bg: Hsla) -> Vec<TextRun> {
     out
 }
 
+/// The two ends of a selection dragged to `head` from what a double click took, `from` to `to`:
+/// all of that stays in it, whichever side the drag goes.
+pub fn reach<T: Ord>((from, to): (T, T), head: T) -> (T, T) {
+    if head < from {
+        (to, head)
+    } else {
+        (from, head.max(to))
+    }
+}
+
 /// The word around byte `i`: what lies between the whitespace on either side.
-fn word(text: &str, i: usize) -> (usize, usize) {
+pub fn word(text: &str, i: usize) -> (usize, usize) {
     let start = text[..i].rfind(char::is_whitespace).map_or(0, |w| {
         w + text[w..].chars().next().map_or(1, char::len_utf8)
     });

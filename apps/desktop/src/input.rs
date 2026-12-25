@@ -14,6 +14,7 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::select::{reach, word};
 use crate::theme::{Theme, fade};
 
 actions!(
@@ -133,6 +134,8 @@ pub struct TextInput {
     /// How far a one-line field's text is moved left, so the cursor stays in view.
     scroll_x: Pixels,
     selecting: bool,
+    /// The byte a double click fell on: a drag from it goes by words.
+    pressed: Option<usize>,
     pub theme: Theme,
     /// A key or token: shown as `*`s (one per byte, so offsets stay the text's) and never copied.
     pub secret: bool,
@@ -180,6 +183,7 @@ impl TextInput {
             scroll: px(0.),
             scroll_x: px(0.),
             selecting: false,
+            pressed: None,
             theme,
             secret: false,
             menu: None,
@@ -643,13 +647,15 @@ impl TextInput {
         w.focus(&self.focus);
         self.selecting = true;
         let o = self.index_at(e.position);
+        self.pressed = (e.click_count == 2 && !e.modifiers.shift).then_some(o);
         if e.modifiers.shift {
             self.select_to(o, cx)
         } else {
             self.move_to(o, cx)
         }
-        if e.click_count == 2 {
-            self.sel = word_at(&self.text, o);
+        if self.pressed.is_some() {
+            let (start, end) = word(&self.text, o);
+            self.sel = start..end;
         }
     }
     /// A right-click: the field takes the keys and its menu opens at the pointer; the selection
@@ -714,9 +720,20 @@ impl TextInput {
         cx.notify();
     }
     fn mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.selecting {
-            self.select_to(self.index_at(e.position), cx);
+        // A button let go where the window did not see it ended the drag too.
+        self.selecting &= e.dragging();
+        if !self.selecting {
+            return;
         }
+        let o = self.index_at(e.position);
+        let Some(pressed) = self.pressed else {
+            return self.select_to(o, cx);
+        };
+        // The word as the text is now: it may have changed under the held button.
+        let whole = word(&self.text, floor_char(&self.text, pressed));
+        let (anchor, head) = reach(whole, by_word(&self.text, o, o < whole.0));
+        self.move_to(anchor, cx);
+        self.select_to(head, cx);
     }
 
     fn to16(&self, o: usize) -> usize {
@@ -780,14 +797,14 @@ fn follow(scroll: Pixels, x: Pixels, end: Pixels, room: Pixels) -> Pixels {
     }
 }
 
-/// The word around byte `o` of `t`, what lies between the whitespace on either side: from a
-/// word's first or last letter `word_prev`/`word_next` reached into the next word too.
-fn word_at(t: &str, o: usize) -> Range<usize> {
-    let start = (t[..o].char_indices().rev())
-        .find(|(_, c)| c.is_whitespace())
-        .map_or(0, |(i, c)| i + c.len_utf8());
-    let end = t[o..].find(char::is_whitespace).map_or(t.len(), |i| o + i);
-    start..end
+/// Where a drag by words that is over byte `o` of `t` ends: at the far side of the word it is
+/// inside, going `back` or on, and at `o` between words.
+fn by_word(t: &str, o: usize, back: bool) -> usize {
+    match word(t, o) {
+        (start, end) if back && o < end => start,
+        (start, end) if !back && start < o => end,
+        _ => o,
+    }
 }
 
 /// `i` moved back to a char boundary of `s` and clamped to its length.
@@ -1701,6 +1718,75 @@ mod tests {
         });
     }
 
+    /// The mouse moves a little before a double click's button is up: the word stays whole, and a
+    /// drag from it takes whole words on either side. A move with no button held selects nothing.
+    #[gpui::test]
+    fn a_drag_from_a_double_click_goes_by_words(cx: &mut gpui::TestAppContext) {
+        let (_page, field, cx) = shown(cx, true, None, "say hello there all");
+        let none = gpui::Modifiers::default();
+        let down = |o: usize, clicks: usize, modifiers: gpui::Modifiers, cx: Cx| {
+            let position = on(&field, o, cx);
+            cx.simulate_event(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count: clicks,
+                first_mouse: false,
+            });
+        };
+        let drag = |o: usize, held: Option<MouseButton>, cx: Cx| {
+            let at = on(&field, o, cx);
+            cx.simulate_mouse_move(at, held, none);
+            state(&field, cx)
+        };
+        let left = Some(MouseButton::Left);
+        down(6, 2, none, cx);
+        assert_eq!(state(&field, cx), "say [hello| there all");
+        assert_eq!(drag(7, left, cx), "say [hello| there all");
+        assert_eq!(drag(12, left, cx), "say [hello there| all");
+        assert_eq!(drag(1, left, cx), "|say hello[ there all");
+        assert_eq!(drag(6, left, cx), "say [hello| there all");
+        // The text changed under the held button: the word there now, never one cut short.
+        field.update(cx, |i, cx| i.set_text("né", cx));
+        cx.run_until_parked();
+        assert_eq!(drag(0, left, cx), "[né|");
+
+        field.update(cx, |i, cx| i.set_text("say hello there all", cx));
+        cx.run_until_parked();
+        let at = on(&field, 6, cx);
+        cx.simulate_mouse_up(at, MouseButton::Left, none);
+        assert_eq!(drag(1, None, cx), "say hello there all|");
+        // Released where the window did not see it, and held again for something else.
+        down(6, 1, none, cx);
+        let pressed = state(&field, cx);
+        assert_eq!(drag(1, None, cx), pressed);
+        assert_eq!(drag(1, left, cx), pressed);
+        // Shift extends the selection, on the second of two quick clicks too.
+        down(0, 1, none, cx);
+        for clicks in [1, 2] {
+            let shift = gpui::Modifiers::shift();
+            down(12, clicks, shift, cx);
+            let taken = field.update(cx, |i, _| i.sel.clone());
+            assert!(taken.start < 2 && taken.end > 10, "{taken:?}");
+        }
+    }
+
+    /// Between words a drag by words ends where the pointer is, and not in the next word.
+    #[test]
+    fn a_drag_by_words_stops_between_them() {
+        let t = "one two  three";
+        assert_eq!(by_word(t, 5, false), 7);
+        assert_eq!(
+            [3, 4, 7, 8, 9].map(|o| by_word(t, o, false)),
+            [3, 4, 7, 8, 9]
+        );
+        assert_eq!(by_word(t, 5, true), 4);
+        assert_eq!(
+            [3, 4, 7, 8, 9].map(|o| by_word(t, o, true)),
+            [3, 4, 7, 8, 9]
+        );
+    }
+
     /// A one-line field follows its cursor sideways, by no more than it must, and not at all while
     /// its text fits.
     #[test]
@@ -1718,11 +1804,15 @@ mod tests {
     #[test]
     fn a_double_click_selects_the_word_under_it() {
         let t = "hello world, é ok";
-        assert_eq!(&t[word_at(t, 6)], "world,");
-        assert_eq!(&t[word_at(t, 11)], "world,");
-        assert_eq!(&t[word_at(t, 0)], "hello");
-        assert_eq!(&t[word_at(t, t.len())], "ok");
-        assert_eq!(&t[word_at(t, "hello world, ".len())], "é");
+        let word_at = |o| {
+            let (start, end) = word(t, o);
+            &t[start..end]
+        };
+        assert_eq!(word_at(6), "world,");
+        assert_eq!(word_at(11), "world,");
+        assert_eq!(word_at(0), "hello");
+        assert_eq!(word_at(t.len()), "ok");
+        assert_eq!(word_at("hello world, ".len()), "é");
     }
 
     #[test]
