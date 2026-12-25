@@ -234,6 +234,11 @@ impl PrefixCache {
         self.pinned
     }
 
+    /// Whether a pinned chain holds `block`.
+    pub(crate) fn is_pinned(&self, block: u32) -> bool {
+        self.entries.get(&block).is_some_and(|e| e.pinned)
+    }
+
     /// Whether `tokens` are exactly a pin's prompt in `namespace`: a read of one.
     pub(crate) fn is_pin(&self, namespace: u64, tokens: &[u32]) -> bool {
         (self.pins.iter()).any(|p| p.namespace == namespace && p.tokens == tokens)
@@ -501,18 +506,23 @@ impl PrefixCache {
         self.keep_checkpoint(block, Checkpoint::Ram(state));
     }
 
-    /// Keeps `n` bytes written to `file` as `block`'s checkpoint, evicting the least recently used
-    /// ones to make room, if the block is still an entry without one and [`Self::fits`] holds;
-    /// else drops it (the file goes with it).
+    /// Keeps `n` bytes written to `file` as `block`'s checkpoint, as [`Self::place_checkpoint`]
+    /// does; else drops it (the file goes with it).
     pub(crate) fn keep_file(&mut self, block: u32, file: std::fs::File, n: usize) {
-        if self.wants_checkpoint(block) && self.fits(n) {
-            self.make_room(n);
-            self.keep_checkpoint(block, Checkpoint::File(Arc::new(file), n));
+        self.place_checkpoint(block, Checkpoint::File(Arc::new(file), n));
+    }
+
+    /// Keeps `state` as `block`'s checkpoint, evicting the least recently used ones to make room, if
+    /// the block is still an entry without one and [`Self::fits`] holds; else drops it.
+    pub(crate) fn place_checkpoint(&mut self, block: u32, state: Checkpoint) {
+        if self.wants_checkpoint(block) && self.fits(state.len()) {
+            self.make_room(state.len());
+            self.keep_checkpoint(block, state);
         }
     }
 
-    /// [`Self::keep`] of a checkpoint in either place (a pin's, carried through a reload).
-    pub(crate) fn keep_checkpoint(&mut self, block: u32, state: Checkpoint) {
+    /// [`Self::keep`] of a checkpoint in either place.
+    fn keep_checkpoint(&mut self, block: u32, state: Checkpoint) {
         self.clock += 1;
         let room = self.state_bytes.saturating_add(state.len()) <= self.state_budget;
         if let Some(e) = self.entries.get_mut(&block)
@@ -580,8 +590,14 @@ impl PrefixCache {
     }
 
     /// Release/reset withdraws this session's entries and their descendants. Readers keep their
-    /// pins; withdrawing eligibility never frees their physical KV or changes their tables.
+    /// pins; withdrawing eligibility never frees their physical KV or changes their tables. An entry
+    /// on a pinned chain is the pin's from now on, whichever session computed it.
     pub(crate) fn release_session(&mut self, session: u64, blocks: &mut Blocks) {
+        for entry in self.entries.values_mut() {
+            if entry.pinned && entry.source == session {
+                entry.source = 0;
+            }
+        }
         self.withdraw(blocks, |_, entry| entry.source == session);
     }
 
