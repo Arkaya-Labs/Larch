@@ -30,7 +30,7 @@ use crate::runtime::inference::SeatAdmission;
 use crate::{
     audit::AuditEvent,
     config::{self, Thinking},
-    memory, run,
+    memory, run, signals,
     skill::{Skill, SkillError, SkillInput, SkillRun, SkillSpec, TypedResult},
     skills::{
         ask_docs::{self, AskDocs, Chunk, Cited, Gathered, Log, citations, ms},
@@ -283,6 +283,98 @@ impl From<Named> for Subject {
     }
 }
 
+/// Words many unrelated names start with ("New York", "New Zealand"), which are no brand: a page
+/// titled "New rules for..." is not about another York.
+const NAMES_START: [&str; 40] = [
+    "new",
+    "old",
+    "big",
+    "great",
+    "greater",
+    "grand",
+    "little",
+    "upper",
+    "lower",
+    "north",
+    "south",
+    "east",
+    "west",
+    "northern",
+    "southern",
+    "eastern",
+    "western",
+    "central",
+    "united",
+    "national",
+    "international",
+    "american",
+    "european",
+    "royal",
+    "general",
+    "first",
+    "san",
+    "santa",
+    "sao",
+    "saint",
+    "st",
+    "los",
+    "las",
+    "la",
+    "le",
+    "el",
+    "de",
+    "mount",
+    "lake",
+    "university",
+];
+
+/// Words that say what kind of thing a name's thing is, which name none of their own.
+// ponytail: a word list, as "Cayman" alone must still be a "Porsche Cayman"; add the word a brief
+// kept wrong pages for
+const GENERIC: [&str; 41] = [
+    "tower",
+    "bridge",
+    "river",
+    "lake",
+    "park",
+    "city",
+    "state",
+    "county",
+    "street",
+    "road",
+    "house",
+    "home",
+    "building",
+    "hall",
+    "museum",
+    "castle",
+    "church",
+    "hotel",
+    "school",
+    "college",
+    "university",
+    "hospital",
+    "airport",
+    "station",
+    "company",
+    "group",
+    "bank",
+    "act",
+    "law",
+    "war",
+    "battle",
+    "island",
+    "islands",
+    "mountain",
+    "bay",
+    "beach",
+    "valley",
+    "cup",
+    "league",
+    "prize",
+    "show",
+];
+
 impl Subject {
     /// Whether it is written as a name, which the lock holds pages to: a word of it capitalised,
     /// or with a digit, or in a script without capitals. A planner's topic ("cloud migration")
@@ -298,21 +390,26 @@ impl Subject {
     /// brand or family word ("BMW M3" is also "M3", "Lexus IS F" also "IS F").
     fn all(&self) -> impl Iterator<Item = String> + '_ {
         let part = self.family().map(|_| words(&self.name)[1..].join(" "));
+        // "Tower" of "Harbor Tower" is any tower.
         let part = part.filter(|p| {
             let joined: String = p.split(' ').collect();
-            joined.chars().count() >= 2 && joined.chars().any(char::is_alphabetic)
+            joined.chars().count() >= 2
+                && joined.chars().any(char::is_alphabetic)
+                && !GENERIC.contains(&p.as_str())
         });
         (std::iter::once(self.name.clone()))
             .chain(self.spellings.iter().cloned())
             .chain(part)
     }
 
-    /// Its name's first word when the name has more than one and the word is no common one:
-    /// the brand or family other models share ("lexus" of "Lexus IS F").
+    /// Its name's first word when the name has more than one and the word is no common one, of a
+    /// question (`COMMON`) or of names (`NAMES_START`): the brand or family other models share
+    /// ("lexus" of "Lexus IS F").
     fn family(&self) -> Option<String> {
         let name = words(&self.name);
         let first = name.first()?;
-        (name.len() > 1 && first.chars().count() >= 2 && !COMMON.contains(&first.as_str()))
+        let common = |of: &[&str]| of.contains(&first.as_str());
+        (name.len() > 1 && first.chars().count() >= 2 && !common(&COMMON) && !common(&NAMES_START))
             .then(|| first.clone())
     }
 
@@ -483,27 +580,114 @@ fn about_itself(assumption: &str) -> bool {
     .any(|p| a.contains(p))
 }
 
-/// The years 1900 to 2099 written in `text`.
-fn years(text: &str) -> Vec<u32> {
-    (text.split(|c: char| !c.is_ascii_digit()))
-        .filter(|w| w.len() == 4)
-        .filter_map(|w| w.parse().ok())
-        .filter(|y| (1900..2100).contains(y))
+/// The first and last year of a period.
+type Years = (u32, u32);
+
+/// The years 1900 to 2099 written in `text`, each as its first and last: "2012" is itself, "the
+/// 1990s" ten years, "the 2000s" the century.
+fn years(text: &str) -> Vec<Years> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for run in text.split(|c: char| !c.is_ascii_digit()) {
+        let after = &text[at + run.len()..];
+        // The next run starts after this one and the character that ended it.
+        at += run.len() + after.chars().next().map_or(0, char::len_utf8);
+        let Some(year) = (run.len() == 4)
+            .then(|| run.parse().ok())
+            .flatten()
+            .filter(|y| (1900..2100).contains(y))
+        else {
+            continue;
+        };
+        let several = (after.strip_prefix(['s', 'S']))
+            .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric));
+        out.push(match several {
+            true if year % 100 == 0 => (year, year + 99),
+            true if year % 10 == 0 => (year, year + 9),
+            _ => (year, year),
+        });
+    }
+    out
+}
+
+/// Words that leave a period open to later years: "since 2020", "2015-present".
+const NO_END: [&str; 9] = [
+    "since", "after", "present", "onward", "onwards", "later", "newer", "now", "today",
+];
+
+/// Words that leave it open to earlier ones: "before 2010".
+const NO_START: [&str; 5] = ["before", "until", "till", "earlier", "older"];
+
+/// The first and last year an assumption names, 0 or `u32::MAX` where it leaves that end open;
+/// `None` when it names no year.
+// ponytail: a word list, which leaves an end open when in doubt: a page of another period read is
+// a slot lost, a page dropped may be the one that answers. Grow it from briefs whose period
+// dropped a good page
+fn period(assumption: &str) -> Option<Years> {
+    let named = years(assumption);
+    let said = words(assumption);
+    let any = |of: &[&str]| said.iter().any(|w| of.contains(&w.as_str()));
+    let before_year = |w: &str| (said.windows(2)).any(|p| p[0] == w && !years(&p[1]).is_empty());
+    let first = named.iter().map(|y| y.0).min()?;
+    let last = named.iter().map(|y| y.1).max()?;
+    // "from 2019" has no end, "from 2015 to 2020" has; "up to 2013" has no start.
+    let no_end = any(&NO_END) || (named.len() == 1 && before_year("from"));
+    let no_start = any(&NO_START) || before_year("by") || (named.len() == 1 && before_year("to"));
+    Some((
+        if no_start { 0 } else { first },
+        if no_end { u32::MAX } else { last },
+    ))
+}
+
+/// The months, which a page's date writes in full or as their first letters.
+const MONTHS: [&str; 12] = [
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+];
+
+/// The years a page's title and first line name of its subject: not the year of a date ("Updated
+/// March 3, 2025", "2025-03-03"), which is when the page was written.
+fn titled_years(title: &str) -> Vec<Years> {
+    let said = words(title);
+    let month = |w: &str| w.len() >= 3 && MONTHS.iter().any(|m| m.starts_with(w));
+    let day = |w: &str| w.len() <= 2 && w.parse::<u8>().is_ok_and(|d| (1..=31).contains(&d));
+    let at = |i: Option<usize>| i.and_then(|i| said.get(i)).map_or("", String::as_str);
+    (0..said.len())
+        .filter(|&i| {
+            let (one, two) = (at(i.checked_sub(1)), at(i.checked_sub(2)));
+            let (next, after) = (at(Some(i + 1)), at(Some(i + 2)));
+            !(month(one)
+                || (day(one) && (month(two) || day(two)))
+                || (day(next) && day(after))
+                || ["updated", "published", "posted"].contains(&one))
+        })
+        .flat_map(|i| years(&said[i]))
         .collect()
 }
 
-/// Whether a page's `title` names only years outside the span the `assumptions` name, a year's
-/// slack each side ("2026 BMW M3 CS review" under "the 2008-2014 IS F against the E92 M3"). An
-/// assumption that names some of the `subjects` dates only those, so a title that names a subject
-/// no assumption dates is never off-period: "2021 Lexus LC 500 review" under "the 2014 Aston
-/// Martin DB9" is in period (a user's run, 6 Dec). A title with no year, or assumptions with none,
-/// is never off-period.
+/// Whether a page's `title` names only years outside the period the `assumptions` name (`period`),
+/// a year's slack each side ("2026 BMW M3 CS review" under "the 2008-2014 IS F against the E92
+/// M3"). An assumption that names some of the `subjects` dates only those, so a title that names a
+/// subject no assumption dates is never off-period: "2021 Lexus LC 500 review" under "the 2014
+/// Aston Martin DB9" is in period (a user's run, 6 Dec). A title with no year, or assumptions with
+/// none, is never off-period.
 fn off_period(assumptions: &[String], subjects: &[Subject], title: &str) -> bool {
     // Only the years assumed, not those ruled out ("...; not the 2026 M3"), and the subjects
     // they are of.
-    let assumed: Vec<(Vec<u32>, Vec<&Subject>)> = (assumptions.iter())
+    let assumed: Vec<(Option<Years>, Vec<&Subject>)> = (assumptions.iter())
         .map(|a| {
-            let a = a.to_lowercase();
+            // A space first, so that a leading "not" is found as one inside is.
+            let a = format!(" {}", a.to_lowercase());
             let cut = [" not ", "rather than", "instead of", "excluding"]
                 .iter()
                 .filter_map(|w| a.find(w))
@@ -511,21 +695,22 @@ fn off_period(assumptions: &[String], subjects: &[Subject], title: &str) -> bool
                 .unwrap_or(a.len());
             let said = words(&a[..cut]);
             let of = subjects.iter().filter(|s| s.written(&said)).collect();
-            (years(&a[..cut]), of)
+            (period(&a[..cut]), of)
         })
         .collect();
-    let dated = years(title);
+    let dated = titled_years(title);
     // Off-period for `of` (`None`: for any subject) when every year the title names lies outside
     // the years assumed of it.
     let off = |of: Option<&Subject>| {
-        let span: Vec<u32> = (assumed.iter())
+        let span: Vec<Years> = (assumed.iter())
             .filter(|(_, about)| of.is_none_or(|s| about.is_empty() || about.contains(&s)))
-            .flat_map(|(y, _)| y.iter().copied())
+            .filter_map(|(period, _)| *period)
             .collect();
-        let (Some(lo), Some(hi)) = (span.iter().min(), span.iter().max()) else {
+        let first = span.iter().map(|p| p.0).min();
+        let (Some(lo), Some(hi)) = (first, span.iter().map(|p| p.1).max()) else {
             return false;
         };
-        !dated.is_empty() && dated.iter().all(|y| *y + 1 < *lo || *y > hi + 1)
+        !dated.is_empty() && (dated.iter()).all(|y| y.1 + 1 < lo || y.0 > hi.saturating_add(1))
     };
     let said = words(title);
     let named: Vec<&Subject> = subjects.iter().filter(|s| s.written(&said)).collect();
@@ -640,7 +825,7 @@ pub struct State {
     pub ledger: Vec<Evidence>,
     /// Each round's observation.
     pub observations: Vec<Observation>,
-    /// Every URL fetched, so none is fetched twice.
+    /// Every URL fetched and read, dropped or failed, so none is fetched twice.
     pub fetched: Vec<String>,
     /// Pages read, which alone count against the page budget: a page dropped unread, failed or
     /// slow leaves its slot to another.
@@ -653,6 +838,9 @@ pub struct State {
     /// The outline the rounds grew, which the writers take.
     #[serde(default)]
     pub outline: Vec<Planned>,
+    /// The facts no prompt of the planner had room to show, which its outline cannot file.
+    #[serde(default)]
+    pub unshown: Vec<usize>,
     /// Pages fetched that write no spelling of some subject, never read (the subject lock).
     #[serde(default)]
     pub off_subject: usize,
@@ -1097,7 +1285,6 @@ impl Research {
         round: &mut dyn FnMut(&State),
         progress: &mut dyn FnMut(&str),
     ) -> Result<(TypedResult, SkillRun, Vec<Snapshot>), SkillError> {
-        let start = Instant::now();
         let mut log = Log::new(ctx, NAME);
         let mut state = State {
             request: request.into(),
@@ -1115,6 +1302,9 @@ impl Research {
             }
             given => given,
         };
+        // The brief promises this time for reading: the planner's own turn is not part of it, as
+        // it is not when the chat gives the plan.
+        let start = Instant::now();
         let stopped = match plan {
             None => "the planner gave no plan".to_string(),
             Some(plan) => {
@@ -1173,7 +1363,11 @@ impl Research {
                             + reply as usize
                             + CONTEXT_MARGIN,
                     );
-                    let prompt = head + &planner_prompt(&state, room, &count) + &push;
+                    let (prompt, shown) = newest_shown(&state, room, &count);
+                    let prompt = head + &prompt + &push;
+                    if let Some(o) = state.observations.last() {
+                        state.unshown.extend(o.first + shown..=o.last);
+                    }
                     let asked = self.ask::<Reflection>(
                         larch,
                         ctx,
@@ -1349,8 +1543,17 @@ impl Research {
         stop: &AtomicBool,
     ) -> Result<Option<Plan>, SkillError> {
         // One search on the request first, whose titles and snippets show the planner what else
-        // its words name (the IS 500 beside the IS F); round 1 takes its hits too.
-        let asked = [request.to_string()];
+        // its words name (the IS 500 beside the IS F); round 1 takes its hits too. A message
+        // longer than a question may hold a pasted text, which is no search provider's to have:
+        // only its first sentence is searched, if that is one.
+        let own = match signals::short(request) {
+            true => request,
+            false => sentences(request.trim()).first().map_or("", |s| s.trim()),
+        };
+        let asked: Vec<String> = (Some(own).filter(|q| !q.is_empty() && signals::short(q)))
+            .map(String::from)
+            .into_iter()
+            .collect();
         let (hits, _) = log.step(
             "request search",
             || Ok::<_, SkillError>(search(tools, ctx, &asked)),
@@ -1571,7 +1774,11 @@ impl Research {
             )
         });
         state.off_subject += before - new.len();
-        new.truncate(room);
+        // A good page past the round's share is not read, so a later round that finds it may.
+        let spare: Vec<String> = (new.drain(room.min(new.len())..))
+            .map(|(_, p)| p.url)
+            .collect();
+        state.fetched.retain(|u| !spare.contains(u));
         // Past the wall time the pages go unread: they hold no fact and count as no page read.
         if late() {
             new.clear();
@@ -1593,7 +1800,7 @@ impl Research {
                 ..workers
             };
             let deadline = start + wall;
-            let (mut read, mut cited) = (0, Vec::new());
+            let (mut read, mut cited, mut cut_short) = (0, Vec::new(), Vec::new());
             // Best-ranked first (`new` keeps the fetch's rank order, and the workers start in
             // it): the pages read before the wall time are the best ones.
             for group in new.chunks(n) {
@@ -1625,10 +1832,13 @@ impl Research {
                         &[],
                     )
                 })?;
+                cut_short.extend((found.unread.iter()).map(|&i| gathered.chunks[i].file.clone()));
                 cited.extend(found.facts.cited);
                 read += group.len();
             }
             new.truncate(read);
+            // A page whose reader the wall time stopped is no page read, nor one with no facts.
+            new.retain(|(k, _)| !cut_short.contains(k));
             let mut per_page: BTreeMap<PathBuf, usize> = BTreeMap::new();
             for c in cited {
                 let held = (state.ledger.iter())
@@ -1764,6 +1974,23 @@ impl Research {
                 }
             }
         }
+        // A fact the planner was not shown is in no outline it grew: a section of its own, or the
+        // last one, takes it. One it was shown and left out stays out.
+        if !state.outline.is_empty() {
+            let filed = |n: &usize| planned.iter().any(|s| s.facts.contains(n));
+            let left: Vec<usize> = (state.unshown.iter().copied())
+                .filter(|n| !filed(n))
+                .collect();
+            let full = planned.len() >= self.max_sections();
+            match planned.last_mut() {
+                Some(last) if full => last.facts.extend(left),
+                _ if left.is_empty() => {}
+                _ => planned.push(Planned {
+                    title: "More findings".into(),
+                    facts: left,
+                }),
+            }
+        }
         // An outline that came to nothing still gets the facts written.
         if planned.is_empty() {
             planned.push(Planned {
@@ -1844,12 +2071,17 @@ impl Research {
         );
         let wall_ms = ms(start);
         let mut texts = Vec::new();
+        // The sections whose writer stopped at its token limit.
+        let mut unfinished: Vec<bool> = Vec::new();
         let (mut failed, mut lost, mut fixed, mut removed) = (None, None, 0, 0);
+        let mut written = false;
         for ((answers, error), s) in replies.into_iter().zip(&planned) {
             // A writer the writing time stopped before it wrote leaves its facts as a list.
             if answers.is_empty() && error.as_ref().is_some_and(timed_out) {
                 failed.get_or_insert("the writing time ran out".to_string());
-                texts.push(Some(distinct(ledger, &s.facts)));
+                texts.push(distinct(ledger, &s.facts));
+                unfinished.push(false);
+                written = true;
                 continue;
             }
             // R6's counts: the sentences without a source the retry fixed, and those the last
@@ -1857,7 +2089,13 @@ impl Research {
             // is none, as `own` takes it. A sentence that loses its source later, to the
             // re-check, is not one: "Could not verify" lists its quote.
             let flagged = |a: Option<&Answer>| a.map_or(0, |a| unsourced(&own(&a.text, s)).len());
-            let left = flagged(answers.last());
+            // The retry's answer, unless it is blank or cites fewer facts than the first, whose
+            // sentences without a source are cut below.
+            let kept = match &answers[..] {
+                [first, .., last] if lost_facts(&first.text, &last.text, s) => Some(first),
+                _ => answers.last(),
+            };
+            let left = flagged(kept);
             fixed += flagged(answers.first()).saturating_sub(left);
             removed += left;
             for a in &answers {
@@ -1865,17 +2103,24 @@ impl Research {
             }
             if let Some(e) = error {
                 failed.get_or_insert(e.to_string());
-                // A failed retry keeps its writer's first answer, which the cut below checks; a
-                // writer with no answer, or the user's stop, ends the writing.
-                if (answers.is_empty() || matches!(e, EngineError::Cancelled)) && !timed_out(&e) {
+                // A failed retry keeps its writer's first answer, which the cut below checks, and
+                // a writer with no answer leaves its facts as a list; the user's stop, or every
+                // writer failing, ends the writing.
+                if matches!(e, EngineError::Cancelled) && !timed_out(&e) {
+                    written = false;
+                    lost = Some(e);
+                    break;
+                }
+                if answers.is_empty() {
                     lost.get_or_insert(e);
+                    texts.push(distinct(ledger, &s.facts));
+                    unfinished.push(false);
+                    continue;
                 }
             }
-            texts.push(answers.last().map(|a| match a.finish {
-                // A cut section does not pass for a whole one.
-                Finish::Length => format!("{} _(cut at the token limit)_", a.text.trim()),
-                _ => a.text.trim().to_string(),
-            }));
+            written = true;
+            texts.push(kept.map_or_else(String::new, |a| a.text.trim().to_string()));
+            unfinished.push(kept.is_some_and(|a| a.finish == Finish::Length));
         }
         log.write(AuditEvent {
             error: failed,
@@ -1885,12 +2130,12 @@ impl Research {
                 Some(json!({"workers": prompts.len(), "at_once": workers.at_once()})),
             )
         })?;
-        if let Some(e) = lost {
+        if let Some(e) = lost.filter(|_| !written) {
             return Err(SkillError::Engine(e));
         }
         // Each section cites only its own facts, which the editor cannot change.
         let mut texts: Vec<String> = (planned.iter().zip(texts))
-            .map(|(s, text)| own(&text.unwrap_or_default(), s))
+            .map(|(s, text)| own(&text, s))
             .collect();
         // Past `edit_by` (or the writers' time) the editor starts nothing: a turn sent then would
         // only be cut, and its prefill could still hold up the report.
@@ -1908,11 +2153,16 @@ impl Research {
         // either. An empty section goes; when the writers wrote nothing at all, the caller
         // reports the ledger instead.
         let mut cut = 0;
-        let mut sections: Vec<Section> = (planned.into_iter().zip(texts))
-            .map(|(s, text)| {
+        let mut sections: Vec<Section> = (planned.into_iter().zip(texts).zip(unfinished))
+            .map(|((s, text), unfinished)| {
                 let text = citations(&text, |n| source(n).then(|| n.to_string())).0;
-                let (text, n) = strip(&text);
+                let (mut text, n) = strip(&text);
                 cut += n;
+                // A cut section does not pass for a whole one. After `strip`, which took the mark
+                // away with a last sentence that had no source yet.
+                if unfinished && !text.is_empty() {
+                    text.push_str(" _(cut at the token limit)_");
+                }
                 Section {
                     title: s.title,
                     text,
@@ -2281,34 +2531,78 @@ fn until<T>(stop: &AtomicBool, deadline: Instant, f: impl FnOnce(&AtomicBool) ->
     })
 }
 
-/// The claims of `facts` (ledger numbers) as a list, a claim and its near-duplicates (the same
-/// words, or one's words a run of the other's) one line citing them all, in the longer wording.
+/// The claims of `facts` (ledger numbers) as a list, a claim and its near-duplicates (`repeats`)
+/// one line citing them all, in the longer wording.
 fn distinct(ledger: &[Evidence], facts: &[usize]) -> String {
-    let mut kept: Vec<(String, &str, Vec<String>)> = Vec::new();
+    let mut kept: Vec<(Vec<String>, &str, Vec<String>)> = Vec::new();
     for &n in facts {
         let claim = ledger[n - 1].cited.claim.as_str();
-        let mut said = words(claim);
-        said.sort();
-        let (run, set) = (format!(" {} ", words(claim).join(" ")), said.join(" "));
-        let same = |k: &(String, &str, Vec<String>)| {
-            let mut theirs = words(k.1);
-            theirs.sort();
-            k.0.contains(&run) || run.contains(&k.0) || theirs.join(" ") == set
-        };
-        match kept.iter_mut().find(|k| same(k)) {
+        let said = words(&whole_figures(claim));
+        match kept.iter_mut().find(|k| repeats(&k.0, &said)) {
             Some(k) => {
-                if run.len() > k.0.len() {
-                    (k.0, k.1) = (run, claim);
+                if said.len() > k.0.len() {
+                    (k.0, k.1) = (said, claim);
                 }
                 k.2.push(n.to_string());
             }
-            None => kept.push((run, claim, vec![n.to_string()])),
+            None => kept.push((said, claim, vec![n.to_string()])),
         }
     }
     (kept.iter())
         .map(|(_, claim, ns)| format!("- {claim} [{}]", ns.join(", ")))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// `claim` with each figure one word for `words`: "5.2" is "5point2", "1,000" is "1000".
+fn whole_figures(claim: &str) -> String {
+    let c: Vec<char> = claim.chars().collect();
+    let digit = |i: Option<usize>| (i.and_then(|i| c.get(i))).is_some_and(char::is_ascii_digit);
+    (c.iter().enumerate())
+        .map(|(i, ch)| match ch {
+            '.' if digit(i.checked_sub(1)) && digit(Some(i + 1)) => "point".into(),
+            ',' if digit(i.checked_sub(1)) && digit(Some(i + 1)) => String::new(),
+            ch => ch.to_string(),
+        })
+        .collect()
+}
+
+/// Words that make a longer claim say another thing than the shorter one inside it.
+const TURNS: [&str; 5] = ["than", "not", "no", "never", "false"];
+
+/// Whether two claims (`words`) say one thing: one's words are a run of the other's, which adds
+/// no word of `TURNS` and does not go on right after a figure ("5%" is not "5% lower"), or they
+/// differ only in which side of an "and" two things of at most two words stand ("fasting and
+/// calorie counting"). The same words in any other order may say the opposite: "the M3 is faster
+/// than the IS F".
+fn repeats(a: &[String], b: &[String]) -> bool {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if short.is_empty() {
+        return false;
+    }
+    let inside = (0..=long.len() - short.len()).any(|i| {
+        let end = i + short.len();
+        let figure = short[short.len() - 1].ends_with(|c: char| c.is_ascii_digit());
+        long[i..end] == *short
+            && !(figure && end < long.len())
+            && !(long[..i].iter().chain(&long[end..])).any(|w| TURNS.contains(&w.as_str()))
+    });
+    let swapped = |at: usize| {
+        (at.saturating_sub(2)..at).any(|from| {
+            (at + 2..=(at + 3).min(a.len())).any(|to| {
+                [
+                    &a[..from],
+                    &a[at + 1..to],
+                    &a[at..=at],
+                    &a[from..at],
+                    &a[to..],
+                ]
+                .concat()
+                    == b
+            })
+        })
+    };
+    inside || (a.len() == b.len() && (0..a.len()).any(|i| a[i] == "and" && swapped(i)))
 }
 
 /// A fact as a ledger line: its number, claim and page.
@@ -2493,7 +2787,12 @@ fn checked(
 ) -> Result<(Vec<Evidence>, Vec<Unverified>), SkillError> {
     let start = Instant::now();
     let cited: Vec<&Cited> = used.iter().map(|&n| &ledger[n - 1].cited).collect();
-    let why = web_answer::recheck(&ctx.data_dir, pages, &cited, web_answer::in_a_line);
+    // A reader's card has a score's lines joined (`fetch::scores_joined`), the saved copy has not.
+    let shows = |text: &str, quote: &str| {
+        web_answer::in_a_line(text, quote)
+            || web_answer::in_a_line(&fetch::scores_joined(text), quote)
+    };
+    let why = web_answer::recheck(&ctx.data_dir, pages, &cited, shows);
     let detail = json!({"checked": cited.len(), "failed": why.keys().collect::<Vec<_>>()});
     log.write(ask_docs::step("recheck", ms(start), Some(detail)))?;
     let (mut sources, mut unverified) = (Vec::new(), Vec::new());
@@ -2532,6 +2831,11 @@ fn unwritten(ledger: &[Evidence]) -> Section {
 /// as `tokens` counts them (R5): the older rounds live in the report, so the prompt does not grow
 /// with them. Nothing in it is a page's text but the quotes Rust copied.
 pub fn planner_prompt(state: &State, room: usize, tokens: &dyn Fn(&str) -> usize) -> String {
+    newest_shown(state, room, tokens).0
+}
+
+/// `planner_prompt`, and how many of the newest round's facts it shows.
+fn newest_shown(state: &State, room: usize, tokens: &dyn Fn(&str) -> usize) -> (String, usize) {
     let plan = &state.plan;
     let none = |empty: bool, text: String| if empty { "(none yet)\n".into() } else { text };
     let outline = (state.outline.iter())
@@ -2554,6 +2858,7 @@ pub fn planner_prompt(state: &State, room: usize, tokens: &dyn Fn(&str) -> usize
         ),
         none(state.outline.is_empty(), outline),
     );
+    let mut shown = 0;
     if let Some(o) = state.observations.last() {
         let queries: Vec<_> = o.queries.iter().map(|q| format!("\"{q}\"")).collect();
         out.push_str(&format!(
@@ -2587,9 +2892,10 @@ pub fn planner_prompt(state: &State, room: usize, tokens: &dyn Fn(&str) -> usize
             }
             left -= used;
             out.push_str(&line);
+            shown = i + 1;
         }
     }
-    out
+    (out, shown)
 }
 
 /// The bytes of a fact's quote the planner sees: enough to judge it, short enough for many.
@@ -2623,6 +2929,13 @@ fn cited(text: &str) -> BTreeSet<usize> {
 /// `text` citing only `section`'s own facts.
 fn own(text: &str, section: &Planned) -> String {
     citations(text, |n| section.facts.contains(&n).then(|| n.to_string())).0
+}
+
+/// Whether a writer's retry, `last`, is worse than its `first` answer for `section`: blank, or
+/// citing fewer of its facts, as one that cut every sentence it was asked to source.
+fn lost_facts(first: &str, last: &str, section: &Planned) -> bool {
+    let cites = |text: &str| cited(&own(text, section)).len();
+    last.trim().is_empty() || cites(last) < cites(first)
 }
 
 /// The report in Markdown: the sections, the numbered sources, what could not be verified and
@@ -2750,20 +3063,30 @@ pub fn saved_id(data_dir: &Path, text: &str) -> Option<String> {
     })
 }
 
-/// The id of the saved report a chat message asks about: it says "report", asks for no new one,
-/// and shares at least two words and half of the report's request, the newest report on a tie.
-/// A model took "my e-bike commuting report" for a file (a user's Mac check, 28 Oct).
+/// The id of the saved report a chat message asks about: a message of its own, not a pasted text
+/// (`signals::short`), says "report", asks for no new one (`asks_for_new`), and shares at least
+/// two words and half of the report's request, the newest report on a tie. A model took "my
+/// e-bike commuting report" for a file (a user's Mac check, 28 Oct).
 pub fn asked_about(data_dir: &Path, user: &str) -> Option<String> {
-    let said: BTreeSet<String> = (user.split(|c: char| !c.is_alphanumeric()))
+    let said: Vec<String> = (user.split(|c: char| !c.is_alphanumeric()))
+        .filter(|w| !w.is_empty())
         .map(str::to_lowercase)
         .collect();
-    if !said.contains("report") || NEW_REPORT.iter().any(|w| said.contains(*w)) {
+    if !signals::short(user) || !said.iter().any(|w| w == "report") || asks_for_new(&said) {
         return None;
     }
     let asked = title_words(user);
     newest_saved(data_dir, |title| {
-        let shared = title.intersection(&asked).count();
-        (shared >= 2 && shared * 2 >= title.len()).then_some(shared)
+        // The "e" of "e-mail" and the year of "the 2026 sales report" name no report: they count
+        // only beside a word that does, for a title that has no two such words ("RISC-V").
+        let names = |w: &&String| w.chars().count() > 1 && years(w).is_empty();
+        let all = title.intersection(&asked).count();
+        let named = title.intersection(&asked).filter(names).count();
+        let (shared, of) = match title.iter().filter(names).count() {
+            0 | 1 if named > 0 => (all, title.len()),
+            n => (named, n),
+        };
+        (shared >= 2 && shared * 2 >= of).then_some(all)
     })
 }
 
@@ -2771,6 +3094,21 @@ pub fn asked_about(data_dir: &Path, user: &str) -> Option<String> {
 const NEW_REPORT: [&str; 7] = [
     "write", "make", "create", "new", "another", "redo", "update",
 ];
+
+/// Whether a message's words, in lower case, ask for a report to be written: one of `NEW_REPORT`,
+/// "a report" or "a detailed report" (the nearest "a", "an", "the", "my" or the like before
+/// "report" is "a"), or "report on ..." as its first words.
+fn asks_for_new(said: &[String]) -> bool {
+    let is = |w: &String, of: &[&str]| of.contains(&w.as_str());
+    let first = said.iter().find(|w| !is(w, &["please"]));
+    let ordered = first.is_some_and(|w| w == "report");
+    let one = (0..said.len()).filter(|&i| said[i] == "report").any(|i| {
+        let article = (said[..i].iter().rev())
+            .find(|w| is(w, &["a", "an", "the", "my", "our", "your", "this", "that"]));
+        article.is_some_and(|w| is(w, &["a", "an"]))
+    });
+    ordered || one || said.iter().any(|w| is(w, &NEW_REPORT))
+}
 
 /// A title's words that name its subject: lower case, less `COMMON`, a plural as its singular.
 fn title_words(text: &str) -> BTreeSet<String> {
@@ -2871,10 +3209,17 @@ pub fn outline(report: &str) -> Option<String> {
         if p.starts_with('#') {
             kept.push(p.to_string());
         } else if i > 0 && body[i - 1].starts_with('#') {
-            let end = (p.match_indices(['.', '!', '?']).map(|(i, _)| i + 1))
-                .find(|&i| p[i..].chars().next().is_none_or(char::is_whitespace))
-                .unwrap_or(p.len());
-            kept.push(p[..p.floor_char_boundary(end.min(FIRST_BYTES))].to_string());
+            let first = sentences(p).first().map_or("", |s| s.trim_end());
+            kept.push(match first.len() > FIRST_BYTES {
+                true => {
+                    let cut = &first[..first.floor_char_boundary(FIRST_BYTES)];
+                    format!(
+                        "{} …",
+                        cut.rsplit_once(' ').map_or(cut, |(c, _)| c).trim_end()
+                    )
+                }
+                false => first.to_string(),
+            });
         }
     }
     kept.extend([stopped.to_string(), saved.to_string()]);
@@ -3832,5 +4177,210 @@ mod tests {
         let text = "1. It opened in 1931.\n2. It is tall [1].";
         assert_eq!(unsourced(text), ["1. It opened in 1931.\n"]);
         assert_eq!(strip(text), ("2. It is tall [1].".to_string(), 1));
+    }
+
+    /// A message that says "report" of another one, or asks for one, opens no saved report: the
+    /// letters of "e-mail", a year and a report asked for name none.
+    #[test]
+    fn a_message_about_another_report_opens_no_saved_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bikes = save(tmp.path(), "best e-bikes for commuting in 2026", "bikes");
+        let cars = save(tmp.path(), "electric car sales in Germany", "cars");
+        let riscv = save(tmp.path(), "RISC-V", "riscv");
+        for other in [
+            "Proofread this e-mail: The 2026 sales report is late, sorry.",
+            "Draft an e-mail to my boss: the quarterly report slips to January 2026",
+            "I need a report on e-bike battery fires",
+            "I need a detailed report on e-bikes for commuting",
+            "Give me a report on electric car sales in Norway",
+            "Report on electric car sales in Norway",
+            "Please fix the grammar of the text below.\nThe report on electric car sales in \
+             Germany was late.",
+        ] {
+            assert_eq!(asked_about(tmp.path(), other), None, "{other}");
+        }
+        for (asked, id) in [
+            (
+                "give me the main points of my e-bike commuting report",
+                &bikes,
+            ),
+            (
+                "what does the report on electric car sales in Germany say",
+                &cars,
+            ),
+            // A title of one word and a letter is still named by both.
+            ("what does my RISC-V report say", &riscv),
+        ] {
+            assert_eq!(asked_about(tmp.path(), asked).as_ref(), Some(id), "{asked}");
+        }
+    }
+
+    /// A period open at one end filters only the other, a decade is ten years, and a year ruled
+    /// out, or a page's own date, is no year of the subject's.
+    #[test]
+    fn a_period_open_at_one_end_filters_only_the_other() {
+        let off = |assumed: &str, title: &str| off_period(&[assumed.to_string()], &[], title);
+        for (assumed, title) in [
+            (
+                "developments since 2020",
+                "EV battery recycling: 2024 report",
+            ),
+            (
+                "the period from 2015 to the present",
+                "The state of solar power in 2023",
+            ),
+            (
+                "solar power, 2015-present",
+                "The state of solar power in 2023",
+            ),
+            ("rules in force after 2018", "GDPR fines in 2024"),
+            ("models from 2019 onwards", "2024 heat pump review"),
+            ("the 1990s", "The 1996 Telecommunications Act explained"),
+            ("not the 2020 model", "2022 iPhone SE review"),
+            ("prices before 2010", "House prices in 1995"),
+            ("demand by 2030", "Copper demand in 2024"),
+            (
+                "the 2008-2014 cars",
+                "Lexus IS F buying guide Updated March 3, 2025",
+            ),
+            (
+                "the 2008-2014 cars",
+                "Lexus IS F buying guide By A. Vale | 3 March 2025",
+            ),
+        ] {
+            assert!(!off(assumed, title), "{assumed}: {title}");
+        }
+        for (assumed, title) in [
+            ("developments since 2020", "EV battery recycling in 2012"),
+            ("the period from 2015 to 2020", "Solar power in 2023"),
+            ("the 1990s", "The 2015 broadband rules explained"),
+            ("prices before 2010", "House prices in 2024"),
+            ("the 2008-2014 cars", "2026 BMW M3 CS review"),
+        ] {
+            assert!(off(assumed, title), "{assumed}: {title}");
+        }
+    }
+
+    /// Claims that share their words but not their meaning stay two lines: who is faster, a
+    /// decimal's digits, and a figure against a change of it.
+    #[test]
+    fn the_fallback_list_keeps_claims_that_differ_in_order_or_figure() {
+        let fact = |n: usize, claim: &str| -> Evidence {
+            serde_json::from_value(json!({"n": n, "url": "", "final_url": "", "title": "",
+                "fetched_at": "", "sha256": "",
+                "cited": {"claim": claim, "quote": "", "file": "", "line": 0}}))
+            .unwrap()
+        };
+        for (a, b) in [
+            (
+                "The M3 is faster than the IS F",
+                "The IS F is faster than the M3",
+            ),
+            (
+                "Revenue rose to 5.2 billion dollars",
+                "Revenue rose to 2.5 billion dollars",
+            ),
+            ("Revenue rose to 5", "Revenue rose to 5.2 billion dollars"),
+            ("Turnout was 5%", "Turnout was 5% lower than in 2020"),
+            ("The drug works", "The drug works no better than a placebo"),
+            ("Ajax beat Basel and Celtic", "Celtic and Ajax beat Basel"),
+        ] {
+            assert_eq!(
+                distinct(&[fact(1, a), fact(2, b)], &[1, 2]),
+                format!("- {a} [1]\n- {b} [2]")
+            );
+        }
+    }
+
+    #[test]
+    fn a_common_first_word_is_no_brand_and_a_kind_of_thing_no_name() {
+        let plain = |name: &str| Subject {
+            name: name.into(),
+            spellings: Vec::new(),
+        };
+        let keeps = |name: &str, page: &str| lock(&[plain(name)], &[page.to_owned()])[0];
+        // "New" in a title is not New York's brand, nor "York" New York.
+        assert_eq!(plain("New York").family(), None);
+        assert!(!plain("New York").written(&words("the walls of York")));
+        assert!(keeps(
+            "Los Angeles",
+            "Los Alamos to Los Angeles by car\nThe road."
+        ));
+        assert!(!keeps(
+            "Harbor Tower",
+            "Eiffel Tower facts\nThe tower opened in 1889."
+        ));
+        assert!(!keeps("Google Home", "A smart home\nHow to wire a home."));
+        assert!(keeps(
+            "Harbor Tower",
+            "Facts\nThe Harbor Tower opened in 1931."
+        ));
+        assert_eq!(
+            named(vec!["new rent rules".into()], &[plain("New York")]),
+            ["new rent rules"]
+        );
+    }
+
+    #[test]
+    fn a_range_of_facts_is_a_source() {
+        let text = "It is 212 metres tall [1-3]. It rose 5% in 1931 [1, 2].";
+        assert_eq!(strip(text), (text.to_string(), 0));
+        assert!(!no_source("It opened in 1931 [2\u{2013}3]."));
+    }
+
+    #[test]
+    fn a_retry_that_cites_less_than_the_first_answer_is_not_kept() {
+        let section = Planned {
+            title: "Tower".into(),
+            facts: vec![1, 2],
+        };
+        let first = "It is 212 metres tall [1]. It has 48 floors [2]. It opened in 1931.";
+        let worse = |last: &str| lost_facts(first, last, &section);
+        assert!(worse(" ") && worse("It is tall [1]."));
+        // [7] is another section's fact.
+        assert!(worse("It is tall [1]. It opened in 1931 [7]."));
+        assert!(!worse("It is 212 metres tall [1]. It has 48 floors [2]."));
+    }
+
+    /// The reader's card joins a score a page lays out over lines; the saved copy keeps the lines,
+    /// so the right score was listed under "Could not verify".
+    #[test]
+    fn a_score_the_card_joined_is_found_in_the_saved_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = ToolCtx {
+            allowed: Vec::new(),
+            data_dir: tmp.path().into(),
+            source: String::new(),
+        };
+        let url = "https://club.example/results";
+        let saved = "Results\nAston Villa\n2\n1\nManchester City\nFull time\n";
+        let page = Page {
+            url: url.into(),
+            final_url: url.into(),
+            title: "Results".into(),
+            text: saved.into(),
+            sha256: larch::bench::hex(&larch::bench::sha256(saved.as_bytes())),
+            fetched_at: "2026-11-01T10:00:00Z".into(),
+            bytes: saved.len() as u64,
+            pdf: false,
+            truncated: false,
+            published: None,
+        };
+        fetch::save(&page, &ctx.data_dir).unwrap();
+        let fact = |n: usize, quote: &str| -> Evidence {
+            serde_json::from_value(json!({"n": n, "url": url, "final_url": url, "title": "",
+                "fetched_at": "", "sha256": page.sha256,
+                "cited": {"claim": "", "quote": quote, "file": web_answer::key(url), "line": n}}))
+            .unwrap()
+        };
+        let ledger = [
+            fact(1, "Aston Villa 2-1 Manchester City"),
+            fact(2, "Aston Villa 1-2 Manchester City"),
+        ];
+        let pages = [(web_answer::key(url), page.clone())];
+        let mut log = Log::new(&ctx, NAME);
+        let (sources, unverified) = checked(&ctx, &pages, &ledger, vec![1, 2], &mut log).unwrap();
+        assert_eq!(sources.iter().map(|e| e.n).collect::<Vec<_>>(), [1]);
+        assert_eq!(unverified.iter().map(|u| u.fact.n).collect::<Vec<_>>(), [2]);
     }
 }

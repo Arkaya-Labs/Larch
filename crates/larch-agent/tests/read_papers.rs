@@ -4,14 +4,14 @@
 
 mod common;
 
-use std::fs;
+use std::{fs, sync::atomic::AtomicBool};
 
 use common::{Fake, call, events, serve, serve_as, spaced, text};
 use larch_agent::{
     AgentEvent,
     skills::read_papers::{
         self, LEFT_OUT, MAX_PAPERS, PARTS, Paper, Papers, arxiv, at_once, direct, extract, fit,
-        gather, parts, refit, tidy, unchecked, without_references,
+        gather, parts, refit, text_of, tidy, unchecked, without_references,
     },
     tool::ToolCtx,
     workers::Workers,
@@ -88,6 +88,7 @@ fn an_extract_past_its_budget_in_real_tokens_is_cut_again_to_fit() {
         text: text.clone(),
         shown: shown.clone(),
         cut,
+        ..Paper::default()
     };
     refit(&mut paper, 1000, 1000, None);
     assert_eq!(paper.shown, shown);
@@ -430,6 +431,108 @@ fn a_long_lone_document_splits_into_parts_at_paragraph_ends() {
         [3004, 4506]
     );
     assert_eq!(parts("short\n", 500, MAX_PAPERS), ["short\n"]);
+}
+
+/// A PDF's text is often one paragraph: as one part, its reader's extract cut most of it out.
+#[test]
+fn a_long_paragraph_splits_at_line_and_word_ends_and_a_title_gets_no_part_alone() {
+    let line = |c: char| format!("{}\n", c.to_string().repeat(499));
+    let lines: String = ('a'..='j').map(line).collect();
+    for (text, ends) in [(lines.clone(), '\n'), (lines.replace('\n', " "), ' ')] {
+        let got = parts(&text, 500, MAX_PAPERS);
+        assert_eq!(got.concat(), text);
+        assert_eq!(
+            got.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            [2000, 2000, 1000]
+        );
+        assert!(got.iter().all(|p| p.ends_with(ends)), "{got:?}");
+    }
+    // The title goes with the first lines under it.
+    let got_text = format!("# A title\n\n{lines}");
+    let got = parts(&got_text, 500, MAX_PAPERS);
+    assert_eq!(got.concat(), got_text);
+    assert!(got[0].starts_with("# A title\n\naaa"), "{}", got[0]);
+    // Fewer parts than the text needs still hold it all.
+    assert_eq!(parts(&lines, 500, 2).concat(), lines);
+}
+
+/// A part is of a text whose references went already: its contents page's line on them, in its
+/// second half, took what followed it.
+#[test]
+fn a_parts_contents_page_does_not_end_it() {
+    let words = "The harbor grew by a little each year.\n\n".repeat(20);
+    let text = format!("{words}References\n\nThe harbor opened in 1931.\n\n{words}");
+    let shown = |part: bool| {
+        // The second half starts before the line.
+        let text = text[words.len() / 2..].to_owned();
+        let mut paper = Paper {
+            text: text.clone(),
+            shown: text,
+            part,
+            ..Paper::default()
+        };
+        paper.text.truncate(words.len() / 2 + 60);
+        refit(&mut paper, 1000, 1001, None);
+        paper.shown
+    };
+    assert!(shown(true).contains("opened in 1931"), "{}", shown(true));
+    assert!(!shown(false).contains("opened in 1931"));
+}
+
+/// Markdown's marks head a section as a number does: without them, a web page's or a .md file's
+/// references and appendix went to the reader, and its headings counted as text.
+#[test]
+fn a_markdown_heading_is_its_sections() {
+    let body = "The harbor grew.\n\n".repeat(20);
+    let text = format!("# Harbor\n\n## Results\n\n{body}## References\n\n[1] A. Vale.\n");
+    assert!(!without_references(&text).contains("A. Vale"));
+    let sections = |mark: &str| {
+        let filler =
+            "The harbor grew by a little each year, as the port's books say.\n\n".repeat(9);
+        let text: String = [
+            "Introduction",
+            "Method",
+            "Results",
+            "Discussion",
+            "Conclusion",
+        ]
+        .map(|s| format!("{mark}{s}\n\n{s} starts here.\n\n{filler}"))
+        .concat();
+        extract(&text, 300, None).0
+    };
+    let shown = sections("## ");
+    for s in [
+        "Introduction",
+        "Method",
+        "Results",
+        "Discussion",
+        "Conclusion",
+    ] {
+        assert!(shown.contains(&format!("## {s}\n")), "{s}: {shown}");
+    }
+    assert!(shown.contains("Results starts here."), "{shown}");
+}
+
+/// A Word file's zipped bytes, or any file of no text, went to the reader as its words.
+#[test]
+fn a_file_of_no_text_is_refused_and_a_utf_16_one_is_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let read = |name: &str, bytes: &[u8]| {
+        let file = tmp.path().join(name);
+        fs::write(&file, bytes).unwrap();
+        text_of(&file, &AtomicBool::default())
+    };
+    let word = read("cv.docx", b"PK\x03\x04\x14\0\x06\0word/document.xml").unwrap_err();
+    assert!(word.contains("save it as a PDF or a text file"), "{word}");
+    let photo = read("a.txt", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap_err();
+    assert_eq!(photo, "it is not a text file");
+    let notes: Vec<u8> = ([0xFEFF]
+        .into_iter()
+        .chain("Miete: 1.850 \u{20ac}".encode_utf16()))
+    .flat_map(u16::to_le_bytes)
+    .collect();
+    assert_eq!(read("notes.txt", &notes).unwrap(), "Miete: 1.850 \u{20ac}");
+    assert_eq!(read("old.txt", b"Rent \xff").unwrap(), "Rent \u{fffd}");
 }
 
 /// An essay of four paragraphs of 1,500 bytes, longer than one reader's 500 tokens.
@@ -997,4 +1100,28 @@ fn pg_essay_html() -> &'static str {
         "learning, and curiosity works the other way round: you find out what you want by following ",
         "what you wonder about, one question after another, for years.</p></article></body></html>"
     )
+}
+
+/// A report whose contents page names its appendix on a line of its own keeps its sections: only
+/// an appendix in the second half ends the paper.
+#[test]
+fn an_appendix_named_on_the_contents_page_does_not_end_the_paper() {
+    let filler =
+        |s: &str| format!("{s} says something of the harbor at some length.\n\n").repeat(40);
+    let text = format!(
+        "Harbor report\n\nContents\n\n1 Introduction\n\n2 Methods\n\n3 Results\n\n4 Conclusion\n\n\
+         5 Appendix\n\n1 Introduction\n\nThe harbor opened in 1931. {}2 Methods\n\n{}\
+         3 Results\n\nTraffic rose by 12%. {}4 Conclusion\n\nIt grew. {}\
+         5 Appendix\n\nAPPENDIX-TABLES {}",
+        filler("The introduction"),
+        filler("The method"),
+        filler("The result"),
+        filler("The conclusion"),
+        filler("The appendix"),
+    );
+    let (shown, cut) = extract(&text, 1500, None);
+    assert!(cut);
+    assert!(shown.contains("The harbor opened in 1931."), "{shown}");
+    assert!(shown.contains("Traffic rose by 12%."), "{shown}");
+    assert!(!shown.contains("APPENDIX-TABLES"), "{shown}");
 }

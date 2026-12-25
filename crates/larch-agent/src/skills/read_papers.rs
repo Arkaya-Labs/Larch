@@ -216,7 +216,7 @@ impl Default for Papers {
 }
 
 /// A paper as a reader gets it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Paper {
     /// The file, as the user's folder names it, or the page's URL; a part of a lone long document
     /// has "(part 2 of 5)" after its name.
@@ -227,6 +227,19 @@ pub struct Paper {
     pub shown: String,
     /// The text was cut to the budget.
     pub cut: bool,
+    /// It is a part of a longer document, whose references went before it was split.
+    pub part: bool,
+}
+
+impl Paper {
+    /// The text a reader's extract is of: without its references, which a part no longer has (its
+    /// contents page may name them in its second half).
+    fn body(&self) -> &str {
+        match self.part {
+            true => &self.text,
+            false => without_references(&self.text),
+        }
+    }
 }
 
 /// One reader's work.
@@ -462,7 +475,19 @@ pub(crate) fn text_in(file: &Path, bytes: &[u8], stop: &AtomicBool) -> Result<St
         return docx_text(file, stop);
     }
     if !is_pdf(file, bytes) {
-        return Ok(String::from_utf8_lossy(bytes).into_owned());
+        // Read as text, a Word file's zipped bytes went to the model as its words.
+        if bytes.starts_with(b"PK\x03\x04") {
+            return Err(
+                "it is a Word, Excel or other zipped file, which this app cannot read: \
+                        save it as a PDF or a text file"
+                    .into(),
+            );
+        }
+        let text = ask_docs::decoded(bytes);
+        return match text.contains('\0') {
+            true => Err("it is not a text file".into()),
+            false => Ok(text),
+        };
     }
     let mut poppler = || {
         // Another pdftotext gives no reason worth showing: the built-in reader's error is.
@@ -649,7 +674,7 @@ pub fn without_references(text: &str) -> &str {
     for line in text.split_inclusive('\n') {
         let word = line
             .trim()
-            .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' ')
+            .trim_start_matches(|c: char| c.is_ascii_digit() || "#. ".contains(c))
             .trim_end_matches(':')
             .to_ascii_lowercase();
         if REFERENCES.contains(&word.as_str()) {
@@ -761,6 +786,16 @@ pub(crate) fn heading(line: &str) -> Option<String> {
     (numbered || SECTIONS.contains(&lower.as_str())).then_some(lower)
 }
 
+/// `line` without the marks of a Markdown heading: "Results" of "## Results", and "#1 pick" as it
+/// is. For `extract` alone: Folio's map, `blocks`' other caller, reads the marks as levels.
+fn unmarked(line: &str) -> &str {
+    let rest = line.trim_start().trim_start_matches('#');
+    match rest.starts_with(' ') {
+        true => rest,
+        false => line,
+    }
+}
+
 /// Whether a line starts a caption: "Table 2: ...", "Figure 3. ...", "Fig. 1 ...", "TABLE IV".
 fn caption(line: &str) -> bool {
     let lower = line.to_lowercase();
@@ -780,6 +815,11 @@ fn caption(line: &str) -> bool {
 
 /// `text`'s blocks: paragraphs, each heading and each caption on its own, the appendix too.
 pub(crate) fn blocks(text: &str) -> Vec<Block<'_>> {
+    blocks_as(text, |line| line)
+}
+
+/// `blocks`, each line read as a heading as `shown` gives it.
+fn blocks_as(text: &str, shown: fn(&str) -> &str) -> Vec<Block<'_>> {
     let mut out: Vec<Block> = Vec::new();
     let mut section = String::new();
     let mut nth = 0;
@@ -827,7 +867,7 @@ pub(crate) fn blocks(text: &str) -> Vec<Block<'_>> {
         let end = offset + line.len();
         if line.trim().is_empty() {
             close(text, &mut out, &mut open, offset, &section, &mut nth);
-        } else if let Some(name) = heading(line) {
+        } else if let Some(name) = heading(shown(line)) {
             close(text, &mut out, &mut open, offset, &section, &mut nth);
             headed = true;
             section = name;
@@ -865,10 +905,13 @@ pub fn extract(text: &str, tokens: u32, focus: Option<&str>) -> (String, bool) {
     if text.len() <= budget {
         return (text.to_owned(), false);
     }
-    let mut blocks = blocks(text);
-    // An appendix holds proofs and extra tables; a summary stops before it.
+    let mut blocks = blocks_as(text, unmarked);
+    // An appendix holds proofs and extra tables; a summary stops before it. One in the first half
+    // is a line of the contents page, as `without_references` takes a references heading there.
     if let Some(at) = (blocks.iter()).position(|b| {
-        b.part == Part::Heading && matches!(b.section.as_str(), "appendix" | "appendices")
+        b.part == Part::Heading
+            && b.start >= text.len() / 2
+            && matches!(b.section.as_str(), "appendix" | "appendices")
     }) {
         blocks.truncate(at);
     }
@@ -1007,29 +1050,53 @@ pub fn read(
 
 /// `text` as a reader gets it, fitted to `tokens` for the user's `focus`.
 fn paper(file: PathBuf, text: String, tokens: u32, focus: Option<&str>) -> Paper {
-    let (shown, cut) = extract(without_references(&text), tokens, focus);
-    Paper {
+    let mut paper = Paper {
         file,
         text,
-        shown,
-        cut,
-    }
+        ..Paper::default()
+    };
+    (paper.shown, paper.cut) = extract(paper.body(), tokens, focus);
+    paper
 }
 
-/// `text` cut at paragraph ends into parts of about `tokens`, at most `max`: past that, the parts
-/// share the text out, and the last takes the rest, which its reader's extract then cuts.
+/// `text` cut into parts of about `tokens`, at most `max`: past that, the parts share the text out,
+/// and the last takes the rest, which its reader's extract then cuts. A part ends at a paragraph's
+/// end, or at a line's or a word's where the next paragraph is longer than a part (the text of
+/// many PDFs is one paragraph) or would leave this one less than half full (a title alone).
 pub fn parts(text: &str, tokens: u32, max: usize) -> Vec<&str> {
     let budget = (tokens as usize * TOKEN_BYTES).max(text.len().div_ceil(max.max(1)));
-    let (mut out, mut start, mut end) = (Vec::new(), 0, 0);
-    for p in text.split_inclusive("\n\n") {
-        if end > start && end + p.len() - start > budget && out.len() + 1 < max {
-            out.push(&text[start..end]);
-            start = end;
+    let mut starts = vec![0];
+    cut_parts(text, 0, &["\n\n", "\n", " "], budget, max, &mut starts);
+    let ends = starts.iter().skip(1).copied().chain([text.len()]);
+    (starts.iter().zip(ends))
+        .map(|(&start, end)| &text[start..end])
+        .collect()
+}
+
+/// Adds to `starts` where new parts start in `piece`, which is at byte `at` of the text: before
+/// the first of its pieces, as `marks` end them, that the part open there has no room for.
+fn cut_parts(
+    piece: &str,
+    mut at: usize,
+    marks: &[&str],
+    budget: usize,
+    max: usize,
+    starts: &mut Vec<usize>,
+) {
+    let Some((mark, finer)) = marks.split_first() else {
+        return;
+    };
+    for p in piece.split_inclusive(mark) {
+        let held = at - starts.last().copied().unwrap_or_default();
+        if held + p.len() > budget && starts.len() < max {
+            match finer.is_empty() || (p.len() <= budget && held >= budget / 2) {
+                true if held > 0 => starts.push(at),
+                true => {}
+                false => cut_parts(p, at, finer, budget, max, starts),
+            }
         }
-        end += p.len();
+        at += p.len();
     }
-    out.push(&text[start..]);
-    out
 }
 
 /// The URL of a paper `papers` names when it is a web link, which is fetched, not a file: an
@@ -1205,7 +1272,7 @@ pub fn refit(paper: &mut Paper, tokens: u32, real: u64, focus: Option<&str>) {
     // first budget by a smaller overshoot would cut longer than the pass before.
     let shown = (paper.shown.len() / TOKEN_BYTES) as u64;
     let scaled = shown * u64::from(tokens) / real;
-    let (shown, cut) = extract(without_references(&paper.text), scaled as u32, focus);
+    let (shown, cut) = extract(paper.body(), scaled as u32, focus);
     paper.shown = shown;
     paper.cut |= cut;
 }
@@ -1435,12 +1502,15 @@ impl Papers {
         // (the demo's time); share the parts out when a summary of several misses a long one's
         // middle
         let parted = match &papers[..] {
-            [Ok(p)] => Some(parts(without_references(&p.text), tokens, MAX_PAPERS))
-                .filter(|parts| parts.len() > 1)
-                .map(|parts| {
-                    let n = parts.len();
-                    // Every part's reader sees the document's title first, as the first part's does.
-                    let title = p.text.lines().next().filter(|l| l.starts_with("# "));
+            [Ok(p)] if p.cut => {
+                // Every part's reader sees the document's title first, as the first part's does.
+                let title = p.text.lines().next().filter(|l| l.starts_with("# "));
+                // Which takes its room of each part's.
+                let titled = title.map_or(0, |t| (t.len() + 2).div_ceil(TOKEN_BYTES));
+                let room = (tokens as usize).saturating_sub(titled) as u32;
+                let parts = parts(p.body(), room, MAX_PAPERS);
+                let n = parts.len();
+                (n > 1).then(|| {
                     (1..)
                         .zip(parts)
                         .map(|(i, text)| {
@@ -1449,10 +1519,18 @@ impl Papers {
                                 Some(title) if i > 1 => format!("{title}\n\n{text}"),
                                 _ => text.into(),
                             };
-                            paper(p.file.with_file_name(named), text, tokens, focus)
+                            let (shown, cut) = extract(&text, tokens, focus);
+                            Paper {
+                                file: p.file.with_file_name(named),
+                                text,
+                                shown,
+                                cut,
+                                part: true,
+                            }
                         })
                         .collect::<Vec<_>>()
-                }),
+                })
+            }
             _ => None,
         };
         if let Some(parted) = &parted {

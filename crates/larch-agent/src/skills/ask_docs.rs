@@ -595,14 +595,14 @@ impl Excerpt {
     }
 
     /// The index of the line that shows `claim`'s money amounts and dates: `at` when it holds
-    /// them all or the claim has none, else the nearest line that holds them all (the earlier of
-    /// two as near), else `at`.
+    /// them all, written another way too (`writes`), or the claim has none, else the nearest line
+    /// that holds them all (the earlier of two as near), else `at`.
     // ponytail: amounts and dates only; a claim that names the wrong thing for its line's value
     // (the renters premium as "the rent and the insurance together") keeps its line, and only the
     // Llama 3 orchestrator, which gets the line alone, is spared the claim
     fn holding(&self, claim: &str, at: usize) -> usize {
         let holds = |line: &String| holds(claim, line);
-        if holds(&self.lines[at]) {
+        if holds(&self.lines[at]) || writes(claim, &self.lines[at]) {
             return at;
         }
         (0..self.lines.len())
@@ -618,6 +618,17 @@ pub fn holds(claim: &str, text: &str) -> bool {
     let (money, when) = (amounts(claim), dates(claim));
     let (m, d) = (amounts(text), dates(text));
     money.iter().all(|a| m.contains(a)) && when.iter().all(|a| d.iter().any(|b| same_date(a, b)))
+}
+
+/// Whether `line` shows all of `claim`'s money amounts and dates in any writing: an amount also as
+/// "500 USD" or alone in its cell, a date also in figures. Looser than `holds`: it only tells that
+/// the line a worker named may stand, never that another line is the claim's.
+fn writes(claim: &str, line: &str) -> bool {
+    let (mut money, mut when) = (amounts(line), dates(line));
+    money.extend(unsigned_amounts(line));
+    when.extend(figure_dates(line));
+    (amounts(claim).iter()).all(|a| money.contains(a))
+        && (dates(claim).iter()).all(|a| when.iter().any(|b| same_date(a, b)))
 }
 
 /// The excerpt of `chunk` from `g`: its own text, and whole lines of its file on each side, up to
@@ -862,7 +873,7 @@ pub fn gather_from(
 }
 
 /// `gather` on `folder`, or with none on every folder and file attached, each folder's paths
-/// under its name. One that no longer lists is counted in `unlisted`. `stop` ends each PDF's
+/// under its name (`under`). One that no longer lists is counted in `unlisted`. `stop` ends each PDF's
 /// extraction, which then counts as skipped.
 pub fn gather_in(
     ctx: &ToolCtx,
@@ -879,7 +890,7 @@ pub fn gather_in(
         folder: true,
         ..Gathered::default()
     };
-    for attached in all {
+    for (attached, under) in all.iter().zip(under(all)) {
         let shown = attached.to_string_lossy();
         let g = match gather_until(ctx, &shown, stop, &mut pdfs, None) {
             Ok(g) => g,
@@ -888,9 +899,6 @@ pub fn gather_in(
                 continue;
             }
         };
-        // An attached file is its folder's one document, already under its own name.
-        let under = (attached.is_dir().then(|| attached.file_name()).flatten())
-            .map_or_else(PathBuf::new, PathBuf::from);
         let at = |rel: PathBuf| under.join(rel);
         merged.chunks.extend(g.chunks.into_iter().map(|mut c| {
             c.file = at(c.file);
@@ -908,9 +916,45 @@ pub fn gather_in(
         merged.stopped |= g.stopped;
         merged.others.extend(g.others);
         merged.blank.extend(g.blank.into_iter().map(at));
+        merged.oversized.extend(g.oversized.into_iter().map(at));
         merged.passed.extend(g.passed.into_iter().map(at));
     }
     Ok(merged)
+}
+
+/// The folder that each of `attached`'s paths is shown under: none when it is the only one, else a
+/// folder's own name, and none for a file, which is its folder's one document. Two of one name
+/// (the lease.txt of 2024 and of 2025) are shown under the folder above each ("2024/lease.txt"),
+/// numbered when that has one name too, so no document takes another's place or its citations.
+fn under(attached: &[PathBuf]) -> Vec<PathBuf> {
+    if let [_] = attached {
+        return vec![PathBuf::new()];
+    }
+    let name = |p: &Path| p.file_name().map_or_else(PathBuf::new, PathBuf::from);
+    // Each attachment and the folder its name is in.
+    let mut shown: Vec<(&PathBuf, PathBuf)> = Vec::new();
+    for path in attached {
+        // One path attached twice is one document.
+        let repeated = (attached.iter()).any(|p| p != path && name(p) == name(path));
+        let above = path.parent().map(name).unwrap_or_default();
+        let numbered = (2..).map(|n| PathBuf::from(format!("{} ({n})", above.display())));
+        let free = |folder: &PathBuf| {
+            let new = folder.join(name(path));
+            !(shown.iter()).any(|(p, folder)| {
+                let old = folder.join(name(p));
+                *p != path && (old.starts_with(&new) || new.starts_with(&old))
+            })
+        };
+        let folder = (!repeated).then(PathBuf::new).into_iter();
+        let folder = folder.chain([above.clone()]).chain(numbered).find(free);
+        shown.push((path, folder.unwrap_or_default()));
+    }
+    (shown.into_iter())
+        .map(|(path, folder)| match path.is_dir() {
+            true => folder.join(name(path)),
+            false => folder,
+        })
+        .collect()
 }
 
 /// The folder ask_docs reads when its call names none and one is attached: the first.
@@ -1030,14 +1074,10 @@ pub fn count(ctx: &ToolCtx, folder: &str) -> Result<usize, ToolError> {
 /// is an error, which ask_docs says in its own words.
 pub(crate) fn documents(ctx: &ToolCtx) -> Result<Vec<(String, PathBuf)>, ToolError> {
     let mut out = Vec::new();
-    for attached in &ctx.allowed {
+    // Named as `gather_in` names them.
+    for (attached, under) in ctx.allowed.iter().zip(under(&ctx.allowed)) {
         let (root, found, _) = listed(ctx, &attached.to_string_lossy())?;
         let (bases, data) = scope(ctx, &root);
-        // Under the folder's own name when more than one is attached, as `gather_in` names them.
-        let under = (ctx.allowed.len() > 1 && attached.is_dir())
-            .then(|| attached.file_name().map(PathBuf::from))
-            .flatten()
-            .unwrap_or_default();
         for rel in found {
             let seen = visible(ctx, &bases, &root.join(&rel), data.as_deref());
             if let Some((real, _)) = seen.filter(|(_, m)| m.is_file()) {
@@ -1095,15 +1135,25 @@ fn read(
         let text = pdf_text(ctx, &real, &meta, stop, pdfs)?;
         return Some(Some(text).filter(|t| !t.trim().is_empty()));
     }
-    Some(Some(
-        String::from_utf8_lossy(&fs::read(&real).ok()?).into_owned(),
-    ))
+    Some(Some(decoded(&fs::read(&real).ok()?)))
+}
+
+/// A text file's `bytes` as text: UTF-16 when they start with its mark, as an export or Notepad's
+/// "Unicode" does, else UTF-8 (lossy).
+pub(crate) fn decoded(bytes: &[u8]) -> String {
+    match encoding_rs::Encoding::for_bom(bytes) {
+        Some((utf_16, mark)) if utf_16 != encoding_rs::UTF_8 => {
+            let (text, _) = utf_16.decode_without_bom_handling(&bytes[mark..]);
+            text.into_owned()
+        }
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
 }
 
 /// The text of the PDF at `real`, from the extract cache (`source::cached`) when it was read
 /// before, so a changed file misses by construction. Empty when the reader fails on it, which is
-/// cached too, so a broken PDF is tried once. `None`, with nothing cached, when `pdfs` is 0 or
-/// `stop` ends the extraction; one extracted counts off `pdfs`.
+/// cached too, so a broken PDF is tried once. `None`, with nothing cached, when `pdfs` is 0, the
+/// file does not open, or `stop` ends the extraction; one extracted counts off `pdfs`.
 fn pdf_text(
     ctx: &ToolCtx,
     real: &Path,
@@ -1116,8 +1166,11 @@ fn pdf_text(
         Some(text) => text,
         None if *pdfs == 0 || stop.load(Ordering::Relaxed) => return None,
         None => {
+            // One that does not open (no permission yet, a sync has not fetched it) may the next
+            // time: only what a reader made of a PDF's bytes is kept.
+            let bytes = read_papers::bytes_of(real).ok()?;
             *pdfs -= 1;
-            let text = match read_papers::text_of(real, stop) {
+            let text = match read_papers::text_in(real, &bytes, stop) {
                 Ok(text) => text,
                 Err(_) if stop.load(Ordering::Relaxed) => return None,
                 Err(_) => String::new(),
@@ -1740,10 +1793,7 @@ pub(crate) fn rank_words(question: &str) -> Vec<&str> {
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty());
     let kept: Vec<&str> = (words.clone())
-        .filter(|w| {
-            let w = w.to_lowercase();
-            !STOP_WORDS.contains(&w.as_str()) && !QUESTION_WORDS.contains(&w.as_str())
-        })
+        .filter(|w| !asks(&w.to_lowercase()))
         .collect();
     match kept.is_empty() {
         true => words.collect(),
@@ -1914,32 +1964,66 @@ fn amounts(claim: &str) -> Vec<String> {
     claim
         .match_indices(['$', '€', '£'])
         .filter_map(|(at, sign)| {
-            let rest = &claim[at + sign.len()..];
-            let n: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == ',' || *c == '.')
-                .filter(|c| *c != ',')
-                .collect();
-            let after = rest[rest
-                .find(|c: char| !(c.is_ascii_digit() || c == ',' || c == '.'))
-                .unwrap_or(rest.len())..]
-                .trim_start();
-            // "1,850.50" and "1850.5" are one amount, and so are "1850.00" and "1850".
-            // A full stop after the amount ends the sentence, not the amount.
-            let n = n.trim_end_matches('.');
-            let n = scaled(n, after);
-            let n = if n.contains('.') {
-                n.trim_end_matches('0').trim_end_matches('.').to_owned()
-            } else {
-                n
-            };
+            let (n, _) = amount(claim[at + sign.len()..].trim_start());
             (!n.is_empty()).then(|| format!("{sign}{n}"))
         })
         .collect()
 }
 
+/// The digits of the amount `text` starts with, as `amounts` writes them, empty when it starts with
+/// none, and what follows the amount's own digits.
+fn amount(text: &str) -> (String, &str) {
+    let end = text
+        .find(|c: char| !(c.is_ascii_digit() || c == ',' || c == '.'))
+        .unwrap_or(text.len());
+    let after = text[end..].trim_start();
+    // "1,850.50" and "1850.5" are one amount, and so are "1850.00" and "1850".
+    // A full stop after the amount ends the sentence, not the amount.
+    let n = text[..end].replace(',', "");
+    let n = scaled(n.trim_end_matches('.'), after);
+    let n = if n.contains('.') {
+        n.trim_end_matches('0').trim_end_matches('.').to_owned()
+    } else {
+        n
+    };
+    (n, after)
+}
+
+/// Each sign `amounts` reads, with the words that stand for it beside a number.
+const CURRENCIES: [(char, &[&str]); 3] = [
+    ('$', &["usd", "us", "dollar", "dollars"]),
+    ('€', &["eur", "euro", "euros"]),
+    ('£', &["gbp", "pound", "pounds"]),
+];
+
+/// The amounts of `line` with no sign before them, as `amounts` writes them: a number before its
+/// currency ("500 USD", "500 €") under that sign, and one that nothing names, as in a table's cell
+/// ("| 500.00 |"), under every sign. "500 Main Street" and "Unit A500" are none.
+fn unsigned_amounts(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut last = ' ';
+    for (at, c) in line.char_indices() {
+        let before = std::mem::replace(&mut last, c);
+        let signed = (line[..at].trim_end()).ends_with(['$', '€', '£']);
+        if !c.is_ascii_digit() || before.is_alphanumeric() || ".,-/".contains(before) || signed {
+            continue;
+        }
+        let (n, after) = amount(&line[at..]);
+        let next = after.chars().next();
+        let word: String = (after.chars().take_while(|c| c.is_alphanumeric())).collect();
+        let word = word.to_lowercase();
+        let alone = next.is_none_or(|c| "|;)".contains(c));
+        for (sign, names) in CURRENCIES {
+            if alone || next == Some(sign) || names.contains(&word.as_str()) {
+                out.push(format!("{sign}{n}"));
+            }
+        }
+    }
+    out
+}
+
 /// `digits` (an amount without separators) times the magnitude `after` starts with: thousand or k,
-/// million or m, billion or bn, as digits; `digits` as it is when `after` starts with none.
+/// million or m, billion, bn or b, as digits; `digits` as it is when `after` starts with none.
 fn scaled(digits: &str, after: &str) -> String {
     let word: String = after
         .chars()
@@ -1949,7 +2033,7 @@ fn scaled(digits: &str, after: &str) -> String {
     let zeros = match word.as_str() {
         "k" | "thousand" => 3,
         "m" | "mm" | "million" => 6,
-        "bn" | "billion" => 9,
+        "b" | "bn" | "billion" => 9,
         _ => return digits.to_owned(),
     };
     let (whole, frac) = digits.split_once('.').unwrap_or((digits, ""));
@@ -1988,24 +2072,63 @@ pub(crate) fn dates(claim: &str) -> Vec<Date> {
     out
 }
 
+/// The dates `text` writes in figures: "2026-11-03", and "11/03/2026" or "03.11.26" read both with
+/// the month first and with the day first, as nothing there tells which.
+fn figure_dates(text: &str) -> Vec<Date> {
+    let mut out = Vec::new();
+    for token in text.split(|c: char| !(c.is_ascii_digit() || "-/.".contains(c))) {
+        let token = token.trim_matches(['-', '/', '.']);
+        let Some(sep) = token.chars().find(|c| !c.is_ascii_digit()) else {
+            continue;
+        };
+        let parts: Vec<&str> = token.split(sep).collect();
+        let [a, b, c] = parts[..] else { continue };
+        let number = |t: &str| t.parse::<i64>().ok().filter(|_| t.len() <= 4);
+        let (Some(first), Some(second), Some(third)) = (number(a), number(b), number(c)) else {
+            continue;
+        };
+        let mut add = |year: i64, month: i64, day: i64| {
+            if (1..=12).contains(&month) && (1..=31).contains(&day) {
+                out.push((month, day, Some(year)));
+            }
+        };
+        match (a.len(), c.len()) {
+            (4, 1 | 2) => add(first, second, third),
+            (1 | 2, 2 | 4) => {
+                let year = if c.len() == 2 { 2000 + third } else { third };
+                add(year, first, second);
+                add(year, second, first);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Whether `answer` cites `source` (`file:line`) as Rust writes a citation: not as the end of a
-/// longer file name, and not as the start of a longer line number.
+/// longer file name ("[old-lease.md:14]", "[my lease.md:14]"), and not as the start of a longer
+/// line number.
 pub(crate) fn cites(answer: &str, source: &str) -> bool {
     answer.match_indices(source).any(|(at, _)| {
-        let before = answer[..at].chars().next_back();
-        let after = answer[at + source.len()..].chars().next();
-        !before.is_some_and(|c| c.is_alphanumeric() || "-_./".contains(c))
-            && !after.is_some_and(|c| c.is_ascii_digit())
+        let before = &answer[..at];
+        // In a citation's brackets a source stands first or after a comma.
+        let whole = match before.rsplit_once('[') {
+            Some((_, open)) if !open.contains(']') => open.is_empty() || open.ends_with(", "),
+            _ => !before.ends_with(|c: char| c.is_alphanumeric() || "-_./".contains(c)),
+        };
+        whole && !(answer[at + source.len()..]).starts_with(|c: char| c.is_ascii_digit())
     })
 }
 
 /// The names a question gives, as it writes them, once each: its capitalized words that do not
-/// start a sentence, other than "I", the months and the weekdays, and its years (1900 to 2099).
-/// "What is the Wi-Fi password at the Pine Hollow cabin?" names "Wi", "Fi", "Pine" and "Hollow";
-/// "What is the monthly rent for 17 Maple Avenue in 2027?" names "Maple", "Avenue" and "2027".
-/// A question in lower case names nothing here; `file_words` reads what it names from the
-/// folder's file names instead.
+/// start a sentence or a line and are no `STOP_WORDS` or `QUESTION_WORDS`, other than the months
+/// and the weekdays, and its years (1900 to 2099). "What is the Wi-Fi password at the Pine Hollow
+/// cabin?" names "Wi", "Fi", "Pine" and "Hollow"; "What is the monthly rent for 17 Maple Avenue in
+/// 2027?" names "Maple", "Avenue" and "2027". A question in lower case names nothing here;
+/// `file_words` reads what it names from the folder's file names instead. Nor does one whose every
+/// word is a capital's (`all_capitals`), beyond its years.
 pub fn question_names(question: &str) -> Vec<String> {
+    let marked = !all_capitals(question);
     let (mut out, mut word, mut starts): (Vec<String>, String, bool) =
         (Vec::new(), String::new(), true);
     for c in question.chars().chain([' ']) {
@@ -2015,9 +2138,10 @@ pub fn question_names(question: &str) -> Vec<String> {
         }
         if !word.is_empty() {
             let lower = word.to_lowercase();
-            let name = !starts
+            let name = marked
+                && !starts
                 && word.starts_with(char::is_uppercase)
-                && word != "I"
+                && !asks(&lower)
                 && memory::dates::month_of(&lower).is_none()
                 && !WEEKDAYS.contains(&lower.as_str());
             let year = word.len() == 4
@@ -2029,12 +2153,42 @@ pub fn question_names(question: &str) -> Vec<String> {
             starts = false;
             word.clear();
         }
-        if matches!(c, '.' | '?' | '!') {
+        if matches!(c, '.' | '?' | '!' | ':' | '\n') {
             starts = true;
         }
     }
     out
 }
+
+/// Whether `word`, in lower case, is one any question may use, which names nothing.
+fn asks(word: &str) -> bool {
+    STOP_WORDS.contains(&word) || QUESTION_WORDS.contains(&word)
+}
+
+/// Whether the capitals of `question` mark no name: it has no small letter ("HOW MUCH IS THE
+/// RENT?"), or it is written as a title is ("How Much Is My Rent?"), where each word but the small
+/// ones (`TITLE_SMALL`) starts with a capital, one past the first that names nothing (`asks`) too.
+/// "Rent for Alder Street?" and "Who is The Rock?" are no such titles.
+fn all_capitals(question: &str) -> bool {
+    let words = || {
+        (question.split(|c: char| !c.is_alphanumeric()))
+            .filter(|w| w.starts_with(char::is_alphabetic))
+    };
+    let small = |w: &&str| w.starts_with(char::is_lowercase) && !TITLE_SMALL.contains(w);
+    !question.contains(char::is_lowercase)
+        || !words().any(|w| small(&w))
+            && words()
+                .skip(1)
+                .filter(|w| w.starts_with(char::is_uppercase))
+                .map(str::to_lowercase)
+                .any(|w| asks(&w) && w != "the" && w != "a")
+}
+
+/// The words a title leaves without a capital, and what an apostrophe leaves of a word ("What's").
+const TITLE_SMALL: &[&str] = &[
+    "a", "an", "and", "are", "at", "by", "for", "from", "in", "is", "of", "on", "or", "s", "t",
+    "the", "to", "was", "with",
+];
 
 /// Words of file names that say what kind of file it is, not what it is about.
 // ponytail: a fixed list; a user folder whose names repeat a word across many files (say "2024 taxes")
@@ -2155,14 +2309,22 @@ const CONFLICT_WORDS: &[&str] = &["conflict", "contradict", "disagree", "inconsi
 /// `answer` without the sentences that say facts disagree, and how many went. Only Rust says that
 /// (`conflicts`); the run calls this when it found no conflict, so such a sentence is the model's
 /// mistake, as when it called a rent and an insurance premium "conflicting values for the same
-/// thing".
+/// thing". The name of a file it cites is not what a sentence says. When `read`, the prompt the
+/// answer was written from, has such a word, it is the question's or the documents' own ("any
+/// conflict of interest is reported within 30 days"), and every sentence stays.
 // ponytail: the words are four stems; widen them when the audit log shows the model saying it
 // another way
-pub fn without_conflict_talk(answer: &str) -> (String, usize) {
+pub fn without_conflict_talk(answer: &str, read: &str) -> (String, usize) {
+    let says = |text: &str| {
+        let text = text.to_lowercase();
+        CONFLICT_WORDS.iter().any(|w| text.contains(w))
+    };
+    if says(read) {
+        return (answer.trim().to_string(), 0);
+    }
     let (mut kept, mut dropped) = (String::new(), 0);
     for sentence in sentences(answer) {
-        let lower = sentence.to_lowercase();
-        if CONFLICT_WORDS.iter().any(|w| lower.contains(w)) {
+        if says(&bracketed(sentence, |_| Some((String::new(), 0))).0) {
             dropped += 1;
         } else {
             kept.push_str(sentence);
@@ -2191,31 +2353,55 @@ fn section(text: &str, line: u32) -> Vec<String> {
 /// `answer` with each citation of fact numbers ("[2]", "[1, 3]") written as their sources
 /// ("[lease.md:14]"), and how many numbers named no fact of `cited`: those are dropped, and a
 /// citation of only such numbers goes.
-// ponytail: numbers and commas only; a range "[1-3]" stays as text, read it when the audit log
-// shows answers that cite so
 pub fn cite(answer: &str, cited: &[Cited]) -> (String, usize) {
     citations(answer, |n| cited.get(n.checked_sub(1)?).map(Cited::source))
 }
 
-/// `answer` with each number of each citation ("[2]", "[1, 3]") as `f` writes it, and how many
-/// numbers `f` dropped (`None`): a citation of only such numbers goes.
+/// The most numbers a range citation names: a wider one is no citation.
+const RANGE: usize = 10;
+
+/// The numbers a citation's text `inner` names: "2", "1, 3", or the range "1-3", written with a
+/// hyphen or an en dash. None when it is no citation: other text, a range that runs backwards, is
+/// wider than `RANGE` or has a number of three digits ("[2019-21]").
+fn cited_numbers(inner: &str) -> Option<Vec<usize>> {
+    let mut numbers = Vec::new();
+    for part in inner.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        if let Some((a, b)) = part.split_once(['-', '\u{2013}']) {
+            let number = |n: &str| {
+                let n = n.trim();
+                let short = matches!(n.len(), 1 | 2) && n.bytes().all(|b| b.is_ascii_digit());
+                short.then(|| n.parse::<usize>().ok())?
+            };
+            let (a, b) = (number(a)?, number(b)?);
+            if a == 0 || b < a || b - a >= RANGE {
+                return None;
+            }
+            numbers.extend(a..=b);
+            continue;
+        }
+        for n in part.split(' ').filter(|n| !n.is_empty()) {
+            if !n.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            // One too long for a number names no source, as 0 names none.
+            numbers.push(n.parse().unwrap_or(0));
+        }
+    }
+    (!numbers.is_empty()).then_some(numbers)
+}
+
+/// `answer` with each number of each citation ("[2]", "[1, 3]", "[1-3]") as `f` writes it, and how
+/// many numbers `f` dropped (`None`): a citation of only such numbers goes.
 pub(crate) fn citations(
     answer: &str,
     mut f: impl FnMut(usize) -> Option<String>,
 ) -> (String, usize) {
     bracketed(answer, |inner| {
-        let numbers = !inner.is_empty()
-            && inner.chars().any(|c| c.is_ascii_digit())
-            && inner
-                .chars()
-                .all(|c| c.is_ascii_digit() || c == ',' || c == ' ');
-        if !numbers {
-            return None;
-        }
+        let numbers = cited_numbers(inner)?;
         let mut sources = Vec::new();
         let mut unknown = 0;
-        for n in inner.split([',', ' ']).filter(|n| !n.is_empty()) {
-            match n.parse::<usize>().ok().and_then(&mut f) {
+        for n in numbers {
+            match f(n) {
                 Some(s) => sources.push(s),
                 None => unknown += 1,
             }
@@ -2227,13 +2413,20 @@ pub(crate) fn citations(
 /// `answer` with the text of each `[...]` that `f` reads as a citation replaced by what `f` gives
 /// for it, and the sum of the counts `f` gives of what it dropped. `f` gets the text inside the
 /// brackets and returns `None` for one that is no citation, which stays as it is, or the new text
-/// and the count dropped; a citation whose new text is empty goes, with the space before it.
+/// and the count dropped; a citation whose new text is empty goes, with the space before it. Code
+/// stays as it is: the "[2]" of `items[2]` is no citation.
 pub(crate) fn bracketed(
     answer: &str,
     mut f: impl FnMut(&str) -> Option<(String, usize)>,
 ) -> (String, usize) {
     let (mut out, mut rest, mut unknown) = (String::new(), answer, 0);
-    while let Some(open) = rest.find('[') {
+    while let Some(open) = rest.find(['[', '`']) {
+        if rest[open..].starts_with('`') {
+            let end = open + code(&rest[open..]);
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+            continue;
+        }
         let Some(close) = rest[open..].find(']').map(|c| open + c) else {
             break;
         };
@@ -2255,6 +2448,23 @@ pub(crate) fn bracketed(
     }
     out.push_str(rest);
     (out, unknown)
+}
+
+/// The bytes of the code `text` starts with, a span or a fenced block with its backticks: to the
+/// next run of as many of them. An open fence runs to the end, as a reader of the Markdown shows
+/// it; an open span is only its backticks.
+fn code(text: &str) -> usize {
+    let ticks = |t: &str| t.len() - t.trim_start_matches('`').len();
+    let run = ticks(text);
+    let mut at = run;
+    while let Some(next) = text[at..].find('`').map(|i| at + i) {
+        let n = ticks(&text[next..]);
+        at = next + n;
+        if n == run {
+            return at;
+        }
+    }
+    if run >= 3 { text.len() } else { run }
 }
 
 /// The ask-docs skill: gather, rank, workers, the line check, then the answer.
@@ -2377,15 +2587,26 @@ impl AskDocs {
             "gather",
             || gather_in(ctx, (!all).then_some(input.folder.as_str()), stop),
             |g| {
-                json!({"files": g.files, "chunks": g.chunks.len(), "skipped": g.skipped,
-                       "unlisted": g.unlisted.len(), "head": head(g, &input.folder)})
+                let mut detail = json!({"files": g.files, "chunks": g.chunks.len(),
+                    "skipped": g.skipped, "unlisted": g.unlisted.len(),
+                    "head": head(g, &input.folder)});
+                let unread = unread(g);
+                if !unread.is_empty() {
+                    detail["unread"] = json!(unread);
+                }
+                detail
             },
         )?;
         // A retry in the same turn reads parts the last call did not: ranked again with other words,
         // a 319-part tax guide's best 7 were mostly the same 7 (Mac, 14 Dec). The count stays the
         // documents' own.
         let parts = gathered.chunks.len();
-        let place = |c: &Chunk| (Path::new(&input.folder).join(&c.file), c.line);
+        // By the byte a part starts at, not its line: a long line (a PDF's paragraph) is several
+        // parts, and reading one left the others unread for the turn.
+        let place = |c: &Chunk| {
+            let start = u32::try_from(c.start).unwrap_or(u32::MAX);
+            (Path::new(&input.folder).join(&c.file), start)
+        };
         let left: Vec<Chunk> = (gathered.chunks.iter())
             .filter(|c| !read.contains(&place(c)))
             .cloned()
@@ -2550,6 +2771,7 @@ impl AskDocs {
             excerpts,
             origin,
             chosen,
+            ..
         } = first;
         let namespace = crate::namespace(&ctx.data_dir);
 
@@ -2660,7 +2882,7 @@ impl AskDocs {
             let limit = format!("the limit of {max_tokens} tokens");
             let (text, unknown) = cite(a.text.trim(), &request.facts);
             let (text, unfounded) = match facts.conflicts.is_empty() && source.documents {
-                true => without_conflict_talk(&text),
+                true => without_conflict_talk(&text, &request.prompt),
                 false => (text, 0),
             };
             // The names the question gives that no excerpt the answer cites holds: an answer
@@ -2950,6 +3172,7 @@ impl AskDocs {
                 excerpts: Vec::new(),
                 origin: Vec::new(),
                 chosen,
+                unread: Vec::new(),
             });
         }
         let chunks: Vec<_> = chosen.iter().map(|&(i, _)| &gathered.chunks[i]).collect();
@@ -2984,7 +3207,7 @@ impl AskDocs {
         let (mut facts, mut turns) = (Facts::default(), Vec::new());
         // A debugging switch: the documents' text stays out of the log unless it is asked for.
         let log_replies = std::env::var_os(LOG_REPLIES).is_some_and(|v| v == "1");
-        let (mut retried, mut failed) = (0, None);
+        let (mut retried, mut failed, mut unread) = (0, None, Vec::new());
         // The excerpt each fact of `facts.cited` came from.
         let mut origin = Vec::new();
         for (k, ((chunk, ex), (answers, error))) in
@@ -3038,6 +3261,7 @@ impl AskDocs {
             };
             // The turns that came are logged before the run fails.
             if let Some(e) = error {
+                unread.push(chosen[k].0);
                 failed.get_or_insert(e);
                 continue;
             }
@@ -3093,6 +3317,7 @@ impl AskDocs {
             excerpts,
             origin,
             chosen,
+            unread,
         })
     }
 }
@@ -3137,6 +3362,8 @@ pub(crate) struct Extracted {
     pub origin: Vec<usize>,
     /// The chunks the workers read, best first.
     pub chosen: Vec<(usize, Option<f64>)>,
+    /// Those of `chosen` whose worker the cut stopped before it gave its list.
+    pub unread: Vec<usize>,
 }
 
 impl Extracted {
@@ -3152,6 +3379,7 @@ impl Extracted {
         self.facts.dropped += next.facts.dropped;
         self.facts.moved += next.facts.moved;
         self.facts.unparsed += next.facts.unparsed;
+        self.unread.extend(next.unread);
         self.facts.conflicts = conflicts(&self.facts.cited);
         self.copy = serde_json::to_value(&self.facts).map_err(|e| SkillError::Log(e.into()))?;
         Ok(self)
@@ -3239,6 +3467,18 @@ impl Log {
 pub(crate) fn unread(gathered: &Gathered) -> Vec<String> {
     let mut notes = Vec::new();
     let skipped = gathered.skipped;
+    if !gathered.blank.is_empty() {
+        let names: Vec<_> = gathered.blank.iter().map(|f| slashed(f)).collect();
+        let (were, they) = match names.len() {
+            1 => ("was", "it has"),
+            _ => ("were", "they have"),
+        };
+        notes.push(format!(
+            "_{} {were} not read: {they} no text I can read (a scan, or a locked or damaged \
+             file)._",
+            names.join(", ")
+        ));
+    }
     if !gathered.oversized.is_empty() {
         let names: Vec<_> = gathered.oversized.iter().map(|f| slashed(f)).collect();
         let (s, were) = plural(names.len(), "was", "were");
@@ -3548,14 +3788,23 @@ impl crate::tool::Tool for DocsTool {
                     .find(|e| e.step.as_deref() == Some("gather"));
                 let detail = gathered.and_then(|e| e.detail.as_ref());
                 let head = detail.and_then(|d| d["head"].as_str()).unwrap_or_default();
+                // What to do next takes the place of an answer from no document, but not of the
+                // notes that name what was not read.
+                let instead = |line: &str| {
+                    let notes = detail.and_then(|d| d["unread"].as_array());
+                    ([line].into_iter())
+                        .chain(notes.into_iter().flatten().filter_map(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n\n")
+                };
                 let body = if head.starts_with(NO_TEXT) {
-                    ATTACH_TEXT
+                    instead(ATTACH_TEXT)
                 } else if head.starts_with(NO_MATCH)
                     || (head.starts_with(NO_READABLE) && !head.ends_with(" skipped)"))
                 {
-                    ATTACH_DOCS
+                    instead(ATTACH_DOCS)
                 } else {
-                    &run.markdown
+                    run.markdown.clone()
                 };
                 Ok(format!("{head}\n\n{body}{SEARCHED}{}._", input.folder))
             }
@@ -3663,5 +3912,61 @@ mod tests {
         assert_eq!(under("limit limit"), "# guide.pdf > 2.1 Limits");
         // A paragraph's first line is no heading, however it reads.
         assert_eq!(under("wrapped wrapped"), "# guide.pdf > 2.1 Limits");
+    }
+
+    /// A PDF that could not be opened (macOS refused the folder, a sync had not fetched it) is no
+    /// PDF without text: kept as one, it stayed unread after its cause was gone.
+    #[test]
+    fn a_pdf_that_does_not_open_is_tried_again_and_a_broken_one_is_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = ToolCtx {
+            allowed: vec![tmp.path().into()],
+            data_dir: tmp.path().join("data"),
+            source: String::new(),
+        };
+        let (file, stop) = (tmp.path().join("lease.pdf"), AtomicBool::default());
+        fs::write(&file, "%PDF-1.4\n").unwrap();
+        let meta = fs::metadata(&file).unwrap();
+        let stamp = source::Stamp::of(&meta).unwrap();
+        fs::remove_file(&file).unwrap();
+        let mut pdfs = MAX_PDFS;
+        assert_eq!(pdf_text(&ctx, &file, &meta, &stop, &mut pdfs), None);
+        assert_eq!(source::cached(&ctx.data_dir, &file, stamp), None);
+        assert_eq!(pdfs, MAX_PDFS, "it was not extracted");
+        // One that opens and no reader can read is tried once.
+        fs::write(&file, "%PDF-1.4\n").unwrap();
+        let read = pdf_text(&ctx, &file, &meta, &stop, &mut pdfs);
+        assert_eq!((read.as_deref(), pdfs), (Some(""), MAX_PDFS - 1));
+        let kept = source::cached(&ctx.data_dir, &file, stamp);
+        assert_eq!(kept.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn a_magnitude_after_an_amount_scales_it() {
+        for (claim, is) in [
+            ("$3.5B", "$3500000000"),
+            ("$3.5 billion", "$3500000000"),
+            ("$1.2M", "$1200000"),
+            ("$40k", "$40000"),
+            ("$ 500.00", "$500"),
+            ("$1,850.50.", "$1850.5"),
+        ] {
+            assert_eq!(amounts(claim), [is], "{claim}");
+        }
+        assert_eq!(amounts("in $ and 500 more"), [""; 0]);
+    }
+
+    #[test]
+    fn a_source_is_cited_only_as_itself() {
+        assert!(cites("Rent [lease.md:14].", "lease.md:14"));
+        assert!(cites("Rent [a.md:1, lease.md:14].", "lease.md:14"));
+        for other in [
+            "Rent [my lease.md:14].",
+            "Rent [old-lease.md:14].",
+            "Rent [2024/lease.md:14].",
+            "Rent [lease.md:141].",
+        ] {
+            assert!(!cites(other, "lease.md:14"), "{other}");
+        }
     }
 }

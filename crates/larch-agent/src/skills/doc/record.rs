@@ -73,25 +73,47 @@ pub struct Progress {
     pub items: Vec<Item>,
 }
 
-/// `text`'s words in lower case, so "Revenue: $4M." and "revenue $4M" are one item.
+/// `text`'s words in lower case, so "Revenue: $4M." and "revenue $4M" are one item. A sign stays on
+/// its number ("+5%", "-5%"), but not a dash inside a word or a range ("Q4-2025", "10-20").
 fn words(text: &str) -> String {
-    (text.split(|c: char| !c.is_alphanumeric()))
-        .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
-        .collect::<Vec<_>>()
-        .join(" ")
+    let (mut out, mut last) = (String::new(), ' ');
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let sign = "+-\u{2212}".contains(c)
+            && !last.is_alphanumeric()
+            && chars.peek().is_some_and(char::is_ascii_digit);
+        if c.is_alphanumeric() {
+            out.extend(c.to_lowercase());
+        } else {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+            if sign {
+                out.push(if c == '+' { '+' } else { '-' });
+            }
+        }
+        last = c;
+    }
+    out.trim().to_owned()
 }
 
 impl Progress {
     /// Adds `item` in document order unless an item with the same words is on the same page of
-    /// `docs`; false for such a duplicate.
+    /// `docs`; false for such a duplicate. Two quotes that differ are two items: a list of fees
+    /// names each "Late fee", and an item that is a quote alone has no words of its own.
     pub fn add(&mut self, docs: &[Doc], item: Item) -> bool {
         let key = |i: &Item| {
             let page = doc_of(docs, i.at.doc).map(|d| d.page_of(i.at.start));
             (i.at.doc, page, words(&i.text))
         };
-        let k = key(&item);
-        if self.items.iter().any(|i| key(i) == k) {
+        // One quote cut shorter than the other is the same quote.
+        let quote = |i: &Item| format!(" {} ", words(&i.quote));
+        let (k, q) = (key(&item), quote(&item));
+        let same = |i: &Item| {
+            let other = quote(i);
+            key(i) == k && (other.contains(&q) || q.contains(&other))
+        };
+        if self.items.iter().any(same) {
             return false;
         }
         let at = (self.items)
@@ -313,6 +335,31 @@ mod tests {
              3. Revenue: $4M.: \"q Revenue: $4M.\" [A, p. 2]\n\
              4. Revenue: $4M.: \"q Revenue: $4M.\" [B, p. 1]\n"
         );
+    }
+
+    /// Items dropped as repeats left the list short without a word: a quote alone has an empty
+    /// text, two fees one name, and a rise and a fall the same digits.
+    #[test]
+    fn items_that_differ_in_their_quote_or_sign_are_two() {
+        let docs = [paged(0, &["x".repeat(50).as_str()])];
+        let mut p = Progress::default();
+        let mut add = |text: &str, quote: &str| {
+            let (text, quote) = (text.into(), quote.into());
+            let at = r(0, 0, 50);
+            p.add(&docs, Item { text, quote, at })
+        };
+        assert!(add("", "Wind must stay under 20 m/s."));
+        assert!(add("", "Heat must stay under 60 C."));
+        assert!(!add("", "heat must stay under 60 C"));
+        assert!(add("Late fee", "Late fee: $50 in 2024"));
+        assert!(add("Late fee", "Late fee: $75 in 2025"));
+        assert!(!add("Late fee", "$75 in 2025"), "the same quote, cut");
+        assert!(add("Late fee", "$5"), "$5 is no part of $50");
+        assert!(add("Margin +5%", "margin"));
+        assert!(add("Margin -5%", "margin"));
+        assert!(!add("Margin: \u{2212}5%", "margin"));
+        assert!(add("Q4-2025", "a range of 10-20"));
+        assert!(!add("Q4 2025", "a range of 10 20"));
     }
 
     #[test]
