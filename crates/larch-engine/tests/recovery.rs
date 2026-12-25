@@ -1053,6 +1053,151 @@ fn fault_flush_is_bounded() {
     }
 }
 
+/// Runs `name` alone in a child process as `mode`, its stderr a pipe nobody reads, and hands it to
+/// `beside` once it runs. Its exit code (None: killed at the deadline) and what it printed.
+fn unread_child(
+    name: &str,
+    mode: &str,
+    beside: impl FnOnce(&std::process::Child),
+) -> (Option<i32>, String) {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env("LARCH_RECOVERY_CHILD", mode)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    beside(&child);
+    let until = Instant::now() + DEADLINE;
+    let code = loop {
+        match child.try_wait().unwrap() {
+            Some(status) => break status.code(),
+            None if Instant::now() > until => {
+                child.kill().unwrap();
+                break None;
+            }
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    };
+    let output = child.wait_with_output().unwrap();
+    (code, String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// An engine that ends its process on a fault, and faults at its first step.
+fn exits_at_the_first_step(before: impl Fn() + Send + 'static) -> EngineHandle {
+    let mut opts = options();
+    opts.on_fault = larch_engine::OnFault::Exit;
+    let load: Loader = Box::new(move |_, _, _| {
+        before();
+        Ok(Box::new(Faulting {
+            inner: FakeModel::new(64),
+            failure: Some(KError::DeviceLost),
+            drop_wait: None,
+        }))
+    });
+    start_with(opts, load).unwrap()
+}
+
+/// 9.11: the process ends though a teardown never does, as a wedged GPU runtime's exit handler: here
+/// a thread-local of the engine's thread, which Linux drops as the process exits.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fault_exits_past_a_teardown_that_never_ends() {
+    struct Wedged;
+    impl Drop for Wedged {
+        fn drop(&mut self) {
+            loop {
+                std::thread::park();
+            }
+        }
+    }
+    thread_local!(static WEDGED: Wedged = const { Wedged });
+    if std::env::var("LARCH_RECOVERY_CHILD").as_deref() == Ok("teardown") {
+        let e = exits_at_the_first_step(|| WEDGED.with(|_| ()));
+        let _request = e.submit(Request::new(vec![1], 1)).unwrap();
+        std::thread::sleep(DEADLINE);
+        panic!("fault did not exit");
+    }
+    let name = "a_fault_exits_past_a_teardown_that_never_ends";
+    assert_eq!(unread_child(name, "teardown", |_| ()).0, Some(3));
+}
+
+/// A supervisor that stops reading this process's stderr blocks the fault line's write, not the hook.
+#[test]
+fn the_flush_hook_runs_beside_a_full_stderr() {
+    if std::env::var("LARCH_RECOVERY_CHILD").as_deref() == Ok("full_stderr") {
+        let e = exits_at_the_first_step(|| ());
+        e.set_fault_flush(|_, _| println!("hook_ran")).unwrap();
+        std::thread::spawn(|| {
+            loop {
+                eprintln!("{}", "x".repeat(4096));
+            }
+        });
+        // Longer than it takes to fill a pipe (64 KB on Linux).
+        std::thread::sleep(Duration::from_millis(300));
+        let _request = e.submit(Request::new(vec![1], 1)).unwrap();
+        std::thread::sleep(DEADLINE);
+        panic!("fault did not exit");
+    }
+    let name = "the_flush_hook_runs_beside_a_full_stderr";
+    let (code, stdout) = unread_child(name, "full_stderr", |_| ());
+    assert_eq!(code, Some(3), "{stdout}");
+    assert!(stdout.contains("hook_ran"), "{stdout}");
+}
+
+/// Ctrl-Z and `fg`, or a debugger: the process stood still past the step limit, and no step hung.
+#[cfg(unix)]
+#[test]
+fn a_stopped_and_continued_process_is_no_hang() {
+    struct Paced(FakeModel);
+    impl Model for Paced {
+        fn config(&self) -> &ModelConfig {
+            self.0.config()
+        }
+        fn forward(
+            &mut self,
+            s: &Stream,
+            b: &StepBatch,
+            kv: &KvPool,
+            logits: &Tensor,
+        ) -> Result<(), KError> {
+            std::thread::sleep(Duration::from_millis(20));
+            self.0.forward(s, b, kv, logits)
+        }
+    }
+    if std::env::var("LARCH_RECOVERY_CHILD").as_deref() == Ok("stopped") {
+        let mut opts = options();
+        opts.on_fault = larch_engine::OnFault::Exit;
+        opts.step_timeout_floor = Some(Duration::from_secs(1));
+        let load: Loader = Box::new(|_, _, _| Ok(Box::new(Paced(FakeModel::new(64)))));
+        let e = start_with(opts, load).unwrap();
+        // About 3 s of steps: stopped long before the last.
+        let request = Request {
+            ignore_eos: true,
+            ..Request::new(vec![1], 150)
+        };
+        assert_eq!(finish(e.submit(request).unwrap()).len(), 150);
+        e.shutdown();
+        return;
+    }
+    let name = "a_stopped_and_continued_process_is_no_hang";
+    let (code, stdout) = unread_child(name, "stopped", |child| {
+        let signal = |signal: &str| {
+            let pid = child.id().to_string();
+            let kill = std::process::Command::new("kill")
+                .args([signal, &pid])
+                .status();
+            assert!(kill.unwrap().success());
+        };
+        std::thread::sleep(Duration::from_secs(1));
+        signal("-STOP");
+        std::thread::sleep(Duration::from_millis(2500));
+        signal("-CONT");
+    });
+    assert_eq!(code, Some(0), "3 is the watchdog's: {stdout}");
+}
+
 /// 9.11, D2: a CLI caller that ends its process once its run fails (`larch parity`) still exits 3.
 #[test]
 fn shutdown_after_a_fault_leaves_the_exit_to_the_engine() {
