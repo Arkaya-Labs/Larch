@@ -3589,36 +3589,42 @@ impl Ecl {
                 let live = (open.as_ref().and_then(|id| s.threads.get(id))).is_some_and(|t| t.live);
                 match open {
                     _ if other.is_empty() => {}
-                    Some(id) if !logic::attach_waits(live, None) => {
-                        let later = other.clone();
-                        s.try_call(
-                            cx,
-                            move |c| {
-                                let mut last = None;
-                                for p in &other {
-                                    last = Some(c.attach(&id, p)?);
-                                }
-                                Ok((id, last))
-                            },
-                            |s, (id, a), _| {
-                                if let (Some(t), Some(a)) = (s.threads.get_mut(&id), a) {
-                                    t.files = a.attached;
-                                    s.say(a.line);
-                                }
-                            },
-                            move |s, e, _| {
-                                if logic::attach_waits(false, Some(&e)) {
-                                    s.attach_next(later, true);
-                                } else {
-                                    s.say(e);
-                                }
-                            },
-                        );
-                    }
+                    Some(id) if !logic::attach_waits(live, None) => s.attach_files(id, other, cx),
                     open => s.attach_next(other, open.is_some()),
                 }
             },
             cx,
+        );
+    }
+
+    /// Attaches `paths` to chat `id`. One that cannot be attached is said, and the others show all
+    /// the same: whatever the chat's agent may read has a chip to take it off.
+    pub fn attach_files(&mut self, id: String, paths: Vec<String>, cx: &mut Context<Self>) {
+        self.call(
+            cx,
+            move |c| {
+                let (mut last, mut later, mut failed) = (None, Vec::new(), None);
+                for p in paths {
+                    match c.attach(&id, &p) {
+                        Ok(a) => last = Some(a),
+                        Err(e) if logic::attach_waits(false, Some(&e)) => later.push(p),
+                        Err(e) => failed = failed.or(Some(e)),
+                    }
+                }
+                Ok((id, last, later, failed))
+            },
+            |s, (id, last, later, failed), _| {
+                if let (Some(t), Some(a)) = (s.threads.get_mut(&id), last) {
+                    t.files = a.attached;
+                    s.say(a.line);
+                }
+                if !later.is_empty() {
+                    s.attach_next(later, true);
+                }
+                if let Some(e) = failed {
+                    s.say(e);
+                }
+            },
         );
     }
 

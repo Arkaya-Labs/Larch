@@ -575,4 +575,40 @@ mod tests {
         });
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    /// One file that cannot be attached does not hide those that were: the chat's agent may read
+    /// them, so each has its chip.
+    #[gpui::test]
+    fn files_attached_beside_one_that_fails_are_shown(cx: &mut gpui::TestAppContext) {
+        let (app, dir, cx) = window(cx, "attach");
+        for name in ["a.txt", "c.txt"] {
+            std::fs::write(dir.join(name), "words").unwrap();
+        }
+        let at = |name: &str| dir.join(name).display().to_string();
+        let chat = app.update_in(cx, |s, _, cx| {
+            let chat = s.core.as_ref().unwrap().new_chat(None).unwrap();
+            s.open_chat(chat.clone(), cx);
+            chat
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, cx| {
+            s.attach_files(
+                chat.clone(),
+                vec![at("a.txt"), at("gone.txt"), at("c.txt")],
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, _| {
+            let shown = &s.threads[&chat].files;
+            assert_eq!(*shown, s.core.as_ref().unwrap().attachments(&chat).unwrap());
+            assert_eq!(shown.len(), 2);
+            assert!(
+                s.toast
+                    .as_ref()
+                    .is_some_and(|t| t.text.contains("gone.txt"))
+            );
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
