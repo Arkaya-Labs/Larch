@@ -696,7 +696,9 @@ impl App {
         if self.inner.web.load(Ordering::Relaxed) {
             grants.extend(WEB_GRANTS.map(String::from));
         }
-        if tasks.is_none()
+        // Also when the one this app hosted has ended, as it does at once while another process's
+        // service holds the folder.
+        if !tasks.as_ref().is_some_and(task::Hosted::alive)
             && let Ok(client) = task::ServiceClient::connect(&self.inner.data)
         {
             return Ok(client.with_grants(grants));
@@ -1436,7 +1438,6 @@ impl App {
         Ok(())
     }
 
-    /// Every transcript in `<data>/chat`, newest first.
     /// A page of the official MCP Registry's servers (the MCP tools page's search).
     pub fn mcp_search(&self, query: &str, cursor: Option<&str>) -> Result<McpSearch, String> {
         mcp::search(query, cursor)
@@ -1490,6 +1491,7 @@ impl App {
         self.inner.mcp.cancel_sign_in(id)
     }
 
+    /// Every transcript in `<data>/chat`, newest first.
     pub fn list_chats(&self) -> Result<Vec<ChatEntry>, String> {
         let st = self.inner.ready()?;
         let dir = self.inner.data.join("chat");

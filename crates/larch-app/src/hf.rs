@@ -549,8 +549,6 @@ fn http_error(hub: &At, e: Box<ureq::Error>, what: &str) -> String {
     }
 }
 
-/// larch runs the architecture `arch`: [`ModelConfig::from_gguf`], the one list of them, refuses
-/// any other with `UnsupportedArch` before it reads a key.
 /// A mixture-of-experts model, by its GGUF architecture (`qwen35moe`) or its name: "MoE", or an
 /// active-parameter word such as `A3B` (`Qwen3.5-35B-A3B`).
 pub fn is_moe(name: &str, arch: &str) -> bool {
@@ -566,6 +564,8 @@ pub fn is_moe(name: &str, arch: &str) -> bool {
         })
 }
 
+/// larch runs the architecture `arch`: [`ModelConfig::from_gguf`], the one list of them, refuses
+/// any other with `UnsupportedArch` before it reads a key.
 fn arch_runs(arch: &str) -> bool {
     let g = Gguf {
         kv: [("general.architecture".into(), Value::Str(arch.into()))].into(),

@@ -737,4 +737,24 @@ mod service {
         assert_eq!(done.result.as_deref(), Some("done"));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
+
+    #[test]
+    fn a_service_that_was_still_starting_is_used_once_it_answers() {
+        let dir = super::Temp::new();
+        let app = larch_app::App::new(dir.0.clone(), larch_kernels::CPU, |_| {}).unwrap();
+        let folder = dir.0.join("runtime-service");
+        std::fs::create_dir_all(&folder).unwrap();
+        // The other process holds the folder and does not listen yet.
+        let lock = std::fs::File::create(folder.join("owner.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let error = app.task_service().err().expect("neither answers yet");
+        assert!(error.contains("already owned"), "{error}");
+        drop(lock);
+        let step = Step {
+            failures: 0,
+            calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let _other = Service::start(&dir.0, step);
+        app.task_service().map(drop).unwrap();
+    }
 }
