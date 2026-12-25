@@ -106,7 +106,7 @@ error that says why, so you never get an answer that silently ignored your setti
 
 | Field | Support |
 |---|---|
-| `messages` | Yes. Text, and `image_url` parts in user messages and tool results when a projector is loaded (see [Images](#images)). An assistant message's `reasoning_content` goes back to a model that thinks |
+| `messages` | Yes. Text, and `image_url` parts in user messages and tool results when a projector is loaded (see [Images](#images)). |
 | `stream`, `stream_options.include_usage` | Yes |
 | `max_tokens`, `max_completion_tokens` | Yes. A value larger than the context allows is treated as no limit |
 | `temperature`, `top_p`, `seed`, `stop` | Yes |
@@ -132,7 +132,6 @@ The same model, tools and thinking as `/v1/chat/completions`, in the Responses A
 | `instructions` | Yes, as the system prompt |
 | `tools` | `function` tools (`name`, `description`, `parameters`), also inside a `namespace` tool, which is how Codex sends the tools of an MCP server. A call to one names its `namespace`. Other tool types (`web_search`, `local_shell`, `custom`) are left out, with a line in serve's log, so the model never sees them |
 | `tool_choice` | `auto`, `none`, `required` or `{"type": "function", "name": ...}` |
-| `parallel_tool_calls` | As for chat |
 | `max_output_tokens`, `temperature`, `top_p`, `stream` | Yes |
 | `reasoning.effort` | `"none"` turns thinking off; any other effort turns it on |
 | `text.format` | `text`, `json_object` and `json_schema` |
@@ -180,7 +179,7 @@ client's tool search works and the prompt before it stays cached.
 `{"type": "enabled"}` or `{"type": "adaptive"}` turns it on. The reasoning comes back as a
 `thinking` block before the answer, with an empty `signature`, unless the request sets
 `"display": "omitted"`. `budget_tokens` is accepted and ignored. A `thinking` block sent back in an
-assistant message goes to the model again.
+assistant message is left out of the prompt.
 
 `larch serve --thinking on` or `--thinking off` sets the default for requests to either API that
 do not choose.

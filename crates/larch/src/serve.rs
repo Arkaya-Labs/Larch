@@ -473,8 +473,6 @@ type Tools = (Vec<Value>, Option<Calls>, Option<Grammar>, bool);
 #[derive(Clone, Copy)]
 struct Calls {
     family: Family,
-    /// The model writes the XML body, whose values all come as strings ([`Server::xml`]).
-    xml: bool,
     /// The client takes one call a turn (OpenAI's `parallel_tool_calls: false`, Anthropic's
     /// `disable_parallel_tool_use`): the first is kept.
     one: bool,
@@ -645,11 +643,7 @@ impl Server {
             }
             g
         });
-        let calls = (family.filter(|_| schema.is_none())).map(|family| Calls {
-            family,
-            xml: self.xml,
-            one,
-        });
+        let calls = (family.filter(|_| schema.is_none())).map(|family| Calls { family, one });
         Ok((tools, calls, grammar, auto))
     }
 
@@ -1542,9 +1536,6 @@ struct MessageIn {
     role: String,
     #[serde(default)]
     content: Value,
-    /// An assistant message's reasoning, under the name serve sends it by.
-    #[serde(default, deserialize_with = "or_default")]
-    reasoning_content: String,
     #[serde(default, deserialize_with = "or_default")]
     tool_calls: Vec<CallIn>,
     #[serde(default, deserialize_with = "or_default")]
@@ -1709,9 +1700,6 @@ fn openai_message(
     let content = match role {
         "user" => content_of(&m.content, images)?,
         "tool" => result_of(&m.content, history, images)?,
-        "assistant" if history.thinks && !m.reasoning_content.is_empty() => {
-            thought_before(&m.reasoning_content, &text_of(&m.content)?)
-        }
         _ => text_of(&m.content)?,
     };
     Ok(ToolMessage {
@@ -2226,7 +2214,7 @@ fn anthropic_message(
         Value::Array(blocks) => blocks,
         _ => return Err(bad("content must be a string or an array of blocks")),
     };
-    let (mut text, mut calls, mut thought) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut text, mut calls) = (Vec::new(), Vec::new());
     let field = |b: &Value, key: &str| b[key].as_str().unwrap_or_default().to_owned();
     for b in &blocks {
         match (m.role.as_str(), b["type"].as_str()) {
@@ -2246,9 +2234,8 @@ fn anthropic_message(
                 tool_call_id: field(b, "tool_use_id"),
                 ..ToolMessage::default()
             }),
-            ("assistant", Some("thinking")) => thought.push(field(b, "thinking")),
-            // Another server's, which only it can read.
-            ("assistant", Some("redacted_thinking")) => {}
+            // The model's own reasoning; templates drop it from history.
+            ("assistant", Some("thinking" | "redacted_thinking")) => {}
             (role, kind) => {
                 return Err(bad(format!(
                     "{} blocks are not supported in {role} messages",
@@ -2257,13 +2244,9 @@ fn anthropic_message(
             }
         }
     }
-    let (thought, text_only) = (thought.concat(), text.join("\n"));
     let message = |role: &str| ToolMessage {
         role: role.into(),
-        content: match history.thinks && !thought.is_empty() {
-            true => thought_before(&thought, &text_only),
-            false => text_only,
-        },
+        content: text.join("\n"),
         tool_calls: calls,
         ..ToolMessage::default()
     };
@@ -2566,7 +2549,6 @@ struct ResponsesIn {
     #[serde(default, deserialize_with = "or_default")]
     tools: Vec<Value>,
     tool_choice: Option<Value>,
-    parallel_tool_calls: Option<bool>,
     max_output_tokens: Option<u32>,
     temperature: Option<f32>,
     top_p: Option<f32>,
@@ -2779,9 +2761,8 @@ fn responses(
     let asked = effort.map(|e| e != "none").or(server.thinking);
     let thinking = server.thinking_for(asked, schema.is_some());
     let shows = server.shows(thinking);
-    let one = req.parallel_tool_calls == Some(false);
     let (tools, calls, grammar, auto) =
-        server.tools(tools, mode, schema.as_ref(), thinking, one)?;
+        server.tools(tools, mode, schema.as_ref(), thinking, false)?;
     let (grammar, auto) = eos_grammar(req.ignore_eos, grammar, auto)?;
     let mut images = Vec::new();
     let messages = responses_input(
@@ -3180,10 +3161,7 @@ fn answer(
                     calls.truncate(1);
                 }
                 for c in &mut calls {
-                    match read.is_some_and(|r| r.xml) {
-                        true => toolcall::coerce(c, tools),
-                        false => toolcall::coerce_typed(c, tools),
-                    }
+                    toolcall::coerce(c, tools);
                 }
                 let end = end.max(sent);
                 piece(Piece::Text(&text[sent..end])).map_err(Cut::Client)?;

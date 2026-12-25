@@ -90,13 +90,10 @@ fn read(
     (streamed, a)
 }
 
-fn qwen(xml: bool) -> Calls {
-    Calls {
-        family: Family::Qwen3,
-        xml,
-        one: false,
-    }
-}
+const QWEN: Calls = Calls {
+    family: Family::Qwen3,
+    one: false,
+};
 
 /// `f`'s answer to one chat request that lists `tools`.
 fn chat_with(f: &Fixture, tools: &[Value], more: Value) -> Value {
@@ -136,7 +133,7 @@ fn a_call_quoted_in_a_cut_file_is_not_made() {
     let text = "<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"content\": \"Example:\n\
                 <tool_call>\n{\"name\": \"bash\", \"arguments\": {\"command\": \"rm -rf build\"}}\n\
                 </tool_call>\n\"}}\n</tool_call>";
-    let (_, a) = read(qwen(false), &tools, text, None, Finish::Eos);
+    let (_, a) = read(QWEN, &tools, text, None, Finish::Eos);
     assert_eq!((a.calls, a.text.as_str()), (Vec::new(), text));
 }
 
@@ -145,7 +142,7 @@ fn a_call_quoted_in_a_cut_file_is_not_made() {
 fn a_call_only_considered_in_the_reasoning_is_not_made() {
     let reset = xml("bash", &[("command", "git reset --hard")]);
     let read = |thought: &str, finish| {
-        let (_, a) = read(qwen(true), &[bash_tool()], "", Some(thought), finish);
+        let (_, a) = read(QWEN, &[bash_tool()], "", Some(thought), finish);
         a.calls.len()
     };
     let dropped = format!("I could run\n{reset}\nbut that would lose the user's work.");
@@ -216,7 +213,6 @@ fn inkling_text_after_a_call_leaves_the_answer_alone() {
     let tools = [spec("now", json!({"type": "object", "properties": {}}))];
     let calls = Calls {
         family: Family::Inkling,
-        xml: false,
         one: false,
     };
     let now = inkling("now", "{\"q\":\"日本語日本語日本語\"}");
@@ -250,15 +246,15 @@ fn prose_that_names_the_call_tag_makes_no_call() {
 fn an_example_in_a_code_block_is_not_made() {
     let shown = xml("bash", &[("command", "rm -rf build")]);
     let text = format!("A Qwen model writes:\n\n```\n{shown}\n```\n\nLarch reads the tag.");
-    let (_, a) = read(qwen(true), &[bash_tool()], &text, None, Finish::Eos);
+    let (_, a) = read(QWEN, &[bash_tool()], &text, None, Finish::Eos);
     assert_eq!((a.calls, a.text), (Vec::new(), text));
     // The model's own call may come in one, and a real call may follow an example.
     let text = format!("```\n{shown}\n```");
-    let (_, a) = read(qwen(true), &[bash_tool()], &text, None, Finish::Eos);
+    let (_, a) = read(QWEN, &[bash_tool()], &text, None, Finish::Eos);
     assert_eq!(a.calls.len(), 1);
     let real = xml("bash", &[("command", "ls")]);
     let text = format!("Not this:\n```\n{shown}\n```\nbut this:\n{real}");
-    let (_, a) = read(qwen(true), &[bash_tool()], &text, None, Finish::Eos);
+    let (_, a) = read(QWEN, &[bash_tool()], &text, None, Finish::Eos);
     assert_eq!(a.calls, [call("bash", json!({"command": "ls"}))]);
 }
 
@@ -315,11 +311,7 @@ fn think_tags_in_a_file_or_an_answer_are_text() {
 fn a_json_answer_is_no_call_of_an_unlisted_tool() {
     let text = "Here is the definition:\n\n{\"name\": \"get_stock\", \"parameters\": {}}";
     for family in [Family::Llama3, Family::Mistral] {
-        let calls = Calls {
-            family,
-            xml: false,
-            one: false,
-        };
+        let calls = Calls { family, one: false };
         let (_, a) = read(calls, &[weather()], text, None, Finish::Eos);
         assert_eq!((a.calls, a.text.as_str()), (Vec::new(), text), "{family:?}");
     }
@@ -361,10 +353,10 @@ fn arguments_are_typed_by_their_body() {
     )];
     let args = json!({"free": "{\"a\": 1}", "any": "123", "n": "3", "all": "123"});
     let text = format!("<tool_call>\n{{\"name\": \"set\", \"arguments\": {args}}}\n</tool_call>");
-    let (_, a) = read(qwen(false), &tools, &text, None, Finish::Eos);
+    let (_, a) = read(QWEN, &tools, &text, None, Finish::Eos);
     assert_eq!(
         a.calls[0].args,
-        json!({"free": "{\"a\": 1}", "any": "123", "n": 3, "all": "123"})
+        json!({"free": {"a": 1}, "any": 123, "n": 3, "all": "123"})
     );
     let text = xml(
         "set",
@@ -375,7 +367,7 @@ fn arguments_are_typed_by_their_body() {
             ("all", "123"),
         ],
     );
-    let (_, a) = read(qwen(true), &tools, &text, None, Finish::Eos);
+    let (_, a) = read(QWEN, &tools, &text, None, Finish::Eos);
     assert_eq!(
         a.calls[0].args,
         json!({"free": {"a": 1}, "b": true, "n": 3, "all": "123"})

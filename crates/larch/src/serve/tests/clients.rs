@@ -189,35 +189,6 @@ fn a_namespaces_functions_are_called_by_both_names() {
     is_call(&json(&body)["output"][0]);
 }
 
-/// Reasoning a client sends back reaches the prompt through every endpoint, for a model that reads
-/// it.
-#[test]
-fn reasoning_goes_back_through_chat_and_messages() {
-    let against = |thinks| History {
-        sees: false,
-        thinks,
-        tools: &[],
-    };
-    for (thinks, want) in [
-        (true, "<think>\nPlan.\n</think>\n\nDone."),
-        (false, "Done."),
-    ] {
-        let m = json!({"role": "assistant", "content": "Done.", "reasoning_content": "Plan."});
-        let m = serde_json::from_value(m).unwrap();
-        let Ok(m) = openai_message(m, &against(thinks), &mut Vec::new()) else {
-            panic!("refused")
-        };
-        assert_eq!(m.content, want);
-        let content = json!([{"type": "thinking", "thinking": "Plan.", "signature": ""},
-            {"type": "redacted_thinking", "data": "x"}, {"type": "text", "text": "Done."}]);
-        let m = serde_json::from_value(json!({"role": "assistant", "content": content})).unwrap();
-        let mut into = Vec::new();
-        let read = anthropic_message(m, &against(thinks), &mut into, &mut Vec::new());
-        assert!(read.is_ok());
-        assert_eq!(into[0].content, want);
-    }
-}
-
 /// A past call without arguments, as other servers write one.
 #[test]
 fn a_past_call_without_arguments_is_read() {

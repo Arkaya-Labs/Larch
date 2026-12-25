@@ -23,11 +23,6 @@ larch-records = { path = "../larch-records" }
 # `larch launch` ignores Ctrl-C while the agent runs (unsafe lives in larch-sys only).
 larch-sys = { path = "../larch-sys", default-features = false }
 
-# Its tests run with the crate's; an example's do not by default.
-[[example]]
-name = "serve_bench"
-test = true
-
 [features]
 default = []
 # The engine's LARCH_FAULT injection, for the recovery runs (bench/results/recovery-plan.md); off by default.

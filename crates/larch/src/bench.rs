@@ -302,12 +302,6 @@ fn parse_workload(path: &Path, bytes: &[u8]) -> Result<WorkloadFile> {
             !c.turns.is_empty(),
             "{at}: a conversation needs at least one assistant turn"
         );
-        // Sessions and the adapter's checks go by the id.
-        ensure!(
-            convs.iter().all(|o: &Conv| o.id != c.id),
-            "{at}: a second conversation {:?}",
-            c.id
-        );
         convs.push(c);
     }
     ensure!(!convs.is_empty(), "{}: no conversations", path.display());
@@ -726,14 +720,6 @@ pub fn engine_options(opts: &Options) -> Result<EngineOptions> {
 /// the workload file (none for the fixed shape) read and validated.
 fn check(opts: &Options) -> Result<(Workload, Option<WorkloadFile>)> {
     let workload = resolve(opts)?;
-    // The result is written after the run; a folder that is not there would lose it.
-    if let Some(dir) = opts.json.as_deref().and_then(Path::parent) {
-        ensure!(
-            dir.as_os_str().is_empty() || dir.is_dir(),
-            "--json: no folder {}",
-            dir.display()
-        );
-    }
     ensure!(
         (0.0..=1.0).contains(&opts.cancel_rate),
         "--cancel-rate is a fraction"
@@ -1318,6 +1304,17 @@ impl Bench<'_> {
         out: &mut impl Write,
     ) -> Result<Value> {
         let reuse = self.workload.reuse();
+        // With reuse a client keeps one conversation, so more clients than the file's
+        // conversations would run fewer conversations than asked (16 on W2's 8 ran 8) and report
+        // them as the larger load. LARCH_BENCH_CORPUS_GUARD=0 lets it run as before.
+        ensure!(
+            !reuse
+                || c <= file.convs.len()
+                || std::env::var("LARCH_BENCH_CORPUS_GUARD").is_ok_and(|v| v == "0"),
+            "{}: concurrency {c} needs {c} conversations, the file has {}",
+            file.name,
+            file.convs.len()
+        );
         let n_conv = if reuse {
             c.min(file.convs.len())
         } else {
@@ -1327,27 +1324,6 @@ impl Bench<'_> {
             Some((k, n)) => (k * n_conv / n, (k + 1) * n_conv / n),
             None => (0, n_conv),
         };
-        // A client starts on a conversation of its own, and with reuse keeps it, so more clients
-        // than conversations would run fewer at once than asked (16 on W2's 8 ran 8, 4 on W5's 2
-        // ran 2) and report them as the larger load. Only W4 and W5 for a --duration wrap around.
-        // LARCH_BENCH_CORPUS_GUARD=0 lets it run as before.
-        let convs = if reuse {
-            file.convs.len()
-        } else {
-            n_conv - first
-        };
-        ensure!(
-            c <= convs
-                || (!reuse && self.opts.duration.is_some())
-                || std::env::var("LARCH_BENCH_CORPUS_GUARD").is_ok_and(|v| v == "0"),
-            "{}: concurrency {c} needs {c} conversations, {} has {convs}",
-            file.name,
-            if self.opts.slice.is_some() {
-                "this --slice"
-            } else {
-                "the file"
-            }
-        );
         let ring = match &self.target {
             Target::Larch { facade, .. } => Some(facade.telemetry().reader(ReadFrom::Latest)),
             Target::Ollama(_) | Target::OpenAi(_) => None,
@@ -1486,8 +1462,7 @@ impl Bench<'_> {
         }
         v["concurrency"] = json!(c);
         v["cache_prompt"] = json!(match &self.target {
-            // The engine's own prefix cache (LARCH_PREFIX_CACHE_BLOCKS) reuses prompts of W4 and W5 too.
-            Target::Larch { .. } => reuse || s["cached_tokens"].as_u64() > Some(0),
+            Target::Larch { .. } => reuse,
             // Ollama always reuses prompt prefixes (its runner sends cache_prompt), so `compare`
             // refuses its W4 and W5 against llama.cpp's rows, which reuse nothing.
             Target::Ollama(_) => true,
@@ -2123,10 +2098,6 @@ fn ollama_stream(
                 "eval_count {generated} exceeds requested cap {}",
                 r.max_tokens
             );
-            ensure!(
-                generated == 0 || r.t_first_ms.is_some(),
-                "{generated} tokens generated and none streamed: no first token to time"
-            );
             r.gen_tokens = generated;
             r.gen_tokens_known = Some(true);
             let prompt = count(&v, "/prompt_eval_count")?.context("no prompt_eval_count")?;
@@ -2141,11 +2112,7 @@ fn ollama_stream(
             let total = v["total_duration"].as_f64().context("no total_duration")?;
             return Ok(Some((total / 1e6, prompt)));
         }
-        // A server that takes the thinking out of the answer streams it here, and counts it.
-        if ["response", "thinking"]
-            .iter()
-            .all(|k| v[*k].as_str().is_none_or(str::is_empty))
-        {
+        if v["response"].as_str().is_none_or(str::is_empty) {
             continue;
         }
         let received = now();

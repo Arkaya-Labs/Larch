@@ -628,18 +628,10 @@ pub fn xml_body(template: &str) -> bool {
 /// specs) admits more than a string is read as JSON (number, integer, boolean, null, object,
 /// array), or as Python's `True`, `False` or `None`, which the Qwen 3.5 template writes into the
 /// history; a value that does not read stays a string, for the agent's validation to report.
-/// Callers run it after `parse`. A JSON body's arguments come typed: see [`coerce_typed`].
+/// JSON-body arguments come typed, so it changes nothing there, except a non-string value the
+/// model quoted (`"3"` for an integer), which it reads as the agent's `ToolRegistry::coerce`
+/// does for integers. Callers run it after `parse`.
 pub fn coerce(call: &mut ToolCall, tools: &[Value]) {
-    coerce_strings(call, tools, false);
-}
-
-/// [`coerce`] for a JSON-body call, whose strings are strings: only one whose schema admits no
-/// string at all (`"3"` for an integer, quoted by the model) is read as JSON.
-pub fn coerce_typed(call: &mut ToolCall, tools: &[Value]) {
-    coerce_strings(call, tools, true);
-}
-
-fn coerce_strings(call: &mut ToolCall, tools: &[Value], typed: bool) {
     let Some(f) = (tools.iter().map(|t| &t["function"])).find(|f| f["name"] == call.name.as_str())
     else {
         return;
@@ -654,9 +646,6 @@ fn coerce_strings(call: &mut ToolCall, tools: &[Value], typed: bool) {
             continue;
         };
         let types = types(schema, params, 0);
-        if typed && types.as_ref().is_none_or(|ts| ts.contains(&"string")) {
-            continue;
-        }
         // A value of a type the schema does not admit stays as the model wrote it.
         let admits = |v: &Value| {
             let t = json_type(v);
@@ -874,6 +863,10 @@ fn sort_properties(schema: &mut Value) {
     }
 }
 
+/// The pattern bytes that a tool's optional parameters may add after its required ones, to be
+/// written in any order: room for many plain values, not for two free-form objects.
+const ORDER_BYTES: usize = 4 << 10;
+
 /// One tool's XML body, `<function=NAME>` through `</function>`.
 fn xml_call_regex(name: &str, params: &Value) -> Result<String, GrammarError> {
     let (free, open) = (free_lines(), format!("<function={}>\n", escape(name)));
@@ -893,7 +886,7 @@ fn xml_call_regex(name: &str, params: &Value) -> Result<String, GrammarError> {
     // earlier one once a later one was written, and had to give a value to one it never meant.
     // ponytail: a parameter may repeat (the parser keeps the last), and required ones keep the
     // schema's order: a regex would need one branch per order.
-    let (mut needed, mut optional) = (Vec::new(), Vec::new());
+    let (mut needed, mut optional, mut ordered) = (Vec::new(), Vec::new(), String::new());
     for (key, schema) in props {
         let strings = types(schema, params, 0).is_some_and(|ts| ts.contains(&"string"));
         let value = match (strings, &schema["enum"], &schema["const"]) {
@@ -913,14 +906,21 @@ fn xml_call_regex(name: &str, params: &Value) -> Result<String, GrammarError> {
         };
         let param = format!("<parameter={}>\n{value}</parameter>\n", escape(key));
         match required.contains(&json!(key)) {
-            true => needed.push(param),
-            false => optional.push(param),
+            true => {
+                ordered += &param;
+                needed.push(param);
+            }
+            false => {
+                ordered += &format!("(?:{param})?");
+                optional.push(param);
+            }
         }
     }
-    // The optional ones are written out again after each required one. Past this many copies they
-    // take the most of the size a grammar may have, so such a tool's required ones may be left out.
-    if needed.len() * optional.len() > 64 {
-        optional.append(&mut needed);
+    // The optional ones are written out again after each required one. Free-form objects are the
+    // large ones, and copies of them alone could pass the size a grammar may have, which refuses
+    // every tool: such a tool's parameters keep the schema's order, each written once.
+    if needed.len() * optional.iter().map(String::len).sum::<usize>() > ORDER_BYTES {
+        return Ok(format!("{open}{ordered}</function>"));
     }
     let any = match optional.is_empty() {
         true => String::new(),
@@ -1565,8 +1565,8 @@ mod tests {
         }
     }
 
-    /// A tool with many parameters of both kinds keeps a grammar that fits: the optional ones are
-    /// not written out again after each of many required ones.
+    /// A tool with many parameters of both kinds keeps a grammar that fits: they keep the schema's
+    /// order, each written once.
     #[test]
     fn many_xml_parameters_keep_the_grammar_small() {
         let key = |i: usize| format!("p{i:03}");
@@ -1579,8 +1579,48 @@ mod tests {
         let g = grammar(Family::Qwen3, &[tool], true, Mode::Auto).unwrap();
         assert!(g.pattern.len() < 100_000, "{}", g.pattern.len());
         let text = |args| render(Family::Qwen3, true, &call("big", args));
-        assert!(ok(&g, &text(json!({"p150": "a", "p007": "b"}))));
-        assert!(!ok(&g, &text(json!({"other": "a"}))));
+        let mut args: serde_json::Map<_, _> = (0..100).map(|i| (key(i), "a".into())).collect();
+        assert!(ok(&g, &text(args.clone().into())));
+        args.insert("p150".into(), "b".into());
+        assert!(ok(&g, &text(args.clone().into())));
+        args.insert("other".into(), "c".into());
+        assert!(!ok(&g, &text(args.into())));
+    }
+
+    /// The tools of a connector that takes free-form objects share one grammar that compiles: over
+    /// its size, no chat turn that lists them could run.
+    #[test]
+    fn a_connectors_free_form_arguments_fit_the_grammar() {
+        let (object, string) = (json!({"type": "object"}), json!({"type": "string"}));
+        let tools: Vec<Value> = ["get", "post", "put", "patch", "delete"]
+            .iter()
+            .map(|method| {
+                let mut props = json!({"url": string, "headers": object, "query": object});
+                if !["get", "delete"].contains(method) {
+                    props["body"] = object.clone();
+                }
+                let params = json!({"type": "object", "properties": props, "required": ["url"]});
+                let name = format!("rest__{method}");
+                json!({"type": "function", "function": {"name": name, "parameters": params}})
+            })
+            .collect();
+        let g = grammar(Family::Qwen3, &tools, true, Mode::Auto).unwrap();
+        assert!(
+            larch_engine::grammar::Compiled::new(&g.pattern, vec![b"a".to_vec()].into()).is_ok()
+        );
+    }
+
+    /// A tool's own `properties` and `required` say nothing about an argument that is an object or
+    /// of any type: its headers may hold any names.
+    #[test]
+    fn an_object_argument_takes_names_of_its_own() {
+        let params = json!({"type": "object", "required": ["url"],
+            "properties": {"url": {"type": "string"}, "headers": {"type": "object"}, "body": {}}});
+        let tool = json!({"type": "function", "function": {"name": "post", "parameters": params}});
+        let g = grammar(Family::Qwen3, &[tool], true, Mode::Auto).unwrap();
+        let args = json!({"url": "https://a.b", "headers": {"Accept": "text/html", "n": 1},
+            "body": [1, {"url": 2}]});
+        assert!(ok(&g, &render(Family::Qwen3, true, &call("post", args))));
     }
 
     #[test]
