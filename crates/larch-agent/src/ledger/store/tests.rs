@@ -855,6 +855,38 @@ fn what_is_pending_survives_a_crash_anywhere() {
     );
 }
 
+/// A busy disk may hold up the second of a write's two renames for longer than a page tries, and a
+/// crash may come between them. What the refresh read is there from the first on.
+#[test]
+fn a_small_store_between_its_two_renames_reads_as_after_the_refresh() {
+    let (data, mut store) = three();
+    let sources = data.path().join(DIR).join(SOURCES);
+    let old = fs::read(&sources).unwrap();
+    // A folder in the file's place stops the second rename.
+    fs::remove_file(&sources).unwrap();
+    fs::create_dir(&sources).unwrap();
+    let changed = [seen("a", "A1"), seen("b", "B2"), seen("c", "C1")];
+    let asked = RefCell::default();
+    (store.refresh(&changed, at(10), reader(&asked))).unwrap_err();
+    fs::remove_dir(&sources).unwrap();
+    fs::write(&sources, old).unwrap();
+
+    let mut page = Store::read(data.path()).unwrap();
+    assert_eq!(page.torn(), []);
+    assert_eq!(page.sources()[1].sha256, sha("B2"));
+    let b: Vec<Entry> = (page.entries().iter())
+        .filter(|e| e.source.origin == file("b"))
+        .cloned()
+        .collect();
+    assert_eq!(b, read_one(&file("b"), &sha("B2")).entries);
+    // The next refresh ends the write and reads nothing again.
+    page.refresh(&changed, at(11), |_| unreachable!()).unwrap();
+    assert!(!data.path().join(DIR).join(PENDING).exists());
+    let after = Store::open(data.path()).unwrap();
+    assert_eq!(after.entries(), page.entries());
+    assert_eq!(after.sources(), page.sources());
+}
+
 /// A page opened while a refresh stores reads the store as it was or as it is, never as torn.
 #[test]
 fn a_page_read_during_a_refresh_sees_no_torn_store() {
