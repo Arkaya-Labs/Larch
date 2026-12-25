@@ -1170,7 +1170,9 @@ fn tone(th: &Theme, state: StepState) -> Hsla {
         StepState::Running => th.sun.into(),
         StepState::NeedsYou => th.ember.into(),
         StepState::Failed | StepState::Stopped => th.lose.into(),
-        StepState::Paused | StepState::Skipped | StepState::Upcoming => th.ink3.into(),
+        StepState::Paused | StepState::Skipped | StepState::NotRun | StepState::Upcoming => {
+            th.ink3.into()
+        }
     }
 }
 
@@ -1725,7 +1727,9 @@ fn list(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
                     item.child(div().flex().gap(u(4.)).mt(u(8.)).children(
                         progress.into_iter().map(|state| {
                             let c = match state {
-                                StepState::Upcoming | StepState::Paused => fade(th.ink3, 0.22),
+                                StepState::Upcoming | StepState::NotRun | StepState::Paused => {
+                                    fade(th.ink3, 0.22)
+                                }
                                 other => tone(th, other).opacity(0.8),
                             };
                             div().flex_1().h(u(6.)).rounded_full().bg(c)
@@ -1998,7 +2002,8 @@ fn step_card(
         StepState::Failed => "Failed · retry".into(),
         StepState::Paused => "Paused".into(),
         StepState::Skipped => "Skipped".into(),
-        StepState::Stopped => "Not run".into(),
+        StepState::Stopped => "Stopped".into(),
+        StepState::NotRun => "Not run".into(),
         StepState::Upcoming => match record.waits_on(&node.id) {
             0 => "Next".into(),
             1 => "Waits on 1 step".into(),
@@ -2008,7 +2013,7 @@ fn step_card(
     let color = tone(th, state);
     let quiet = matches!(
         state,
-        StepState::Upcoming | StepState::Stopped | StepState::Skipped | StepState::Paused
+        StepState::Upcoming | StepState::NotRun | StepState::Skipped | StepState::Paused
     );
     let border: Hsla = if state == StepState::Running {
         th.sun.into()
@@ -2185,7 +2190,8 @@ fn step_detail(s: &Ecl, record: &Record, th: &Theme, cx: &mut Context<Ecl>) -> D
                 StepState::Running => Some("Working on it…".into()),
                 StepState::Upcoming => Some("Not started yet.".into()),
                 StepState::Skipped => Some("A condition took this step off the path.".into()),
-                StepState::Stopped => Some("The task ended before this step ran.".into()),
+                StepState::Stopped => Some("This step was stopped before it finished.".into()),
+                StepState::NotRun => Some("The task ended before this step ran.".into()),
                 _ => None,
             });
         if let Some(body) = body {
@@ -2276,11 +2282,7 @@ fn step_detail(s: &Ecl, record: &Record, th: &Theme, cx: &mut Context<Ecl>) -> D
                 );
         }
     }
-    if let Some(reason) = record
-        .attempt_failure
-        .as_ref()
-        .filter(|_| record.status == "waiting" && record.recovery.is_none())
-    {
+    if let Some(reason) = record.failure() {
         out = out.child(
             div()
                 .mt(u(8.))

@@ -80,8 +80,10 @@ pub enum StepState {
     Paused,
     /// A condition took it off the path.
     Skipped,
-    /// The run ended before it finished.
+    /// The run ended while it was under way, or after it failed.
     Stopped,
+    /// The run ended before it started.
+    NotRun,
     Upcoming,
 }
 
@@ -374,6 +376,14 @@ impl Record {
             && !self.unresolved_effects
     }
 
+    /// Why the last attempt failed, while the run waits on that and after a Stop: stopping the run
+    /// does not take the reason away. (A failed run says why in its result.)
+    pub fn failure(&self) -> Option<&str> {
+        self.attempt_failure.as_deref().filter(|_| {
+            matches!(self.status.as_str(), "waiting" | "cancelled") && self.recovery.is_none()
+        })
+    }
+
     /// What to do about an action whose outcome the service never learned (it answered with an
     /// error, or was cut off). Nothing checks it for the user, and the service refuses Retry and
     /// Delete for as long as it is open.
@@ -407,8 +417,10 @@ impl Record {
             StepState::Done
         } else if has(&self.skipped) {
             StepState::Skipped
-        } else if terminal {
+        } else if terminal && has(&self.started) {
             StepState::Stopped
+        } else if terminal {
+            StepState::NotRun
         } else if self.status == "waiting" && self.decision.as_ref().is_some_and(|d| d.step == id) {
             StepState::NeedsYou
         } else if !has(&self.started) {

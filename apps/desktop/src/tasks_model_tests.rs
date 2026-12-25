@@ -827,6 +827,9 @@ fn steps_read_their_state_from_the_committed_run() {
     assert_eq!(run.step_state("summarize"), StepState::NeedsYou);
     run.status = "cancelled".into();
     assert_eq!(run.progress(), [StepState::Done, StepState::Stopped]);
+    assert_eq!(run.failure(), Some("timed out"), "a Stop keeps the reason");
+    run.started.pop();
+    assert_eq!(run.progress(), [StepState::Done, StepState::NotRun]);
     run.skipped = vec!["summarize".into()];
     assert_eq!(run.step_state("summarize"), StepState::Skipped);
     let fresh = record("p", 0, "paused");
