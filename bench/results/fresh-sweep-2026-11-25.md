@@ -16,6 +16,10 @@ the GPU log is `fresh-sweep-2026-11-25-gpu-log.csv`.
 2. **vs llama.cpp, W4** (in process, exact lengths; `compare` accepts 40 of 40 pairs): larch's aggregate is higher at 4,
    8 and 16 concurrent: +6.5 / +17.2 / +31.3 % on m1 and +4.7 / +17.1 / +35.7 % on m5. At 1 it is within noise (−1.3 %,
    −0.3 %). TPOT p99 is 57–64 % lower at 8 and 16.
+   *Added 24 Dec 2026:* these are whole-run figures. At 8 and 16 most of the margin comes from the end of the run, when
+   fewer requests are left than llama.cpp has slots (`kv_unified: false`) and its steps take about three times as long. Until
+   the first client runs out of work, larch leads by 6.3 / 10.9 % on m1 and 4.3 / 10.7 % on m5 at 8 / 16, and TPOT p99 is
+   5–10 % lower. At 4 the two measures agree. See `bench/README.md` on `busy tok/s`.
 3. TTFT p99 is still the weak spot vs llama.cpp: +33–35 % at 1, +17–19 % at 8 and +7.2 % on m1 at 16, all outside noise.
    m5 at 16 is within noise. At 4 it is −24.4 % on m1 (better) and within noise on m5. TTFT p50 is 21–45 % lower at
    4–16 and 25 % higher at 1.
@@ -254,10 +258,10 @@ and p99 (6.52e-3 → 6.45e-3) are about where they were in October, and the mode
 and which position it comes from was not examined. Engine and parity bounds are
 unchanged.
 
-**Reference header.** The dumps in the oracle directory still begin with the pre-rename key `{"vivace_oracle":1,`, and
+**Reference header.** The dumps in the oracle directory still begin with the pre-rename key `{"<old name>_oracle":1,`, and
 `crates/larch-model/src/oracle.rs` accepts only `larch_oracle` (the same format, version 1). As a result,
 `larch parity` exited 2 ("not run") twice. The sweep read copies in which only line 1's key was renamed
-(`sed '1s/^{"vivace_oracle":1,/{"larch_oracle":1,/'`); `cmp` confirms every other byte is identical. The sources'
+(`sed '1s/^{"<old name>_oracle":1,/{"larch_oracle":1,/'`); `cmp` confirms every other byte is identical. The sources'
 sha256 equal `oracle-bounds.json`, and the copies hash `994f3df8…` (m1) and `85b54ccc…` (m5), which is the
 `dump_sha256` each parity output records. No engine code and no file in the oracle directory changed. Whether to
 rename the dumps' key or accept both keys is the maintainer's call.
@@ -298,7 +302,7 @@ bench rule was changed for them.
 
 | Hold | Symptom | Root cause | Fix |
 |---|---|---|---|
-| H-parity-m1 (06:29Z) | `larch parity` exit 2, "not run" | the reference dumps' header key is the pre-rename `vivace_oracle` | header-renamed copies (see Parity) |
+| H-parity-m1 (06:29Z) | `larch parity` exit 2, "not run" | the reference dumps' header key is the pre-rename `<old name>_oracle` | header-renamed copies (see Parity) |
 | B-m1-w1-V-r1 (08:46Z) | 1 of 12 requests "Connection refused"; serve_bench "request: Broken pipe" | the window script's TCP readiness probe was accepted by `serve_bench` and counted toward `--requests`, so it exited one request early | wait for serve_bench's own `ready` line. Phase B was restarted; the in-flight Ollama r1 hold was interrupted and discarded (no result written), then rerun |
 | D1-m13-search (11:13Z) | probe at n_cpu_moe = 41 ran (S 384.55) but read "CUDA0 buffers 0 MiB" | b12723 maps library INFO messages to verbosity 4 (TRACE) above the default threshold 3, so the `buffer size` lines the fit check sums are no longer printed | the probe passes `-lv 4` (logging only). Checked with one probe under the lock (2,358 MiB summed), then rerun |
 
@@ -379,8 +383,8 @@ nice -n 19 $BL --llama-src <llama.cpp-b12723 checkout> build
 $BL models; $BL --alias m13 models; $BL --alias m13 manifest
 
 # the oracle dumps' key renamed in copies (see Parity, "Reference header"); every other byte checked equal
-sed '1s/^{"vivace_oracle":1,/{"larch_oracle":1,/' <m1-cublas-ub32.jsonl> > <m1-ref>; cmp <(tail -n +2 <m1-cublas-ub32.jsonl>) <(tail -n +2 <m1-ref>)
-sed '1s/^{"vivace_oracle":1,/{"larch_oracle":1,/' <m5-cublas-ub32.jsonl> > <m5-ref>; cmp <(tail -n +2 <m5-cublas-ub32.jsonl>) <(tail -n +2 <m5-ref>)
+sed '1s/^{"<old name>_oracle":1,/{"larch_oracle":1,/' <m1-cublas-ub32.jsonl> > <m1-ref>; cmp <(tail -n +2 <m1-cublas-ub32.jsonl>) <(tail -n +2 <m1-ref>)
+sed '1s/^{"<old name>_oracle":1,/{"larch_oracle":1,/' <m5-cublas-ub32.jsonl> > <m5-ref>; cmp <(tail -n +2 <m5-cublas-ub32.jsonl>) <(tail -n +2 <m5-ref>)
 $T/release/larch parity -m $M/m1.gguf --ref <m1-ref> --bound 0.0880593441491973 --margin 0.703125 --mode all
 $T/release/larch parity -m $M/m5.gguf --ref <m5-ref> --bound 0.06534985856703847 --margin 1.234375 --mode all
 

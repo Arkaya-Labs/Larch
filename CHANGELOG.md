@@ -5,16 +5,13 @@ before 1.0, a minor version can change interfaces and file formats.
 
 ## Unreleased
 
-### Platforms
-- Linux on 64-bit x86: CPU and NVIDIA CUDA, and AMD HIP when its release gate passes. Install with
-  `install.sh`, the same command as on a Mac.
+## 0.1.5 (20 Dec 2026)
 
-### App and agent
-- Memory recall finds people by the roles other lines give them: "when is my sister's birthday?"
-  finds "Ines was born on 14 March 1991" when another line says "my sister Ines". "Tell me
-  everything about my sister" lists her lines, and "how do I contact whoever repaired the boiler?"
-  reaches the plumber's number through the line that names him. `memory_links = false` in
-  `agent/config.toml` turns it off.
+### Install
+- Windows: updating from inside the app no longer fails because the app's own folder is in use. An update that starts from 0.1.4
+  can still fail this way, since it runs the older setup: close the app and run the install command again.
+
+## 0.1.4 (20 Dec 2026)
 
 ### App
 - **Files beside the chat**: a file Larch wrote shows as a card in the chat, and it or a file you
@@ -27,24 +24,27 @@ before 1.0, a minor version can change interfaces and file formats.
   dropped without asking: they keep the panel on the file and the app on its chat.
 - **Point at part of a file**: select lines in the file panel, or drag a box on a picture, and add
   it to your next message. It shows as a chip above the message box that one click removes.
-- **Dashboard** (preview): a month of your money from the statements, bills, receipts, pay slips
-  and mail you add: folders of PDF, text and Markdown files, `.eml` and `.mbox` mail exports, and
-  Notion through **Connect an app**. Spending by category, income, subscriptions, bills due in 30
-  days, price changes and renewals, and every figure opens the lines it came from. The model reads
-  with no tools, and a number is kept only where Larch finds it on the line the model cited. It
-  runs on the loaded model while the app is open. See [Dashboard](docs/dashboard.md).
-- Home's **This month** card shows the month's spending, bills due and price changes.
-- **Tools > Connect an app** installs an app's own MCP server from the MCP registry in one click and
-  opens its sign-in, starting with Notion.
+- **Settings › Advanced** shows the engine, the local server, downloads and disk use, and sets the context window, a Hugging Face
+  token and a web search key.
+- Discover and the installer recommend Qwen 4 35B in place of Qwen 3.5 35B, and a Discover row has a menu for the quantization.
+  A row no longer offers a repository's small drafter file as the model.
+- Model downloads survive network drops, sleep and a full disk, and a downloaded model loads when none is loaded.
+- A model is paired only with an image projector that fits it, and a refused image says why.
+- A task step on a small model no longer returns its own JSON instructions as the result.
 
 ### Agent
-- `larch-agent dashboard-bench` scores the Dashboard's reader on an invented paperwork set with an
-  answer key (`bench/agent/dashboard`).
-- Memory recall also searches the Dashboard's entries, each with the line it came from, and links a
-  payee to the role a fact gives it, so a chat answers "how much does my employer pay me?" from
-  the pay slips read (`bench/agent/ledger-recall`).
+- A tool call the model makes inside its reasoning now runs, instead of showing as text.
+- Inkling 2: thinking can be turned off or limited.
+- Document answers no longer show the notes that marked a quote or number Larch could not find on its page.
+
+### Server
+- `larch serve --seats <n>` sets how many chats are answered at once. The default is 16, 8 with a drafter beside the model, or one
+  with `--set max_context` above 32,768.
+- `--fit-context` lets `larch serve` start with a smaller context than `--set max_context` asked for, instead of stopping.
+- A refused start exits with code 78, and `larch supervise` no longer restarts it in a loop.
 
 ### Engine
+- Faster answers on Apple silicon with several chats at once. See [Performance](docs/performance.md).
 - On a Mac, when other apps hold more of the GPU than a desktop does (about 1 GB), a load keeps
   that memory free when it plans, so a model no longer loses its GPU with `Insufficient Memory`
   beside another GPU app: beside a Blender render on a 24 GB Mac, m18 and q36 each failed on their
@@ -52,7 +52,55 @@ before 1.0, a minor version can change interfaces and file formats.
 - A GPU fault's log names the GPU's own reason on a `larch fault detail:` line, such as Metal's
   `Insufficient Memory` or a GPU timeout.
 
-## 0.1.1
+### Install
+- Uninstall works from the installed `larch-setup` on macOS and Linux, and asks one question.
+
+## 0.1.3 (10 Dec 2026)
+
+- Windows: the install no longer fails at its `PATH` step when another app's window doesn't respond.
+- GGUF files with `IQ4_NL`, `IQ4_XS` and `IQ3_S` weights load on NVIDIA GPUs and the CPU.
+
+## 0.1.2 (9 Dec 2026)
+
+### Platforms
+- Linux on 64-bit x86: CPU and NVIDIA CUDA, and AMD HIP when its release gate passes. Install with
+  `install.sh`, the same command as on a Mac.
+- Windows: the install command works in the PowerShell 5.1 that Windows comes with, and leaves the terminal open.
+
+### Models
+- Qwen 4 35B: text, images, long contexts through its sparse attention, and guessing.
+- Inkling 2 Mini on a Mac, with images.
+- On a Mac, a mixture-of-experts model too large for memory can read its experts from the SSD. On by default for Qwen 4.
+
+### App and agent
+- **Dashboard** (preview): a month of your money from the statements, bills, receipts, pay slips
+  and mail you add: folders of PDF, text and Markdown files, `.eml` and `.mbox` mail exports, and
+  Notion through **Connect an app**. Spending by category, income, subscriptions, bills due in 30
+  days, price changes and renewals, and every figure opens the lines it came from. The model reads
+  with no tools, and a number is kept only where Larch finds it on the line the model cited. It
+  runs on the loaded model while the app is open. See [Dashboard](docs/dashboard.md).
+- Home's **This month** card shows the month's spending, bills due and price changes.
+- **Connect an app** installs an app's own MCP server from the MCP registry in one click and
+  opens its sign-in, starting with Notion.
+- Replies show tables, quotes, nested lists, links and LaTeX math.
+- Memory recall finds people by the roles other lines give them: "when is my sister's birthday?"
+  finds "Ines was born on 14 March 1991" when another line says "my sister Ines". "Tell me
+  everything about my sister" lists her lines, and "how do I contact whoever repaired the boiler?"
+  reaches the plumber's number through the line that names him. `memory_links = false` in
+  `agent/config.toml` turns it off.
+- Memory recall also searches the Dashboard's entries, each with the line it came from, and links a
+  payee to the role a fact gives it, so a chat answers "how much does my employer pay me?" from
+  the pay slips read (`bench/agent/ledger-recall`).
+- Research searches again when a round finds no fact.
+- `larch-agent dashboard-bench` scores the Dashboard's reader on an invented paperwork set with an
+  answer key (`bench/agent/dashboard`).
+
+### Server
+- `larch serve` sizes the context from the memory that is free, and `larch launch` tells Claude Code, Codex and OpenCode the size.
+  On NVIDIA and AMD GPUs it still stops at 32,768 tokens unless `--set max_context` asks for more.
+- A chat that has to give up its memory is copied to disk and comes back, instead of being computed again.
+
+## 0.1.1 (1 Dec 2026)
 
 Larch for Windows, and fixes for the Mac install.
 
@@ -127,7 +175,7 @@ coming soon; until then their install commands say so and stop.
 - `larch serve`: OpenAI- and Anthropic-compatible HTTP API on localhost.
 - Runtime knobs that change between engine steps without interrupting a chat.
 - One fault path: a GPU fault or hang fails active requests cleanly and exits with code 3;
-  `larch supervise` kills and restarts in under 2 s.
+  `larch supervise` kills and restarts in under 2 s with a 5 GB model in the file cache.
 
 ### App and agent (preview)
 - Desktop app with chats, documents, tasks, models and tools. A first launch asks what to call you

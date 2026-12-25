@@ -99,7 +99,7 @@ fraction was lowered, never the budget.
 **The 10 % rule.** D12's calibrated bound (0.0354) is the gate every load must pass, and every copy passes it. The
 10 % rule is an extra margin we hold a lossy copy to: its mean KL over all positions (each position weighted
 equally, as `larch parity` reports it) within 10 % of the original file's under the same binary. Decided 26 Nov 2026
-(Aayush): keep 35 % on this rule, recorded here and beside D12 in `larch-architecture.md`.
+(maintainer decision): keep 35 % on this rule, recorded here and beside D12 in `larch-architecture.md`.
 
 Its noise, from the `per_prompt` entries of the parity files (bootstrap over the 100 prompts, 2000 resamples,
 ratio of summed per-prompt means): weighted per prompt instead of per position, every copy is over 10 %, and the

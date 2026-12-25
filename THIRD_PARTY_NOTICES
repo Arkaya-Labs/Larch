@@ -144,15 +144,27 @@ SOFTWARE.
 
 ## Splash
 
-`kernels/src/metal/staged.metal` (the staged decode tile) and the DFlash2 draft in
-`crates/larch-model/src/dflash.rs`, with its reference `crates/larch-model/tests/dflash/gen.py`
-and `scripts/dflash_convert.py`, are derived from Splash (Inco) at commit
-`d8af1054aab0f97de21d043e01aa98af3754f10e`. They are written after Splash's
-kernels and draft model rather than copied verbatim.
-`kernels/src/metal/splash/VENDORED` lists the upstream files each part follows and
-what was changed, and Splash's Apache License, Version 2.0 is reproduced beside it
-in `kernels/src/metal/splash/LICENSE`, the same licence as this repository's
-`LICENSE`.
+These files are derived from Splash (Inco), licensed under the Apache License,
+Version 2.0. They are written after Splash's kernels, draft model and host code
+rather than copied verbatim:
+
+- from commit `d8af1054aab0f97de21d043e01aa98af3754f10e`:
+  `kernels/src/metal/staged.metal` (the staged decode tile) and the DFlash2 draft
+  in `crates/larch-model/src/dflash.rs`, with its reference
+  `crates/larch-model/tests/dflash/gen.py` and `scripts/dflash_convert.py`;
+- from commit `26e237f`: the weight-plane layout and kernels in
+  `kernels/src/metal/planes.metal`, `planes_staged.metal`, `planes_formats.h`,
+  `planes_abi.h` and `planes_host.h`;
+- `crates/larch-model/src/odds.rs`, a port of Splash's
+  `runtime/model/VerifyBudget`;
+- kernels in `kernels/src/metal/ops.metal` (among them the staged RMS norm, the
+  float projection tile and the Gated DeltaNet prompt and check kernels) and the
+  hyper-connection mixes in `kernels/src/metal/qwen4.metal`. The comments beside
+  them name the Splash files they follow and what was changed.
+
+`kernels/src/metal/splash/VENDORED` describes the changes in the first two groups.
+Splash's licence is reproduced beside it in `kernels/src/metal/splash/LICENSE`, the
+same licence as this repository's `LICENSE`.
 
 Source: https://github.com/incoai/splash/tree/d8af1054aab0f97de21d043e01aa98af3754f10e
 License: https://github.com/incoai/splash/blob/d8af1054aab0f97de21d043e01aa98af3754f10e/LICENSE
@@ -234,6 +246,12 @@ in `bench/agent/` likewise retain their source terms. Dataset licenses may
 differ from the licenses of included web pages. Model weights, tokenizers and
 datasets fetched by users are separately licensed; listing or loading them does
 not place them under this repository's license.
+
+`bench/image-eval/heldout/items.jsonl` holds 180 questions and answers from
+OCRBench (140, no license declared), ChartQA (20, GPL-3.0) and DocVQA (20,
+Apache-2.0 on its dataset card, from data released for research use). They keep
+their source terms and are not relicensed by the root Apache license. The images
+are not included. `bench/image-eval/EVAL-SET.md` lists the sources.
 
 ## Distribution requirements
 

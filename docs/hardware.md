@@ -30,15 +30,15 @@ AMD GPU.
 
 ## Measured speeds
 
-These are output tokens per second from our own benchmark runs, at Q4_K_M. "One chat" is a single
-conversation; "together" is the total over several at once. Each row links the run's report, with
+These are output tokens per second from our own benchmark runs, at Q4_K_M, over the whole run with prompt reading
+included unless a cell says otherwise. "One chat" is one request at a time; "together" is the total over several at once. Each row links the run's report, with
 the method and raw data. All of them were measured before v0.1.5.
 
 | GPU | Model | One chat | Together | Source |
 |---|---|---|---|---|
 | RTX 5070 Ti, 16 GB, desktop | Llama 3.1 8B | 134 tok/s | 943 tok/s over 16 | [fresh sweep, 25 Nov 2026](../bench/results/fresh-sweep-2026-11-25.md) |
 | RTX 5070 Ti, 16 GB, desktop | Qwen 2.5 7B | 143 tok/s | 1,058 tok/s over 16 | [fresh sweep, 25 Nov 2026](../bench/results/fresh-sweep-2026-11-25.md) |
-| Apple M5, 24 GB | Llama 3.1 8B | 26.5 tok/s | 191 tok/s over 16 | [Metal performance, 9–10 Oct 2026](../bench/results/mac-m1-metal-perf.md) |
+| Apple M5, 24 GB | Llama 3.1 8B | 23 tok/s, or 26.5 once the prompt is read | 92 tok/s over 16, or 191 once all the prompts are read | [Metal performance, 9–10 Oct 2026](../bench/results/mac-m1-metal-perf.md) |
 | RTX 3050 Laptop, 4 GB, 40 W | Llama 3.2 1B | 81 tok/s | 147 tok/s over 4 | [tuned profiles, 13 Nov 2026](../bench/results/tuned-profiles-m0-sm86.md) |
 
 On an Apple M5 MacBook Pro (10-core GPU, 24 GB) with macOS 27.0 (build 26A428), plain `larch serve`
