@@ -8,7 +8,7 @@ use crate::{
     txn,
 };
 use serde::{Deserialize, Serialize};
-use std::{fs, fs::OpenOptions};
+use std::{fs, path::Path};
 /// A verified channel change and the archives needed by installed components.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct UpdateCheck {
@@ -19,32 +19,33 @@ pub struct UpdateCheck {
     /// Names of components whose archives would change.
     pub components: Vec<String>,
 }
-/// Checks signed channel metadata with ETags; never changes receipt.json or installed programs.
+/// The last channel pointer and its ETag. It only saves a download, so one that does not read counts
+/// as none.
+fn cached(root: &Path) -> Option<PointerDocument> {
+    serde_json::from_slice(&fs::read(root.join("check-cache.json")).ok()?).ok()
+}
+/// Keeps `head` for the next check, unless setup is changing or removing this installation.
+fn cache(root: &Path, head: &PointerDocument) -> Result<()> {
+    let guard = files::try_shared(root)?;
+    if files::receipt(root)?.is_some() {
+        txn::atomic_write(&root.join("check-cache.json"), &serde_json::to_vec(head)?)?;
+    }
+    drop(guard);
+    Ok(())
+}
+/// Checks signed channel metadata with ETags; never changes receipt.json or installed programs. The
+/// installation lock is held only to read and write files, never while the network answers: the app
+/// and the installer window check as they open, and would hold up any change until it did.
 pub fn check() -> Result<UpdateCheck> {
     let root = larch_fetch::install_root().map_err(|e| Error::Refused(e.to_string()))?;
-    let _guard = files::shared(&root)?;
+    let nothing = || Error::Refused("nothing is installed".into());
+    // Replaced whole by setup, so it reads without the lock.
+    let receipt = files::receipt(&root)?.ok_or_else(nothing)?;
     let root = fs::canonicalize(root)?;
-    let lock_path = root.join("check-cache.lock");
-    if fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.is_file()) {
-        return Err(Error::Refused("check cache lock is not a file".into()));
-    }
-    let cache_guard = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path)?;
-    cache_guard.lock()?;
-    let receipt =
-        files::receipt(&root)?.ok_or_else(|| Error::Refused("nothing is installed".into()))?;
-    let cached = match fs::read(root.join("check-cache.json")) {
-        Ok(b) => Some(serde_json::from_slice::<PointerDocument>(&b)?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-    };
     let mut client = Client::from_env()?;
-    let head = client.pointer(&receipt.channel, cached.as_ref())?;
-    txn::atomic_write(&root.join("check-cache.json"), &serde_json::to_vec(&head)?)?;
+    let head = client.pointer(&receipt.channel, cached(&root).as_ref())?;
+    // Best effort: without it the next check downloads the pointer again.
+    let _ = cache(&root, &head);
     let current = files::version(&receipt)?;
     if current.as_ref().is_some_and(|v| {
         manifest::compare_versions(&head.pointer.version, v).is_ok_and(|o| !o.is_gt())
@@ -57,13 +58,14 @@ pub fn check() -> Result<UpdateCheck> {
     }
     let release = client.release_from_head(&receipt.channel, None, head)?;
     let machine = detect::detect_machine()?;
-    let choice = detect::choose_kept(&machine, &release.manifest, &receipt.detect)?;
     let roots = Roots::from_env()?;
+    let _guard = files::try_shared(&root)?;
+    let mut receipt = files::receipt(&root)?.ok_or_else(nothing)?;
+    receipt.pinned = None;
+    let choice = detect::choose_kept(&machine, &release.manifest, &receipt.detect)?;
     let paths = files::snapshot(&root, &roots, &machine.target, "check", machine.os)?;
-    let mut unpinned = receipt;
-    unpinned.pinned = None;
     let plan = plan::plan(
-        Some(&unpinned),
+        Some(&receipt),
         &release.manifest,
         &Request::Update,
         &choice,
