@@ -444,6 +444,9 @@ def download(asset, path, token):
     def call():
         with request(asset["url"], token=token, accept="application/octet-stream") as response, path.open("wb") as out:
             shutil.copyfileobj(response, out)
+        # A connection closed early ends the copy without an error, so the size GitHub recorded decides.
+        if path.stat().st_size != asset["size"]:
+            raise ConnectionError(f"download of {asset['name']} ended at {path.stat().st_size} of {asset['size']} bytes")
     retried(call)
 
 
@@ -764,12 +767,14 @@ def assemble(args):
                 for name in names:
                     if target + "-" + flavour not in manifest["runtimes"].get(name, {}):
                         raise ValueError("missing declared runtime flavour")
-            raw = args.archives / ("larch-setup-" + target + (".exe" if "windows" in target else ""))
-            if not raw.is_file():
-                raise ValueError("missing bootstrap executable")
-            binary_name = "larch-setup" + (".exe" if "windows" in target else "")
-            if (binary_name, sha(raw), raw.stat().st_size) not in manifest["components"]["setup"][target + "-cpu"]["files"]:
-                raise ValueError("bootstrap executable differs from audited setup package")
+            suffix = ".exe" if "windows" in target else ""
+            # The Mac's window ships as a disk image, which only a Mac can open: release-sign compares it.
+            for binary, label in [("larch-setup", "bootstrap executable")] + ([] if "apple" in target else [("larch-installer", "installer window")]):
+                raw = args.archives / (binary + "-" + target + suffix)
+                if not raw.is_file():
+                    raise ValueError("missing " + label)
+                if (binary + suffix, sha(raw), raw.stat().st_size) not in manifest["components"]["setup"][target + "-cpu"]["files"]:
+                    raise ValueError(label + " differs from audited setup package")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     encoded = json.dumps(manifest, indent=2) + "\n"
     if len(encoded.encode()) > 8 * 1024 * 1024:
