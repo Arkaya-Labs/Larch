@@ -38,8 +38,9 @@ again. The conversation kept their attention state (the KV cache) from the previ
 | `--device <n>` | GPU ordinal. The default is 0 |
 | `--no-keep-kv` | Don't keep the conversation's state between turns. Each turn computes the whole prompt again |
 | `--mmproj <file>` | Vision projector GGUF for the model, so images in a resumed chat are seen again |
-| `--drafter <file>` | Draft model GGUF for speculative decoding, or `mtp` to use the model's own MTP block. The load keeps it at the most guessing chats (up to four) whose memory costs no chat, else at one, and loads without it where one would not fit on the GPU; `LARCH_GUESS_CHATS` sets the count by hand |
-| `--cpu` | Run on the CPU reference |
+| `--drafter <file>` | Draft model GGUF for speculative decoding, or `mtp` to use the model's own MTP block. The load keeps it at the most guessing chats (up to eight) whose memory costs no chat, else at one, and loads without it where one would not fit on the GPU; `LARCH_GUESS_CHATS` sets the count by hand |
+| `--drafter-auto <file>` | A draft model that is used only if its memory costs no chat. `--drafter` wins over it |
+| `--cpu` | Run on the processor. Needed with the `cpu` build, where the load otherwise stops with `backend error 1`. Slow: it is the reference the GPU code is checked against |
 | `--resume <id>` | Continue the transcript with this ID |
 | `--data-dir <dir>` | Base directory for transcripts |
 | `--fail-overflow` | Reject a prompt that is too long. The default drops the oldest exchanges |
@@ -76,8 +77,10 @@ larch serve -m <dir>/m4.gguf
 | `--name <name>` | The model name `/v1/models` shows. The default is the file name without `.gguf` |
 | `--tool-format <f>` | `qwen3`, `llama3` or `mistral`, for a model whose GGUF names the wrong one (Mistral GGUFs say `llama`) |
 | `--tool-grammar` | Constrain tool calls to their schema, as the agent does |
-| `--seats <n>` | Chats answered at once. Fewer stream each chat faster while the others wait longer to start; more finish more in total. The default is one for manually selected contexts above 32,768; otherwise the `max_batch_seqs` knob's, 16, or 8 with a DFlash drafter found beside the model (`LARCH_DRAFTER_BESIDE`); with 16 chats `--seats 4` streams each chat about 1.6 times faster for about 6% less in total; a Qwen 3.5/3.6 model answers at most 8 at once |
+| `--seats <n>` | Chats answered at once. Fewer stream each chat faster while the others wait longer to start; more finish more in total. The default is one for manually selected contexts above 32,768; otherwise the `max_batch_seqs` knob's, 16, or 8 with a DFlash drafter found beside the model (`LARCH_DRAFTER_BESIDE`); on one 24 GB M5 Mac with a 35B model, a drafter and 16 chats, `--seats 4` streamed each chat about 1.6 times faster than `--seats 8` for about 6% less in total; `--set max_batch_seqs` wins over `--seats`; a Qwen 3.5/3.6 model answers at most 8 at once |
 | `--set <knob>=<value>` | Knob value at startup. You can repeat it |
+| `--mmproj <file>` | Vision projector GGUF for the model, so requests may carry images. Refused on a Mac for now |
+| `--thinking <on or off>` | Whether a thinking model thinks when the request doesn't say. Unset, OpenAI requests follow the chat template and Anthropic requests don't think |
 | `--fit-context` | With `--set max_context=N`, retry memory refusals at smaller contexts down to 32,768; the server reports its actual window |
 | `--device <n>`, `--cpu` | As for `chat` |
 
@@ -93,6 +96,16 @@ One command runs a coding agent on a local model:
 ```sh
 larch launch claude -m qwen3.5:9b
 ```
+
+On an NVIDIA or AMD card the automatic context stops at 32,768 tokens, which is too small for Claude Code. Ask for more with
+`--context`, and Larch tries smaller windows if that one doesn't fit:
+
+```sh
+larch launch claude -m qwen3.5:9b --context 65536
+```
+
+On a computer without a supported GPU, start the server yourself with `larch serve --cpu -m <model>` and leave `-m` out here:
+`larch launch` can't pass `--cpu`.
 
 `larch launch` uses the `larch serve` already listening on the port. If none is running, it starts one with
 `-m` and stops it when the agent exits. It then runs the agent with the settings that point it at the
@@ -153,21 +166,26 @@ w1-chat.jsonl c=1: 12 requests, 0 failed, 0 cancelled, 157.52 tok/s, TTFT p50 52
 
 TPOT is the time for each token after the first.
 
-| `--workload` | Content | Usual `--concurrency` |
-|---|---|---|
-| `chat` | One conversation of 12 turns | 1 |
-| `chats` | 8 conversations of 8 turns | 4, 8 |
-| `agent` | Agent loops on a system prefix of 4096 tokens | 1, 3 |
-| `batch` | 200 independent prompts | 1, 4, 8, 16 |
-| `longprompt` | Prompts of 2048 and 4096 tokens | 1 |
+The workloads read their prompts from this repository's `bench/prompts` folder, which the installer doesn't include. With an
+installed Larch, clone the repository and pass the file in the second column with `--prompts`, for example
+`--prompts Larch/bench/prompts/chat.jsonl`. `--mode batched` needs no file.
+
+| `--workload` | Prompt file | Content | Usual `--concurrency` |
+|---|---|---|---|
+| `chat` | `w1-chat.jsonl` | One conversation of 12 turns | 1 |
+| `chats` | `w2-chats.jsonl` | 8 conversations of 8 turns | 4, 8 |
+| `agent` | `w3-agent.jsonl` | Agent loops on a system prefix of 4096 tokens | 1, 3 |
+| `batch` | `chat.jsonl` | 200 independent prompts | 1, 4, 8, 16 |
+| `longprompt` | `w5-longprompt.jsonl` | Prompts of 2048 and 4096 tokens | 1 |
 
 - `--concurrency 1,4,8` runs the values in sequence and writes `<stem>-c<N>.json` for each.
-- `--mode serve` is the `batch` workload. `--slice K/N` runs part K of N, and `scripts/bench-join` merges the parts.
+- `--mode serve` is the `batch` workload. `--slice K/N` runs part K of N at `--concurrency 1`, and `scripts/bench-join` merges the parts.
 - `--mode batched --pp 512 --tg 128 --npl 1,4,8,16` runs the fixed shape of `llama-batched-bench`.
 - `--set <knob>=<value>` sets a knob at startup. `--set <knob>=<value>@<seconds>` changes it during the run.
 
 `bench/README.md` has the workload rules, the result schema and the llama.cpp and Ollama baselines.
-`python3 scripts/baseline.py --machine <m> compare <a.json> <b.json>` compares two results. If the two runs
+`python3 scripts/baseline.py --machine <m> compare <a.json> <b.json>` compares two results of a model in
+`bench/models.toml`; `<m>` is the `--machine` both runs were recorded with. If the two runs
 differ in model, workload, concurrency or context size, the command refuses.
 
 ## Other commands
@@ -178,6 +196,8 @@ differ in model, workload, concurrency or context size, the command refuses.
 | `larch knob list` | Prints the knob registry |
 | `larch parity -m <gguf> --ref <dump.jsonl> --bound <kl> --margin <nats>` | Compares the logits of the engine with a llama.cpp dump. Exit code 0 is a pass, 1 is a missed gate and 2 means that it did not run |
 | `larch faster -m <gguf> [-o <out>]` | Writes the faster copy of a model an NVIDIA GPU holds only in part (the app's **Faster on this computer**; the copy runs faster only on a CUDA build), beside the model as `<name>.faster.gguf` by default. Only files Larch carries a routing histogram for are accepted; the source is checked, never changed, and an existing file at the output path is never replaced. The output folder's drive must support hard links (not FAT32 or exFAT) |
+| `larch repack` | Writes a copy of a mixture-of-experts model with some layers' experts at Q2_K |
+| `larch routes-check` | Checks the faster GPU routes on this card and saves which ones passed |
 | `larch tokcheck -m <gguf> --ref <tokens.jsonl>` | Compares the tokenizer with a llama.cpp tokenization dump |
 | `larch supervise -- <command>` | Runs a command and starts it again each time it fails, with a backoff. An engine fault (exit code 3) restarts it at once. An exit with code 0 ends the supervisor. A marked Larch serve startup refusal (exit 78 on the first run before Ready) stops it with an error. Later failures and unrelated commands retain normal recovery |
 
