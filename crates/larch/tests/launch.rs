@@ -60,7 +60,7 @@ fn models_once(context: u32) -> u16 {
             head.push(byte[0]);
         }
         let body = format!(
-            r#"{{"object":"list","data":[{{"id":"m12","object":"model","context_length":{context}}}]}}"#
+            r#"{{"object":"list","data":[{{"id":"m12","object":"model","owned_by":"larch","context_length":{context}}}]}}"#
         );
         let reply = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
@@ -183,7 +183,7 @@ fn launch_runs_claude_against_a_running_server() {
     let home = scratch("claude");
     let bin = fake_claude(
         &home,
-        "echo \"url=$ANTHROPIC_BASE_URL sonnet=$ANTHROPIC_DEFAULT_SONNET_MODEL context=$CLAUDE_CODE_MAX_CONTEXT_TOKENS output=$CLAUDE_CODE_MAX_OUTPUT_TOKENS args=$*\"\nexit 7\n",
+        "echo \"url=$ANTHROPIC_BASE_URL sonnet=$ANTHROPIC_DEFAULT_SONNET_MODEL context=$CLAUDE_CODE_MAX_CONTEXT_TOKENS output=$CLAUDE_CODE_MAX_OUTPUT_TOKENS\"\n[ \"$1\" = --settings ] && cat \"$2\" && shift 2\necho\necho \"args=$*\"\nexit 7\n",
     );
     for (context, output) in [(65_536, 16_384), (262_144, 32_000)] {
         let port = models_once(context).to_string();
@@ -191,13 +191,22 @@ fn launch_runs_claude_against_a_running_server() {
         let out = larch(&home, &args, Some(&bin));
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert_eq!(out.status.code(), Some(7), "{out:?}");
+        let lines: Vec<&str> = stdout.lines().collect();
         assert_eq!(
-            stdout.trim(),
-            format!(
-                "url=http://127.0.0.1:{port} sonnet=m12 context={context} output={output} args=-p hi"
-            )
+            lines[0],
+            format!("url=http://127.0.0.1:{port} sonnet=m12 context={context} output={output}")
         );
+        // The same through its settings, which the user's own settings file does not beat.
+        let settings: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(
+            settings["env"]["ANTHROPIC_BASE_URL"],
+            format!("http://127.0.0.1:{port}")
+        );
+        assert_eq!(lines[2..], ["args=-p hi"]);
     }
+    // The settings file, which may hold the server's key, goes with the launch.
+    let left = fs::read_dir(home.join("data/larch/launch")).map_or(0, Iterator::count);
+    assert_eq!(left, 0);
     fs::remove_dir_all(&home).unwrap();
 }
 
