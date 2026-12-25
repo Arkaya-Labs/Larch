@@ -1197,13 +1197,19 @@ impl SqliteStore {
             }
             _ => {}
         }
-        if matches!(&command.command, Command::Resume) {
-            crate::admission::charge_unknown_usage(&tx, run_id)?;
-        }
-        if matches!(&command.command, Command::StartAttempt { .. })
-            && has_attempt_permit(&tx, run_id)?
-        {
-            return Err("unresolved usage reservation".into());
+        if matches!(
+            &command.command,
+            Command::Resume | Command::StartAttempt { .. }
+        ) {
+            let prefix = format!("dispatch:{}:{}:", run_id.len(), run_id);
+            let unresolved: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM admission_permits WHERE substr(id,1,length(?1))=?1)",
+                [&prefix],
+                |r| r.get(0),
+            ).map_err(err)?;
+            if unresolved {
+                return Err("unresolved usage reservation".into());
+            }
         }
         if matches!(
             &command.command,

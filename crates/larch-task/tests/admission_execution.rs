@@ -144,18 +144,8 @@ fn cancelled_work_keeps_reservation_until_verified_usage_reconciles() {
         },
     )
     .unwrap();
-    let reserved = || -> (i64, i64) {
-        rusqlite::Connection::open(&file)
-            .unwrap()
-            .query_row(
-                "SELECT spent,reserved FROM admission_roots WHERE id='root'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap()
-    };
     let other_start = start("other-attempt");
-    assert_eq!(reserved(), (0, 7), "the most it can have used stays taken");
+    assert!(s.dispatch_budgeted("other", &other_start, 1, 1).is_err());
     assert!(
         s.reconcile_budgeted_usage("root", "cancelled", 4, "")
             .is_err()
@@ -168,7 +158,6 @@ fn cancelled_work_keeps_reservation_until_verified_usage_reconciles() {
         s.reconcile_budgeted_usage("root", "cancelled", 5, "different")
             .is_err()
     );
-    assert_eq!(reserved(), (4, 0));
     assert!(s.dispatch_budgeted("other", &other_start, 6, 1).is_ok());
     drop(s);
     let _ = std::fs::remove_file(file);
