@@ -838,6 +838,10 @@ fn step_field(th: Theme, text: &str, cx: &mut Context<Ecl>) -> Entity<TextInput>
     let mut was = text.to_owned();
     cx.observe(&i, move |s, from, cx| {
         let before = std::mem::replace(&mut was, from.read(cx).text.clone());
+        // The lines Undo brings back were one step.
+        if from.read(cx).restored() {
+            return;
+        }
         let Some(mut steps) = crate::tasks_model::pasted_steps(&before, &was) else {
             return;
         };
@@ -3922,6 +3926,41 @@ mod tests {
                 "Send it"
             ]
         );
+    }
+
+    /// Undo brings a step of several lines back as the one step it was, not as a pasted list.
+    #[gpui::test]
+    fn undo_brings_a_step_back_whole(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.bind_keys(crate::input::bindings()));
+        let (app, cx) = app(cx);
+        let written = "Write a report with:\n- an intro\n- a price table";
+        app.update_in(cx, |s, _, cx| {
+            s.page = crate::ui::Page::Tasks;
+            edit(
+                s,
+                "Compare two phones",
+                &[written.into()],
+                "initial",
+                &[],
+                None,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, w, cx| w.focus(&s.task_steps[0].focus_handle(cx)));
+        let steps =
+            |cx: &mut gpui::VisualTestContext| app.update_in(cx, |s, _, cx| fields(s, cx).steps);
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        cx.simulate_keystrokes(&format!("{m}-a backspace"));
+        assert_eq!(steps(cx), [""]);
+        cx.simulate_keystrokes(&format!("{m}-z"));
+        assert_eq!(steps(cx), [written]);
+        cx.simulate_keystrokes(&format!("{m}-shift-z {m}-z"));
+        assert_eq!(steps(cx), [written]);
     }
 
     /// A task saved to revise its plan opens as what it does: it plans first, and saves.

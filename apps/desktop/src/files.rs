@@ -2942,6 +2942,52 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
     }
 
+    /// Undo in the editor back to the text as loaded leaves nothing to save, and Redo is a change
+    /// again. A file loaded over the edit starts afresh: Undo does not bring the old text back.
+    #[gpui::test]
+    fn undo_in_the_editor_keeps_unsaved_right(cx: &mut gpui::TestAppContext) {
+        let file = std::env::temp_dir().join(format!("larch-undo-{}.txt", std::process::id()));
+        std::fs::write(&file, "as loaded\n").unwrap();
+        cx.update(|cx| cx.bind_keys(crate::input::bindings()));
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        app.update_in(cx, |s, _, cx| {
+            s.open_chat("moe".into(), cx);
+            s.open_file(file.to_str().unwrap().into(), cx);
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, w, cx| s.edit_file(w, cx));
+        cx.run_until_parked();
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        let mut after = |keys: &str| {
+            cx.simulate_keystrokes(&keys.replace('M', m));
+            app.update_in(cx, |s, _, cx| {
+                let text = s.file.editor.as_ref().unwrap().read(cx).text.clone();
+                (text, s.file_dirty(cx))
+            })
+        };
+        assert_eq!(after("M-a x"), ("x".into(), true));
+        assert_eq!(after("M-z"), ("as loaded\n".into(), false));
+        assert_eq!(after("M-shift-z"), ("x".into(), true));
+        assert_eq!(after("M-z"), ("as loaded\n".into(), false));
+        std::fs::write(&file, "theirs\n").unwrap();
+        app.update_in(cx, |s, w, cx| s.reload_file(w, cx));
+        cx.run_until_parked();
+        for keys in ["M-z", "M-shift-z"] {
+            cx.simulate_keystrokes(&keys.replace('M', m));
+            app.update_in(cx, |s, _, cx| {
+                let text = &s.file.editor.as_ref().unwrap().read(cx).text;
+                assert_eq!(text, "theirs\n");
+                assert!(!s.file_dirty(cx));
+            });
+        }
+        std::fs::remove_file(&file).unwrap();
+    }
+
     /// Coming back to the window while the file is still being read starts no second read beside
     /// the first: one more follows it, for what may have changed meanwhile.
     #[gpui::test]

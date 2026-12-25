@@ -1,8 +1,9 @@
 //! A text field: one line (search, a port, a fact) or a wrapping, growing one (the composer).
 //! Adapted from gpui 0.2.2's examples/input.rs (Apache-2.0): IME, selection and the clipboard as
-//! there, plus wrapping, several lines, Up/Down and Enter to send.
+//! there, plus wrapping, several lines, Up/Down, Undo and Enter to send.
 
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
@@ -48,7 +49,9 @@ actions!(
         SelectTextStart,
         SelectTextEnd,
         DeleteNextWord,
-        DeleteToLineStart
+        DeleteToLineStart,
+        Undo,
+        Redo
     ]
 );
 
@@ -63,9 +66,57 @@ pub struct PastedImage(pub Option<std::sync::Arc<gpui::Image>>);
 #[cfg_attr(not(windows), allow(dead_code))]
 pub struct PastedFiles(pub Vec<std::path::PathBuf>);
 
+/// How long without a key ends a run of typing or deleting that one Undo takes back.
+const PAUSE: Duration = Duration::from_secs(1);
+
+/// The most steps Undo keeps, and the most text in them (an edited file has up to 2 MB). The last
+/// step stays whatever its size.
+const MAX_STEPS: usize = 200;
+const MAX_BYTES: usize = 8 << 20;
+
+/// What an edit is to Undo.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// Letters typed and text deleted: a run of either is one step.
+    Typed,
+    Deleted,
+    /// Text an input method composes: one step from its first letter to its commit.
+    Composed,
+    /// A step of its own: a paste, a cut.
+    Whole,
+    /// Undo's or Redo's own change.
+    Restored,
+}
+
+/// One step of Undo: `new` took the place of `old` at byte `at`, with this selected before.
+struct Step {
+    at: usize,
+    old: String,
+    new: String,
+    sel: Range<usize>,
+    reversed: bool,
+}
+
+/// A field's steps to undo and to redo, the next at the end of each.
+#[derive(Default)]
+struct History {
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    /// The last edit and its time, until the cursor moves: the next may be part of its step.
+    run: Option<(Kind, Instant)>,
+}
+
+impl History {
+    /// Drops a last step that changed nothing: a composition given up.
+    fn settle(&mut self) {
+        self.undo.pop_if(|s| s.old == s.new);
+    }
+}
+
 /// A text field's state.
 pub struct TextInput {
     focus: FocusHandle,
+    /// Only this file changes it: Undo's steps are places in it.
     pub text: String,
     placeholder: SharedString,
     multiline: bool,
@@ -73,6 +124,7 @@ pub struct TextInput {
     sel: Range<usize>,
     reversed: bool,
     marked: Option<Range<usize>>,
+    history: History,
     /// Each paragraph's start offset, shaped line and top, from the last paint.
     lines: Vec<(usize, WrappedLine, Pixels)>,
     bounds: Option<Bounds<Pixels>>,
@@ -121,6 +173,7 @@ impl TextInput {
             sel: 0..0,
             reversed: false,
             marked: None,
+            history: History::default(),
             lines: Vec::new(),
             bounds: None,
             line_height: px(20.),
@@ -135,8 +188,9 @@ impl TextInput {
         }
     }
 
-    /// Replaces the text and puts the cursor at its end.
+    /// Replaces the text and puts the cursor at its end. Undo does not go back past it.
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.history = History::default();
         self.text = text.to_owned();
         self.sel = self.text.len()..self.text.len();
         self.marked = None;
@@ -144,7 +198,9 @@ impl TextInput {
     }
 
     /// Replaces the text and puts the cursor and the view at its start: a file opened to edit.
+    /// Undo does not go back past it.
     pub fn set_text_at_start(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.history = History::default();
         self.text = text.to_owned();
         self.sel = 0..0;
         self.reversed = false;
@@ -159,8 +215,9 @@ impl TextInput {
         self.placeholder = p.to_owned().into();
     }
 
-    /// Takes the text out, leaving the field empty.
+    /// Takes the text out, leaving the field empty and with nothing to undo.
     pub fn take(&mut self, cx: &mut Context<Self>) -> String {
+        self.history = History::default();
         let t = std::mem::take(&mut self.text);
         self.sel = 0..0;
         self.marked = None;
@@ -178,9 +235,122 @@ impl TextInput {
         }
     }
 
+    /// Whether the text's last change was Undo's or Redo's, and not one the user typed or pasted.
+    pub fn restored(&self) -> bool {
+        matches!(self.history.run, Some((Kind::Restored, _)))
+    }
+
+    /// Puts `new` over the bytes `r`, the cursor after it, as part of the last step of Undo or a
+    /// step of its own. A key or token leaves no copy there.
+    fn edit(&mut self, r: Range<usize>, new: &str, kind: Kind, cx: &mut Context<Self>) {
+        if !self.secret {
+            self.note(&r, new, kind, cx.background_executor().now());
+        }
+        self.text.replace_range(r.clone(), new);
+        self.sel = r.start + new.len()..r.start + new.len();
+        self.reversed = false;
+        self.marked = None;
+        cx.notify();
+    }
+
+    /// Notes for Undo that `new` is about to go over the bytes `r`.
+    fn note(&mut self, r: &Range<usize>, new: &str, kind: Kind, now: Instant) {
+        let h = &mut self.history;
+        let joins = h.run.is_some_and(|(last, at)| {
+            let soon = now.duration_since(at) < PAUSE;
+            match last {
+                // Until its commit; Windows and X11 may empty the marked text just before it.
+                Kind::Composed => {
+                    let emptied = h.undo.last().is_some_and(|s| s.new.is_empty());
+                    self.marked.is_some() || (kind == Kind::Typed && emptied && soon)
+                }
+                Kind::Typed | Kind::Deleted => kind == last && soon,
+                Kind::Whole | Kind::Restored => false,
+            }
+        });
+        let changes = self.text[r.clone()] != *new;
+        if joins {
+            h.run = h.run.map(|(last, _)| (last, now));
+        } else {
+            h.run = changes.then_some((kind, now));
+        }
+        if !changes {
+            return;
+        }
+        h.redo.clear();
+        if !joins {
+            h.settle();
+            h.undo.push(Step {
+                at: r.start,
+                old: String::new(),
+                new: String::new(),
+                sel: self.sel.clone(),
+                reversed: self.reversed,
+            });
+        }
+        let Some(step) = h.undo.last_mut() else {
+            return;
+        };
+        // The step takes in the text between it and this edit, so the two are one replacement.
+        let (from, end) = (step.at.min(r.start), step.at + step.new.len());
+        let (before, after) = (&self.text[from..step.at], &self.text[end..end.max(r.end)]);
+        for t in [&mut step.old, &mut step.new] {
+            t.insert_str(0, before);
+            t.push_str(after);
+        }
+        step.at = from;
+        step.new.replace_range(r.start - from..r.end - from, new);
+        let size =
+            |steps: &[Step]| -> usize { (steps.iter()).map(|s| s.old.len() + s.new.len()).sum() };
+        while h.undo.len() > 1 && (h.undo.len() > MAX_STEPS || size(&h.undo) > MAX_BYTES) {
+            h.undo.remove(0);
+        }
+    }
+
+    /// Takes the last step back; false with none left.
+    fn back(&mut self, cx: &mut Context<Self>) -> bool {
+        self.history.settle();
+        let Some(s) = self.history.undo.pop() else {
+            return false;
+        };
+        self.text.replace_range(s.at..s.at + s.new.len(), &s.old);
+        (self.sel, self.reversed) = (s.sel.clone(), s.reversed);
+        self.history.redo.push(s);
+        self.restore(cx);
+        true
+    }
+
+    /// Makes the last step Undo took back again; false with none.
+    fn forward(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(s) = self.history.redo.pop() else {
+            return false;
+        };
+        self.text.replace_range(s.at..s.at + s.old.len(), &s.new);
+        let end = s.at + s.new.len();
+        (self.sel, self.reversed) = (end..end, false);
+        self.history.undo.push(s);
+        self.restore(cx);
+        true
+    }
+
+    /// After a step back or forward: a composition it cut short leaves no marked text.
+    fn restore(&mut self, cx: &mut Context<Self>) {
+        self.history.run = Some((Kind::Restored, cx.background_executor().now()));
+        self.marked = None;
+        cx.notify();
+    }
+
     fn move_to(&mut self, o: usize, cx: &mut Context<Self>) {
         self.sel = o..o;
         self.reversed = false;
+        self.moved(cx);
+    }
+
+    /// The cursor moved: what is typed next is a new step, but for the rest of a composition.
+    fn moved(&mut self, cx: &mut Context<Self>) {
+        if self.marked.is_none() {
+            self.history.run = None;
+        }
         cx.notify();
     }
 
@@ -194,7 +364,7 @@ impl TextInput {
             self.reversed = !self.reversed;
             self.sel = self.sel.end..self.sel.start;
         }
-        cx.notify();
+        self.moved(cx);
     }
 
     fn prev(&self, o: usize) -> usize {
@@ -364,36 +534,44 @@ impl TextInput {
         self.select_to(self.text.len(), cx)
     }
     /// Deletes the selection, or with none what lies between the cursor and where `to` puts it.
-    fn erase(&mut self, to: fn(&Self, usize) -> usize, w: &mut Window, cx: &mut Context<Self>) {
-        if self.sel.is_empty() {
-            self.select_to(to(self, self.cursor()), cx)
+    fn erase(&mut self, to: fn(&Self, usize) -> usize, cx: &mut Context<Self>) {
+        let mut r = self.target(None);
+        if r.is_empty() {
+            let (c, o) = (self.cursor(), to(self, self.cursor()));
+            r = c.min(o)..c.max(o);
         }
-        self.replace_text_in_range(None, "", w, cx)
+        self.edit(r, "", Kind::Deleted, cx)
     }
-    fn backspace(&mut self, _: &Backspace, w: &mut Window, cx: &mut Context<Self>) {
-        self.erase(Self::prev, w, cx)
+    fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
+        self.erase(Self::prev, cx)
     }
-    fn delete(&mut self, _: &Delete, w: &mut Window, cx: &mut Context<Self>) {
-        self.erase(Self::next, w, cx)
+    fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
+        self.erase(Self::next, cx)
     }
-    fn delete_word(&mut self, _: &DeleteWord, w: &mut Window, cx: &mut Context<Self>) {
-        self.erase(Self::word_prev, w, cx)
+    fn delete_word(&mut self, _: &DeleteWord, _: &mut Window, cx: &mut Context<Self>) {
+        self.erase(Self::word_prev, cx)
     }
-    fn delete_next_word(&mut self, _: &DeleteNextWord, w: &mut Window, cx: &mut Context<Self>) {
-        self.erase(Self::word_next, w, cx)
+    fn delete_next_word(&mut self, _: &DeleteNextWord, _: &mut Window, cx: &mut Context<Self>) {
+        self.erase(Self::word_next, cx)
     }
     /// At a line's start it takes the line break before it, so held it clears line by line.
     fn delete_to_line_start(
         &mut self,
         _: &DeleteToLineStart,
-        w: &mut Window,
+        _: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let to = |s: &Self, c| match s.line_start() {
             start if start == c => s.prev(c),
             start => start,
         };
-        self.erase(to, w, cx)
+        self.erase(to, cx)
+    }
+    fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        self.back(cx);
+    }
+    fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        self.forward(cx);
     }
     fn newline(&mut self, _: &Newline, w: &mut Window, cx: &mut Context<Self>) {
         if self.multiline {
@@ -403,7 +581,7 @@ impl TextInput {
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(Submitted)
     }
-    fn paste(&mut self, _: &Paste, w: &mut Window, cx: &mut Context<Self>) {
+    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
         // Windows: files copied in Explorer reach gpui as one string of paths run together, so an
         // image pasted as its path. Images among them attach, as a drop does; other paths paste
         // one a line.
@@ -420,7 +598,7 @@ impl TextInput {
             if !rest.is_empty() {
                 let sep = if self.multiline { "\n" } else { " " };
                 let t: Vec<String> = rest.iter().map(|p| p.display().to_string()).collect();
-                self.replace_text_in_range(None, &t.join(sep), w, cx);
+                self.edit(self.target(None), &t.join(sep), Kind::Whole, cx);
             }
             return;
         }
@@ -439,7 +617,7 @@ impl TextInput {
             } else {
                 t.replace('\n', " ")
             };
-            self.replace_text_in_range(None, &t, w, cx);
+            self.edit(self.target(None), &t, Kind::Whole, cx);
         } else if self.multiline {
             // Text pastes as text; a clipboard with none attaches its image.
             let image = item.and_then(|i| crate::images::pasted_image(i.entries()));
@@ -453,12 +631,12 @@ impl TextInput {
             ));
         }
     }
-    fn cut(&mut self, _: &Cut, w: &mut Window, cx: &mut Context<Self>) {
+    fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
         if !self.sel.is_empty() && !self.secret {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.text[self.sel.clone()].to_owned(),
             ));
-            self.replace_text_in_range(None, "", w, cx)
+            self.edit(self.target(None), "", Kind::Whole, cx)
         }
     }
     fn mouse_down(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
@@ -656,12 +834,7 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let r = self.target(r);
-        self.text.replace_range(r.clone(), new);
-        self.sel = r.start + new.len()..r.start + new.len();
-        self.reversed = false;
-        self.marked = None;
-        cx.notify();
+        self.edit(self.target(r), new, Kind::Typed, cx)
     }
     fn replace_and_mark_text_in_range(
         &mut self,
@@ -672,7 +845,7 @@ impl EntityInputHandler for TextInput {
         cx: &mut Context<Self>,
     ) {
         let r = self.target(r);
-        self.text.replace_range(r.clone(), new);
+        self.edit(r.clone(), new, Kind::Composed, cx);
         self.marked = (!new.is_empty()).then(|| r.start..r.start + new.len());
         // The IME's selection is relative to the composed text, not the field.
         self.sel = new_sel
@@ -1028,6 +1201,8 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::select_text_end))
             .on_action(cx.listener(Self::delete_next_word))
             .on_action(cx.listener(Self::delete_to_line_start))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
@@ -1091,6 +1266,8 @@ fn keys(mac: bool) -> Vec<gpui::KeyBinding> {
         K::new(&format!("{m}-v"), Paste, None),
         K::new(&format!("{m}-c"), Copy, None),
         K::new(&format!("{m}-x"), Cut, None),
+        K::new(&format!("{m}-z"), Undo, None),
+        K::new(&format!("{m}-shift-z"), Redo, None),
         K::new("home", Home, None),
         K::new("end", End, None),
         K::new("enter", Submit, None),
@@ -1110,6 +1287,7 @@ fn keys(mac: bool) -> Vec<gpui::KeyBinding> {
         ]
     } else {
         vec![
+            K::new("ctrl-y", Redo, None),
             K::new("ctrl-home", TextStart, None),
             K::new("ctrl-end", TextEnd, None),
             K::new("ctrl-shift-home", SelectTextStart, None),
@@ -1313,6 +1491,214 @@ mod tests {
                 assert_eq!(state(&field, cx), *want, "{keys}, on a Mac: {on_mac}");
             }
         }
+    }
+
+    /// Undo takes typing back in the steps it was done in: a run of letters or of deletes is one,
+    /// and a pause, a caret move, a paste or a cut starts another. Redo brings them back.
+    #[gpui::test]
+    fn undo_goes_back_a_step_at_a_time(cx: &mut gpui::TestAppContext) {
+        let (_page, field, cx) = shown(cx, true, None, "");
+        let rest = |cx: Cx| cx.background_executor.advance_clock(PAUSE);
+        // Presses `keys` once for each of `wanted`, what the field must hold after it.
+        let steps = |keys: &str, wanted: &[&str], cx: Cx| {
+            for want in wanted {
+                press(cx, keys);
+                assert_eq!(state(&field, cx), *want, "after {keys}");
+            }
+        };
+        cx.simulate_input("one two");
+        rest(cx);
+        cx.simulate_input(" three");
+        press(cx, "left");
+        cx.simulate_input("-");
+        steps("M-z", &["one two thre|e", "one two|", "|", "|"], cx);
+        let redone = ["one two|", "one two three|", "one two thre-|e"];
+        steps(
+            "M-shift-z",
+            &[redone[0], redone[1], redone[2], redone[2]],
+            cx,
+        );
+
+        // Deletes in a row are one step; what is typed next is another, and ends the redo.
+        press(cx, "M-z backspace backspace");
+        cx.simulate_input("x");
+        steps("M-shift-z", &["one two thx|e"], cx);
+        steps("M-z", &["one two th|e", "one two thre|e", "one two|"], cx);
+
+        // A paste and a cut stand alone, and what a cut or a key replaced comes back selected.
+        field.update(cx, |i, cx| i.set_text("", cx));
+        cx.write_to_clipboard(ClipboardItem::new_string("PQ".into()));
+        cx.simulate_input("a");
+        press(cx, "M-v");
+        cx.simulate_input("b");
+        press(cx, "shift-left shift-left M-x");
+        press(cx, "M-a");
+        cx.simulate_input("z");
+        steps("M-z", &["[aP|", "aP|Qb[", "aPQ|", "a|", "|"], cx);
+    }
+
+    /// Ctrl+Y redoes on Windows and Linux; Cmd+Z and Cmd+Shift+Z are the Mac's keys.
+    #[gpui::test]
+    fn each_system_has_its_undo_and_redo_keys(cx: &mut gpui::TestAppContext) {
+        let (_page, field, cx) = shown(cx, false, None, "");
+        for (mac, undo, redo) in [
+            (false, "ctrl-z", "ctrl-y"),
+            (false, "ctrl-z", "ctrl-shift-z"),
+            (true, "cmd-z", "cmd-shift-z"),
+        ] {
+            cx.update(|_, cx| {
+                cx.clear_key_bindings();
+                cx.bind_keys(keys(mac));
+            });
+            field.update(cx, |i, cx| i.set_text("", cx));
+            cx.simulate_input("ab");
+            cx.simulate_keystrokes(undo);
+            assert_eq!(state(&field, cx), "|", "{undo}");
+            cx.simulate_keystrokes(redo);
+            assert_eq!(state(&field, cx), "ab|", "{redo}");
+        }
+    }
+
+    /// What an input method does to the field: `mark`ed text while it composes, then what it
+    /// commits.
+    fn compose(field: &Entity<TextInput>, marks: &[&str], commit: Option<&str>, cx: Cx) {
+        field.update_in(cx, |i, w, cx| {
+            for m in marks {
+                i.replace_and_mark_text_in_range(None, m, None, w, cx);
+            }
+            if let Some(t) = commit {
+                i.replace_text_in_range(None, t, w, cx);
+            }
+        });
+    }
+
+    /// A composition is one step from its first letter to its commit, and Undo in the middle of
+    /// one takes all of it away, its marked text too. One given up leaves no step.
+    #[gpui::test]
+    fn a_composition_is_one_step(cx: &mut gpui::TestAppContext) {
+        let (_page, field, cx) = shown(cx, true, None, "");
+        let marked = |cx: Cx| field.update(cx, |i, _| i.marked.clone());
+        cx.simulate_input("ab");
+        compose(&field, &["に", "にほ", "日本"], Some("日本"), cx);
+        compose(&field, &["ご", "語"], Some("語"), cx);
+        cx.simulate_input("c");
+        assert_eq!(state(&field, cx), "ab日本語c|");
+        for want in ["ab日本語|", "ab日本|", "ab|"] {
+            press(cx, "M-z");
+            assert_eq!((state(&field, cx).as_str(), marked(cx)), (want, None));
+        }
+        press(cx, "M-shift-z");
+        assert_eq!(state(&field, cx), "ab日本|");
+        press(cx, "M-z");
+
+        compose(&field, &["に", "にほ"], None, cx);
+        assert_eq!(marked(cx), Some(2.."abにほ".len()));
+        press(cx, "M-z");
+        assert_eq!((state(&field, cx).as_str(), marked(cx)), ("ab|", None));
+
+        compose(&field, &["に", ""], None, cx);
+        press(cx, "M-z");
+        assert_eq!(state(&field, cx), "|");
+
+        // Windows and X11 may empty the marked text just before the commit.
+        cx.simulate_input("ab");
+        press(cx, "shift-left");
+        compose(&field, &["に", ""], Some("日"), cx);
+        assert_eq!(state(&field, cx), "a日|");
+        press(cx, "M-z");
+        assert_eq!(state(&field, cx), "a|b[");
+    }
+
+    /// Text the app puts in the field or takes out of it (a message sent, another chat, a file
+    /// loaded) ends the history: Undo never brings one text back into another. A key's field
+    /// keeps none.
+    #[gpui::test]
+    fn undo_stays_within_one_text(cx: &mut gpui::TestAppContext) {
+        let (_page, field, cx) = shown(cx, true, None, "");
+        type Put = fn(&mut TextInput, &mut Context<TextInput>);
+        let puts: [(Put, &str); 3] = [
+            (|i, cx| drop(i.take(cx)), "|"),
+            (|i, cx| i.set_text("other", cx), "other|"),
+            (|i, cx| i.set_text_at_start("other", cx), "|other"),
+        ];
+        for (put, want) in puts {
+            cx.simulate_input("mine");
+            press(cx, "left");
+            cx.simulate_input("x");
+            press(cx, "M-z");
+            field.update(cx, put);
+            press(cx, "M-z M-shift-z");
+            assert_eq!(state(&field, cx), want);
+        }
+        field.update(cx, |i, cx| {
+            i.secret = true;
+            i.set_text("", cx);
+        });
+        cx.simulate_input("key");
+        press(cx, "M-z");
+        assert_eq!(state(&field, cx), "key|");
+        field.update(cx, |i, _| assert!(i.history.undo.is_empty()));
+    }
+
+    /// Undo keeps so many steps and so much text, but the last step always: a long text deleted
+    /// whole comes back.
+    #[gpui::test]
+    fn the_history_is_bounded(cx: &mut gpui::TestAppContext) {
+        let (_page, field, cx) = shown(cx, true, None, "");
+        field.update(cx, |i, cx| {
+            for n in 0..MAX_STEPS + 50 {
+                i.edit(0..0, &n.to_string(), Kind::Whole, cx);
+            }
+            assert_eq!(i.history.undo.len(), MAX_STEPS);
+            let big = "x".repeat(MAX_BYTES / 4);
+            for _ in 0..9 {
+                i.edit(0..0, &big, Kind::Whole, cx);
+            }
+            assert_eq!(i.history.undo.len(), 4);
+            let all = i.text.len();
+            i.edit(0..all, "", Kind::Deleted, cx);
+            assert_eq!(i.history.undo.len(), 1);
+            // The window need not lay out so much text.
+            i.back(cx);
+            assert_eq!(i.text.len(), all);
+            i.set_text("", cx);
+        });
+    }
+
+    /// Any edits, typed, deleted, pasted or composed, undo to the text they began on and redo to
+    /// the one they made.
+    #[gpui::test]
+    fn undo_and_redo_go_all_the_way(cx: &mut gpui::TestAppContext) {
+        let (_page, field, cx) = shown(cx, true, None, "");
+        field.update_in(cx, |i, w, cx| {
+            let mut seed = 7u64;
+            let mut any = |n: usize| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 33) as usize % n
+            };
+            for _ in 0..300 {
+                i.set_text("né 日本 x", cx);
+                for _ in 0..any(40) {
+                    let new = ["", "a", "é", "日本", "b\nc"][any(5)];
+                    let end = i.to16(i.text.len()) + 1;
+                    let (from, to) = (any(end), any(end));
+                    let r = (any(3) == 0).then(|| from.min(to)..from.max(to));
+                    match any(6) {
+                        0 | 1 => i.replace_text_in_range(r, new, w, cx),
+                        2 | 3 => i.replace_and_mark_text_in_range(r, new, None, w, cx),
+                        4 => i.erase(TextInput::prev, cx),
+                        _ => i.move_to(floor_char(&i.text, from), cx),
+                    }
+                }
+                let made = i.text.clone();
+                while i.back(cx) {}
+                assert_eq!(i.text, "né 日本 x");
+                while i.forward(cx) {}
+                assert_eq!(i.text, made);
+            }
+        });
     }
 
     /// A one-line field follows its cursor sideways, by no more than it must, and not at all while
