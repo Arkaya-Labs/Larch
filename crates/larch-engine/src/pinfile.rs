@@ -567,4 +567,259 @@ mod tests {
             assert_eq!(seen, ["info", "begin", "abort"], "panics: {panics}");
         }
     }
+
+    const INFO: PinInfo = PinInfo {
+        file: 1,
+        layers: 2,
+        block_bytes: 8,
+        dtype: 1,
+        state_bytes: 0,
+        block_tokens: 16,
+        segment: 32,
+        abi: 1,
+        version: "0.0.0",
+        build: "aaaaaaa",
+    };
+
+    /// The KV of blocks `from..to` in `layer`: every byte says where it belongs.
+    fn kv(layer: u32, from: usize, to: usize) -> Vec<u8> {
+        (from * 16..to * 16)
+            .map(|i| (i as u8).wrapping_mul(3) ^ (layer as u8 + 1))
+            .collect()
+    }
+
+    /// Pin 7's files on an engine that holds `count` of `ids`, the pin file from token `from`.
+    fn exported(info: &PinInfo, ids: &[u32], from: u32, count: usize) -> (Vec<u8>, Vec<u8>) {
+        let mut ops = |op: PinOp| {
+            Ok(match op {
+                PinOp::Info => PinReply::Info(info.clone()),
+                PinOp::Chain { from, .. } => PinReply::Chain {
+                    count,
+                    ids: ids.get(from..count).unwrap_or_default().to_vec(),
+                    state: vec![9; info.state_bytes as usize],
+                },
+                PinOp::Layer {
+                    from, to, layer, ..
+                } => PinReply::Bytes(kv(layer, from / 16, to / 16)),
+                _ => unreachable!("export only reads"),
+            })
+        };
+        let (mut pin, mut side) = (Vec::new(), Vec::new());
+        assert_eq!(
+            export(&mut ops, 7, from, &mut pin).unwrap() as usize,
+            count,
+            "the pin file's end"
+        );
+        assert_eq!(
+            export_state(&mut ops, 7, &mut side).unwrap() as usize,
+            count
+        );
+        (pin, side)
+    }
+
+    /// Imports the files as a pin of `ids`: the tokens pinned (None: a miss), and whether blocks were
+    /// taken. What it pins is checked to be the KV and state that were exported.
+    fn imported(info: &PinInfo, ids: &[u32], pin: &[u8], side: &[u8]) -> (Option<usize>, bool) {
+        let (mut blocks, mut began, mut ended) = (vec![0; info.layers as usize], false, None);
+        let mut ops = |op: PinOp| {
+            Ok(match op {
+                PinOp::Info => PinReply::Info(info.clone()),
+                PinOp::Begin { .. } => {
+                    began = true;
+                    PinReply::Id(7)
+                }
+                PinOp::Upload {
+                    layer,
+                    from_block,
+                    bytes,
+                    ..
+                } => {
+                    let n = bytes.len() / 16;
+                    if from_block == blocks[layer as usize]
+                        && bytes == kv(layer, from_block, from_block + n)
+                    {
+                        blocks[layer as usize] += n;
+                    }
+                    PinReply::Done
+                }
+                PinOp::Finish(_, state, n) => {
+                    assert_eq!(state, vec![9; info.state_bytes as usize]);
+                    ended = Some(n);
+                    PinReply::Done
+                }
+                PinOp::Abort(_) => PinReply::Done,
+                _ => unreachable!("import only writes"),
+            })
+        };
+        let got = import(
+            &mut ops,
+            None,
+            ids,
+            0,
+            &mut &pin[..],
+            &mut &side[..],
+            &mut || Ok(()),
+        );
+        let got = match got {
+            Ok((7, n)) => Some(n),
+            Err(PinError::Miss) => None,
+            got => panic!("{got:?}"),
+        };
+        assert_eq!(got, ended);
+        assert!(got.is_none_or(|n| blocks.iter().all(|&b| b >= n / 16)));
+        (got, began)
+    }
+
+    /// `file` with `new` at `at` and its last 32 bytes the checksum of the rest from `start`: whole, but
+    /// not what the engine wrote.
+    fn resealed(file: &[u8], start: usize, at: usize, new: &[u8]) -> Vec<u8> {
+        let mut file = file[..file.len() - 32].to_vec();
+        file[at..at + new.len()].copy_from_slice(new);
+        let sum = sha(&file[start..]);
+        file.extend(sum);
+        file
+    }
+
+    /// What was exported loads back, in one go or appended to; a file cut short loads its whole
+    /// records on a dense model and is a miss on a hybrid, whose state belongs to the full count.
+    #[test]
+    fn a_pin_file_loads_back_what_was_exported() {
+        let ids: Vec<u32> = (0..100).map(|i| i * 7 + 3).collect();
+        for state_bytes in [0, 24] {
+            let info = PinInfo {
+                state_bytes,
+                ..INFO
+            };
+            let (pin, side) = exported(&info, &ids, 0, 80);
+            assert_eq!(imported(&info, &ids, &pin, &side), (Some(80), true));
+            let mut grown = exported(&info, &ids, 0, 64).0;
+            assert_eq!(
+                imported(&info, &ids, &grown, &side).0,
+                (state_bytes == 0).then_some(64)
+            );
+            grown.extend(exported(&info, &ids, 64, 80).0);
+            assert!(grown == pin);
+            // A sidecar that covers less than the pin file holds: the rest is ignored.
+            let early = exported(&info, &ids, 0, 32).1;
+            assert_eq!(imported(&info, &ids, &pin, &early).0, Some(32));
+            for lost in [1, 32, 33, 100] {
+                let cut = &pin[..pin.len() - lost];
+                assert_eq!(
+                    imported(&info, &ids, cut, &side).0,
+                    (state_bytes == 0).then_some(64)
+                );
+            }
+        }
+    }
+
+    /// No file with a damaged byte loads past the damage, and none that is another engine's or
+    /// another document's loads at all, though its checksums are good.
+    #[test]
+    fn a_pin_file_that_is_not_this_one_is_a_miss() {
+        let ids: Vec<u32> = (0..100).map(|i| i * 7 + 3).collect();
+        let info = PinInfo {
+            state_bytes: 24,
+            ..INFO
+        };
+        let (pin, side) = exported(&info, &ids, 0, 80);
+        for at in 0..pin.len() {
+            let mut bad = pin.clone();
+            bad[at] ^= 0x10;
+            assert_eq!(imported(&info, &ids, &bad, &side).0, None, "pin byte {at}");
+        }
+        for at in 0..side.len() {
+            let mut bad = side.clone();
+            bad[at] ^= 0x10;
+            assert_eq!(
+                imported(&info, &ids, &pin, &bad),
+                (None, false),
+                "sidecar byte {at}"
+            );
+        }
+
+        type Change = fn(&mut PinInfo);
+        let others: [Change; 9] = [
+            |i| i.file = 2,
+            |i| i.layers = 1,
+            |i| i.block_bytes = 4,
+            |i| i.dtype = 2,
+            |i| i.state_bytes = 8,
+            |i| i.segment = 64,
+            |i| i.abi = 2,
+            |i| i.version = "0.0.1",
+            |i| i.build = "bbbbbbb",
+        ];
+        for (k, other) in others.into_iter().enumerate() {
+            let mut that = info.clone();
+            other(&mut that);
+            assert_eq!(
+                imported(&that, &ids, &pin, &side),
+                (None, false),
+                "engine {k}"
+            );
+        }
+
+        // The sidecar's fields: version, the pin file's header, tokens covered, state bytes.
+        let field = |at, new: &[u8]| resealed(&side, 0, at, new);
+        assert_eq!(
+            imported(&info, &ids, &pin, &field(8, &1u32.to_le_bytes())).0,
+            Some(80)
+        );
+        for (what, bad) in [
+            ("version", field(8, &2u32.to_le_bytes())),
+            ("header", field(12, &[7; 32])),
+            ("covers nothing", field(44, &0u64.to_le_bytes())),
+            ("covers part of a block", field(44, &72u64.to_le_bytes())),
+            (
+                "covers more than the document",
+                field(44, &112u64.to_le_bytes()),
+            ),
+            ("state bytes", field(52, &23u64.to_le_bytes())),
+        ] {
+            assert_eq!(imported(&info, &ids, &pin, &bad), (None, false), "{what}");
+        }
+
+        // The last record, of 16 tokens: its count, then an id of another document.
+        let start = pin.len() - (4 + 16 * 4 + 2 * 16 + 32);
+        let field = |at, new: &[u8]| resealed(&pin, start, start + at, new);
+        assert!(field(0, &16u32.to_le_bytes()) == pin);
+        for bad in [
+            field(0, &32u32.to_le_bytes()),
+            field(4 + 15 * 4, &1u32.to_le_bytes()),
+        ] {
+            assert_eq!(imported(&info, &ids, &bad, &side).0, None);
+        }
+        let mut other = ids.clone();
+        other[70] += 1;
+        assert_eq!(imported(&info, &other, &pin, &side).0, None);
+    }
+
+    /// An append that would start inside a record, and a state of the wrong size, are not written.
+    #[test]
+    fn an_export_that_would_not_load_is_a_miss() {
+        let mut ops = |op: PinOp| {
+            Ok(match op {
+                PinOp::Info => PinReply::Info(PinInfo {
+                    state_bytes: 24,
+                    ..INFO
+                }),
+                PinOp::Chain { from, .. } => PinReply::Chain {
+                    count: 80,
+                    ids: vec![0; 80usize.saturating_sub(from)],
+                    state: vec![9; 23],
+                },
+                _ => unreachable!("nothing is read"),
+            })
+        };
+        let mut out = Vec::new();
+        assert!(matches!(
+            export(&mut ops, 7, 48, &mut out),
+            Err(PinError::Miss)
+        ));
+        assert!(matches!(
+            export_state(&mut ops, 7, &mut out),
+            Err(PinError::Miss)
+        ));
+        assert!(out.is_empty());
+    }
 }

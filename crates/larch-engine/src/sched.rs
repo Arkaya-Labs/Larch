@@ -6986,6 +6986,49 @@ mod tests {
         s.check();
     }
 
+    /// A session's next turn under another cache namespace reuses nothing of what the session parked,
+    /// in any of the forms it is parked in: in the pool, out of it, or a hybrid's own checkpoint.
+    #[test]
+    fn a_session_reuses_nothing_across_namespaces() {
+        let limits = lim(Policy::DecodeFirst, 1, 512, 0.95);
+        for (form, same) in [("pool", 64), ("spilled", 64), ("checkpoint", 32)] {
+            for namespace in [0, 9] {
+                let mut s = Scheduler::new(256);
+                let hybrid = form == "checkpoint";
+                if hybrid {
+                    // No slot for its snapshot: it keeps a checkpoint by its history end.
+                    s.set_state_slots(1);
+                    s.configure_prefix_cache(24);
+                    s.row_snapshots = true;
+                    s.cut_room_parked = true;
+                }
+                (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+                let mut t = 0;
+                let history = conversation(1, 40);
+                let mut turn = |s: &mut Scheduler, id, tail: &[u32], namespace| {
+                    let (mut r, rx, _) = req(id, [&history[..], tail].concat(), 1, 1);
+                    (r.namespace, r.history_end) = (namespace, if hybrid { 40 } else { 0 });
+                    s.admit(r);
+                    run_all(s, &limits, &[90], &mut t);
+                    cached(&rx)
+                };
+                assert_eq!(turn(&mut s, 1, &conversation(2, 24), 0), 0);
+                if form == "spilled" {
+                    assert!(s.spill_kv(1));
+                }
+                // Another reply after the history sends a hybrid's turn back to the checkpoint.
+                let reply = if hybrid { 3 } else { 2 };
+                let got = turn(&mut s, 2, &conversation(reply, 44), namespace);
+                assert_eq!(
+                    got,
+                    if namespace == 0 { same } else { 0 },
+                    "{form} {namespace}"
+                );
+                s.check();
+            }
+        }
+    }
+
     /// Two overlapping turns of one session with different prompts, both ending in one step: the
     /// first saves its cut as a row of its last chunk, and the second, planned after it, parks
     /// last and keeps the session. The first turn's cut, copied out after the step, used to land
