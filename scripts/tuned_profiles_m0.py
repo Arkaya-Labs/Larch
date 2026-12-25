@@ -7,7 +7,7 @@
 
 A block is one `larch bench` process running one workload type once (scripted, greedy, EOS ignored, so every arm
 does the same work); a pair is one block per arm, in a random order. `run` appends every block to `blocks.csv` beside
-its result JSON and resumes where a stopped run left off. Exit 3: another GPU process or a compile appeared, or
+its result JSON and resumes where a stopped run left off, with the same --set values and binary only. Exit 3: another GPU process or a compile appeared, or
 `--hold-min` ran out (release the lock, rerun later; `--wait` does that itself); exit 4: a GPU fault (stop and
 report). bench/tuned-profiles-m0.md is the runbook for other machines.
 
@@ -21,6 +21,7 @@ import argparse
 import bisect
 import csv
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -56,7 +57,7 @@ NO_HARM = (("tok_s", -1, 0.97, tuple(TYPES)), ("ttft_p50", +1, 1.10, tuple(TYPES
 COLS = ["comp", "model", "type", "pair", "attempt", "pos", "arm", "sets", "started", "cool_s", "proc_s", "wall_s",
         "temp_start", "temp_max", "clock_start", "clock_min", "clock_med", "power_limit", "on_ac", "gap_max", "gap_max_t", "gap_p99",
         "gap_p50", "tok_s", "ttft_p50", "ttft_p99", "step_max_ms", "failures", "gen_tokens", "evaluated_tokens",
-        "preemptions", "exit", "void", "note", "json"]
+        "preemptions", "exit", "void", "note", "json", "bin_sha256"]
 
 
 # ---------------------------------------------------------------------------------------------------------- stats
@@ -368,6 +369,52 @@ def done_pairs(rows, comp, typ, model):
     return sorted(int(p) for (p, _), v in by.items() if len(v) == 2 and not any(r["void"] for r in v))
 
 
+def binary_sha256(path):
+    """The sha256 of the larch binary the blocks run, as `subprocess` finds it (a path, or a name on PATH)."""
+    exe = shutil.which(path)
+    if not exe:
+        sys.exit(f"tuned_profiles_m0: --bin {path} is not an executable")
+    with open(exe, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def check_resume(rows, comp, model, arms, sha):
+    """Refuses to go on from blocks that measured something else under this comparison's names: one arm is one set of
+    values run by one binary. Voided blocks measured nothing. Blocks from before the bin_sha256 column can only be
+    compared by their --set values; a line says how many, since nothing shows which binary ran them."""
+    want, bad, unknown = {name: " ".join(sets) for name, sets in arms}, {}, 0
+    for r in rows:
+        if r["comp"] != comp or r["model"] != model or r["void"] or r["arm"] not in want:
+            continue
+        if r["sets"] != want[r["arm"]]:
+            bad[f"arm {r['arm']} ran with --set '{r['sets']}', now '{want[r['arm']]}'"] = None
+        if r.get("bin_sha256"):
+            if r["bin_sha256"] != sha:
+                bad[f"arm {r['arm']} ran larch {r['bin_sha256'][:12]}, now {sha[:12]}"] = None
+        else:
+            unknown += 1
+    if bad:
+        sys.exit(f"tuned_profiles_m0: refused: blocks.csv already holds {comp} on {model} measured differently:\n  "
+                 + "\n  ".join(bad) + "\nuse another arm name or --out, or the earlier values and binary")
+    if unknown:
+        print(f"{comp} on {model}: {unknown} earlier blocks record no binary sha256; only their --set values were "
+              "checked, so make sure the same binary ran them", flush=True)
+
+
+def upgrade(csv_path):
+    """Adds the columns a blocks.csv from an older version lacks, empty, so new rows line up with its header."""
+    lines = csv_path.read_text().splitlines() if csv_path.exists() else []
+    if not lines or set(COLS) <= set(next(csv.reader(lines))):
+        return
+    old = csv.DictReader(lines)
+    tmp = csv_path.with_suffix(".tmp")
+    with tmp.open("w", newline="") as f:
+        w = csv.DictWriter(f, COLS + [c for c in old.fieldnames if c not in COLS])
+        w.writeheader()
+        w.writerows(old)
+    os.replace(tmp, csv_path)
+
+
 def run(a):
     """Runs the pairs under the GPU lock (`--lock`). With `--wait`, exit 3 (busy host or hold over) releases the lock,
     sleeps `--retry-s` and goes on from blocks.csv, so one command finishes the stage."""
@@ -380,6 +427,7 @@ def run(a):
         try:
             if lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
+            upgrade(csv_path)
             rows = list(csv.DictReader(csv_path.read_text().splitlines())) if csv_path.exists() else []
             with csv_path.open("a", newline="") as f:
                 try:
@@ -401,6 +449,8 @@ def run_pairs(a, out, rows, f):
     arms = [(x.split(":", 1)[0], [s for s in x.split(":", 1)[1].split(",") if s] if ":" in x else []) for x in (a.a, a.b)]
     comp = f"{arms[0][0]}-vs-{arms[1][0]}"
     model = pathlib.Path(a.model).stem
+    sha = binary_sha256(a.bin)
+    check_resume(rows, comp, model, arms, sha)
     rng = random.Random(f"{a.seed}-{comp}-{model}")
     deadline = time.time() + a.hold_min * 60
     for pair in range(a.pairs):
@@ -419,7 +469,7 @@ def run_pairs(a, out, rows, f):
                     name, sets = arms[i]
                     tag = f"{model}-{typ}-{comp}-p{pair}a{attempt}-{name}"
                     r = run_block(a, out, typ, name, sets, tag)
-                    r.update(comp=comp, model=model, type=typ, pair=pair, attempt=attempt, pos=pos)
+                    r.update(comp=comp, model=model, type=typ, pair=pair, attempt=attempt, pos=pos, bin_sha256=sha)
                     w.writerow(r)
                     f.flush()
                     rows.append({k: str(r.get(k, "")) for k in COLS})

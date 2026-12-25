@@ -7,6 +7,7 @@ The statistics are checked against brute-force enumeration and simulation; the r
 import contextlib
 import csv
 import fcntl
+import hashlib
 import io
 import itertools
 import json
@@ -433,6 +434,43 @@ class Runner(unittest.TestCase):
         fresh = Fakes(self.tmp / "b")
         fresh.run(pairs=4)
         self.assertEqual(order_key(fresh.rows()), order_key(rows))
+
+    def test_resume_with_other_settings_refuses(self):
+        fk = Fakes(self.tmp)
+        fk.run(pairs=2, b="cal:prefill_chunk_tokens=128")
+        code = fk.run(pairs=4, b="cal:prefill_chunk_tokens=384")
+        self.assertIn("arm cal ran with --set 'prefill_chunk_tokens=128', now 'prefill_chunk_tokens=384'", str(code))
+        self.assertEqual(len(fk.calls()), 4)
+        # Another reference arm's values are another comparison too; the same command still goes on.
+        self.assertIn("arm std ran", str(fk.run("--a", "std:max_batch_seqs=4", pairs=4, b="cal:prefill_chunk_tokens=128")))
+        self.assertEqual(fk.run(pairs=3, b="cal:prefill_chunk_tokens=128"), 0)
+        self.assertEqual(len(fk.calls()), 6)
+
+    def test_resume_with_another_binary_refuses(self):
+        fk = Fakes(self.tmp)
+        fk.run(pairs=1)
+        larch = fk.bin / "larch"
+        sha = hashlib.sha256(larch.read_bytes()).hexdigest()
+        self.assertEqual([r["bin_sha256"] for r in fk.rows()], [sha] * 2)
+        larch.write_text(FAKE_LARCH + "# rebuilt\n")
+        self.assertIn(f"arm c256 ran larch {sha[:12]}, now ", str(fk.run(pairs=2)))
+        self.assertEqual(len(fk.calls()), 2)
+        self.assertEqual(fk.run(pairs=1, b="c384:prefill_chunk_tokens=384"), 0)  # another comparison is its own
+
+    def test_resume_of_a_file_without_binary_hashes_checks_the_settings(self):
+        fk = Fakes(self.tmp)
+        fk.run(pairs=1)
+        path = fk.out / "blocks.csv"
+        old = [{k: v for k, v in r.items() if k != "bin_sha256"} for r in fk.rows()]
+        with path.open("w", newline="") as f:
+            w = csv.DictWriter(f, list(old[0]))
+            w.writeheader()
+            w.writerows(old)
+        self.assertIn("arm c256 ran with", str(fk.run(pairs=2, b="c256:prefill_chunk_tokens=384")))
+        self.assertEqual(fk.run(pairs=2), 0)
+        rows = fk.rows()
+        self.assertEqual([{k: v for k, v in r.items() if k != "bin_sha256"} for r in rows[:2]], old)
+        self.assertEqual([bool(r["bin_sha256"]) for r in rows], [False, False, True, True])
 
     def test_hot_start_voids_and_repeats_once(self):
         fk = Fakes(self.tmp, temp=90)
