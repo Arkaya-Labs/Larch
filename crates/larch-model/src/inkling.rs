@@ -1405,10 +1405,13 @@ impl Inkling {
         let ok = rows > 0
             && rows <= self.sc.rows
             && b.token_ids.shape() == [rows]
-            && b.positions.shape() == [rows]
-            && !b.check;
+            && b.positions.shape() == [rows];
         if !ok {
             return Err(KError::InvalidArg);
+        }
+        // No check steps yet: the engine goes back to plain decode rows on this error alone.
+        if b.check {
+            return Err(KError::Unsupported);
         }
         let wt = |w: &W| self.wt(w);
         let per = ink.states() as usize;

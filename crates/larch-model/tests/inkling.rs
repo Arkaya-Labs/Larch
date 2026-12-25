@@ -7,7 +7,7 @@ use std::io::BufReader;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use larch_kernels::{Backend, Buffer, CPU, DType, Device, KvPool, Stream, Tensor};
+use larch_kernels::{Backend, Buffer, CPU, DType, Device, KError, KvPool, Stream, Tensor};
 use larch_model::gguf::{Gguf, Value, code, write};
 use larch_model::oracle::{self, Dump, Top, compare};
 use larch_model::{EmbedRun, Inkling, InklingCfg, Model, StateBatch, StepBatch, Tokenizer, tiny};
@@ -160,6 +160,17 @@ impl Run {
 
     /// [`Run::step`] with the rows `embeds` names fed an image's rows ([`Model::forward_embeds`]).
     fn step_embeds(&mut self, parts: &[Part], embeds: &[EmbedRun]) -> Vec<Vec<f32>> {
+        self.forward(parts, embeds, false)
+            .unwrap_or_else(|e| panic!("forward: {e:?}: {}", larch_kernels::last_error()))
+    }
+
+    /// The step itself, a check step where `check`.
+    fn forward(
+        &mut self,
+        parts: &[Part],
+        embeds: &[EmbedRun],
+        check: bool,
+    ) -> Result<Vec<Vec<f32>>, KError> {
         let per = self.ctx / BLOCK;
         let table = |slot: i32| (0..per as i32).map(move |b| slot * per as i32 + b);
         let slot_of = |slot: i32, p: i32| {
@@ -220,7 +231,7 @@ impl Run {
             prefill_q_len: t[6],
             logits_rows: t[7],
             attn_splits: 0,
-            check: false,
+            check,
             tree_mask: None,
             prompt_chunks: 0,
             prompt_rows: 0,
@@ -245,7 +256,7 @@ impl Run {
         let ring = (&state_slots, &state_lens, &pos, &kv_slots, per as usize);
         let (sl, ln, ps, ks, w) = ring;
         self.model.state_rows(&self.s, sl, ln, ps, ks, w).unwrap();
-        let r = match embeds {
+        match embeds {
             [] => self
                 .model
                 .forward_state(&self.s, &batch, &state, &pool, &logits, None),
@@ -258,13 +269,10 @@ impl Run {
                 None,
                 embeds,
             ),
-        };
-        if let Err(e) = r {
-            panic!("forward: {e:?}: {}", larch_kernels::last_error());
-        }
+        }?;
         let mut l = vec![0f32; (rows * vocab) as usize];
         self.s.download(&self.out, 0, &mut l).unwrap();
-        l.chunks(vocab as usize).map(<[f32]>::to_vec).collect()
+        Ok(l.chunks(vocab as usize).map(<[f32]>::to_vec).collect())
     }
 
     /// A whole sequence from a reset `slot`, in prefill chunks of at most `chunk` rows.
@@ -641,6 +649,21 @@ fn a_reset_slot_answers_as_a_fresh_one() {
     };
     let fresh = answer(1);
     same(&answer(0), &fresh, "the reset slot");
+}
+
+/// A check step is `Unsupported`, which the engine takes as "no checks here" and decodes plainly (any
+/// other error ends it), and leaves the sequence as it was.
+#[test]
+fn a_check_step_is_unsupported() {
+    let p = tiny_file("check");
+    let mut run = Run::new(&p);
+    std::fs::remove_file(&p).unwrap();
+    let toks = tokens(8, 1);
+    let whole = run.sequence(0, &toks, ROWS as usize);
+    run.sequence(0, &toks[..7], ROWS as usize);
+    let last = [decode(0, 7, toks[7])];
+    assert_eq!(run.forward(&last, &[], true), Err(KError::Unsupported));
+    same(&run.step(&last), &whole[7..], "the plain step after it");
 }
 
 /// Writes the generated models into LARCH_INKLING_TINY_OUT for llama.cpp's dumps (`tests/data/inkling`):
