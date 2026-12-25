@@ -974,6 +974,10 @@ fn open_as_chat(s: &mut Ecl, run_id: String, cx: &mut Context<Ecl>) {
 
 /// Turn a schedule on or off at the revision shown.
 fn toggle_schedule(s: &mut Ecl, item: ScheduledRecord, cx: &mut Context<Ecl>) {
+    if !item.enabled && !s.tasks.capabilities.execution {
+        s.say("Load a model to turn this schedule on.");
+        return;
+    }
     send(s, format!("schedule:{}", item.id), cx, move |app| {
         app.task_service()?
             .enable_schedule(&item.id, item.revision, !item.enabled)?;
@@ -3520,7 +3524,14 @@ fn composer(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
             let days = larch_app::task::weekdays(s.task_days);
             match s.task_time.read(cx).text.trim() {
                 "" => days,
-                at => format!("{days} at {at}"),
+                // As it will be saved: "6" is 6 am.
+                at => match crate::tasks_model::parse_clock(at)
+                    .ok()
+                    .and_then(|(h, m)| NaiveTime::from_hms_opt(h, m, 0))
+                {
+                    Some(time) => format!("{days} at {}", clock(time)),
+                    None => format!("{days} at {at}"),
+                },
             }
         }
         None if s.task_repeat => "Repeats".into(),
@@ -3944,20 +3955,7 @@ mod tests {
                 time: "6 pm".into(),
             };
             fill(s, typed.clone(), cx);
-            let daily = ScheduledRecord {
-                id: "daily".into(),
-                revision: 2,
-                goal: "Find evidence".into(),
-                steps: vec!["collect".into()],
-                planning: "initial".into(),
-                scope: vec![],
-                acceptance: vec!["cites each paper".into()],
-                schedule: String::new(),
-                next_due: None,
-                enabled: true,
-                catch_up: String::new(),
-                overlap: String::new(),
-            };
+            let daily = daily();
             let rule = (saved("UTC", 7, 45), Policy::default());
             s.task_rules = [("daily".to_owned(), rule)].into();
             let open = |s: &mut Ecl, item: &ScheduledRecord, cx: &mut Context<Ecl>| {
@@ -4071,6 +4069,54 @@ mod tests {
         assert_eq!((sent, stopped), (4, false));
         // A run that ended by itself needs no Stop.
         assert_eq!(stop_a_moving_run(1, true), (Ok(()), 1, false));
+    }
+
+    /// A schedule that is on, as the list holds it.
+    fn daily() -> ScheduledRecord {
+        ScheduledRecord {
+            id: "daily".into(),
+            revision: 2,
+            goal: "Find evidence".into(),
+            steps: vec!["collect".into()],
+            planning: "initial".into(),
+            scope: vec![],
+            acceptance: vec!["cites each paper".into()],
+            schedule: String::new(),
+            next_due: None,
+            enabled: true,
+            catch_up: String::new(),
+            overlap: String::new(),
+        }
+    }
+
+    /// The service's own words for it were "activity execution is not configured".
+    #[gpui::test]
+    fn turning_a_schedule_on_without_a_model_says_to_load_one(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = app(cx);
+        app.update_in(cx, |s, _, cx| {
+            let off = ScheduledRecord {
+                enabled: false,
+                ..daily()
+            };
+            let said = |s: &Ecl| s.toast.as_ref().map(|t| t.text.contains("Load a model"));
+            s.tasks.capabilities.execution = false;
+            toggle_schedule(s, off.clone(), cx);
+            assert_eq!(said(s), Some(true));
+            // Turning one off needs no model, and with a model both reach the service.
+            toggle_schedule(s, daily(), cx);
+            assert_eq!(said(s), Some(false));
+            s.say("");
+            s.tasks.capabilities.execution = true;
+            toggle_schedule(
+                s,
+                ScheduledRecord {
+                    id: "x".into(),
+                    ..off
+                },
+                cx,
+            );
+            assert_eq!(said(s), Some(false));
+        });
     }
 
     /// A daily rule at `h`:`m` from 2 November 2026, saved by an app with older zone rules.

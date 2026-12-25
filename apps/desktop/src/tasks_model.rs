@@ -596,15 +596,17 @@ impl Draft {
         if !matches!(planning, "disabled" | "initial" | "adaptive") {
             return Err("Unknown planning policy.".into());
         }
-        let steps: Vec<_> = steps
-            .into_iter()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let mut unique = std::collections::BTreeSet::new();
-        if steps.iter().any(|s| !unique.insert(s.clone())) {
-            return Err("Step identifiers must be unique.".into());
+        let mut steps: Vec<_> = steps.iter().map(|s| s.trim().to_owned()).collect();
+        // Numbered as the builder numbers its fields, before the empty ones go.
+        for (i, step) in steps.iter().enumerate().filter(|(_, s)| !s.is_empty()) {
+            if let Some(first) = steps[..i].iter().position(|s| s == step) {
+                let (this, first) = (i + 1, first + 1);
+                return Err(format!(
+                    "Step {this} repeats step {first}. Change one of them."
+                ));
+            }
         }
+        steps.retain(|s| !s.is_empty());
         if steps.is_empty() && planning == "disabled" {
             return Err("Add starting steps or choose a planning policy.".into());
         }
@@ -676,7 +678,11 @@ pub fn parse_clock(text: &str) -> Result<(u32, u32), String> {
             None => (lower.as_str(), None),
         },
     };
-    let (h, m) = digits.split_once(':').unwrap_or((digits, "0"));
+    let (h, m) = digits.split_once(':').unwrap_or((digits, "00"));
+    // "7:5" is as likely 7:50 cut short as 7:05.
+    if m.len() != 2 {
+        return Err(bad());
+    }
     let (h, m): (u32, u32) = (h.parse().map_err(|_| bad())?, m.parse().map_err(|_| bad())?);
     let h = match half {
         Some(_) if !(1..=12).contains(&h) => return Err(bad()),
@@ -989,10 +995,11 @@ impl Model {
         &self.schedules
     }
 
-    /// How many runs are running now.
+    /// How many runs are under way now, which a restart would stop: not saved or paused ones,
+    /// which the service files with them.
     pub fn running(&self) -> usize {
         (self.records.iter())
-            .filter(|r| r.category == Category::Running)
+            .filter(|r| matches!(r.status.as_str(), "ready" | "running"))
             .count()
     }
 
@@ -1124,7 +1131,8 @@ impl Model {
                 continue;
             }
             if cursor.checked_add(1) != Some(*revision) {
-                let error = "This run's event history has a gap, so its steps are hidden and                              it cannot be started from here.";
+                let error = "This run's event history has a gap, so its steps are hidden and \
+                             it cannot be started from here.";
                 self.run_errors.insert(run_id.to_owned(), error.into());
                 return Err(error.into());
             }

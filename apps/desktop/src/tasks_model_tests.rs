@@ -137,6 +137,41 @@ fn authoring_and_actions_never_infer_autonomous_grants() {
 }
 
 #[test]
+fn a_repeated_step_is_named_by_its_place_in_the_builder() {
+    let draft = |steps: &[&str]| {
+        let steps = steps.iter().map(|s| (*s).to_owned()).collect();
+        Draft::new("Find evidence", steps, "disabled")
+    };
+    // The empty second field is still the second step on the page.
+    assert_eq!(
+        draft(&["collect", " ", "sum up", "collect "]).unwrap_err(),
+        "Step 4 repeats step 1. Change one of them."
+    );
+    assert_eq!(
+        draft(&["collect", " ", "", "sum up"]).unwrap().steps,
+        ["collect", "sum up"]
+    );
+}
+
+/// What the update prompt counts: a restart stops no task that is only saved or paused.
+#[test]
+fn only_a_run_under_way_counts_as_running() {
+    let mut model = Model::default();
+    model.replace(vec![
+        record("draft", 0, "paused"),
+        record("paused", 4, "paused"),
+        record("asks", 4, "waiting"),
+    ]);
+    assert_eq!(model.running(), 0);
+    model.replace(vec![
+        record("draft", 0, "paused"),
+        record("between", 5, "ready"),
+        record("step", 5, "running"),
+    ]);
+    assert_eq!(model.running(), 2);
+}
+
+#[test]
 fn host_errors_and_reconnect_do_not_discard_the_last_snapshot() {
     struct Fake {
         fail: bool,
@@ -646,6 +681,7 @@ fn an_event_gap_turns_off_only_that_run() {
         .apply_events("good", &[(1, "resumed".into())])
         .unwrap();
     assert!(model.run_error("bad").is_some() && model.run_error("good").is_none());
+    assert!(!model.run_error("bad").unwrap().contains("  "), "one line");
     assert!(model.connected && model.needs_resync() && !model.behind());
     model
         .apply_events(
@@ -1081,7 +1117,9 @@ fn a_typed_time_of_day_reads_in_either_clock() {
     ] {
         assert_eq!(parse_clock(text), Ok(want), "{text}");
     }
-    for text in ["", "24:00", "7:60", "13 pm", "0 am", "noon", "7:4x"] {
+    for text in [
+        "", "24:00", "7:60", "13 pm", "0 am", "noon", "7:4x", "7:5", "7:5 pm", "7:", "7:045",
+    ] {
         assert!(parse_clock(text).is_err(), "{text}");
     }
     assert_eq!(
