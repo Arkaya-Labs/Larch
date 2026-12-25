@@ -2294,9 +2294,8 @@ impl Transformer {
                 native("not_metal");
                 Vec::new()
             }
-            // ponytail: planes and the SSD expert store do not meet: a store layer's experts leave the
-            // weights for the store's slots, which mmvq_id_mixed reads natively. Give the store planes
-            // slots (and moe_planes the store's places) if a planes load must page its experts.
+            // The planes here are rewritten in the weights. A store layer's experts leave the weights for
+            // the store's slots, which take planes of their own (store_planes, above).
             true if !(host.is_empty()
                 && tables.is_empty()
                 && stored.is_none()

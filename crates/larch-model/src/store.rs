@@ -8,9 +8,12 @@
 //! (fading LFU), and writes each pick's slot into the store's own ids, which the experts read in
 //! place of the route's. The experts run on the usual kernels over a view that starts at the
 //! layer's slots and has the whole layer's shape (`experts * N` rows), so a kernel takes the path
-//! it takes on the whole tensor and each pick reads the same bytes: the output is the
-//! all-in-memory load's, bit for bit, as far as the kernel's output for a pick depends only on that
-//! pick's expert and not on which other experts the step picked. A step whose picks may outnumber
+//! it takes on the whole tensor and each pick reads the same bytes: the output is that of an
+//! all-in-memory load that keeps its experts in the same form, bit for bit, as far as the kernel's
+//! output for a pick depends only on that pick's expert and not on which other experts the step
+//! picked. The slots hold native blocks or planes ([`Layout::plan`]), chosen apart from the
+//! all-in-memory load's form ([`planes::wanted`]); where the two differ (Qwen 4 on Metal: planes
+//! here, native there) other kernels run and the bits may differ. A step whose picks may outnumber
 //! the slots (a prompt) runs eagerly: the experts in memory stay in their slots, the missing ones
 //! go to a temporary area at the end of the store buffer, and the experts run through
 //! `mmvq_id_mixed`, which gives `mmvq_id`'s bytes where the device has it. A prompt never takes
