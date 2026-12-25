@@ -262,6 +262,8 @@ pub struct Setup {
     uninstalling: bool,
     /// Setup is settling a change that was stopped, before anything else.
     recovering: bool,
+    /// The graphics failed setup's check, so a fresh install is of the processor build.
+    processor: bool,
     dark: bool,
     /// The licenses page is open over the current screen.
     licenses: bool,
@@ -323,6 +325,7 @@ impl Setup {
             checking: false,
             uninstalling,
             recovering: false,
+            processor: false,
             dark: dark(window.appearance()),
             licenses: false,
         };
@@ -433,24 +436,37 @@ impl Setup {
                         s.manage(cx);
                     }
                 }
-                // The system's Uninstall entry, after an uninstall that was stopped.
-                Ok(None) if s.uninstalling => {
+                // The end of an uninstall that was stopped: from the system's Uninstall entry, or in
+                // the installed window, whose own program went with the rest and starts nothing more.
+                Ok(None) if s.uninstalling || !engine::present() => {
                     s.uninstalling = false;
                     s.finish(vec!["uninstall".into()], false, None, cx);
                 }
-                Ok(None) => s.call_as::<Plan>(
-                    &["install", "--cli", "--app", "--dry-run"],
-                    cx,
-                    |s, r, _| match r {
-                        Ok(plan) => {
-                            s.plan = Some(plan);
-                            s.screen = Screen::Choose;
-                        }
-                        Err(e) => s.failed(e, Some(Retry::Boot)),
-                    },
-                ),
+                Ok(None) => s.first_plan(cx),
                 Err(e) => s.failed(e, Some(Retry::Boot)),
             }
+        });
+    }
+
+    /// The plan of a fresh install with every part, then the first screens; the processor build's
+    /// goes on to its own models, because the parts are picked by then.
+    fn first_plan(&mut self, cx: &mut Context<Self>) {
+        self.screen = Screen::Loading;
+        let mut args = install_args(true, true, self.processor);
+        args.push("--dry-run".into());
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.call_as::<Plan>(&args, cx, |s, r, cx| match r {
+            Ok(plan) => {
+                s.plan = Some(plan);
+                s.screen = Screen::Choose;
+                if s.processor {
+                    // The model was picked for the graphics.
+                    s.model = None;
+                    s.model_picked = false;
+                    s.chose(cx);
+                }
+            }
+            Err(e) => s.failed(e, Some(Retry::Boot)),
         });
     }
 
@@ -501,13 +517,7 @@ impl Setup {
 
     /// The review for a fresh install of the picked parts.
     fn review(&mut self, cx: &mut Context<Self>) {
-        let mut args = vec!["install".to_owned()];
-        if self.app {
-            args.push("--app".into());
-        }
-        if self.cli {
-            args.push("--cli".into());
-        }
+        let args = install_args(self.app, self.cli, self.processor);
         self.dry_run(args, Retry::Choose, cx);
     }
 
@@ -686,6 +696,10 @@ impl Setup {
         match r {
             Retry::Boot => self.boot(cx),
             Retry::Apply(args, plan, model) => self.apply(args, Some(&plan), model.map(|m| *m), cx),
+            Retry::Cpu(_) if self.receipt.is_none() => {
+                self.processor = true;
+                self.first_plan(cx)
+            }
             Retry::Cpu(args) => self.dry_run(args, Retry::Choose, cx),
             Retry::Uninstall => self.uninstall(cx),
             Retry::Straight(cmd) => self.straight(cmd, cx),
@@ -1728,6 +1742,20 @@ fn notes(th: &Theme, color: Rgba, items: Vec<String>) -> Div {
         }))
 }
 
+/// A fresh install of the picked parts, as larch-setup takes it.
+fn install_args(app: bool, cli: bool, processor: bool) -> Vec<String> {
+    let picked = [
+        (true, "install"),
+        (app, "--app"),
+        (cli, "--cli"),
+        (processor, "--flavour"),
+        (processor, "cpu"),
+    ];
+    (picked.iter().filter(|(on, _)| *on))
+        .map(|(_, arg)| (*arg).to_owned())
+        .collect()
+}
+
 /// What an uninstall did with the data: `left` when some of it could not be deleted.
 fn removed_text(purge: bool, left: bool) -> &'static str {
     match (purge, left) {
@@ -1793,6 +1821,11 @@ fn machine(th: &Theme, flavour: &str, gpu: Option<&Gpu>, why: &str) -> Div {
         ("cpu", _) => {
             let (name, detail) = match processor_reason(why) {
                 Some(reason) => ("Larch will run on the processor".to_owned(), reason),
+                // The user's own choice, after the graphics failed setup's check.
+                None if why.starts_with("explicit ") => (
+                    "Larch will run on the processor".to_owned(),
+                    "It works, just slower than on a graphics card.".to_owned(),
+                ),
                 None => (
                     "No supported graphics card".to_owned(),
                     "Larch will run on the processor. It works, just slower.".to_owned(),
@@ -2178,6 +2211,17 @@ mod tests {
         for fits in [0.into(), 4.into(), Value::Null] {
             assert!(model_line(&model(fits), four).contains("8 GB of memory or more"));
         }
+    }
+
+    /// Once the graphics failed setup's check, going back and on again keeps the processor build.
+    #[test]
+    fn a_fresh_install_keeps_the_processor_build_it_fell_back_to() {
+        let args = install_args(true, false, true);
+        assert_eq!(args, ["install", "--app", "--flavour", "cpu"]);
+        assert_eq!(
+            install_args(true, true, false),
+            ["install", "--app", "--cli"]
+        );
     }
 
     /// Nothing that stayed is called deleted.

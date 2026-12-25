@@ -58,6 +58,12 @@ impl Failure {
 /// undoes a transaction cut short the next time it runs.
 static RUNNING: Mutex<Vec<Arc<Mutex<Child>>>> = Mutex::new(Vec::new());
 
+/// Whether this window's program is still on disk: an uninstall it finished removes the installed one,
+/// and with it the way to run a command.
+pub fn present() -> bool {
+    std::env::current_exe().is_ok_and(|exe| exe.exists())
+}
+
 /// Whether a command is running now.
 pub fn busy() -> bool {
     !RUNNING.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
