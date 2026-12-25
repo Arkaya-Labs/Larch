@@ -101,7 +101,7 @@ download = r.download
 
 def item(release, name):
     """Require an unambiguous release asset."""
-    found = [a for a in release["assets"] if a["name"] == name]
+    found = [a for a in release["assets"] if a["name"] == name and a["state"] == "uploaded"]
     if len(found) != 1:
         raise ValueError("missing or duplicate asset: " + name)
     return found[0]
@@ -159,8 +159,12 @@ def verified(args, temp, token):
     if not release or not (release["draft"] or release["prerelease"]):
         raise ValueError("release must still be a draft or a candidate")
     manifest_path = temp / "manifest.json"
-    download(item(release, "manifest.json"), manifest_path, token)
+    # A publish cut off between deleting and uploading manifest.json leaves the candidate's, which lists the same files.
+    lost = not release["draft"] and not any(a["name"] == "manifest.json" and a["state"] == "uploaded" for a in release["assets"])
+    download(item(release, "manifest-" + CANDIDATE + ".json" if lost else "manifest.json"), manifest_path, token)
     manifest = json.loads(manifest_path.read_text())
+    if lost:
+        manifest["channel"] = args.channel
     if manifest["schema"] != 1 or manifest["version"] != args.version:
         raise ValueError("draft manifest identity differs")
     releases = {"v" + args.version:release}
