@@ -747,6 +747,8 @@ pub struct Model {
     /// The service answered with revisions older than this view holds, as after a backup restore.
     behind: bool,
     loaded: bool,
+    /// A snapshot was shown since the app started; a resync, unlike a start, repeats no notice.
+    told: bool,
     pub tab: Tab,
     /// The run or schedule open in the center; None opens the tab's first.
     pub selected: Option<String>,
@@ -776,18 +778,29 @@ pub const RECENT_EVENTS: usize = 6;
 
 impl Model {
     /// What to tell the user, as a title and the run's goal, when `records` replaces this view: a
-    /// run that newly needs them, and one that newly failed. Nothing on the first load, so a start
-    /// does not repeat what was already shown.
+    /// run that newly needs them, and one that newly failed. The first load after a start tells
+    /// in one notice of the runs already waiting: one cut off by the last quit waits from then on
+    /// and holds back its schedule, and nothing else says so.
     pub fn alerts(&self, records: &[Record]) -> Vec<(&'static str, String)> {
+        let needs = |r: &Record| r.category == Category::NeedsYou;
         if !self.loaded {
-            return Vec::new();
+            let waiting: Vec<_> = (records.iter())
+                .filter(|r| needs(r) && !self.told)
+                .collect();
+            return match waiting[..] {
+                [] => vec![],
+                [run] => vec![("A task needs you", run.goal.clone())],
+                [run, ..] => {
+                    let more = waiting.len() - 1;
+                    vec![("Tasks need you", format!("{} (and {more} more)", run.goal))]
+                }
+            };
         }
         let was = |id: &str| self.records.iter().find(|r| r.id == id);
         records
             .iter()
             .filter_map(|new| {
                 let old = was(&new.id);
-                let needs = |r: &Record| r.category == Category::NeedsYou;
                 let failed = |r: &Record| r.status == "failed";
                 if needs(new) && !old.is_some_and(needs) {
                     Some(("A task needs you", new.goal.clone()))
@@ -823,6 +836,7 @@ impl Model {
         self.error = None;
         self.behind = false;
         self.loaded = true;
+        self.told = true;
         self.connected = true;
     }
 
@@ -838,6 +852,7 @@ impl Model {
             day: self.day,
             view: self.view,
             reviewed: self.reviewed.take(),
+            told: self.told,
             ..Self::default()
         };
     }
@@ -992,6 +1007,13 @@ impl Model {
             .collect();
         runs.sort_by_key(|r| std::cmp::Reverse(r.origin.as_ref().map(|(_, at)| *at)));
         runs
+    }
+
+    /// The schedule's oldest run that goes on only once the user acts: until it has ended, the
+    /// schedule starts no other (unless its runs may go side by side).
+    pub fn held_by(&self, schedule_id: &str) -> Option<&Record> {
+        (self.runs_of(schedule_id).into_iter().rev())
+            .find(|r| matches!(r.status.as_str(), "waiting" | "paused"))
     }
 
     /// Apply a committed event page atomically; an incomplete page never advances the cursor.

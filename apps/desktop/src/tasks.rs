@@ -3113,6 +3113,40 @@ fn schedule_detail(s: &Ecl, item: &ScheduledRecord, th: &Theme, cx: &mut Context
                 n => format!("{n} steps"),
             }),
         ));
+    if let Some(run) = s.tasks.held_by(&item.id) {
+        let side_by_side = matches!(
+            s.task_rules.get(&item.id),
+            Some((_, policy)) if matches!(policy.overlap, Overlap::Parallel { .. })
+        );
+        let id = run.id.clone();
+        out = out.child(
+            div()
+                .mt(u(16.))
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(u(10.))
+                .text_size(u(14.))
+                .child(div().text_color(th.ember).child(if side_by_side {
+                    "A run waits for you."
+                } else {
+                    "A run waits for you. The next ones are held back until it is finished or \
+                     stopped."
+                }))
+                .child(button(
+                    th,
+                    "schedule-held",
+                    "Open the run",
+                    Btn::Outline,
+                    cx.listener(move |s, _, _, cx| {
+                        s.tasks.tab = Tab::Now;
+                        s.tasks.selected = Some(id.clone());
+                        s.tasks.step = None;
+                        cx.notify();
+                    }),
+                )),
+        );
+    }
     let runs = s.tasks.runs_of(&item.id);
     if !runs.is_empty() {
         out = out.child(div().mt(u(16.)).mb(u(4.)).child(eyebrow(th, "Last 5 runs")));

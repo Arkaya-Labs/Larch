@@ -1069,10 +1069,6 @@ fn a_steps_time_reads_in_its_largest_units() {
 #[test]
 fn a_run_that_newly_needs_the_user_or_fails_is_told_once() {
     let mut model = Model::default();
-    assert!(
-        model.alerts(&[record("a", 1, "waiting")]).is_empty(),
-        "not on the first load"
-    );
     model.replace(vec![record("a", 1, "running"), record("b", 1, "running")]);
     let next = [record("a", 2, "waiting"), record("b", 2, "failed")];
     let alerts = model.alerts(&next);
@@ -1089,6 +1085,60 @@ fn a_run_that_newly_needs_the_user_or_fails_is_told_once() {
             .alerts(&[record("a", 3, "waiting"), record("b", 2, "failed")])
             .is_empty()
     );
+}
+
+/// A run cut off by a quit waits for the user from then on: the next start says so, once.
+#[test]
+fn a_start_tells_once_of_the_runs_that_wait_for_the_user() {
+    struct Service;
+    impl Host for Service {
+        fn snapshot(&self) -> Result<Vec<Record>, String> {
+            let goal = "Morning paper digest".into();
+            Ok(vec![
+                record("old", 2, "failed"),
+                Record {
+                    goal,
+                    ..record("cut", 5, "waiting")
+                },
+                record("also", 3, "waiting"),
+            ])
+        }
+    }
+    let mut model = Model::default();
+    let one = [record("cut", 5, "waiting"), record("old", 2, "failed")];
+    assert_eq!(
+        model.alerts(&one),
+        [("A task needs you", "Find evidence".to_owned())]
+    );
+    let told = model.refresh(&Service).unwrap();
+    assert_eq!(
+        told,
+        [("Tasks need you", "Morning paper digest (and 1 more)".into())]
+    );
+    assert!(model.refresh(&Service).unwrap().is_empty());
+    model.resync();
+    assert!(model.refresh(&Service).unwrap().is_empty(), "not a start");
+}
+
+#[test]
+fn a_schedule_names_the_run_that_holds_it_back() {
+    let mut model = Model::default();
+    let run = |id: &str, at, status| Record {
+        origin: Some(("digest".into(), at)),
+        ..record(id, 1, status)
+    };
+    let held = |model: &Model| model.held_by("digest").map(|r| r.id.clone());
+    model.replace(vec![
+        run("mon", 100, "succeeded"),
+        run("tue", 200, "waiting"),
+        run("wed", 300, "waiting"),
+        record("other", 1, "waiting"),
+    ]);
+    assert_eq!(held(&model).as_deref(), Some("tue"));
+    model.replace(vec![run("mon", 100, "running"), run("tue", 200, "paused")]);
+    assert_eq!(held(&model).as_deref(), Some("tue"));
+    model.replace(vec![run("mon", 100, "running")]);
+    assert_eq!(held(&model), None);
 }
 
 #[test]
