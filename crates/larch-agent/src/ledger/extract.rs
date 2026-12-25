@@ -50,7 +50,8 @@ excerpt dates it, as YYYY-MM-DD; due, the day a bill is due or a plan renews, as
 null; category, one of housing (rent, a mortgage), utilities (power, water, gas, internet, \
 phone), food, transport, insurance, health, subscriptions (streaming, software, memberships), \
 income or other. List only money paid, received or asked for: a statement gives one entry per \
-transaction line, and none for its balances or totals; a receipt or invoice gives one entry, the \
+transaction line, and none for its balances or totals, nor for a payment of a credit card or a \
+transfer between the user's own accounts; a receipt or invoice gives one entry, the \
 total paid or charged, and none for its items, subtotal, tax, tip or fees; a bill gives one \
 billDue, the amount due, dated the day it was issued, with its due date, and none for its items, \
 usage, rates, taxes or fees; a pay slip gives one income, the net pay (the take-home sum paid \
@@ -433,8 +434,8 @@ impl<'a> Text<'a> {
 /// - Its sign is the reply's, since a statement may show a debit as "-1,850.00", but a negative
 ///   amount, a refund, needs a minus on the line's sum or a word of `REFUND_WORDS` on the line,
 ///   and a line that says `REFUND_ONLY` gives no positive entry but income. Income needs a word
-///   of `INCOME_WORDS` on its line, or the lines read to say they are a remittance
-///   (`REMITTANCE`): a purchase is no income.
+///   of `INCOME_WORDS` on its line, or a transfer from somewhere, or the lines read to say they
+///   are a remittance (`REMITTANCE`): a purchase is no income.
 /// - Its date, and its due date if it has one, are days written `YYYY-MM-DD`. When the line
 ///   carries a date, the date is one of them, in the year the line writes, or the document gives
 ///   when it writes none (`Calendar::year`), whatever year the worker wrote: it may not have read
@@ -487,7 +488,10 @@ fn check(doc: &Document, text: &Text, ex: &Excerpt, reported: Reported) -> Resul
         || (first..=last).filter_map(|k| Some((k, *text.lines.get(usize::try_from(k - 1).ok()?)?)));
     let remittance =
         || read().any(|(_, l)| REMITTANCE.iter().any(|r| l.to_lowercase().contains(r)));
-    if reported.kind == Kind::Income && !says(&INCOME_WORDS) && !remittance() {
+    // A transfer in is income as the line shows it; the summary finds the account it left, if that
+    // is the user's too.
+    let transfer_in = || says(&["transfer", "xfer"]) && says(&["from"]);
+    if reported.kind == Kind::Income && !says(&INCOME_WORDS) && !transfer_in() && !remittance() {
         return Err(format!("line {n} shows no income"));
     }
     let day = |text: &str, what: &str| {

@@ -847,7 +847,9 @@ fn income_and_a_payee_need_the_words_that_say_so() {
     let text = "Orchardine card statement, November 2026\n\
                 Nov 14 | Tinderwick Hardware | $90.91\n\
                 Nov 25 | Tallowbrook Analytics - payroll | $4,241.22\n\
-                Nov 30 | Dividend | $3.17\n";
+                Nov 30 | Dividend | $3.17\n\
+                Nov 30 | Transfer from checking 2208 | $400.00\n\
+                Nov 30 | Transfer to savings 5530 | $300.00\n";
     let script = Script::new(vec![vec![listing(&[
         // A purchase as income.
         entry(2, "income", "Tinderwick Hardware", "$90.91", "2026-11-14"),
@@ -869,6 +871,9 @@ fn income_and_a_payee_need_the_words_that_say_so() {
             "2026-11-25",
         ),
         entry(4, "income", "Orchardine", "$3.17", "2026-11-30"),
+        // A transfer in is income, and one out is not.
+        entry(5, "income", "Checking 2208", "$400.00", "2026-11-30"),
+        entry(6, "income", "Savings 5530", "$300.00", "2026-11-30"),
     ])]]);
     let out = extract::entries(&script, &[Document::new(file("card.txt"), text)]);
     assert_eq!(
@@ -879,6 +884,7 @@ fn income_and_a_payee_need_the_words_that_say_so() {
                 Some(2),
                 "the payee Harbor Lumber is not named in the document"
             ),
+            (Some(6), "line 6 shows no income"),
         ]
     );
     let kept: Vec<_> = out
@@ -888,7 +894,12 @@ fn income_and_a_payee_need_the_words_that_say_so() {
         .collect();
     assert_eq!(
         kept,
-        [(2, Kind::Charge), (3, Kind::Income), (4, Kind::Income)]
+        [
+            (2, Kind::Charge),
+            (3, Kind::Income),
+            (4, Kind::Income),
+            (5, Kind::Income)
+        ]
     );
 
     // A payer's advice says "Amount" alone: the lines read say it is a payment to the user. The

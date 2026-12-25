@@ -24,6 +24,11 @@
 //!   single-sum text at most `SAME_WITHIN_DAYS` days apart, or that match more than one other, when
 //!   neither was counted as one with another; and two single-sum texts of one day that no
 //!   statement line matches (an order's confirmation and its receipt).
+//! - **Money moved** between two of the user's accounts is neither spent nor received: a sum
+//!   that leaves in one statement and arrives in another within `MOVED_WITHIN_DAYS` days (`moves`),
+//!   as the payment of a card does. The month of either lists both lines, with why
+//!   (`Coverage::dropped`); where chance may explain it as well, both count and the pair is listed
+//!   as maybe seen twice.
 //! - **Spent** is the month's spending groups (dated from its first day to its last) by
 //!   category, and **income** its income groups. A refund, a negative charge, lowers its sum.
 //! - **Currencies** are never added together: a figure has one sum per currency. A group that
@@ -45,20 +50,22 @@
 //! - **Price changes.** A subscription whose latest group's amount differs at all from the
 //!   plan's one before it in the same currency: was, now, and the ids of both groups.
 //! - **Bills** due from `today` to `DUE_WITHIN_DAYS` days after it, both days included, soonest
-//!   first: bill groups at the earliest due date their entries give. A bill without a due date,
-//!   or overdue, is not listed.
-//! - **Renewals** from `today` to `RENEWALS_WITHIN_DAYS` days after it, the same way.
+//!   first: bill groups at the earliest due date their entries give. Groups of several texts that
+//!   ask for one sum of one payee on one day are one bill (`asked`). A bill without a due date,
+//!   overdue, or paid since it was issued (`unpaid`) is not listed.
+//! - **Renewals** from `today` to `RENEWALS_WITHIN_DAYS` days after it, the same way, paid or not.
 
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashMap, HashSet},
+    path::Path,
 };
 
 use chrono::{Datelike, Days, Months, NaiveDate};
 
 use super::{
     Bill, Cadence, Category, Coverage, Currency, DUE_WITHIN_DAYS, Dropped, Entry, EntryId, Kind,
-    Money, PriceChange, Renewal, Subscription, Summary, Total,
+    Money, Origin, PriceChange, Renewal, Subscription, Summary, Total,
 };
 
 /// Days apart a statement line and a receipt that match may be dated and be listed as maybe one
@@ -68,6 +75,10 @@ pub const SAME_WITHIN_DAYS: u64 = 2;
 /// Different sums that lines two statements share must have, at the least, for the two to be of
 /// one account.
 const ACCOUNT_SUMS: usize = 2;
+
+/// Days apart a sum may leave one account and arrive in another: a weekend and the two working
+/// days a bank takes.
+const MOVED_WITHIN_DAYS: u64 = 4;
 
 /// Days after today that `Summary::renewals` reaches.
 pub const RENEWALS_WITHIN_DAYS: u64 = 60;
@@ -126,10 +137,15 @@ struct Group<'a> {
     key: String,
 }
 
-impl Group<'_> {
+impl<'a> Group<'a> {
     /// The first entry, which dates, categorizes and names the group.
-    fn first(&self) -> &Entry {
+    fn first(&self) -> &'a Entry {
         self.members[0]
+    }
+
+    /// The SHA-256 of the text of each entry.
+    fn texts(&self) -> impl Iterator<Item = &'a str> + '_ {
+        self.members.iter().map(|e| e.source.sha256.as_str())
     }
 
     /// The group's date: its first entry's.
@@ -278,33 +294,41 @@ impl<'a> Lines<'a> {
         shared
     }
 
+    /// The first and last day the text of `sha256` gave entries on: its lines are by date, as all
+    /// lines are.
+    fn days(&self, sha256: &str) -> (NaiveDate, NaiveDate) {
+        let lines = &self.texts[sha256];
+        let day = |i: usize| self.first(i).date;
+        (day(lines[0]), day(lines[lines.len() - 1]))
+    }
+
     /// Whether the lines that two statements share, `pairs`, say that both are of one account:
     /// they are of at least `ACCOUNT_SUMS` sums, and two thirds of those either has in the days
     /// both cover. Two cards that pay one fare on the same days are two.
     fn one_account(&self, a: &str, b: &str, pairs: &[(usize, usize)]) -> bool {
-        // A text's lines are by date, as all lines are.
-        let day = |i: usize| self.first(i).date;
-        let days = |lines: &[usize]| (day(lines[0]), day(lines[lines.len() - 1]));
-        let (a, b) = (&self.texts[a], &self.texts[b]);
-        let ((a0, a1), (b0, b1)) = (days(a), days(b));
+        let ((a0, a1), (b0, b1)) = (self.days(a), self.days(b));
         let both = a0.max(b0)..=a1.min(b1);
-        let inside = |lines: &[usize]| lines.iter().filter(|&&i| both.contains(&day(i))).count();
+        let inside = |text: &str| {
+            (self.texts[text].iter())
+                .filter(|&&i| both.contains(&self.first(i).date))
+                .count()
+        };
         let sums: HashSet<Money> = pairs.iter().map(|&(i, _)| self.paid(i).1).collect();
         sums.len() >= ACCOUNT_SUMS && pairs.len() * 3 >= inside(a).max(inside(b)) * 2
     }
 
-    /// The lines in sets, each of one payment as the statements of one account show it, the sets
-    /// by their first lines; and the pairs of lines of two statements that may be one payment.
-    fn statements_joined(&self) -> (Vec<Vec<usize>>, Vec<(usize, usize)>) {
+    /// The lines as the statements of one account show them together (`Joined`).
+    fn joined(&self) -> Joined<'a> {
         let mut sets: Vec<Vec<usize>> = (0..self.copies.len()).map(|i| vec![i]).collect();
         // The set each line is in.
         let mut of: Vec<usize> = (0..self.copies.len()).collect();
-        let mut unsure = Vec::new();
+        let (mut unsure, mut accounts) = (Vec::new(), HashSet::new());
         for ((a, b), pairs) in self.shared() {
             if !self.one_account(a, b, &pairs) {
                 unsure.extend(pairs);
                 continue;
             }
+            accounts.extend([(a, b), (b, a)]);
             for (i, j) in pairs {
                 let (to, from) = (of[i].min(of[j]), of[i].max(of[j]));
                 // A payment has one line in each text, through whatever third statement.
@@ -319,15 +343,43 @@ impl<'a> Lines<'a> {
         }
         unsure.retain(|&(i, j)| of[i] != of[j]);
         sets.retain(|s| !s.is_empty());
-        (sets, unsure)
+        Joined {
+            sets,
+            unsure,
+            accounts,
+        }
     }
 }
 
-/// The groups of `entries`, by date, and the pairs maybe seen twice, the earlier first: see the
-/// module's first four rules.
-fn groups(entries: &[Entry]) -> (Vec<Group<'_>>, Vec<[&Entry; 2]>) {
+/// The lines of all texts, those that statements of one account share put together.
+struct Joined<'a> {
+    /// The lines in sets, each of one payment, by their first lines.
+    sets: Vec<Vec<usize>>,
+    /// The pairs of lines of two statements that may be one payment.
+    unsure: Vec<(usize, usize)>,
+    /// The pairs of statements of one account, each both ways round.
+    accounts: HashSet<(&'a str, &'a str)>,
+}
+
+/// What `entries` come to: see the module's first five rules.
+struct Counted<'a> {
+    /// The groups counted, by date.
+    groups: Vec<Group<'a>>,
+    /// The pairs maybe seen twice, the earlier first.
+    maybe: Vec<[&'a Entry; 2]>,
+    /// The sums moved between two of the user's accounts, which are not counted: where each
+    /// left, and where it arrived.
+    moved: Vec<[Group<'a>; 2]>,
+}
+
+/// Counts `entries`: see the module's first five rules.
+fn count(entries: &[Entry]) -> Counted<'_> {
     let lines = Lines::of(entries);
-    let (sets, unsure) = lines.statements_joined();
+    let Joined {
+        sets,
+        unsure,
+        accounts,
+    } = lines.joined();
     let mut maybe: Vec<[&Entry; 2]> = (unsure.into_iter())
         .map(|(i, j)| pair(lines.first(i), lines.first(j)))
         .collect();
@@ -393,7 +445,6 @@ fn groups(entries: &[Entry]) -> (Vec<Group<'_>>, Vec<[&Entry; 2]>) {
             maybe.extend(next.map(|&j| pair(first(i), first(j))));
         }
     }
-    maybe.sort_by(|a, b| by_date(&a[0], &b[0]).then(by_date(&a[1], &b[1])));
     let mut joined = vec![false; sets.len()];
     let mut groups = Vec::new();
     for s in 0..sets.len() {
@@ -420,7 +471,174 @@ fn groups(entries: &[Entry]) -> (Vec<Group<'_>>, Vec<[&Entry; 2]>) {
             members,
         });
     }
-    (groups, maybe)
+
+    let mut moved = Vec::new();
+    for (out, back, sure) in moves(&groups, &lines, &accounts) {
+        match sure {
+            true => moved.push((out, back)),
+            false => maybe.push(pair(groups[out].first(), groups[back].first())),
+        }
+    }
+    maybe.sort_by(|a, b| by_date(&a[0], &b[0]).then(by_date(&a[1], &b[1])));
+    let mut groups: Vec<Option<Group>> = groups.into_iter().map(Some).collect();
+    let moved = (moved.into_iter())
+        .filter_map(|(out, back)| Some([groups[out].take()?, groups[back].take()?]))
+        .collect();
+    Counted {
+        groups: groups.into_iter().flatten().collect(),
+        maybe,
+        moved,
+    }
+}
+
+/// The pairs of `groups` that may be one sum moved between two of the user's accounts, the one
+/// where it leaves first, and whether they surely are. It is spent in one account's statement
+/// and arrives in another's at most `MOVED_WITHIN_DAYS` days apart, as income or as a negative
+/// charge, and the days of the two statements overlap: a purchase and its refund a month later
+/// are in two statements of one account. A payee that charged as much in the same statement gave
+/// a refund, not a move.
+///
+/// Surely one when each is the other's only match, the payees differ and the sum itself is
+/// unlikely to come twice by chance, or both lines call it a transfer. Otherwise $20 spent and
+/// $20 refunded elsewhere may be two things.
+fn moves<'a>(
+    groups: &[Group<'a>],
+    lines: &Lines<'a>,
+    accounts: &HashSet<(&'a str, &'a str)>,
+) -> Vec<(usize, usize, bool)> {
+    let spending = |g: &Group| class(g.first().kind) == Class::Spending;
+    let mut leaves: HashMap<Money, Vec<usize>> = HashMap::new();
+    for (i, g) in groups.iter().enumerate() {
+        if spending(g) && g.amount().minor > 0 {
+            leaves.entry(g.amount()).or_default().push(i);
+        }
+    }
+    let two_accounts = |a: &Group<'a>, b: &Group<'a>| {
+        let (a, b) = (statements(a, lines), statements(b, lines));
+        let mut overlap = false;
+        for (a, b) in a.iter().flat_map(|a| b.iter().map(move |b| (*a, *b))) {
+            if a == b || accounts.contains(&(a, b)) {
+                return false;
+            }
+            let ((a0, a1), (b0, b1)) = (lines.days(a), lines.days(b));
+            overlap |= a0 <= b1 && b0 <= a1;
+        }
+        overlap
+    };
+    // Whether the payee of `back`, a negative charge, charged as much in one of its statements.
+    let refund = |back: &Group<'a>| {
+        let of = statements(back, lines);
+        let least = back.amount().minor.unsigned_abs();
+        (of.iter().flat_map(|t| &lines.texts[t])).any(|&i| {
+            let e = lines.first(i);
+            e.amount.currency == back.amount().currency
+                && e.amount.minor > 0
+                && e.amount.minor.unsigned_abs() >= least
+                && class(e.kind) == Class::Spending
+                && same_payee(&lines.keys[i], &back.key)
+        })
+    };
+    let mut pairs = Vec::new();
+    for (i, back) in groups.iter().enumerate() {
+        let money = back.amount();
+        let arrives = class(back.first().kind) == Class::Income && money.minor > 0;
+        if !arrives && !(spending(back) && money.minor < 0) {
+            continue;
+        }
+        let sum = Money {
+            minor: money.minor.saturating_abs(),
+            ..money
+        };
+        let near = |&&out: &&usize| {
+            let days = (groups[out].date() - back.date()).num_days().unsigned_abs();
+            days <= MOVED_WITHIN_DAYS && two_accounts(&groups[out], back)
+        };
+        let outs: Vec<usize> = (leaves.get(&sum).into_iter().flatten())
+            .filter(near)
+            .copied()
+            .collect();
+        if !outs.is_empty() && (arrives || !refund(back)) {
+            pairs.extend(outs.into_iter().map(|out| (out, i)));
+        }
+    }
+    let mut times: HashMap<usize, usize> = HashMap::new();
+    for &(out, back) in &pairs {
+        *times.entry(out).or_default() += 1;
+        *times.entry(back).or_default() += 1;
+    }
+    (pairs.into_iter())
+        .map(|(out, back)| {
+            let (a, b) = (&groups[out], &groups[back]);
+            let transfer = |g: &Group| {
+                let line = g.first().source.quote.to_lowercase();
+                TRANSFER.iter().any(|w| line.contains(w))
+            };
+            let sure = times[&out] == 1
+                && times[&back] == 1
+                && !same_payee(&a.key, &b.key)
+                && (telling(a.amount()) || transfer(a) && transfer(b));
+            (out, back, sure)
+        })
+        .collect()
+}
+
+/// The texts of `group` that are statements, by their SHA-256.
+fn statements<'a>(group: &Group<'a>, lines: &Lines<'a>) -> Vec<&'a str> {
+    (group.texts())
+        .filter(|t| lines.texts[t].len() > 1)
+        .collect()
+}
+
+/// What a line calls money moved between two accounts, lower-cased.
+const TRANSFER: [&str; 2] = ["transfer", "xfer"];
+
+/// Whether a sum is unlikely to be paid in one place and refunded in another by chance: not in
+/// whole units, and large or without a price's usual last digit ("$1,240.17", "$36.42", but not
+/// "$20.00" or "$9.99").
+fn telling(sum: Money) -> bool {
+    sum.minor % 100 != 0 && (sum.minor >= 10_000 || !matches!(sum.minor % 10, 0 | 5 | 9))
+}
+
+/// Why the two groups of a move (`Counted::moved`) are not counted, each with the line that shows
+/// the other.
+fn not_counted([out, back]: &[Group; 2]) -> [Dropped; 2] {
+    let place = |g: &Group| {
+        let source = &g.first().source;
+        let file = |path: &Path| {
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            name.to_string_lossy().into_owned()
+        };
+        let name = match &source.origin {
+            Origin::File { path } => file(path),
+            Origin::Mail { file: path, .. } => file(path),
+            Origin::Connection { item_id, .. } => item_id.clone(),
+        };
+        format!("{name} line {} on {}", source.line, g.date())
+    };
+    let one = |g: &Group, reason: String| Dropped {
+        origin: g.first().source.origin.clone(),
+        line: Some(g.first().source.line),
+        reason,
+    };
+    let sum = out.amount();
+    [
+        one(
+            out,
+            format!(
+                "not counted as spent: the same {sum} arrives in {}, so it moved between your \
+                 accounts",
+                place(back)
+            ),
+        ),
+        one(
+            back,
+            format!(
+                "not counted as received: the same {sum} leaves in {}, so it moved between your \
+                 accounts",
+                place(out)
+            ),
+        ),
+    ]
 }
 
 /// A figure as it adds up: a sum per currency, and the ids behind it.
@@ -585,22 +803,94 @@ fn recurring(gs: &[&Group], first: NaiveDate) -> Option<(Subscription, Option<Pr
     Some((row, change))
 }
 
-/// The groups of class `wanted` due from `today` to `days` after it, soonest first, each with
-/// its due date.
-fn due<'a>(
-    groups: &'a [Group<'a>],
-    wanted: Class,
-    today: NaiveDate,
-    days: u64,
-) -> Vec<(NaiveDate, &'a Group<'a>)> {
-    let until = (today.checked_add_days(Days::new(days))).unwrap_or(NaiveDate::MAX);
-    let mut listed: Vec<(NaiveDate, &Group)> = (groups.iter())
-        .filter(|g| class(g.first().kind) == wanted)
-        .filter_map(|g| Some((g.due()?, g)))
-        .filter(|(due, _)| (today..=until).contains(due))
+/// A bill or a renewal: the groups that ask for one sum of one payee on one day, each from texts
+/// of its own (a bill, the mail that says it is ready, a reminder).
+struct Asked<'a> {
+    /// The day it is due.
+    due: NaiveDate,
+    /// The groups, the earliest first.
+    groups: Vec<&'a Group<'a>>,
+}
+
+impl<'a> Asked<'a> {
+    /// Who asks for it, and what it asks for.
+    fn first(&self) -> &'a Group<'a> {
+        self.groups[0]
+    }
+
+    /// The ids of its entries.
+    fn ids(&self) -> Vec<EntryId> {
+        self.groups.iter().flat_map(|g| g.ids()).collect()
+    }
+}
+
+/// What the groups of class `wanted` ask for, soonest due first.
+fn asked<'a>(groups: &'a [Group<'a>], wanted: Class) -> Vec<Asked<'a>> {
+    let mut all: Vec<Asked> = Vec::new();
+    // By sum and day, so a payee is compared with the few that ask for the same.
+    let mut at: HashMap<(NaiveDate, Money), Vec<usize>> = HashMap::new();
+    for g in groups.iter().filter(|g| class(g.first().kind) == wanted) {
+        let Some(due) = g.due() else {
+            continue;
+        };
+        let alike = at.entry((due, g.amount())).or_default();
+        // Two lines of one text are two bills.
+        let same = |a: &Asked| {
+            same_payee(&a.first().key, &g.key)
+                && !(a.groups.iter().flat_map(|h| h.texts())).any(|t| g.texts().any(|u| t == u))
+        };
+        match alike.iter().find(|&&i| same(&all[i])) {
+            Some(&i) => all[i].groups.push(g),
+            None => {
+                alike.push(all.len());
+                all.push(Asked {
+                    due,
+                    groups: vec![g],
+                });
+            }
+        }
+    }
+    all.sort_by(|a, b| {
+        let key = |x: &Asked| (x.due, x.first().key.clone(), x.first().first().id.clone());
+        key(a).cmp(&key(b))
+    });
+    all
+}
+
+/// Takes the bills that are paid out of `bills`: those of nothing to pay, and for each payment up
+/// to `today`, a group of spending or a sum moved to another account, the bill it pays, which is
+/// the one due nearest to it of those it names the payee and the sum of and that were issued by
+/// then. A payment pays one bill, so the next month's bill of the same sum stays.
+fn unpaid<'a>(bills: Vec<Asked<'a>>, counted: &Counted, today: NaiveDate) -> Vec<Asked<'a>> {
+    let mut by_sum: HashMap<Money, Vec<usize>> = HashMap::new();
+    for (i, bill) in bills.iter().enumerate() {
+        (by_sum.entry(bill.first().amount()).or_default()).push(i);
+    }
+    let mut paid: Vec<bool> = (bills.iter())
+        .map(|b| b.first().amount().minor <= 0)
         .collect();
-    listed.sort_by(|(a, g), (b, h)| (a, &g.key, &g.first().id).cmp(&(b, &h.key, &h.first().id)));
-    listed
+    let payments = (counted
+        .groups
+        .iter()
+        .chain(counted.moved.iter().map(|[out, _]| out)))
+    .filter(|g| class(g.first().kind) == Class::Spending && g.date() <= today);
+    for payment in payments {
+        let pays = (by_sum.get(&payment.amount()).into_iter().flatten())
+            .filter(|&&i| {
+                let bill = &bills[i];
+                !paid[i]
+                    && bill.first().date() <= payment.date()
+                    && (bill.groups.iter()).any(|g| same_payee(&g.key, &payment.key))
+            })
+            .min_by_key(|&&i| (bills[i].due - payment.date()).num_days().unsigned_abs());
+        if let Some(&i) = pays {
+            paid[i] = true;
+        }
+    }
+    (bills.into_iter().zip(paid))
+        .filter(|(_, paid)| !paid)
+        .map(|(bill, _)| bill)
+        .collect()
 }
 
 /// The summary of the month `month` is in, as of `today`, from `entries`: see the module's rules.
@@ -612,25 +902,26 @@ pub fn summarize(entries: &[Entry], month: NaiveDate, today: NaiveDate) -> Summa
 
 /// `summarize` of each of `months`, the entries grouped once.
 pub fn summarize_months(entries: &[Entry], months: &[NaiveDate], today: NaiveDate) -> Vec<Summary> {
-    let (groups, maybe) = groups(entries);
+    let counted = count(entries);
     (months.iter())
-        .map(|&month| month_of(&groups, &maybe, entries.len(), month, today))
+        .map(|&month| month_of(&counted, entries.len(), month, today))
         .collect()
 }
 
-/// `summarize` of `month` from the entries' `groups` and the pairs `maybe` seen twice; `kept`
-/// entries in all.
-fn month_of(
-    groups: &[Group],
-    maybe: &[[&Entry; 2]],
-    kept: usize,
-    month: NaiveDate,
-    today: NaiveDate,
-) -> Summary {
+/// `summarize` of `month` from the entries as `counted`, `kept` of them in all.
+fn month_of(counted: &Counted, kept: usize, month: NaiveDate, today: NaiveDate) -> Summary {
+    let Counted {
+        groups,
+        maybe,
+        moved,
+    } = counted;
     let first = first_of(month);
     let next = (first.checked_add_months(Months::new(1))).unwrap_or(NaiveDate::MAX);
     let in_month = |g: &Group| (first..next).contains(&g.date());
-    let mut dropped = Vec::new();
+    let mut dropped: Vec<Dropped> = (moved.iter())
+        .filter(|both| both.iter().any(in_month))
+        .flat_map(not_counted)
+        .collect();
 
     let mut spent: BTreeMap<Category, Sums> = BTreeMap::new();
     let mut income = Sums::default();
@@ -660,22 +951,26 @@ fn month_of(
         }
     }
 
-    let bills = due(groups, Class::Bill, today, DUE_WITHIN_DAYS)
-        .into_iter()
-        .map(|(due, g)| Bill {
-            payee: g.first().payee.clone(),
-            amount: g.amount(),
-            due,
-            entries: g.ids().collect(),
+    let within = |days: u64| {
+        let until = (today.checked_add_days(Days::new(days))).unwrap_or(NaiveDate::MAX);
+        move |a: &Asked| (today..=until).contains(&a.due)
+    };
+    let bills = (unpaid(asked(groups, Class::Bill), counted, today).into_iter())
+        .filter(within(DUE_WITHIN_DAYS))
+        .map(|bill| Bill {
+            payee: bill.first().first().payee.clone(),
+            amount: bill.first().amount(),
+            due: bill.due,
+            entries: bill.ids(),
         })
         .collect();
-    let renewals = due(groups, Class::Renewal, today, RENEWALS_WITHIN_DAYS)
-        .into_iter()
-        .map(|(renews, g)| Renewal {
-            payee: g.first().payee.clone(),
-            amount: g.amount(),
-            renews,
-            entries: g.ids().collect(),
+    let renewals = (asked(groups, Class::Renewal).into_iter())
+        .filter(within(RENEWALS_WITHIN_DAYS))
+        .map(|plan| Renewal {
+            payee: plan.first().first().payee.clone(),
+            amount: plan.first().amount(),
+            renews: plan.due,
+            entries: plan.ids(),
         })
         .collect();
 
