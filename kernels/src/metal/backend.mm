@@ -1638,7 +1638,7 @@ uint32_t pl_planes_of(larch_dtype t) {
   }
 }
 
-// Refuses planes weights in the ops that never read them (embed, mmvq_verify, fused_proj_add, mmvq_id_mixed): the
+// Refuses planes weights in the ops that never read them (embed, mmvq_silu, mmvq_verify, fused_proj_add): the
 // expert passes (moe_planes) and the dense ones (LARCH_METAL_DENSE_PLANES: mmvq, quant_gemm, dequant and its gemm)
 // take them on their own kernels, and the per-dtype kernel tables run to LARCH_NVFP4.
 void native_weights(const view& w, const char* op) {
@@ -2268,6 +2268,41 @@ larch_status mmvq_silu(larch_stream* vs, const larch_tensor* w_quant, const larc
   });
 }
 
+// `rows` rows of v from row r0 (its first dimension's).
+view rows_of(const view& v, int64_t r0, int64_t rows) {
+  view r = v;
+  r.off += uint64_t(r0) * v.rs;
+  r.rows = r.shape[0] = rows;
+  return r;
+}
+
+// mmvq_verify's kernels (below) on x's rows, which are 16-byte aligned all alike.
+void verify_rows(larch_stream* vs, const view& w, const view& x, const view& b, const view& o) {
+  auto* s = static_cast<mtl_stream*>(vs);
+  const bool one_row = s->dev->fed.verify_one_row;
+  // Q8_0's vv_mmvq1_q8_0 (llama.cpp's layout, from dev) runs one row a call, not mmvq1_each_row's grid: its rows
+  // take the loop below, each on mmvq_rows' one-row Q8_0 route, so each row's bits are a one-row decode's.
+  if (one_row && ks(vs).mmvq1[w.dtype] && w.dtype != LARCH_Q8_0) {
+    mmvq1_each_row(s, w, x, b, o, o.dtype == LARCH_F32 ? 1u : 0u);
+    return;
+  }
+  const id<MTLComputePipelineState> tile = ks(vs).mmvq_st[x.rows > 16 ? 2 : x.rows > 8][w.dtype];
+  const bool wide_loads = w.dtype == LARCH_Q4_K || w.dtype == LARCH_Q5_K;  // uint4 loads of each block
+  if (one_row || !tile || w.cols % ST_UNIT || (wide_loads && w.off % 16) || x.off % 16) {
+    for (int64_t r = 0; r < x.rows; ++r) mmvq_rows(vs, w, rows_of(x, r, 1), b, rows_of(o, r, 1));
+    return;
+  }
+  const uint32_t n = u32(w.rows), k = u32(w.cols), splits = st_splits(n, k, core_count(s, tile));
+  const uint64_t tiles = (n + ST_N - 1) / ST_N;
+  const st_args a{{x.rs, w.rs, o.rs, b.rs, u32(x.rows), n, k, b.b ? 1u : 0u, o.dtype == LARCH_F32 ? 1u : 0u, 1.0f,
+                   0.0f, 0, 0},
+                  splits,
+                  1};
+  const arg unused = input(arg{w.b->buf, 0});
+  const auto [parts, counters] = split_scratch(s, w, splits, x.rows, n, tiles);
+  groups(s, tile, {input(w), input(x), input_or(b, unused), at(o), parts, counters}, a, int64_t(tiles), 32, splits);
+}
+
 // larch.h's verify GEMV on the staged tile: one kernel at every row count, its K split from the shape and the core
 // count alone, so a row's bits never depend on the rows beside it. A drafter's one-row decode runs it too (the engine's
 // check steps), which keeps guessed output exact within that mode. A format or shape the tile does not take (Q4_0,
@@ -2289,33 +2324,13 @@ larch_status mmvq_verify(larch_stream* vs, const larch_tensor* w_quant, const la
       throw unsupported("no staged tile (Apple GPU family 10 and the tensor API)");
     s->check = true;
     if (!x.rows) return;
-    // Q8_0's vv_mmvq1_q8_0 (llama.cpp's layout, from dev) runs one row a call, not mmvq1_each_row's grid: its rows
-    // take the loop below, each on mmvq_rows' one-row Q8_0 route, so each row's bits are a one-row decode's.
-    if (one_row && ks(vs).mmvq1[w.dtype] && w.dtype != LARCH_Q8_0) {
-      mmvq1_each_row(s, w, x, b, o, o.dtype == LARCH_F32 ? 1u : 0u);
+    // The tile takes a 16-byte aligned x. Rows on a stride that is not whole 16 bytes are not all aligned alike, so
+    // each takes the route it would alone.
+    if (x.rows > 1 && x.rs % 16) {
+      for (int64_t r = 0; r < x.rows; ++r) verify_rows(vs, w, rows_of(x, r, 1), b, rows_of(o, r, 1));
       return;
     }
-    const id<MTLComputePipelineState> tile = ks(vs).mmvq_st[x.rows > 16 ? 2 : x.rows > 8][w.dtype];
-    const bool wide_loads = w.dtype == LARCH_Q4_K || w.dtype == LARCH_Q5_K;  // uint4 loads of each block
-    if (one_row || !tile || w.cols % ST_UNIT || (wide_loads && w.off % 16) || x.off % 16) {
-      for (int64_t r = 0; r < x.rows; ++r) {
-        view xr = x, orow = o;
-        xr.rows = orow.rows = 1;
-        xr.off += uint64_t(r) * x.rs;
-        orow.off += uint64_t(r) * o.rs;
-        mmvq_rows(vs, w, xr, b, orow);
-      }
-      return;
-    }
-    const uint32_t n = u32(w.rows), k = u32(w.cols), splits = st_splits(n, k, core_count(s, tile));
-    const uint64_t tiles = (n + ST_N - 1) / ST_N;
-    const st_args a{{x.rs, w.rs, o.rs, b.rs, u32(x.rows), n, k, b.b ? 1u : 0u, o.dtype == LARCH_F32 ? 1u : 0u, 1.0f,
-                     0.0f, 0, 0},
-                    splits,
-                    1};
-    const arg unused = input(arg{w.b->buf, 0});
-    const auto [parts, counters] = split_scratch(s, w, splits, x.rows, n, tiles);
-    groups(s, tile, {input(w), input(x), input_or(b, unused), at(o), parts, counters}, a, int64_t(tiles), 32, splits);
+    verify_rows(vs, w, x, b, o);
   });
 }
 
@@ -2524,6 +2539,14 @@ struct id_mixed {
   uint32_t split;
 };
 
+// An expert pass's weights binding: w's rows, and with a cold part (mmvq_id_mixed on planes) every byte up to its last
+// slot, which lies past a gap that w's own rows would not reach.
+arg experts_of(const view& w, const id_args& a) {
+  arg r = input(w);
+  if (a.split) r.len = std::max(r.len, a.cold + (uint64_t(w.rows) - uint64_t(a.split) * a.n) * w.rs);
+  return r;
+}
+
 // m (mmvq_id_mixed, GGUF rows): ids are the table's experts, which the grouping cuts into tiles as mmvq_id's on one
 // tensor of them does, then points each tile at its expert's place (pl_group_args::remap) in w, the view of every
 // place; the passes bind m's w, whose range holds the cold slots past a gap that w's places alone would not reach.
@@ -2540,7 +2563,7 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
   const int64_t slots = ids.cols, n = o.shape[o.ndim - 1], k = w.cols, pairs = x.rows * slots,
                 experts = m ? m->experts : w.rows / n;
   const bool planes = pl_planes_of(w.dtype) != PL_FORMATS;
-  const arg wb = m ? m->w : input(w);  // the weights' binding: m's covers its cold slots past the gap
+  const arg wb = m ? m->w : experts_of(w, a);  // the weights' binding, which covers the cold slots past the gap
   const int tile = planes ? pl_tile(s, x.rows, pairs, experts) : 0;
   const uint32_t tile_rows = 8u << tile, max_tiles = pl_max_tiles(u32(pairs), u32(experts), tile_rows);
   // LARCH_METAL_MOE_IN_PLACE: a planes gate/up pass of at most 16 rows and at most its tiles' rows reads x's rows in
@@ -2724,14 +2747,6 @@ void moe_staged(mtl_stream* s, const view& w, const view* u, const view& x, cons
   if (weighted) each(s, kk.moe_reduce, {input(part), input(wt), at(o)}, a, n, x.rows);
 }
 
-// `rows` rows of v from row r0 (its first dimension's).
-view rows_of(const view& v, int64_t r0, int64_t rows) {
-  view r = v;
-  r.off += uint64_t(r0) * v.rs;
-  r.rows = r.shape[0] = rows;
-  return r;
-}
-
 // LARCH_METAL_EXPERT_PLANES: mmvq_id's call (u null, no bias) or fused_moe_gate_up's (u up's weights, the same planes
 // dtype) on planes weights, which no other kernel reads, so a call the passes cannot take is UNSUPPORTED (the loader
 // converts only experts of k whole 256-input gathers, n whole 64-row tiles and at most 512 experts). Calls of 1 or 2
@@ -2786,10 +2801,11 @@ void moe_planes(mtl_stream* s, const view& w, const view* u, const view& x, cons
     if (u) {
       const pl_offsets lu = pl_layout(fmt, uint64_t(u->rows), uint64_t(k));
       p.up_plane1 = lu.plane1, p.up_meta = lu.meta;
-      groups(s, kk.pl_gu, {input(x), input(w), input(*u), input(tl), input(rt), at(o)}, p, n / 32, 64, pairs);
+      groups(s, kk.pl_gu, {input(x), experts_of(w, a), input(*u), input(tl), input(rt), at(o)}, p, n / 32, 64, pairs);
       return;
     }
-    groups(s, kk.pl_down, {input(x), input(w), input(tl), input(rt), weighted ? part : at(o)}, p, n / 64, 64, pairs);
+    groups(s, kk.pl_down, {input(x), experts_of(w, a), input(tl), input(rt), weighted ? part : at(o)}, p, n / 64, 64,
+           pairs);
     if (weighted) each(s, kk.moe_reduce, {input(part), input(wt), at(o)}, a, n, x.rows);
     return;
   }
@@ -2816,6 +2832,23 @@ void moe_planes(mtl_stream* s, const view& w, const view* u, const view& x, cons
     moe_staged(s, w, u, rows_of(x, r0, r), rows_of(ids, r0, r), weighted ? rows_of(wt, r0, r) : wt,
                rows_of(o, r0, r), ar, nullptr, sh);
   }
+}
+
+// Q3_K and Q6_K blocks of 64 pairs an expert take the 64 x 32 grouped tile.
+static bool tall_tile(larch_dtype t) { return t == LARCH_Q3_K || t == LARCH_Q6_K; }
+
+// Whether mmvq_id runs these pairs one at a time on a GGUF w, rather than grouped by expert: fused_moe_gate_up asks
+// too, so that it takes the kernel its sequence would.
+// ponytail: grouped only up to k = 1024 MOE_GROUP_T (qwen3moe's 2048); raise MOE_GROUP_T when a model's k does.
+// Drafter mode runs per pair at any other row count, 1-row decode included, so a row's bits never depend on the
+// rows beside it (the engine's check steps send up to 32 rows a call).
+// The tiles walk k in steps (any width). tall_tile's formats fall to the simdgroup tile or mmvq_id_grouped without
+// their 64 x 32 tile, so they count only with one of those two.
+static bool id_per_pair(const mtl_stream* s, larch_dtype t, int64_t k, int64_t experts, int64_t pairs) {
+  const kernels& kk = s->dev->k;
+  const bool tiled = (kk.mmvq_id_mm[0][t] && (!tall_tile(t) || kk.mmvq_id_mm[1][t])) || kk.mmvq_id_mm_sg[t];
+  return s->check || pairs < MOE_GROUP_PAIRS * experts || experts > MOE_ROUTE_MAX ||
+         (k > 1024 * MOE_GROUP_T && !tiled);
 }
 
 // mmvq_id_mixed's id_mixed (above moe_staged) for mmvq_id's kernels: experts (the table's) picks the kernels as
@@ -2874,15 +2907,8 @@ static void id_run(larch_stream* vs, const cpu::mmvq_id_checked& c, const id_mix
     moe_staged(s, sw, nullptr, x, ids, wt, o, a, nullptr, nullptr, m);
     return;
   }
-  // ponytail: grouped only up to k = 1024 MOE_GROUP_T (qwen3moe's 2048); raise MOE_GROUP_T when a model's k does.
-  // Drafter mode runs per pair at any other row count, 1-row decode included, so a row's bits never depend on the
-  // rows beside it (the engine's check steps send up to 32 rows a call).
-  // The tiles walk k in steps (any width). Q3_K and Q6_K blocks of 64 pairs an expert take the 64 x 32 tile, and
-  // without it fall to the simdgroup tile or mmvq_id_grouped below, so they count only with one of those two.
-  const bool tall_fmt = w.dtype == LARCH_Q3_K || w.dtype == LARCH_Q6_K;
-  const bool tiled = (ks(vs).mmvq_id_mm[0][w.dtype] && (!tall_fmt || ks(vs).mmvq_id_mm[1][w.dtype])) ||
-                     ks(vs).mmvq_id_mm_sg[w.dtype];
-  if (s->check || pairs < MOE_GROUP_PAIRS * experts || experts > MOE_ROUTE_MAX || (w.cols > 1024 * MOE_GROUP_T && !tiled)) {
+  const bool tall_fmt = tall_tile(w.dtype);
+  if (id_per_pair(s, w.dtype, w.cols, experts, pairs)) {
     if (s->dev->fed.profile && s->profiled && x.rows >= 2)
       pair_hist(s, ida, ids_rs, u32(x.rows), u32(slots),
                 std::string(s->check ? "check " : "") + dtype_name[w.dtype] + " " + std::to_string(n) + "x" +
@@ -2912,7 +2938,9 @@ static void id_run(larch_stream* vs, const cpu::mmvq_id_checked& c, const id_mix
       each(s, ks(vs).moe_reduce, {input(part), input(wt), at(o)}, a, n, x.rows);
       return;
     }
-    if (id<MTLComputePipelineState> one = narrow ? narrow : ks(vs).mmvq_id1[w.dtype])
+    // vv_mmvq_id1_nvfp4 reads whole 32-bit words, so off 4-byte alignment NVFP4 takes the byte-wise kernel.
+    const bool words = w.dtype != LARCH_NVFP4 || (w.off % 4 == 0 && a.cold % 4 == 0);
+    if (id<MTLComputePipelineState> one = !words ? nil : narrow ? narrow : ks(vs).mmvq_id1[w.dtype])
       groups(s, one, {wa, input(x), ida, input_or(b, at(w)), input_or(wt, at(w)), at(o)}, a, (n + cols - 1) / cols,
              32 * MMVQ1_SG, weighted ? x.rows : pairs);
     else
@@ -3777,9 +3805,8 @@ larch_status fused_moe_gate_up(larch_stream* vs, const larch_tensor* gate_w, con
     }
     if (staged_g || staged_u) throw unsupported("fused_moe_gate_up: the sequence takes the staged passes");
     // mmvq_id's per-pair test, so the fused call takes the kernel the sequence would.
-    const bool per_pair = s->check || pairs < MOE_GROUP_PAIRS * experts || experts > MOE_ROUTE_MAX ||
-                          g.cols > 1024 * MOE_GROUP_T;
-    if (!per_pair || g.dtype != u.dtype || g.rs != u.rs) throw unsupported("fused_moe_gate_up: not one per-pair format");
+    if (!id_per_pair(s, g.dtype, g.cols, experts, pairs) || g.dtype != u.dtype || g.rs != u.rs)
+      throw unsupported("fused_moe_gate_up: not one per-pair format");
     const id<MTLComputePipelineState> narrow = g.cols < 1024 ? ks(vs).moe_gu_n[g.dtype] : nil;
     const id<MTLComputePipelineState> pso = narrow ? narrow : ks(vs).moe_gu[g.dtype];
     if (!pso) throw unsupported("fused_moe_gate_up: no fused kernel for this format");
@@ -4904,7 +4931,7 @@ larch_status sample_prep(larch_stream* vs, const larch_tensor* logits, const lar
   });
 }
 
-// Inkling 2's entries (larch.h ABI 6): the CPU reference's checks, then inkling.metal's kernels.
+// Inkling 2's entries (larch.h ABI 7): the CPU reference's checks, then inkling.metal's kernels.
 
 larch_status short_conv(larch_stream* vs, const larch_tensor* x, const larch_tensor* w, const larch_tensor* dyn,
                          const larch_tensor* residual, const larch_conv_state* state, uint32_t offset,
@@ -4971,9 +4998,12 @@ larch_status depth_mix(larch_stream* vs, const larch_tensor* states, const larch
       throw unsupported("more than " + std::to_string(DEPTH_MAX_STATES) + " states or " +
                         std::to_string(DEPTH_MAX_Q) + " queries");
     const int64_t d = sv.shape[2];
-    // Every state in registers (inkling2's d 2,304: 576 threads) where a thread per 4 columns fits the pipeline.
+    // Every state in registers (inkling2's d 2,304: 576 threads) where a thread per 4 columns fits the pipeline and
+    // there is a thread for each of the sums they reduce (a state's square and its dot with each query).
     const NSUInteger threads = NSUInteger((d / 4 + 31) / 32 * 32);
-    const bool reg = d % 4 == 0 && d / 4 <= DEPTH_REG_THREADS && threads <= ks(vs).depth_mix_reg.maxTotalThreadsPerThreadgroup;
+    const bool reg = d % 4 == 0 && d / 4 <= DEPTH_REG_THREADS &&
+                     threads >= NSUInteger(sv.shape[0] * (qv.rows + 1)) &&
+                     threads <= ks(vs).depth_mix_reg.maxTotalThreadsPerThreadgroup;
     groups(static_cast<mtl_stream*>(vs), reg ? ks(vs).depth_mix_reg : ks(vs).depth_mix, {input(sv), input(qv), at(o)},
            depth_args{sv.rs, qv.rs, o.rs, u32(sv.shape[0]), u32(d), u32(qv.rows)}, sv.shape[1],
            reg ? threads : DEPTH_THREADS);

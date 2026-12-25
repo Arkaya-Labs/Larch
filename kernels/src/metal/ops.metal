@@ -4589,8 +4589,10 @@ kernel void attn_split(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], byte
   // order is meant to remove.
   const uint groups = tgs.x / a.splits, split = tg.x / groups, r = tg.y;
   const head_group h(a, tg.x % groups);
-  uint s = r, n = max(0, at<int>(lens, a.lens_rs, r)), ts = 0, bits = 0;
-  if (a.prefill) {
+  uint s = r, n = 0, ts = 0, bits = 0;
+  if (!a.prefill) {
+    n = uint(max(0, at<int>(lens, a.lens_rs, r)));
+  } else {  // lens holds a sequence's length, not a row's
     uint first = 0;
     for (s = 0; s + 1 < a.seqs && r >= first + uint(at<int>(lens, a.lens_rs, s)); ++s) first += at<int>(lens, a.lens_rs, s);
     n = uint(at<int>(start, a.start_rs, s)) + r - first + 1;

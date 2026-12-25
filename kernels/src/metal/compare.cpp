@@ -54,12 +54,13 @@ static float uniform(float lo, float hi) { return std::uniform_real_distribution
 
 static int64_t block_of(larch_dtype t) {
   return t == LARCH_Q3_K || t == LARCH_Q4_K || t == LARCH_Q5_K || t == LARCH_Q6_K ? 256
+         : t == LARCH_NVFP4                                                           ? 64
          : t >= LARCH_Q8_0 && t <= LARCH_Q5_0                                         ? 32
                                                                                         : 1;
 }
 static int64_t bytes_of(larch_dtype t) {  // per block, or per element for plain types
   static const int64_t b[] = {4, 2, 2, 4, 144, 176, 210, 34, 18, 22, 1, 110};
-  return b[t];
+  return t == LARCH_NVFP4 ? 36 : b[t];
 }
 
 // A tensor's layout and bytes: dense after the first dim, rows `pad` elements (blocks) longer than dense.
@@ -94,7 +95,8 @@ static host make(larch_dtype t, std::vector<int64_t> shape, int64_t pad = 0, flo
       case LARCH_I32: std::memset(e, 0, 4); break;
       default:
         for (int64_t j = 0; j < bytes_of(t); ++j) e[j] = uint8_t(rng());
-        if (t == LARCH_Q6_K) put(e + 208, uniform(-0.01f, 0.01f));
+        if (t == LARCH_NVFP4) for (int j = 0; j < 4; ++j) e[j] = uint8_t(0x30 | (e[j] & 0xF));  // scales 0.5 to 1.9
+        else if (t == LARCH_Q6_K) put(e + 208, uniform(-0.01f, 0.01f));
         else if (t == LARCH_Q3_K) put(e + 108, uniform(-0.01f, 0.01f));  // d follows hmask, qs and scales
         else if (t == LARCH_Q4_K || t == LARCH_Q5_K) put(e, uniform(0, 0.01f)), put(e + 2, uniform(0, 0.01f));
         else put(e, uniform(-0.05f, 0.05f));
@@ -791,6 +793,114 @@ static void split_repeat() {
         if (!differ_runs) std::printf("ok   %s\n", name.c_str());
       }
     }
+  }
+}
+
+// mmvq_verify's row r is the one-row call's bytes (larch.h) whatever x's offset and row stride: 16-byte aligned, only
+// the offset aligned (row 1 then is not), and only some rows aligned.
+static void verify_rows_alone() {
+  struct layout {
+    uint64_t off;
+    int64_t pad;  // k + pad halves a row
+  };
+  constexpr int64_t n = 68, k = 1024;
+  for (const layout l : {layout{256, 8}, layout{256, 3}, layout{262, 1}}) {
+    for (const auto& [q, format] : {std::pair{LARCH_Q3_K, "q3_k"}, std::pair{LARCH_Q8_0, "q8_0"}}) {
+      const both w = up(make(q, {n, k}, 2)), x = up(make(LARCH_F16, {9, k}, l.pad), l.off);
+      const host out = make(LARCH_F32, {9, n}, 7);  // both outputs start as the same bytes, padding included
+      const both all = up(out), one = up(out);
+      const std::string name = std::string("mmvq_verify rows alone ") + format + ", x at " + std::to_string(l.off) +
+                               ", " + std::to_string(l.pad) + " halves past dense";
+      larch_stream* s = sides[1].s;
+      const larch_status st = larch_mmvq_verify(s, &w.t[1], &x.t[1], nullptr, &all.t[1]);
+      if (st == LARCH_ERR_UNSUPPORTED) {
+        std::printf("skip mmvq_verify rows alone: %s\n", larch_last_error(sides[1].dev));
+        return;
+      }
+      CHECK(st == LARCH_OK, "%s: %s", name.c_str(), larch_last_error(sides[1].dev));
+      for (int64_t r = 0; r < 9; ++r) {
+        larch_tensor xr = x.t[1], orow = one.t[1];
+        xr.shape[0] = orow.shape[0] = 1;
+        xr.offset += uint64_t(r * xr.stride[0]) * 2;
+        orow.offset += uint64_t(r * orow.stride[0]) * 4;
+        CHECK(larch_mmvq_verify(s, &w.t[1], &xr, nullptr, &orow) == LARCH_OK, "%s, row %lld: %s", name.c_str(),
+              (long long)r, larch_last_error(sides[1].dev));
+      }
+      const bool agree = down(1, all) == down(1, one);
+      CHECK(agree, "%s: a row differs from that row alone", name.c_str());
+      if (agree) std::printf("ok   %s\n", name.c_str());
+    }
+  }
+}
+
+// fused_moe_gate_up is its sequence's bytes (larch.h) at an expert k over 2,048, where mmvq_id takes the grouped
+// kernels from 4 pairs an expert: 8 experts, 4 slots, at 2 rows (per pair), 8 and 16 (grouped). It may refuse. Runs
+// right after an mmvq, since mmvq_verify puts the stream in drafter mode, which is per pair at any row count.
+static void moe_gate_up_wide() {
+  constexpr int64_t experts = 8, slots = 4, n = 64, k = 3072;
+  for (const auto& [q, format] : {std::pair{LARCH_Q3_K, "q3_k"}, std::pair{LARCH_Q4_K, "q4_k"}}) {
+    const both gate = up(make(q, {experts * n, k})), upw = up(make(q, {experts * n, k}));
+    for (const int64_t rows : {2, 8, 16}) {
+      std::vector<int32_t> routes;
+      for (int64_t r = 0; r < rows; ++r)
+        for (int64_t j = 0; j < slots; ++j) routes.push_back(int32_t((r + 3 * j) % experts));
+      const both x = up(make(LARCH_F16, {rows, k})), ids = up(ints({rows, slots}, routes));
+      const host blank = make(LARCH_F16, {rows, slots, n});
+      const both fused = up(blank), seq = up(blank), g = up(blank), u = up(blank);
+      const std::string name = std::string("fused_moe_gate_up ") + format + " k 3072, " + std::to_string(rows) + " rows";
+      larch_stream* s = sides[1].s;
+      const larch_status st = larch_fused_moe_gate_up(s, &gate.t[1], &upw.t[1], &x.t[1], &ids.t[1], &fused.t[1]);
+      if (st == LARCH_ERR_UNSUPPORTED) {
+        std::printf("ok   %s: refused (%s)\n", name.c_str(), larch_last_error(sides[1].dev));
+        continue;
+      }
+      CHECK(st == LARCH_OK, "%s: %s", name.c_str(), larch_last_error(sides[1].dev));
+      const auto flat = [&](const both& b) {  // silu_mul's [rows x slots, n] view
+        larch_tensor t = b.t[1];
+        t.ndim = 2;
+        t.shape[0] = rows * slots, t.shape[1] = n, t.stride[0] = n, t.stride[1] = 1;
+        return t;
+      };
+      const larch_tensor gt = flat(g), ut = flat(u), ot = flat(seq);
+      CHECK(larch_mmvq_id(s, &gate.t[1], &x.t[1], &ids.t[1], nullptr, nullptr, &g.t[1]) == LARCH_OK &&
+                larch_mmvq_id(s, &upw.t[1], &x.t[1], &ids.t[1], nullptr, nullptr, &u.t[1]) == LARCH_OK &&
+                larch_silu_mul(s, &gt, &ut, &ot) == LARCH_OK,
+            "%s, the sequence: %s", name.c_str(), larch_last_error(sides[1].dev));
+      const bool agree = down(1, fused) == down(1, seq);
+      CHECK(agree, "%s: not the sequence's bytes", name.c_str());
+      if (agree) std::printf("ok   %s\n", name.c_str());
+    }
+  }
+}
+
+// NVFP4 experts at an offset of 2 mod 4 (a GGUF may align to less than 4 bytes), one row a pair: the kernel that reads
+// whole 32-bit words would drop the low address bits, so another one runs.
+static void nvfp4_experts_offset() {
+  constexpr int64_t experts = 4, slots = 2, n = 48, k = 1024;
+  for (const uint64_t off : {256, 258}) {
+    const both w = up(make(LARCH_NVFP4, {experts * n, k}), off), x = up(make(LARCH_F16, {1, k}));
+    const both ids = up(ints({1, slots}, {3, 1})), out = up(make(LARCH_F16, {1, slots, n}));
+    const std::string name = "mmvq_id nvfp4, weights at " + std::to_string(off);
+    run(name, [&](int i) {
+      return larch_mmvq_id(sides[i].s, &w.t[i], &x.t[i], &ids.t[i], nullptr, nullptr, &out.t[i]);
+    });
+    same(name, out, 2e-3, 1e-3);
+  }
+}
+
+// depth_mix where a thread per 4 columns is fewer threads than there are sums to reduce, states x (queries + 1): 16
+// and 7 states of 4 queries at d 64 and 128. d 2,304 is the register kernel's own shape.
+static void depth_mix_small() {
+  struct shape {
+    int64_t states, d, queries;
+  };
+  for (const shape c : {shape{16, 64, 4}, shape{7, 128, 4}, shape{7, 2304, 3}}) {
+    const both st = up(make(LARCH_F32, {c.states, 5, c.d})), q = up(make(LARCH_F32, {c.queries, c.d}, 3));
+    const both out = up(make(LARCH_F32, {5, c.queries, c.d}));
+    const std::string name = "depth_mix " + std::to_string(c.states) + " states x " + std::to_string(c.queries) +
+                             " queries, d " + std::to_string(c.d);
+    run(name, [&](int i) { return larch_depth_mix(sides[i].s, &st.t[i], &q.t[i], &out.t[i]); });
+    same(name, out, 1e-4, 1e-5);
   }
 }
 
@@ -1713,8 +1823,12 @@ static void run_compare() {
   deferred_dequant();
   mmvq_rows();
   mmvq_matrix();
+  moe_gate_up_wide();
   quant_gemm_matrix();
   split_repeat();
+  verify_rows_alone();
+  nvfp4_experts_offset();
+  depth_mix_small();
   mmvq_tiles();
   mmvq_shared_x();
   mmvq_zero_rows();
