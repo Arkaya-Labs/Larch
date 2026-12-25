@@ -199,11 +199,6 @@ impl Theme {
 }
 
 impl Theme {
-    /// Text on `lose`, a dark red in the light themes and a light pink in the dark ones.
-    pub fn on_lose(&self) -> Rgba {
-        if self.dark { self.page } else { rgb(0xffffff) }
-    }
-
     /// The block a print icon sits on: gold on the current page, a quiet wash elsewhere.
     pub fn block(&self, on: bool) -> Rgba {
         match (on, self.dark) {
@@ -234,26 +229,6 @@ pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A Delete button's label reads on its red in every theme: a contrast of at least 4.5, the
-    /// WCAG minimum for text of its size.
-    #[test]
-    fn text_on_danger_reads_in_every_theme() {
-        let light = |c: Rgba| {
-            let part = |v: f32| match v <= 0.04045 {
-                true => v / 12.92,
-                false => ((v + 0.055) / 1.055).powf(2.4),
-            };
-            0.2126 * part(c.r) + 0.7152 * part(c.g) + 0.0722 * part(c.b)
-        };
-        let lights = [Light::Paper, Light::Porcelain, Light::HighContrast].map(Theme::light);
-        let darks = [Dark::Night, Dark::Forest, Dark::Graphite].map(Theme::dark);
-        for th in lights.into_iter().chain(darks) {
-            let (a, b) = (light(th.on_lose()), light(th.lose));
-            let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
-            assert!(contrast >= 4.5, "{:?}: {contrast:.2}", th.lose);
-        }
-    }
 
     #[test]
     fn a_saved_dusk_opens_as_forest() {
