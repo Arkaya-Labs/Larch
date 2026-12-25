@@ -109,6 +109,18 @@ class Join(unittest.TestCase):
             with self.assertRaises(SystemExit, msg=parts):
                 bj.join(parts)
 
+    def test_parts_of_two_setups_refuse(self):
+        # Two servers behind one engine name, another opt-in route, another end-of-text rule: none is one row.
+        setup = {"server": {"model": "m1", "root": "x", "version": "1"}, "ignore_eos": True,
+                 "routes": {"quant_i8": None, "prefill_tc": None, "mixed_graphs": False}}
+        a, b = {**A, **setup}, {**B, **setup}
+        self.assertEqual(bj.join([a, b])["summary"]["requests"], 3)
+        for key, other in (("server", {**setup["server"], "root": "y"}), ("ignore_eos", False),
+                           ("routes", {**setup["routes"], "quant_i8": True})):
+            with self.subTest(key=key), self.assertRaises(SystemExit) as e:
+                bj.join([a, {**b, key: other}])
+            self.assertIn(key, str(e.exception))
+
     def test_main_writes_the_joined_file(self):
         with tempfile.TemporaryDirectory() as d:
             paths = []

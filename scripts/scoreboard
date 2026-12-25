@@ -109,8 +109,9 @@ def startup(d):
 
 def identity(d):
     """What must match between a scripted run and the generated run that clears it: the binary (when results record
-    it), the device and the startup settings."""
-    return d.get("build"), d.get("system_info"), startup(d)
+    it), the device, the opt-in routes (null and absent alike) and the startup settings. Not ignore_eos: `larch bench`
+    records false on every generated run, so comparing it would clear none."""
+    return d.get("build"), d.get("system_info"), json.dumps(d.get("routes"), sort_keys=True), startup(d)
 
 
 def number(v):

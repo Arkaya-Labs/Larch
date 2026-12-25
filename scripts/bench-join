@@ -17,9 +17,10 @@ import pathlib
 import sys
 
 # What every part must share: the same row of the same build (the binary's sha256, llama.cpp's for a driver) on the
-# same machine and device.
+# same machine and device, with the same opt-in routes, end-of-text rule and (an OpenAI engine) server. A key that no part
+# has, as in rows older than it, is the same.
 SAME = ("schema", "engine", "driver", "build", "llama_cpp", "system_info", "mode", "model", "machine", "concurrency",
-        "replay", "cache_prompt", "cancel_rate", "params", "date_string")
+        "replay", "cache_prompt", "cancel_rate", "params", "date_string", "server", "routes", "ignore_eos")
 
 
 def die(msg):

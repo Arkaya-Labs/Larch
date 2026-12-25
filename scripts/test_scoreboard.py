@@ -343,6 +343,14 @@ class Scoreboard(unittest.TestCase):
                            "g.json": {**good, "knob_timeline": [k(512.0)]}})
         self.assertIn("110.0", out)
 
+    def test_a_generated_run_on_other_routes_clears_nothing(self):
+        # As `larch bench` writes them: ignore_eos is false on every generated run and must not count as a difference.
+        off = {"quant_i8": None, "prefill_tc": None, "mixed_graphs": False}
+        rows = {"a.json": {**run("larch", "w2-chats.jsonl", 8, 110.0), "routes": off, "ignore_eos": True}}
+        good = {**gen("w2-chats.jsonl", 8), "routes": off, "ignore_eos": False}
+        self.assertIn("110.0", self.report({**rows, "g.json": good}))
+        self.assertNotIn("110.0", self.report({**rows, "g.json": {**good, "routes": {**off, "quant_i8": True}}}))
+
     def test_results_without_a_build_clear_no_scripted_row(self):
         # Results from before `build` cannot show that one binary ran both: the gate stays shut, never null == null.
         old = {k: v for k, v in run("larch", "w2-chats.jsonl", 8, 110.0).items() if k != "build"}
