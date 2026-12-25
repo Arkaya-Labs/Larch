@@ -15,12 +15,13 @@ pub enum Schedule {
         anchor: DateTime<Utc>,
         seconds: u32,
     },
-    /// Civil time in an IANA timezone on the weekdays `days` names. Rule revision must be
-    /// pinned by the host.
+    /// Civil time in an IANA timezone on the weekdays `days` names.
     Calendar {
         start: NaiveDate,
         time: NaiveTime,
         timezone: Tz,
+        /// The time zone data it was saved with, for information: the installed data computes
+        /// every occurrence, so an update that brings newer data never stops a saved schedule.
         rule_revision: String,
         /// Weekdays it runs on: bit 0 is Monday through bit 6 Sunday; saved before weekdays
         /// existed, every day.
@@ -129,15 +130,6 @@ fn civil(timezone: &Tz, date: NaiveDate, time: NaiveTime) -> Result<DateTime<Utc
         }
     })
 }
-fn check_rules(rule_revision: &str) -> Result<(), String> {
-    if rule_revision != chrono_tz::IANA_TZDB_VERSION {
-        return Err(format!(
-            "timezone rule revision {rule_revision} is unavailable; installed revision is {}",
-            chrono_tz::IANA_TZDB_VERSION
-        ));
-    }
-    Ok(())
-}
 fn after(at: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
     at.checked_add_signed(Duration::nanoseconds(1))
         .ok_or_else(|| "schedule time overflow".into())
@@ -176,11 +168,12 @@ impl Schedule {
                 start,
                 time,
                 timezone,
-                rule_revision,
                 days,
+                ..
             } => {
-                check_rules(rule_revision)?;
-                let mut date = (*start).max(from.with_timezone(timezone).date_naive());
+                // From the day before: a time a DST gap skips at midnight falls on the next day.
+                let day = from.with_timezone(timezone).date_naive();
+                let mut date = (*start).max(day.pred_opt().unwrap_or(day));
                 // Bounded search avoids a corrupt timezone/date causing an unbounded tick.
                 for _ in 0..370 {
                     if on_day(*days, date)? {
@@ -219,10 +212,9 @@ impl Schedule {
                 start,
                 time,
                 timezone,
-                rule_revision,
                 days,
+                ..
             } => {
-                check_rules(rule_revision)?;
                 let mut date = to.with_timezone(timezone).date_naive();
                 for _ in 0..370 {
                     if date < *start {
@@ -239,6 +231,21 @@ impl Schedule {
                 Err("calendar search bound exceeded".into())
             }
         }
+    }
+    /// The occurrence a stored cursor `at` stands for. A cursor is saved as an exact occurrence;
+    /// one that is none was computed with older time zone data, which put it an hour off, say, and
+    /// stands for the nearest: read as it is, that day would be passed over or wait for the next.
+    fn meant(&self, at: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
+        let next = self.next_at_or_after(at)?;
+        if next == Some(at) {
+            return Ok(at);
+        }
+        Ok(self
+            .latest_at_or_before(at)?
+            .into_iter()
+            .chain(next)
+            .min_by_key(|near| near.signed_duration_since(at).abs())
+            .unwrap_or(at))
     }
     /// The occurrences in `[from, to)` as one missed span, counted without starting any.
     fn span(
@@ -673,12 +680,8 @@ impl SqliteStore {
         let schedule: Schedule = serde_json::from_str(&row.1).map_err(db_error)?;
         let policy: Policy = serde_json::from_str(&row.2).map_err(db_error)?;
         let definition: WorkflowDefinition = serde_json::from_str(&row.3).map_err(db_error)?;
-        let Some(next_due) = row.4 else {
-            tx.commit().map_err(db_error)?;
-            return Ok(Vec::new());
-        };
-        let stored = parse_time(&next_due)?;
-        let mut cursor = stored;
+        let stored = row.4.as_deref().map(parse_time).transpose()?;
+        let mut cursor = stored.map(|at| schedule.meant(at)).transpose()?;
         // The wall clock ran back past the last pump (a bad RTC, a manual change, a VM restore):
         // the cursor sits in a false future, so resume from now instead of staying silent.
         let rewound = row
@@ -688,13 +691,20 @@ impl SqliteStore {
             .transpose()?
             .is_some_and(|at| at > now);
         if rewound {
+            // A one-time schedule the wrong clock already used up is due again too.
             if let Some(at) = schedule.next_at_or_after(now)? {
-                cursor = cursor.min(at);
+                cursor = Some(cursor.map_or(at, |cursor| cursor.min(at)));
             }
-            forget_misses_from(&tx, &schedule, id, cursor)?;
+            if let Some(from) = cursor {
+                forget_misses_from(&tx, &schedule, id, from)?;
+            }
         }
+        let Some(cursor) = cursor else {
+            tx.commit().map_err(db_error)?;
+            return Ok(Vec::new());
+        };
         if cursor > now {
-            if rewound {
+            if rewound || Some(cursor) != stored {
                 advance(&tx, id, expected_revision, Some(cursor), now)?;
             }
             tx.commit().map_err(db_error)?;
@@ -781,7 +791,7 @@ impl SqliteStore {
         let next = schedule.next_at_or_after(due.next_from)?;
         // A full queue that keeps its cursor leaves the revision alone, so client edits never race
         // a tick that changed nothing.
-        if rewound || next != Some(stored) {
+        if rewound || next != stored {
             advance(&tx, id, expected_revision, next, now)?;
         }
         tx.commit().map_err(db_error)?;
@@ -798,7 +808,7 @@ impl SqliteStore {
             let mut stmt = self
                 .connection
                 .prepare(
-                    "SELECT id,revision,next_due,pumped_at FROM schedules WHERE enabled=1 ORDER BY id",
+                    "SELECT id,revision,next_due,pumped_at,schedule FROM schedules WHERE enabled=1 ORDER BY id",
                 )
                 .map_err(db_error)?;
             let rows = stmt
@@ -808,15 +818,26 @@ impl SqliteStore {
                         r.get::<_, i64>(1)?,
                         r.get::<_, Option<String>>(2)?,
                         r.get::<_, Option<String>>(3)?,
+                        r.get::<_, String>(4)?,
                     ))
                 })
                 .map_err(db_error)?;
             let mut due = Vec::new();
             for row in rows {
-                let (id, revision, next, pumped) = row.map_err(db_error)?;
+                let (id, revision, next, pumped, schedule) = row.map_err(db_error)?;
                 let next_due = next.as_deref().map(parse_time).transpose()?;
                 let rewound = pumped.as_deref().map(parse_time).transpose()?;
-                if next_due.is_some_and(|at| at <= now) || rewound.is_some_and(|at| at > now) {
+                // A cursor from older time zone data is set right before it comes due: it may
+                // stand for an earlier instant. One that cannot be read fails in its own pump.
+                let moved = |at| {
+                    serde_json::from_str::<Schedule>(&schedule)
+                        .map_err(db_error)
+                        .and_then(|schedule| schedule.meant(at))
+                        .is_ok_and(|meant| meant != at)
+                };
+                if next_due.is_some_and(|at| at <= now || moved(at))
+                    || rewound.is_some_and(|at| at > now)
+                {
                     due.push((id, unsigned_integer(revision)?));
                 }
             }
@@ -899,11 +920,11 @@ impl SqliteStore {
             .optional()
             .map_err(db_error)?;
         let mut due = row.as_ref().and_then(|r| r.1.clone());
-        if let Some((schedule, Some(stored))) = row.filter(|_| enabled)
-            && parse_time(&stored)? < now
-        {
+        if let Some((schedule, Some(stored))) = row.filter(|_| enabled) {
             let schedule: Schedule = serde_json::from_str(&schedule).map_err(db_error)?;
-            if let Some(at) = schedule.next_at_or_after(now)? {
+            if schedule.meant(parse_time(&stored)?)? < now
+                && let Some(at) = schedule.next_at_or_after(now)?
+            {
                 due = Some(at.to_rfc3339());
             }
         }
@@ -1406,13 +1427,17 @@ fn forget_misses_from(
         .optional()
         .map_err(db_error)?;
     if let Some((first, reason)) = straddling {
-        let span = schedule
-            .span(parse_time(&first)?, from, &reason)?
-            .ok_or("missed span has no occurrence")?;
-        tx.execute(
-            "UPDATE missed_occurrences SET last_at=?1,count=?2 WHERE schedule_id=?3 AND first_at=?4",
-            params![stamp(span.last), sql_integer(span.count)?, id, first],
-        )
+        match schedule.span(parse_time(&first)?, from, &reason)? {
+            Some(span) => tx.execute(
+                "UPDATE missed_occurrences SET last_at=?1,count=?2 WHERE schedule_id=?3 AND first_at=?4",
+                params![stamp(span.last), sql_integer(span.count)?, id, first],
+            ),
+            // Newer time zone data moved its occurrences to `from` or after.
+            None => tx.execute(
+                "DELETE FROM missed_occurrences WHERE schedule_id=?1 AND first_at=?2",
+                params![id, first],
+            ),
+        }
         .map_err(db_error)?;
     }
     Ok(())

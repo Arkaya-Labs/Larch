@@ -720,3 +720,24 @@ fn a_run_under_way_goes_before_an_earlier_occurrence_a_clock_change_added() {
     drop(s);
     let _ = std::fs::remove_file(file);
 }
+
+/// A clock three days ahead for one tick passes a one-time schedule over; its real time still
+/// comes, once.
+#[test]
+fn a_one_time_schedule_survives_a_clock_that_ran_ahead() {
+    let once = Schedule::Once { at: hour(1) };
+    let (mut s, file) = store_with(once, Policy::default());
+    assert!(s.pump_due(hour(0), 100).unwrap().is_empty());
+    assert!(pumped(&mut s, hour(72)).is_empty());
+    assert_eq!(s.list_schedules().unwrap()[0].next_due, None);
+    s.pump_due(hour(0) + Duration::minutes(1), 100).unwrap();
+    assert!(missed(&s).is_empty(), "its time has not come");
+    assert_eq!(pumped(&mut s, hour(1)), vec![hour(1)]);
+    // The clock is ahead again after it ran: it is not run twice.
+    s.pump_due(hour(72), 100).unwrap();
+    s.pump_due(hour(0), 100).unwrap();
+    assert!(pumped(&mut s, hour(1)).is_empty());
+    assert_eq!(s.list().unwrap().len(), 1);
+    drop(s);
+    let _ = std::fs::remove_file(file);
+}
