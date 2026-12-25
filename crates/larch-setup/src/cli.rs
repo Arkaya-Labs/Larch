@@ -959,6 +959,11 @@ pub fn run() -> Result<()> {
         _ => mutate(&args, command, &roots, &root, None, interactive),
     }
 }
+/// Whether an earlier run was stopped part way, so `recover` has something to finish or undo: the
+/// installer window asks before it shows what is installed.
+pub fn unfinished() -> bool {
+    larch_fetch::install_root().is_ok_and(|root| files::unfinished(&root))
+}
 /// Starts the installed app, as `update --relaunch-app` does: the installer window's last button.
 pub fn open_app() -> Result<()> {
     let root = larch_fetch::install_root().map_err(|e| Error::Refused(e.to_string()))?;
