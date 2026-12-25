@@ -2113,6 +2113,25 @@ static int mixed_bytes(const side& x) {
   return wrong;
 }
 
+// mmvq_id_mixed's cases of k 768 again with a gap after each entry of the expert table, which larch.h allows: the
+// reference's result, or UNSUPPORTED from a GPU backend whose kernels index the table packed. Never another expert's
+// rows.
+static int strided_table(const side& ref, const side& dut, bool may_refuse) {
+  int wrong = 0, refused = 0;
+  for (test c : tests) {
+    if (c.want != LARCH_OK || c.name.compare(0, 14, "mmvq_id_mixed ") || c.args[0].shape[1] != 768) continue;
+    c.name += ", a strided table";
+    pad_rows(c.args[2], 1);
+    std::vector<bytes> after;
+    if (may_refuse && run_on(dut, c, after) == LARCH_ERR_UNSUPPORTED)
+      ++refused;
+    else
+      wrong += check(ref, dut, c);
+  }
+  if (refused) std::printf("ops: %d mixed calls with a strided expert table: refused UNSUPPORTED\n", refused);
+  return wrong;
+}
+
 // A split layer read in place (CUDA): mmvq_id_mixed with the cold experts at the hot ones' dtype in a range of
 // page-locked host memory (larch_buffer_alloc_host, larch_buffer_wrap_host), the hot ones, table, x, ids and weights
 // on the device, gives mmvq_id's bytes on one device tensor holding every expert, for every row. At 1 and 4 rows (decode
@@ -2865,6 +2884,7 @@ int main() {
   }
   int wrong = 0;
   for (const test& c : tests) wrong += check(ref, dut, c);
+  wrong += strided_table(ref, dut, props.backend != LARCH_BACKEND_CPU);
   wrong += mixed_bytes(ref) + mixed_store(ref) + store_route(ref, true);
   // The store route on the device: Metal must run it, CUDA lacks it, and the fast CPU device runs the reference's.
   wrong += store_route(dut, props.backend == LARCH_BACKEND_METAL || props.backend == LARCH_BACKEND_CPU);

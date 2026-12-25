@@ -1547,11 +1547,18 @@ static void mmvq_id_issue(const stream& s, const view& w, const view& wc, const 
   G == 16 ? go(mmvq_id_k<T, TC, 16>) : go(mmvq_id_k<T, TC, 32>);
 }
 
+// ponytail: the kernels index the expert table as packed, so one with gaps between its entries, which larch.h allows, is
+// refused; give mmvq_id_k and moe_tiles its stride when a caller lays one out so.
+static void packed_table(const view& table) {
+  if (table.p && table.ld != 1) throw failure{LARCH_ERR_UNSUPPORTED, "an expert table with a stride"};
+}
+
 // The checked mmvq_id or mmvq_id_mixed call on s: a quant w, and for the second cold experts at w's dtype (a split
 // layer's host experts, read in place) or Q2_K (a repacked layer's).
 static void mmvq_id_run(const stream& s, const view& w, const view& wc, const view& table, const view& x,
                         const view& ids, const view& b, const view& wt, const view& o) {
   aligned({w, wc, table, x, ids, b, wt, o});
+  packed_table(table);
   if (table.p && wc.dtype != LARCH_Q2_K && wc.dtype != w.dtype)
     throw failure{LARCH_ERR_UNSUPPORTED, "cold experts other than Q2_K or the hot experts' dtype"};
   if (!x.rows) return;
@@ -2675,6 +2682,7 @@ larch_status mmvq_id_i8(larch_stream* vs, const larch_tensor* w_hot, const larch
     const view w = c.id.w, wc = c.cold, table = c.table, x = c.id.x, ids = c.id.ids, wt = c.id.weights,
                o = c.id.out;
     aligned({w, wc, table, x, ids, wt, o});
+    packed_table(table);
     // Refuse before the empty-row return, so the answer does not depend on the row count.
     if (!(s.quant_i8_id >> w.dtype & 1) || w.cols % 128 || !c.id.ids.cols)
       throw failure{LARCH_ERR_UNSUPPORTED, "INT8 grouped expert dtype, k or slots"};
