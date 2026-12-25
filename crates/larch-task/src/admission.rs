@@ -1085,46 +1085,77 @@ impl SqliteStore {
         definition.validate()?;
         Ok(definition)
     }
-    /// Reject deletion when a live run, child, occurrence, pin or receipt still refers to it.
+    /// Deletes a settled run and, in the same transaction, the settled helpers it used: they show
+    /// nothing of their own once it is gone. Refused while one of them is live or an occurrence,
+    /// a pin or a permit outside its attempts still refers to it.
     pub fn delete_run(&mut self, run_id: &str) -> Result<(), String> {
         let _guard = crate::artifacts::lock().map_err(db_error)?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
-        let state = read_run(&tx, run_id)?;
-        if !state.status.terminal()
-            || state.effects.values().any(|effect| {
-                matches!(
-                    effect.status,
-                    crate::types::EffectStatus::Intent | crate::types::EffectStatus::Uncertain
-                )
-            })
+        if root_for(&tx, run_id)? != run_id {
+            return Err(
+                "this run is a helper of another run: delete that one, and this one goes with it"
+                    .into(),
+            );
+        }
+        let mut runs = vec![run_id.to_owned()];
         {
-            return Err("run is active or has uncertain effects".into());
+            let mut stmt = tx
+                .prepare("SELECT child_id FROM children WHERE parent_id=?1")
+                .map_err(db_error)?;
+            for child in stmt.query_map([run_id], |r| r.get(0)).map_err(db_error)? {
+                runs.push(child.map_err(db_error)?);
+            }
         }
-        let referenced: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM artifact_pins WHERE run_id=?1 UNION ALL SELECT 1 FROM children WHERE parent_id=?1 OR child_id=?1 UNION ALL SELECT 1 FROM occurrences WHERE run_id=?1 UNION ALL SELECT 1 FROM budget_receipts WHERE run_id=?1 UNION ALL SELECT 1 FROM admission_permits WHERE root_id=?1)",
-                [run_id],
-                |r| r.get(0),
-            )
-            .map_err(db_error)?;
-        if referenced {
-            return Err("run is still referenced".into());
+        for id in &runs {
+            let state = read_run(&tx, id)?;
+            if !state.status.terminal()
+                || state.effects.values().any(|effect| {
+                    matches!(
+                        effect.status,
+                        crate::types::EffectStatus::Intent | crate::types::EffectStatus::Uncertain
+                    )
+                })
+            {
+                return Err(if id == run_id {
+                    "run is active or has uncertain effects".into()
+                } else {
+                    format!("helper {id} of this run is active or has uncertain effects")
+                });
+            }
+            let referenced: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM artifact_pins WHERE run_id=?1 UNION ALL SELECT 1 FROM occurrences WHERE run_id=?1 UNION ALL SELECT 1 FROM admission_permits WHERE root_id=?1 AND substr(id,1,9)<>'dispatch:')",
+                    [id],
+                    |r| r.get(0),
+                )
+                .map_err(db_error)?;
+            if referenced {
+                return Err("run is still referenced".into());
+            }
         }
-        tx.execute("DELETE FROM execution_plans WHERE run_id=?1", [run_id])
-            .map_err(db_error)?;
-        tx.execute("DELETE FROM events WHERE run_id=?1", [run_id])
-            .map_err(db_error)?;
-        tx.execute("DELETE FROM step_stats WHERE run_id=?1", [run_id])
-            .map_err(db_error)?;
-        tx.execute("DELETE FROM commands WHERE run_id=?1", [run_id])
-            .map_err(db_error)?;
-        tx.execute("DELETE FROM admission_roots WHERE id=?1", [run_id])
-            .map_err(db_error)?;
-        tx.execute("DELETE FROM runs WHERE id=?1", [run_id])
-            .map_err(db_error)?;
+        // Rows that refer to others go before them.
+        for table in ["child_messages", "child_origins", "children"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE parent_id=?1"), [run_id])
+                .map_err(db_error)?;
+        }
+        for id in &runs {
+            for sql in [
+                "DELETE FROM execution_plans WHERE run_id=?1",
+                "DELETE FROM events WHERE run_id=?1",
+                "DELETE FROM step_stats WHERE run_id=?1",
+                "DELETE FROM commands WHERE run_id=?1",
+                "DELETE FROM budget_receipts WHERE run_id=?1",
+                "DELETE FROM task_outbox WHERE kind='start' AND payload=?1",
+                "DELETE FROM admission_permits WHERE root_id=?1",
+                "DELETE FROM admission_roots WHERE id=?1",
+                "DELETE FROM runs WHERE id=?1",
+            ] {
+                tx.execute(sql, [id]).map_err(db_error)?;
+            }
+        }
         tx.commit().map_err(db_error)?;
         Ok(())
     }
