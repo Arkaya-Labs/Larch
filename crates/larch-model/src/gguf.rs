@@ -4,7 +4,7 @@
 // ponytail: typed arrays (`Vec<u8>`, `Vec<String>`, ...) would bring that to about 1x; it changes the
 // `Value` API the tokenizer reads.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -21,7 +21,7 @@ pub mod code {
     pub const UTF8: u16 = 5;
     pub const TENSOR: u16 = 6;
     pub const ALIGNMENT: u16 = 7;
-    /// A model key missing or out of range (offset 0).
+    /// A model key missing or out of range (offset 0), or a key given twice (the second's end).
     pub const KEY: u16 = 8;
     /// A tensor the model needs is missing (offset 0).
     pub const MISSING_TENSOR: u16 = 9;
@@ -273,7 +273,9 @@ impl Gguf {
         for _ in 0..n_kv {
             let key = r.string()?;
             let ty = r.u32()?;
-            kv.insert(key, r.value(ty)?);
+            if kv.insert(key, r.value(ty)?).is_some() {
+                return Err(r.bad(code::KEY));
+            }
         }
         let mut tensors = Vec::new();
         for _ in 0..n_tensors {
@@ -327,6 +329,7 @@ impl Gguf {
                 return Err(LoadError::BadGguf(code::TENSOR, start.unwrap_or(u64::MAX)));
             }
         }
+        one_of_each_name(&tensors)?;
         Ok(Gguf {
             kv,
             tensors,
@@ -342,6 +345,16 @@ impl Gguf {
     /// The tensor named `name`.
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
         self.tensors.iter().find(|t| t.name == name)
+    }
+}
+
+/// Refuses two tensors of one name, as llama.cpp does: a lookup would take one of them with no word
+/// of the other.
+fn one_of_each_name(tensors: &[TensorInfo]) -> Result<(), LoadError> {
+    let mut seen = HashSet::with_capacity(tensors.len());
+    match tensors.iter().find(|t| !seen.insert(t.name.as_str())) {
+        Some(t) => Err(LoadError::BadGguf(code::TENSOR, t.offset)),
+        None => Ok(()),
     }
 }
 
@@ -426,6 +439,7 @@ impl ModelFile {
             if key(&g, "split.tensors.count").transpose()? != Some(g.tensors.len() as u64) {
                 return Err(bad);
             }
+            one_of_each_name(&g.tensors)?;
         }
         Ok((ModelFile { parts, at: 0 }, g))
     }
