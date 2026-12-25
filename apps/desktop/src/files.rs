@@ -604,18 +604,18 @@ pub fn unsaved_edit(data: &Path) -> Option<PathBuf> {
         .max()
 }
 
-/// Whether a quit has to wait for an edit in the file panel: the window then comes forward and
-/// asks, and quits on a yes. For a Quit that reached no window, as with it minimised.
+/// Whether a quit has something to ask first (`Ecl::asks_to_end`): the window then comes forward
+/// and asks, and quits on a yes. For a Quit that reached no window, as with it minimised.
 pub fn quit_asks(cx: &mut App) -> bool {
     let windows = cx.windows().into_iter();
     windows.filter_map(|w| w.downcast::<Ecl>()).any(|w| {
         let asks = w.update(cx, |s, w, cx| {
-            let held = s.file_held(cx);
-            if held {
+            let asks = s.asks_to_end(cx);
+            if asks {
                 w.activate_window();
-                s.ask_unsaved("Quit", w, cx, |_, _, cx| cx.quit());
+                s.ask_to_end("Quit", w, cx, |_, cx| cx.quit());
             }
-            held
+            asks
         });
         asks.unwrap_or(false)
     })

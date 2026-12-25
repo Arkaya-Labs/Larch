@@ -1083,16 +1083,16 @@ impl Ecl {
                 }
             }),
         ];
-        // The title bar's close with an unsaved edit in the file panel asks first, and closes
-        // only on a yes.
+        // The title bar's close asks first about an unsaved edit in the file panel and what is
+        // going, and closes only on a yes.
         let me = cx.entity().downgrade();
         window.on_window_should_close(cx, move |w, cx| {
             me.update(cx, |s, cx| {
-                let dirty = s.file_held(cx);
-                if dirty {
-                    s.ask_unsaved("Close", w, cx, |_, w, _| w.remove_window());
+                let asks = s.asks_to_end(cx);
+                if asks {
+                    s.ask_to_end("Close", w, cx, |w, _| w.remove_window());
                 }
-                !dirty
+                !asks
             })
             .unwrap_or(true)
         });
@@ -1539,31 +1539,86 @@ impl Ecl {
         crate::update::offer(self.install.as_ref()?, self.found.as_ref()?)
     }
 
+    /// What ending the app would stop now, in words: replies, task runs, downloads and faster
+    /// versions being made. None of them goes on by itself at the next start.
+    fn would_stop(&self) -> Option<String> {
+        let replies = self.threads.values().filter(|t| t.live).count();
+        going(
+            replies,
+            self.tasks.running(),
+            self.dls.len(),
+            self.fasters.len(),
+        )
+    }
+
+    /// Asks `question` before `verb` (Quit, Close or Restart) stops `going`, and runs `then` on a
+    /// yes.
+    fn ask_going(
+        &self,
+        question: &str,
+        verb: &str,
+        going: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let doing = match verb {
+            "Quit" => "Quitting",
+            "Close" => "Closing",
+            _ => "Restarting",
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            question,
+            Some(&format!("{doing} now stops {going}.")),
+            &[verb, "Not now"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                this.update_in(cx, then).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Whether the app has something to ask before it ends: an unsaved edit, or what `would_stop`
+    /// says. The demo's replies and downloads are only drawn.
+    pub fn asks_to_end(&self, cx: &App) -> bool {
+        self.file_held(cx) || (self.core.is_some() && self.would_stop().is_some())
+    }
+
+    /// Runs `then`, which ends the app, once the user agrees to what that stops and to drop an
+    /// unsaved edit. The edit comes last: a no to either keeps it.
+    pub fn ask_to_end(
+        &mut self,
+        verb: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Window, &mut App) + 'static,
+    ) {
+        let end = move |s: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
+            s.ask_unsaved(verb, w, cx, move |_, w, cx| then(w, cx))
+        };
+        match self.would_stop().filter(|_| self.core.is_some()) {
+            Some(g) => self.ask_going(&format!("{verb} Larch?"), verb, &g, window, cx, end),
+            None => end(self, window, cx),
+        }
+    }
+
     /// Hands over to Larch Setup, which installs once this app has quit and then opens it again.
-    /// Quitting stops replies, task runs, downloads and faster versions being made, and none goes
-    /// on by itself after the restart, so it asks first while any is going.
+    /// It asks first while anything is going (`would_stop`).
     pub fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.file_unsaved(cx) {
             return;
         }
-        let replies = self.threads.values().filter(|t| t.live).count();
-        let runs = self.tasks.running();
-        let Some(going) = going(replies, runs, self.dls.len(), self.fasters.len()) else {
+        let Some(going) = self.would_stop() else {
             return self.update_now(cx);
         };
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            "Restart Larch to update?",
-            Some(&format!("Restarting now stops {going}.")),
-            &["Restart", "Not now"],
-            cx,
-        );
-        cx.spawn(async move |this, cx| {
-            if answer.await == Ok(0) {
-                this.update(cx, |s, cx| s.update_now(cx)).ok();
-            }
-        })
-        .detach();
+        let question = "Restart Larch to update?";
+        self.ask_going(question, "Restart", &going, window, cx, |s, _, cx| {
+            s.update_now(cx)
+        });
     }
 
     fn update_now(&mut self, cx: &mut Context<Self>) {
@@ -8330,11 +8385,11 @@ impl Render for Ecl {
             .track_focus(&self.focus)
             .on_action(cx.listener(|s, _: &NewChat, w, cx| s.new_chat(w, cx)))
             .on_action(cx.listener(|s, _: &SaveFile, _, cx| s.save_file(false, cx)))
-            // A quit with an unsaved edit in the file panel asks first; any other goes on to
-            // the app's own handler.
+            // A quit with something to ask about asks first; any other goes on to the app's own
+            // handler.
             .on_action(cx.listener(|s, _: &Quit, w, cx| {
-                if s.file_held(cx) {
-                    s.ask_unsaved("Quit", w, cx, |_, _, cx| cx.quit())
+                if s.asks_to_end(cx) {
+                    s.ask_to_end("Quit", w, cx, |_, cx| cx.quit())
                 } else {
                     cx.propagate()
                 }
@@ -8824,6 +8879,38 @@ mod tests {
                 assert_eq!(typed(s, cx), "hello");
             });
         }
+    }
+
+    /// Quit and the title bar's close say what they would stop, a download with nothing else going
+    /// too, and ask of an unsaved edit after that. The demo has nothing to stop.
+    #[gpui::test]
+    fn a_quit_names_what_it_would_stop(cx: &mut gpui::TestAppContext) {
+        let (app, dir, cx) = no_model(cx, "quit", vec![]);
+        app.update_in(cx, |s, w, cx| {
+            s.threads.clear();
+            s.tasks.replace(vec![]);
+            s.dls.clear();
+            assert!(!s.asks_to_end(cx));
+            s.fasters.insert("a.gguf".into(), (0.5, 60.));
+            assert!(s.asks_to_end(cx));
+            s.ask_to_end("Quit", w, cx, |_, _| panic!("not before a yes"));
+        });
+        let asked = (
+            "Quit Larch?",
+            "Quitting now stops a faster version being made.",
+        );
+        let (title, stops) = cx.pending_prompt().expect("it asks");
+        assert_eq!((&*title, &*stops), asked);
+        cx.simulate_prompt_answer("Not now");
+        cx.run_until_parked();
+        assert!(cx.cx.update(crate::files::quit_asks));
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Not now");
+        app.update_in(cx, |s, _, cx| {
+            s.core = None;
+            assert!(!s.asks_to_end(cx));
+        });
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// An MCP tool's confirm names its server and tool; a built-in's keeps its own question.
