@@ -179,7 +179,7 @@ pub fn button(
         ),
         Btn::Ghost => (th.card.into(), th.ink.into(), th.line.into()),
         Btn::Light => (gpui::white(), gpui::black(), gpui::white()),
-        Btn::Danger => (th.lose.into(), gpui::white(), th.lose.into()),
+        Btn::Danger => (th.lose.into(), th.on_lose().into(), th.lose.into()),
     };
     let hover = if kind == Btn::Ghost || kind == Btn::Outline {
         fade(th.accent, 0.08)
