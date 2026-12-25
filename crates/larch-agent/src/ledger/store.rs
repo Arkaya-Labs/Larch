@@ -6,23 +6,19 @@
 //! A refresh (`Store::refresh`) is one operation: a source whose text's SHA-256 is unchanged is
 //! skipped, a new or changed one (or one whose last read failed) is read and its entries replace
 //! the old ones, and a source no longer there loses its entries. A read that fails keeps the
-//! entries of the last good one, and says why (`SourceRecord::failed`) until a read succeeds.
-//!
-//! What a refresh changed goes to `pending.jsonl` first, one synced line a refresh, and from there
-//! into the two files, which are staged, then renamed, entries first; then `pending.jsonl` goes.
-//! Opening the store applies its lines to the two files. They hold whole records with their
-//! entries, so applying one again changes nothing, and a crash anywhere in a write, or a page
-//! opened during it, finds the store as before the refresh or as after it.
-//!
-//! A mailbox is stored in as many refreshes as it has batches of messages. Writing a large store
-//! whole for each would write it the square of its size over, so one over `WHOLE_BYTES` is written
-//! whole only once `pending.jsonl` is half its size, or at the next refresh that changes nothing,
-//! or when the store closes.
-//!
-//! An earlier build had no `pending.jsonl`, and its crash between the two renames left
-//! `sources.json` behind `entries.jsonl`. Opening the store finds each source whose entries
+//! entries of the last good one, and says why (`SourceRecord::failed`) until a read succeeds. Both
+//! files are staged first, then renamed, entries first. A crash between the two renames leaves
+//! `sources.json` behind `entries.jsonl`; opening the store then finds each source whose entries
 //! disagree with its record (`Store::torn`), hides those entries, and reads the source again at
 //! the next refresh.
+//!
+//! A mailbox is stored in as many refreshes as it has batches of messages. Writing a large store
+//! whole for each would write it the square of its size over, so one over `WHOLE_BYTES` gets what a
+//! refresh changed appended to `pending.jsonl`, one synced line a refresh, and is written whole
+//! once that file is half its size, or at the next refresh that changes nothing, or when the store
+//! closes. Opening the store applies the lines to the two files. They hold whole records with
+//! their entries, so applying one again changes nothing, and a crash anywhere in a write leaves
+//! the store as before the refresh or as after it.
 //!
 //! A line that does not read is reported with its number (`StoreError::Corrupt`) and the files
 //! are left as they are: nothing is dropped to get past it.
@@ -215,8 +211,8 @@ impl Store {
     /// The store in `data_dir`'s `dashboard` folder, empty when it has no files yet. Opening
     /// writes nothing.
     pub fn open(data_dir: &Path) -> Result<Store, StoreError> {
-        /// How long to wait before each new read of a store that looks torn. A refresh may have
-        /// begun and ended a write between the reads of the files; what a crash tore stays.
+        /// How long to wait before each new read of a store that looks torn. A refresh may be
+        /// between its two renames, a moment that passes; what a crash tore stays.
         const AGAIN_MS: [u64; 3] = [5, 20, 50];
         let mut store = Store::read(data_dir)?;
         for wait in AGAIN_MS {
@@ -276,9 +272,9 @@ impl Store {
         &self.sources
     }
 
-    /// Sources whose entries disagreed with their record when the store opened, as after an earlier
-    /// build's crash between the two renames of a refresh: their entries are hidden, and the next
-    /// refresh that sees them reads them again.
+    /// Sources whose entries disagreed with their record when the store opened, as after a crash
+    /// between the two renames of a refresh: their entries are hidden, and the next refresh that
+    /// sees them reads them again.
     pub fn torn(&self) -> &[Origin] {
         &self.torn
     }
@@ -396,12 +392,20 @@ impl Store {
             self.settle()?;
             return Ok(done);
         }
-        self.pending = append(&self.dir, self.pending, &change)?;
-        self.appended = true;
+        let small = self.pending == 0 && self.whole <= WHOLE_BYTES;
+        match small {
+            true => save(&self.dir, &entries, &sources)?,
+            false => {
+                self.pending = append(&self.dir, self.pending, &change)?;
+                self.appended = true;
+            }
+        }
         let (entries, torn) = reconcile(entries, &sources);
         self.at = places(&sources);
         (self.entries, self.sources, self.torn) = (entries, sources, torn);
-        if self.whole <= WHOLE_BYTES || self.pending * 2 >= self.whole {
+        if small {
+            self.whole = size(&self.dir);
+        } else if self.pending * 2 >= self.whole {
             self.settle()?;
         }
         Ok(done)
@@ -815,11 +819,9 @@ fn change(line: &[u8]) -> Result<Change, String> {
     serde_json::from_slice(json).map_err(|e| e.to_string())
 }
 
-/// Writes `change` as a synced line of `PENDING` in `dir` (made if need be, the user's alone)
-/// after its first `good` bytes, over whatever a write cut short left there. The bytes that are
-/// good now.
+/// Writes `change` as a synced line of `PENDING` in `dir` after its first `good` bytes, over
+/// whatever a write cut short left there. The bytes that are good now.
 fn append(dir: &Path, good: u64, change: &Change) -> Result<u64, StoreError> {
-    private_dir(dir).map_err(at(dir))?;
     let path = dir.join(PENDING);
     let json = serde_json::to_string(change).map_err(|e| at(&path)(e.into()))?;
     let sha256 = larch::bench::hex(&larch::bench::sha256(json.as_bytes()));
@@ -880,9 +882,10 @@ fn sources_text(sources: &[SourceRecord]) -> serde_json::Result<String> {
     })
 }
 
-/// Writes both files into `dir`, which `append` made: both staged and synced, then the entries
-/// renamed into place, then the sources, then the folder synced.
+/// Writes both files into `dir` (made if need be, the user's alone): both staged and synced,
+/// then the entries renamed into place, then the sources, then the folder synced.
 fn save(dir: &Path, entries: &[Entry], sources: &[SourceRecord]) -> Result<(), StoreError> {
+    private_dir(dir).map_err(at(dir))?;
     let (entries_file, sources_file) = (dir.join(ENTRIES), dir.join(SOURCES));
     let entries = entries_text(entries).map_err(|e| at(&entries_file)(e.into()))?;
     let sources = sources_text(sources).map_err(|e| at(&sources_file)(e.into()))?;
