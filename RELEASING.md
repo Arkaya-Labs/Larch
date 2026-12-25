@@ -29,8 +29,10 @@ Do these once, before the first release. They are repository settings, so a PR c
    with the workflow's own token. The signing steps below read a token from `RELEASES_WRITE`: a
    fine-grained token with contents read and write on this repository only, kept on the signing
    machine and never stored in the repository.
-4. **`release` environment.** Settings > Environments > New environment `release`, with a required
-   reviewer. The first job of `release.yml` uses it, so every release run waits for that approval.
+4. **`release` environment.** The first job of `release.yml` uses the environment `release`, so a
+   required reviewer on it holds every release run until someone approves. It has no reviewer today: a
+   pushed tag or a manual run starts building at once. To add one: Settings > Environments > `release` >
+   Required reviewers, name the people, save the protection rules.
 5. **Runners.** Every release job runs on a GitHub-hosted runner, none of which has a GPU. The
    GPU tests, model parity and the Metal device check are the gates in step 4, run by hand on
    GPU machines.
@@ -56,13 +58,13 @@ itself (`git fetch --tags`): `release-sign` ships the tag's install scripts.
    git tag -a vX.Y.Z -m vX.Y.Z && git push origin vX.Y.Z
    ```
 
-2. **Approve and wait for the draft.** The tag starts `release.yml`. Approve it in the `release`
-   environment. It builds every flavour, audits the archives and leaves a draft release on the release
-   repository with an unsigned `manifest.json`. If a stage fails after a fix on `dev`, re-run from that
-   stage with the workflow's `from` input instead of re-tagging. If the last job refuses because of
-   `dev`'s CI, its error names the run. When that run is green, resume with
-   `gh workflow run release.yml -f tag=vX.Y.Z -f from=draft`; if it failed because of the commit, fix
-   `dev` and tag a new commit.
+2. **Wait for the draft.** The tag starts `release.yml` (approve the run first if the `release`
+   environment has a required reviewer, setup step 4). It builds every declared flavour, audits the
+   archives and leaves a draft release on the release repository with an unsigned `manifest.json`. If a
+   stage fails after a fix on `dev`, re-run from that stage with the workflow's `from` input instead of
+   re-tagging. If the last job refuses because of `dev`'s CI, its error names the run. When that run is
+   green, resume with `gh workflow run release.yml -f tag=vX.Y.Z -f from=draft`; if it failed because
+   of the commit, fix `dev` and tag a new commit.
 3. **Sign the candidate.**
 
    ```sh
