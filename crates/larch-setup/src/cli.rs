@@ -183,10 +183,18 @@ fn request(command: &Command) -> Result<Request> {
         }
     })
 }
-fn acquire(root: &Path, wait: bool) -> Result<Transaction> {
+/// The installation lock for this command, or with `child` for the copy of setup that runs it;
+/// `wait` waits for it.
+fn acquire(root: &Path, wait: bool, child: bool) -> Result<Transaction> {
+    // Held until this copy has the lock its parent lets go.
+    let _turn = if child {
+        running::take_turn(root)?
+    } else {
+        None
+    };
     let mut shown = false;
     loop {
-        match Transaction::acquire(root) {
+        match running::acquire(root, child) {
             Err(Error::Busy) if wait => {
                 if !shown {
                     eprintln!("Waiting for the app and installation lock to close");
@@ -417,7 +425,7 @@ fn mutate(
         }
     );
     running::leave_install()?;
-    let t = acquire(root, relaunch || args.txn_child)?;
+    let t = acquire(root, relaunch || args.txn_child, args.txn_child)?;
     let txn = args.txn_id.clone().unwrap_or_else(id);
     let os = Os::current()?;
     if cfg!(windows) && !args.txn_child && !args.dry_run {

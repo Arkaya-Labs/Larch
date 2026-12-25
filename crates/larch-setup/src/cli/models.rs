@@ -144,7 +144,7 @@ pub(super) fn command(
             Ok(())
         }
         ModelCommand::Get { file } => {
-            let t = acquire(root, args.txn_child)?;
+            let t = acquire(root, args.txn_child, args.txn_child)?;
             if cfg!(windows) && !args.txn_child {
                 let child = running::restart(&t, &id(), Os::current()?, None, args)?;
                 drop(t);
