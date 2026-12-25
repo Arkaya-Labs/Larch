@@ -6568,9 +6568,9 @@ impl Ecl {
                 .hover(move |s| s.bg(th2.sunk))
                 .child(icon(ic, 15., c))
                 .child(label.to_owned())
-                .on_click(cx.listener(move |s, _, w, cx| {
+                .on_click(cx.listener(move |s, e, w, cx| {
                     cx.stop_propagation();
-                    f(s, w, cx);
+                    f(s, e, w, cx);
                     cx.notify()
                 }))
         };
@@ -6598,7 +6598,7 @@ impl Ecl {
                 "pin",
                 if pinned { "Unpin" } else { "Pin" },
                 false,
-                Box::new(move |s, _, _| {
+                Box::new(move |s, _, _, _| {
                     s.menu = None;
                     s.toggle_pin(&a)
                 }),
@@ -6608,7 +6608,7 @@ impl Ecl {
                 "rename",
                 "Rename",
                 false,
-                Box::new(move |s, w, cx| {
+                Box::new(move |s, _, w, cx| {
                     s.menu = None;
                     s.start_rename(place, b.clone(), w, cx)
                 }),
@@ -6618,7 +6618,7 @@ impl Ecl {
                 "archive",
                 if archived { "Unarchive" } else { "Archive" },
                 false,
-                Box::new(move |s, _, _| {
+                Box::new(move |s, _, _, _| {
                     s.menu = None;
                     s.toggle_archive(&c)
                 }),
@@ -6632,18 +6632,7 @@ impl Ecl {
                     "Delete"
                 },
                 true,
-                Box::new(move |s, _, cx| {
-                    if s.armed.as_deref() != Some(d.as_str()) {
-                        s.armed = Some(d.clone());
-                        return;
-                    }
-                    (s.armed, s.menu) = (None, None);
-                    // Its file's unsaved edit would be left with no chat.
-                    if s.open.as_deref() == Some(d.as_str()) && s.file_unsaved(cx) {
-                        return;
-                    }
-                    s.delete_chat(d.clone(), cx)
-                }),
+                Box::new(move |s, e, _, cx| s.delete_clicked(&d, e, cx)),
             ));
         let idc = id.to_owned();
         div()
@@ -6811,6 +6800,19 @@ impl Ecl {
                 s.reload_chats(cx);
             },
         );
+    }
+
+    /// A click on Delete in chat `id`'s menu: the second one deletes it.
+    fn delete_clicked(&mut self, id: &str, e: &gpui::ClickEvent, cx: &mut Context<Self>) {
+        if !crate::pages::confirmed(self, id, e) {
+            return;
+        }
+        self.menu = None;
+        // Its file's unsaved edit would be left with no chat.
+        if self.open.as_deref() == Some(id) && self.file_unsaved(cx) {
+            return;
+        }
+        self.delete_chat(id.to_owned(), cx)
     }
 
     fn delete_chat(&mut self, id: String, cx: &mut Context<Self>) {
@@ -8471,7 +8473,7 @@ fn toggle(v: &mut Vec<String>, id: &str) {
 }
 
 /// What a chat menu item does.
-type MenuAct = dyn Fn(&mut Ecl, &mut Window, &mut Context<Ecl>);
+type MenuAct = dyn Fn(&mut Ecl, &gpui::ClickEvent, &mut Window, &mut Context<Ecl>);
 
 #[cfg(test)]
 mod tests {
@@ -8863,6 +8865,30 @@ mod tests {
                 assert_eq!(typed(s, cx), "hello");
             });
         }
+    }
+
+    /// A double-click on Delete in a chat's menu asks; only a click after it deletes the chat.
+    #[gpui::test]
+    fn a_double_click_deletes_no_chat(cx: &mut gpui::TestAppContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        let click = |n: usize| {
+            gpui::ClickEvent::Mouse(gpui::MouseClickEvent {
+                down: Default::default(),
+                up: MouseUpEvent {
+                    click_count: n,
+                    ..Default::default()
+                },
+            })
+        };
+        app.update_in(cx, |s, _, cx| {
+            s.menu = Some(("chats", "moe".into()));
+            s.delete_clicked("moe", &click(1), cx);
+            s.delete_clicked("moe", &click(2), cx);
+            assert!(s.menu.is_some() && s.armed.as_deref() == Some("moe"));
+            s.delete_clicked("moe", &click(1), cx);
+            assert!(s.menu.is_none() && s.armed.is_none());
+        });
     }
 
     /// Home offers to continue the newest chat that is not put away in the archive.

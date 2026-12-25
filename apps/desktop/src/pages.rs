@@ -45,7 +45,7 @@ pub(crate) fn click(
 /// Whether click `e` confirms what `key` stands for; the first click only arms it. The second click
 /// of a double-click does neither: the armed button takes the same place, so it would confirm a
 /// question nobody has read.
-fn confirmed(s: &mut Ecl, key: &str, e: &ClickEvent) -> bool {
+pub fn confirmed(s: &mut Ecl, key: &str, e: &ClickEvent) -> bool {
     if s.armed.as_deref() != Some(key) {
         s.armed = Some(key.to_owned());
         return false;

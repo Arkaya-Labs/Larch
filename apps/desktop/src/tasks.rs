@@ -1026,12 +1026,9 @@ fn delete_button(
             "Delete"
         },
         Btn::Danger,
-        cx.listener(move |s, _, _, cx| {
-            if s.armed.as_deref() == Some(key.as_str()) {
-                s.armed = None;
+        cx.listener(move |s, e, _, cx| {
+            if crate::pages::confirmed(s, &key, e) {
                 delete(s, cx);
-            } else {
-                s.armed = Some(key.clone());
             }
             cx.notify();
         }),
