@@ -2,7 +2,7 @@
 //! default command exposes durable task authoring and controls without inference ownership.
 use crate::{
     runtime::ActorHandle,
-    types::{Command, CommandEnvelope, RunState},
+    types::{Command, CommandEnvelope, EffectStatus, RunState},
 };
 use serde::{Deserialize, Serialize};
 
@@ -108,14 +108,18 @@ pub enum Action {
         command_id: String,
         state: RunState,
     },
+    /// The run whole; one too big for a frame comes without what its tool calls returned.
     Get {
         run_id: String,
     },
     List,
-    /// The runs from `offset`, as many as fit [`LIST_BUDGET`] bytes (one at least), each step's
-    /// result cut to [`LIST_PREVIEW`] characters; `Get` has them whole.
+    /// The runs after the run `after`, or from `offset` when a client older than it asks: as many
+    /// as fit [`LIST_BUDGET`] bytes, one at least, each as a card shows it (see `listed`); `Get`
+    /// has them whole. By id, a run deleted between two pages hides no other.
     ListPage {
         offset: usize,
+        #[serde(default)]
+        after: Option<String>,
     },
     Events {
         run_id: String,
@@ -157,6 +161,15 @@ pub const LIST_BUDGET: usize = MAX_FRAME / 2;
 
 /// The most of each step's result a `ListPage` run carries, as a card shows it.
 pub const LIST_PREVIEW: usize = 2000;
+
+/// The most runs one `ListPage` answer reads from the store.
+const LIST_ROWS: usize = 100;
+
+/// The most bytes of one run a frame carries, with room for the envelope around it.
+const RUN_BUDGET: usize = MAX_FRAME - 1024;
+
+/// Stands for a text a reply had no room for, so it never reads as empty.
+const LEFT_OUT: &str = "(left out)";
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Capabilities {
@@ -369,26 +382,30 @@ pub fn handle(
         Action::Create { command_id, state } => {
             actor.create_paused(command_id, state).and_then(json)
         }
-        Action::Get { run_id } => actor.get(run_id).and_then(json),
-        Action::List => actor.list().and_then(json),
-        // ponytail: one run whose own result passes the frame still fails here; cut `result` too
-        // when a single step's answer ever comes near 1 MiB.
-        Action::ListPage { offset } => actor.list().and_then(|all| {
-            let (mut page, mut bytes) = (Vec::new(), 0);
-            for mut run in all.into_iter().skip(offset) {
-                for result in run.node_results.values_mut() {
-                    if let Some((at, _)) = result.char_indices().nth(LIST_PREVIEW) {
-                        result.truncate(at);
-                    }
-                }
-                bytes += serde_json::to_vec(&run).map_err(|e| e.to_string())?.len();
-                if !page.is_empty() && bytes > LIST_BUDGET {
-                    break;
-                }
-                page.push(run);
+        Action::Get { run_id } => actor.get(run_id).and_then(|mut run| {
+            // The app reads a run's steps and results here; what its tool calls returned goes first.
+            if let Some(run) = &mut run
+                && size(run)? > RUN_BUDGET
+            {
+                leave_out_receipts(run);
             }
-            json(page)
+            json(run)
         }),
+        Action::List => actor.list().and_then(json),
+        Action::ListPage { offset, after } => {
+            actor.list_page(after, offset, LIST_ROWS).and_then(|runs| {
+                let (mut page, mut bytes) = (Vec::new(), 0);
+                for run in runs {
+                    let (run, size) = listed(run)?;
+                    bytes += size;
+                    if !page.is_empty() && bytes > LIST_BUDGET {
+                        break;
+                    }
+                    page.push(run);
+                }
+                json(page)
+            })
+        }
         Action::Events {
             run_id,
             cursor,
@@ -429,6 +446,95 @@ pub fn handle(
         }
     };
     (response(result), false)
+}
+
+fn size(run: &RunState) -> Result<usize, String> {
+    serde_json::to_vec(run)
+        .map(|bytes| bytes.len())
+        .map_err(|e| e.to_string())
+}
+/// `text` cut to what a card shows of a step; true when something went.
+fn cut(text: &mut String) -> bool {
+    let end = text.char_indices().nth(LIST_PREVIEW).map(|(at, _)| at);
+    end.inspect(|at| text.truncate(*at)).is_some()
+}
+fn leave_out_receipts(run: &mut RunState) {
+    for effect in run.effects.values_mut() {
+        if let EffectStatus::Completed { receipt } = &mut effect.status {
+            *receipt = LEFT_OUT.into();
+        }
+    }
+}
+/// `run` as a list carries it, and its bytes: at most a frame whatever it holds, or one long run
+/// would hide every other. Texts no card shows go always. One still too big then loses, step by
+/// step, the end of the texts its card shows, its records of what is over, and its steps. The
+/// action waiting for the user's approval is never cut: one that has no room is replaced whole and
+/// loses its digest, so nobody approves what they were not shown.
+fn listed(mut run: RunState) -> Result<(RunState, usize), String> {
+    fn texts(run: &mut RunState) {
+        let failure = run.child_failure.as_mut().and_then(|f| f.reason.as_mut());
+        for text in [run.result.as_mut(), run.attempt_failure.as_mut(), failure]
+            .into_iter()
+            .flatten()
+        {
+            if cut(text) {
+                text.push_str("\n\n(cut here: too long to list)");
+            }
+        }
+    }
+    fn records(run: &mut RunState) {
+        run.effects.retain(|_, effect| {
+            matches!(
+                effect.status,
+                EffectStatus::Intent | EffectStatus::Uncertain
+            )
+        });
+        let waiting = run.waiting_decision.clone();
+        run.decisions.retain(|id, _| Some(id) == waiting.as_ref());
+        run.partials.clear();
+        run.used_attempt_ids.clear();
+        run.acceptance_receipts.clear();
+        run.node_results.clear();
+    }
+    fn steps(run: &mut RunState) {
+        if cut(&mut run.definition.goal) {
+            run.definition
+                .goal
+                .push_str(" (cut here: too long to list)");
+        }
+        run.definition.initial_graph = None;
+        run.definition.acceptance.clear();
+        run.graph = None;
+        run.started_nodes.clear();
+        run.completed_nodes.clear();
+        run.skipped_nodes.clear();
+    }
+    fn approval(run: &mut RunState) {
+        for decision in run.decisions.values_mut() {
+            decision.scope =
+                "This action is too long to show, so it cannot be approved here.".into();
+            decision.action_digest.clear();
+        }
+    }
+    leave_out_receipts(&mut run);
+    run.node_results.values_mut().for_each(|text| {
+        cut(text);
+    });
+    run.partials.values_mut().flatten().for_each(String::clear);
+    for (id, decision) in &mut run.decisions {
+        if run.waiting_decision.as_ref() != Some(id) {
+            decision.scope.clear();
+        }
+    }
+    let mut bytes = size(&run)?;
+    for shorten in [texts, records, steps, approval] {
+        if bytes <= RUN_BUDGET {
+            break;
+        }
+        shorten(&mut run);
+        bytes = size(&run)?;
+    }
+    Ok((run, bytes))
 }
 
 pub fn serve(data_dir: &std::path::Path) -> Result<(), String> {
@@ -742,7 +848,7 @@ fn serve_inner(
             ),
         };
         // The reply gets its own budget, whatever the request left.
-        if let Ok(bytes) = serde_json::to_vec(&reply)
+        if let Ok(bytes) = reply_bytes(&reply)
             && set_timeout(&mut stream, REQUEST_DEADLINE).is_ok()
         {
             let _ = write_frame(&mut stream, &bytes, MAX_FRAME);
@@ -756,6 +862,19 @@ fn serve_inner(
     let _ = fs::remove_file(endpoint_path);
     let _ = fs::remove_file(token_path);
     Ok(())
+}
+
+/// The reply as one frame. An answer past the frame limit becomes an error that says so: the
+/// client would otherwise see only a closed connection, whatever it asked.
+fn reply_bytes(reply: &Response) -> serde_json::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(reply)?;
+    if bytes.len() <= MAX_FRAME {
+        return Ok(bytes);
+    }
+    serde_json::to_vec(&response(Err(format!(
+        "the answer is too long to send: {} bytes, and a reply holds {MAX_FRAME}",
+        bytes.len()
+    ))))
 }
 
 /// 32 random bytes as hex: the service token, and on Windows the pipe's unguessable name.
