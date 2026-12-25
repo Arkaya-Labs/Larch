@@ -50,6 +50,8 @@ const BOTH: &str = "Report on the Harbor Tower and the Larkspur ferry";
 const TOWER_ONLY: &str = "Report on the Harbor Tower alone";
 /// A request whose section writers fail.
 const WRITERS_FAIL: &str = "the writers fail";
+/// A request whose Tower writer alone fails.
+const TOWER_WRITER_FAILS: &str = "Report on the Harbor Tower and the Larkspur ferry, one fails";
 /// A request whose section writers write nothing but a blank.
 const WRITERS_BLANK: &str = "the writers write nothing";
 /// A request whose Tower section has a second sentence, which its outline leaves out.
@@ -182,6 +184,12 @@ const PIER_PLAN: &str = r#"{"subjects": ["Larkspur pier"], "sub_questions": ["Ho
 const LONG: &str = "Report on the harbor, from the long page";
 const LONG_PLAN: &str = r#"{"sub_questions": ["What does the long page say?", "When does the ferry run?"], "queries": ["long page"], "stop": "both answered"}"#;
 const LONG_FACTS: &str = r#"[{"line": 3, "claim": "the oldest pier still stands"}, {"line": 5, "claim": "eleven thousand calls a year"}, {"line": 7, "claim": "four metre tides"}, {"line": 9, "claim": "the light is seen 20 miles out"}, {"line": 11, "claim": "dues pay the upkeep"}]"#;
+/// LONG, whose reflection outlines the first fact alone: in a small context it is not shown them
+/// all.
+const LONG_OUTLINED: &str = "Report on the harbor, from the long page, outlined";
+const LONG_DONE: &str = r#"{"report": "The oldest pier still stands [1].", "outline": [{"title": "Piers", "facts": [1]}], "queries": [], "stop": "done"}"#;
+const PIERS_SECTION: &str = "The oldest pier still stands [1].";
+const DUES_SECTION: &str = "The dues pay the upkeep [5].";
 /// A plan with two subjects, one of which no page it finds writes.
 const TOWER_PIER: &str = "Report on the Harbor Tower and the Larkspur pier";
 const TOWER_PIER_PLAN: &str = r#"{"subjects": ["Harbor Tower", "Larkspur pier"], "sub_questions": ["How tall is the tower?"], "queries": ["harbor tower height"], "stop": "done"}"#;
@@ -284,6 +292,9 @@ fn scripted_in(max_context: Option<u32>, slow: Vec<(u32, Duration)>) -> Larch {
         TOWER_PIER_PLAN,
         LONG_PLAN,
         LONG_FACTS,
+        LONG_DONE,
+        PIERS_SECTION,
+        DUES_SECTION,
     ];
     let mut tokens: Vec<_> = (0..256)
         .map(|b| GgufValue::Str(format!("<0x{b:02X}>")))
@@ -348,6 +359,8 @@ fn scripted_in(max_context: Option<u32>, slow: Vec<(u32, Duration)>) -> Larch {
          {{%- elif {lost} in messages[1].content and 'Sundays' in messages[1].content %}}<cue10>\
          {{%- elif {lost} in messages[1].content %}}<cue25>\
          {{%- elif {noout} in messages[1].content and 'Sundays' not in messages[1].content %}}<cue25>\
+         {{%- elif {long_outlined} in messages[1].content and 'dues pay' in messages[1].content %}}{{{{ raise_exception('the planner was shown every fact') }}}}\
+         {{%- elif {long_outlined} in messages[1].content %}}<cue42>\
          {{%- elif {alone} in messages[1].content %}}<cue6>\
          {{%- elif {grown} in messages[1].content and 'Sundays' in messages[1].content %}}<cue17>\
          {{%- elif {repeats} in messages[1].content and 'Sundays' not in messages[1].content %}}<cue16>\
@@ -363,6 +376,8 @@ fn scripted_in(max_context: Option<u32>, slow: Vec<(u32, Duration)>) -> Larch {
          {{%- if {grown} in messages[1].content and not ('- Height' in messages[1].content and '- Sundays' in messages[1].content) %}}{{{{ raise_exception('a writer without the outline') }}}}\
          {{%- elif {lexus} in messages[1].content and 'Assuming: same-generation' not in messages[1].content %}}{{{{ raise_exception('a writer without the assumptions') }}}}\
          {{%- elif {lexus} in messages[1].content %}}<cue37>\
+         {{%- elif {long_outlined} in messages[1].content and 'Section: Piers' in messages[1].content %}}<cue43>\
+         {{%- elif {long_outlined} in messages[1].content %}}<cue44>\
          {{%- elif {joined} in messages[1].content and '212 metres' in messages[1].content %}}<cue18>\
          {{%- elif {all_unsourced} in messages[1].content %}}<cue22>\
          {{%- elif {across} in messages[1].content and '212 metres' not in messages[1].content %}}<cue28>\
@@ -376,6 +391,7 @@ fn scripted_in(max_context: Option<u32>, slow: Vec<(u32, Duration)>) -> Larch {
          {{%- elif {unsourced} in messages[1].content and '212 metres' in messages[1].content %}}<cue20>\
          {{%- elif {unsourced} in messages[1].content %}}<cue21>\
          {{%- elif {fail} in messages[1].content %}}{{{{ raise_exception('the writer failed') }}}}\
+         {{%- elif {tower_fails} in messages[1].content and '212 metres' in messages[1].content %}}{{{{ raise_exception('the writer failed') }}}}\
          {{%- elif {blank} in messages[1].content %}}<cue11>\
          {{%- elif {long} in messages[1].content and '212 metres' in messages[1].content %}}<cue13>\
          {{%- elif '212 metres' in messages[1].content %}}<cue8>{{% else %}}<cue9>{{% endif -%}}\
@@ -391,6 +407,7 @@ fn scripted_in(max_context: Option<u32>, slow: Vec<(u32, Duration)>) -> Larch {
         worker = q(WORKER_SYSTEM),
         alone = q(TOWER_ONLY),
         fail = q(WRITERS_FAIL),
+        tower_fails = q(TOWER_WRITER_FAILS),
         blank = q(WRITERS_BLANK),
         long = q(AT_LENGTH),
         repeats = q(REPEATS),
@@ -411,6 +428,7 @@ fn scripted_in(max_context: Option<u32>, slow: Vec<(u32, Duration)>) -> Larch {
         lexus = q(LEXUS),
         tower_pier = q(TOWER_PIER),
         long_page = q(LONG),
+        long_outlined = q(LONG_OUTLINED),
     );
     let vocab = tokens.len() as u32;
     let metadata = [
@@ -535,8 +553,8 @@ impl Tool for Search {
     }
 }
 
-/// A web search that takes `.1` to answer, as a slow engine does.
-struct Slow(Search, Duration);
+/// A web search that takes `.2` to answer the query `.1`, as a slow engine does.
+struct Slow(Search, &'static str, Duration);
 
 impl Tool for Slow {
     fn spec(&self) -> ToolSpec {
@@ -544,7 +562,9 @@ impl Tool for Slow {
     }
 
     fn call(&self, args: &Value, ctx: &ToolCtx) -> Result<String, ToolError> {
-        std::thread::sleep(self.1);
+        if args["query"] == self.1 {
+            std::thread::sleep(self.2);
+        }
         self.0.call(args, ctx)
     }
 }
@@ -784,6 +804,22 @@ fn a_saved_report_leaves_its_outline_and_a_question_about_it_reads_its_sources_a
         "# R\n\n## A\n\nOne [1].\n\n_Stopped: s._\n\n_Saved as report a._"
     );
     assert_eq!(outline(TOWER_SECTION), None);
+    // Not cut at "Dr.", nor inside a word.
+    let first = |section: &str| {
+        let report = format!("# R\n\n## A\n\n{section}\n\n_Stopped: s._\n\n_Saved as report a._");
+        outline(&report)
+            .unwrap()
+            .split("\n\n")
+            .nth(2)
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        first("Dr. Vale built it [1]. It is tall."),
+        "Dr. Vale built it [1]."
+    );
+    let long = first(&format!("It is {}tall.", "very ".repeat(80)));
+    assert!(long.len() < 310 && long.ends_with("very …"), "{long}");
 
     let answer = skill
         .follow_up(&larch, &ctx, workers, id, "How tall is the tower?", &stop)
@@ -1473,27 +1509,95 @@ fn a_last_reflection_without_an_outline_still_outlines_the_newest_facts() {
     assert_eq!(steps(&run, "outline").len(), 1);
 }
 
+/// Round 2's search ends past the wall time: its page is not fetched. The plan's own search and
+/// turn are no part of that time, which the brief promises for reading.
 #[test]
 fn a_round_past_the_wall_time_reads_no_page() {
     let tmp = tempfile::tempdir().unwrap();
     let (server, mut tools) = web(false);
-    let search = [(
-        "harbor tower height".to_string(),
-        vec![server.url("/tower")],
-    )];
+    let search = [
+        ("harbor tower height", "/tower"),
+        ("larkspur ferry sunday", "/ferry"),
+    ]
+    .map(|(q, p)| (q.to_string(), vec![server.url(p)]));
     let slow = Search(search.into_iter().collect(), false);
-    tools.replace(Box::new(Slow(slow, Duration::from_secs(3))));
+    let wall = Duration::from_secs(3);
+    let late = Duration::from_millis(3500);
+    tools.replace(Box::new(Slow(slow, "larkspur ferry sunday", late)));
+    // PLAN's token (reply 1): the planner alone takes longer than the reading may.
+    let larch = scripted_in(None, vec![(258 + 2, late)]);
     let skill = Research {
-        wall: Duration::from_secs(2),
-        ..two()
+        rounds: 3,
+        wall,
+        ..Research::default()
     };
-    let (result, run) = research(skill, tmp.path(), &tools, BOTH);
-    let (.., stopped) = report(&result);
-    assert_eq!(stopped, "the time budget (2 s) was spent");
-    assert_eq!(server.hits("/tower"), 0);
-    assert!(steps(&run, "fetch").is_empty(), "{:?}", run.steps);
-    assert!(steps(&run, "rank").is_empty(), "{:?}", run.steps);
-    assert!(steps(&run, "reflect").is_empty(), "{:?}", run.steps);
+    let (result, run) = (skill.run_with(
+        &larch,
+        &ctx(tmp.path()),
+        WORKERS,
+        BOTH,
+        &tools,
+        Seen::default(),
+        &AtomicBool::default(),
+    ))
+    .unwrap();
+    let (_, sources, _, stopped) = report(&result);
+    assert_eq!(stopped, "the time budget (3 s) was spent");
+    assert_eq!(sources, [1]);
+    assert_eq!((server.hits("/tower"), server.hits("/ferry")), (1, 0));
+    let ran = |name: &str| steps(&run, name).len();
+    assert_eq!((ran("search"), ran("fetch"), ran("rank")), (2, 1, 1));
+}
+
+/// A page whose reader the wall time stopped was counted as read, and as one that gave no fact.
+#[test]
+fn a_page_whose_reader_the_wall_time_stopped_is_no_page_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (server, mut tools) = web(false);
+    let both = vec![server.url("/tower"), server.url("/ferry")];
+    let search = [("harbor tower height".to_string(), both)];
+    tools.replace(Box::new(Search(search.into_iter().collect(), false)));
+    // FERRY_FACTS's token (reply 3) comes after the wall time and the readers' 15 s past it.
+    let larch = scripted_in(None, vec![(258 + 2 * 3, Duration::from_secs(20))]);
+    let skill = Research {
+        rounds: 1,
+        // Time for the fetch of two pages of one host.
+        wall: Duration::from_secs(4),
+        ..Research::default()
+    };
+    let (result, run) = (skill.run_with(
+        &larch,
+        &ctx(tmp.path()),
+        WORKERS,
+        BOTH,
+        &tools,
+        Seen::default(),
+        &AtomicBool::default(),
+    ))
+    .unwrap();
+    let TypedResult::Report { pages, thin, .. } = &result else {
+        panic!("not a report")
+    };
+    // The scripted engine waits for all its requests at once, so neither reader ended in time.
+    assert_eq!((pages, thin), (&0, &0), "{}", run.markdown);
+    assert_eq!(steps(&run, "rank").len(), 1, "a reader started");
+}
+
+/// A pasted text is no search provider's to have: the first sentence alone is searched.
+#[test]
+fn only_a_long_messages_first_sentence_is_searched_before_the_plan() {
+    let (_server, tools) = web(false);
+    let asked = |request: &str| {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, run) = research(two(), tmp.path(), &tools, request);
+        let step = steps(&run, "request search");
+        step[0].detail.as_ref().unwrap()["queries"].clone()
+    };
+    assert_eq!(asked(BOTH), json!([BOTH]));
+    let pasted = format!("{BOTH}.\nDear board, my salary is 81,000 and I wish to resign.");
+    assert_eq!(asked(&pasted), json!([format!("{BOTH}.")]));
+    let long = format!("{BOTH} {}", "and what the board wrote to me ".repeat(6));
+    assert_eq!(asked(&long), json!([]));
 }
 
 #[test]
@@ -1708,6 +1812,28 @@ fn when_the_writers_fail_the_ledger_is_the_report() {
         "{stopped}"
     );
     assert!(run.markdown.contains(text.as_str()), "{}", run.markdown);
+    assert!(steps(&run, "sections")[0].error.is_some());
+}
+
+/// One writer's failure took the other's section with it.
+#[test]
+fn when_one_writer_fails_its_facts_are_a_list_and_the_rest_is_written() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_server, tools) = web(false);
+    let (result, run) = research(two(), tmp.path(), &tools, TOWER_WRITER_FAILS);
+    let (sections, sources, _, stopped) = report(&result);
+    assert_eq!(
+        sections,
+        [
+            ("Tower".into(), "- The tower is 212 metres tall [1]".into()),
+            (
+                "Ferry".into(),
+                "The ferry leaves on Sundays at 9am, 1pm and 5pm [2], unlike the tower.".into()
+            ),
+        ]
+    );
+    assert_eq!(sources, [1, 2]);
+    assert!(!stopped.contains("not written"), "{stopped}");
     assert!(steps(&run, "sections")[0].error.is_some());
 }
 
@@ -2192,4 +2318,29 @@ fn the_planner_prompt_keeps_the_facts_that_fit_and_counts_the_rest() {
         fitted.ends_with("(1 more fact not shown here; the writers have them.)\n"),
         "{fitted}"
     );
+}
+
+/// A fact the planner's prompt had no room for is in no outline it grew: it still reaches a
+/// writer, in a section of its own.
+#[test]
+fn a_fact_the_planner_was_not_shown_still_reaches_a_writer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_server, tools) = web(false);
+    let (result, run) = (two().run_with(
+        &scripted_in(Some(2500), Vec::new()),
+        &ctx(tmp.path()),
+        WORKERS,
+        LONG_OUTLINED,
+        &tools,
+        Seen::default(),
+        &AtomicBool::default(),
+    ))
+    .unwrap();
+    // The outline is the reflection's: no outline step filed the ledger again.
+    assert!(steps(&run, "outline").is_empty(), "{:?}", run.steps);
+    let (sections, sources, ..) = report(&result);
+    let titles: Vec<_> = sections.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(titles, ["Piers", "More findings"], "{sections:?}");
+    // Its writer cites the last of the five facts, which the reflection never saw.
+    assert_eq!(sources, [1, 5]);
 }

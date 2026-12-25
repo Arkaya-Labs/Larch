@@ -283,6 +283,97 @@ impl From<Named> for Subject {
     }
 }
 
+/// Words many unrelated names start with ("New York", "New Zealand"), which are no brand: a page
+/// titled "New rules for..." is not about another York.
+const NAMES_START: [&str; 40] = [
+    "new",
+    "old",
+    "big",
+    "great",
+    "greater",
+    "grand",
+    "little",
+    "upper",
+    "lower",
+    "north",
+    "south",
+    "east",
+    "west",
+    "northern",
+    "southern",
+    "eastern",
+    "western",
+    "central",
+    "united",
+    "national",
+    "international",
+    "american",
+    "european",
+    "royal",
+    "general",
+    "first",
+    "san",
+    "santa",
+    "sao",
+    "saint",
+    "st",
+    "los",
+    "las",
+    "la",
+    "le",
+    "el",
+    "de",
+    "mount",
+    "lake",
+    "university",
+];
+
+/// Words that say what kind of thing a name's thing is, which name none of their own.
+// ponytail: a word list, as "Cayman" alone must still be a "Porsche Cayman"; add the word a brief
+// kept wrong pages for
+const GENERIC: [&str; 40] = [
+    "tower",
+    "bridge",
+    "river",
+    "lake",
+    "park",
+    "city",
+    "state",
+    "county",
+    "street",
+    "road",
+    "house",
+    "building",
+    "hall",
+    "museum",
+    "castle",
+    "church",
+    "hotel",
+    "school",
+    "college",
+    "university",
+    "hospital",
+    "airport",
+    "station",
+    "company",
+    "group",
+    "bank",
+    "act",
+    "law",
+    "war",
+    "battle",
+    "island",
+    "islands",
+    "mountain",
+    "bay",
+    "beach",
+    "valley",
+    "cup",
+    "league",
+    "prize",
+    "show",
+];
+
 impl Subject {
     /// Whether it is written as a name, which the lock holds pages to: a word of it capitalised,
     /// or with a digit, or in a script without capitals. A planner's topic ("cloud migration")
@@ -298,21 +389,26 @@ impl Subject {
     /// brand or family word ("BMW M3" is also "M3", "Lexus IS F" also "IS F").
     fn all(&self) -> impl Iterator<Item = String> + '_ {
         let part = self.family().map(|_| words(&self.name)[1..].join(" "));
+        // "Tower" of "Harbor Tower" is any tower.
         let part = part.filter(|p| {
             let joined: String = p.split(' ').collect();
-            joined.chars().count() >= 2 && joined.chars().any(char::is_alphabetic)
+            joined.chars().count() >= 2
+                && joined.chars().any(char::is_alphabetic)
+                && !GENERIC.contains(&p.as_str())
         });
         (std::iter::once(self.name.clone()))
             .chain(self.spellings.iter().cloned())
             .chain(part)
     }
 
-    /// Its name's first word when the name has more than one and the word is no common one:
-    /// the brand or family other models share ("lexus" of "Lexus IS F").
+    /// Its name's first word when the name has more than one and the word is no common one, of a
+    /// question (`COMMON`) or of names (`NAMES_START`): the brand or family other models share
+    /// ("lexus" of "Lexus IS F").
     fn family(&self) -> Option<String> {
         let name = words(&self.name);
         let first = name.first()?;
-        (name.len() > 1 && first.chars().count() >= 2 && !COMMON.contains(&first.as_str()))
+        let common = |of: &[&str]| of.contains(&first.as_str());
+        (name.len() > 1 && first.chars().count() >= 2 && !common(&COMMON) && !common(&NAMES_START))
             .then(|| first.clone())
     }
 
@@ -725,7 +821,7 @@ pub struct State {
     pub ledger: Vec<Evidence>,
     /// Each round's observation.
     pub observations: Vec<Observation>,
-    /// Every URL fetched, so none is fetched twice.
+    /// Every URL fetched and read, dropped or failed, so none is fetched twice.
     pub fetched: Vec<String>,
     /// Pages read, which alone count against the page budget: a page dropped unread, failed or
     /// slow leaves its slot to another.
@@ -738,6 +834,9 @@ pub struct State {
     /// The outline the rounds grew, which the writers take.
     #[serde(default)]
     pub outline: Vec<Planned>,
+    /// The facts no prompt of the planner had room to show, which its outline cannot file.
+    #[serde(default)]
+    pub unshown: Vec<usize>,
     /// Pages fetched that write no spelling of some subject, never read (the subject lock).
     #[serde(default)]
     pub off_subject: usize,
@@ -1182,7 +1281,6 @@ impl Research {
         round: &mut dyn FnMut(&State),
         progress: &mut dyn FnMut(&str),
     ) -> Result<(TypedResult, SkillRun, Vec<Snapshot>), SkillError> {
-        let start = Instant::now();
         let mut log = Log::new(ctx, NAME);
         let mut state = State {
             request: request.into(),
@@ -1200,6 +1298,9 @@ impl Research {
             }
             given => given,
         };
+        // The brief promises this time for reading: the planner's own turn is not part of it, as
+        // it is not when the chat gives the plan.
+        let start = Instant::now();
         let stopped = match plan {
             None => "the planner gave no plan".to_string(),
             Some(plan) => {
@@ -1258,7 +1359,11 @@ impl Research {
                             + reply as usize
                             + CONTEXT_MARGIN,
                     );
-                    let prompt = head + &planner_prompt(&state, room, &count) + &push;
+                    let (prompt, shown) = newest_shown(&state, room, &count);
+                    let prompt = head + &prompt + &push;
+                    if let Some(o) = state.observations.last() {
+                        state.unshown.extend(o.first + shown..=o.last);
+                    }
                     let asked = self.ask::<Reflection>(
                         larch,
                         ctx,
@@ -1434,8 +1539,17 @@ impl Research {
         stop: &AtomicBool,
     ) -> Result<Option<Plan>, SkillError> {
         // One search on the request first, whose titles and snippets show the planner what else
-        // its words name (the IS 500 beside the IS F); round 1 takes its hits too.
-        let asked = [request.to_string()];
+        // its words name (the IS 500 beside the IS F); round 1 takes its hits too. A message
+        // longer than a question may hold a pasted text, which is no search provider's to have:
+        // only its first sentence is searched, if that is one.
+        let own = match signals::short(request) {
+            true => request,
+            false => sentences(request.trim()).first().map_or("", |s| s.trim()),
+        };
+        let asked: Vec<String> = (Some(own).filter(|q| !q.is_empty() && signals::short(q)))
+            .map(String::from)
+            .into_iter()
+            .collect();
         let (hits, _) = log.step(
             "request search",
             || Ok::<_, SkillError>(search(tools, ctx, &asked)),
@@ -1656,7 +1770,11 @@ impl Research {
             )
         });
         state.off_subject += before - new.len();
-        new.truncate(room);
+        // A good page past the round's share is not read, so a later round that finds it may.
+        let spare: Vec<String> = (new.drain(room.min(new.len())..))
+            .map(|(_, p)| p.url)
+            .collect();
+        state.fetched.retain(|u| !spare.contains(u));
         // Past the wall time the pages go unread: they hold no fact and count as no page read.
         if late() {
             new.clear();
@@ -1678,7 +1796,7 @@ impl Research {
                 ..workers
             };
             let deadline = start + wall;
-            let (mut read, mut cited) = (0, Vec::new());
+            let (mut read, mut cited, mut cut_short) = (0, Vec::new(), Vec::new());
             // Best-ranked first (`new` keeps the fetch's rank order, and the workers start in
             // it): the pages read before the wall time are the best ones.
             for group in new.chunks(n) {
@@ -1699,10 +1817,13 @@ impl Research {
                         larch, ctx, pool, &gathered, request, &by, &today, log, stop, cut, true,
                     )
                 })?;
+                cut_short.extend((found.unread.iter()).map(|&i| gathered.chunks[i].file.clone()));
                 cited.extend(found.facts.cited);
                 read += group.len();
             }
             new.truncate(read);
+            // A page whose reader the wall time stopped is no page read, nor one with no facts.
+            new.retain(|(k, _)| !cut_short.contains(k));
             let mut per_page: BTreeMap<PathBuf, usize> = BTreeMap::new();
             for c in cited {
                 let held = (state.ledger.iter())
@@ -1838,6 +1959,23 @@ impl Research {
                 }
             }
         }
+        // A fact the planner was not shown is in no outline it grew: a section of its own, or the
+        // last one, takes it. One it was shown and left out stays out.
+        if !state.outline.is_empty() {
+            let filed = |n: &usize| planned.iter().any(|s| s.facts.contains(n));
+            let left: Vec<usize> = (state.unshown.iter().copied())
+                .filter(|n| !filed(n))
+                .collect();
+            let full = planned.len() >= self.max_sections();
+            match planned.last_mut() {
+                Some(last) if full => last.facts.extend(left),
+                _ if left.is_empty() => {}
+                _ => planned.push(Planned {
+                    title: "More findings".into(),
+                    facts: left,
+                }),
+            }
+        }
         // An outline that came to nothing still gets the facts written.
         if planned.is_empty() {
             planned.push(Planned {
@@ -1918,12 +2056,17 @@ impl Research {
         );
         let wall_ms = ms(start);
         let mut texts = Vec::new();
+        // The sections whose writer stopped at its token limit.
+        let mut unfinished: Vec<bool> = Vec::new();
         let (mut failed, mut lost, mut fixed, mut removed) = (None, None, 0, 0);
+        let mut written = false;
         for ((answers, error), s) in replies.into_iter().zip(&planned) {
             // A writer the writing time stopped before it wrote leaves its facts as a list.
             if answers.is_empty() && error.as_ref().is_some_and(timed_out) {
                 failed.get_or_insert("the writing time ran out".to_string());
-                texts.push(Some(distinct(ledger, &s.facts)));
+                texts.push(distinct(ledger, &s.facts));
+                unfinished.push(false);
+                written = true;
                 continue;
             }
             // R6's counts: the sentences without a source the retry fixed, and those the last
@@ -1931,7 +2074,13 @@ impl Research {
             // is none, as `own` takes it. A sentence that loses its source later, to the
             // re-check, is not one: "Could not verify" lists its quote.
             let flagged = |a: Option<&Answer>| a.map_or(0, |a| unsourced(&own(&a.text, s)).len());
-            let left = flagged(answers.last());
+            // The retry's answer, unless it is blank or cites fewer facts than the first, whose
+            // sentences without a source are cut below.
+            let kept = match &answers[..] {
+                [first, .., last] if lost_facts(&first.text, &last.text, s) => Some(first),
+                _ => answers.last(),
+            };
+            let left = flagged(kept);
             fixed += flagged(answers.first()).saturating_sub(left);
             removed += left;
             for a in &answers {
@@ -1939,17 +2088,24 @@ impl Research {
             }
             if let Some(e) = error {
                 failed.get_or_insert(e.to_string());
-                // A failed retry keeps its writer's first answer, which the cut below checks; a
-                // writer with no answer, or the user's stop, ends the writing.
-                if (answers.is_empty() || matches!(e, EngineError::Cancelled)) && !timed_out(&e) {
+                // A failed retry keeps its writer's first answer, which the cut below checks, and
+                // a writer with no answer leaves its facts as a list; the user's stop, or every
+                // writer failing, ends the writing.
+                if matches!(e, EngineError::Cancelled) && !timed_out(&e) {
+                    written = false;
+                    lost = Some(e);
+                    break;
+                }
+                if answers.is_empty() {
                     lost.get_or_insert(e);
+                    texts.push(distinct(ledger, &s.facts));
+                    unfinished.push(false);
+                    continue;
                 }
             }
-            texts.push(answers.last().map(|a| match a.finish {
-                // A cut section does not pass for a whole one.
-                Finish::Length => format!("{} _(cut at the token limit)_", a.text.trim()),
-                _ => a.text.trim().to_string(),
-            }));
+            written = true;
+            texts.push(kept.map_or_else(String::new, |a| a.text.trim().to_string()));
+            unfinished.push(kept.is_some_and(|a| a.finish == Finish::Length));
         }
         log.write(AuditEvent {
             error: failed,
@@ -1959,12 +2115,12 @@ impl Research {
                 Some(json!({"workers": prompts.len(), "at_once": workers.at_once()})),
             )
         })?;
-        if let Some(e) = lost {
+        if let Some(e) = lost.filter(|_| !written) {
             return Err(SkillError::Engine(e));
         }
         // Each section cites only its own facts, which the editor cannot change.
         let mut texts: Vec<String> = (planned.iter().zip(texts))
-            .map(|(s, text)| own(&text.unwrap_or_default(), s))
+            .map(|(s, text)| own(&text, s))
             .collect();
         // Past `edit_by` (or the writers' time) the editor starts nothing: a turn sent then would
         // only be cut, and its prefill could still hold up the report.
@@ -1982,11 +2138,16 @@ impl Research {
         // either. An empty section goes; when the writers wrote nothing at all, the caller
         // reports the ledger instead.
         let mut cut = 0;
-        let mut sections: Vec<Section> = (planned.into_iter().zip(texts))
-            .map(|(s, text)| {
+        let mut sections: Vec<Section> = (planned.into_iter().zip(texts).zip(unfinished))
+            .map(|((s, text), unfinished)| {
                 let text = citations(&text, |n| source(n).then(|| n.to_string())).0;
-                let (text, n) = strip(&text);
+                let (mut text, n) = strip(&text);
                 cut += n;
+                // A cut section does not pass for a whole one. After `strip`, which took the mark
+                // away with a last sentence that had no source yet.
+                if unfinished && !text.is_empty() {
+                    text.push_str(" _(cut at the token limit)_");
+                }
                 Section {
                     title: s.title,
                     text,
@@ -2611,7 +2772,12 @@ fn checked(
 ) -> Result<(Vec<Evidence>, Vec<Unverified>), SkillError> {
     let start = Instant::now();
     let cited: Vec<&Cited> = used.iter().map(|&n| &ledger[n - 1].cited).collect();
-    let why = web_answer::recheck(&ctx.data_dir, pages, &cited, web_answer::in_a_line);
+    // A reader's card has a score's lines joined (`fetch::scores_joined`), the saved copy has not.
+    let shows = |text: &str, quote: &str| {
+        web_answer::in_a_line(text, quote)
+            || web_answer::in_a_line(&fetch::scores_joined(text), quote)
+    };
+    let why = web_answer::recheck(&ctx.data_dir, pages, &cited, shows);
     let detail = json!({"checked": cited.len(), "failed": why.keys().collect::<Vec<_>>()});
     log.write(ask_docs::step("recheck", ms(start), Some(detail)))?;
     let (mut sources, mut unverified) = (Vec::new(), Vec::new());
@@ -2650,6 +2816,11 @@ fn unwritten(ledger: &[Evidence]) -> Section {
 /// as `tokens` counts them (R5): the older rounds live in the report, so the prompt does not grow
 /// with them. Nothing in it is a page's text but the quotes Rust copied.
 pub fn planner_prompt(state: &State, room: usize, tokens: &dyn Fn(&str) -> usize) -> String {
+    newest_shown(state, room, tokens).0
+}
+
+/// `planner_prompt`, and how many of the newest round's facts it shows.
+fn newest_shown(state: &State, room: usize, tokens: &dyn Fn(&str) -> usize) -> (String, usize) {
     let plan = &state.plan;
     let none = |empty: bool, text: String| if empty { "(none yet)\n".into() } else { text };
     let outline = (state.outline.iter())
@@ -2672,6 +2843,7 @@ pub fn planner_prompt(state: &State, room: usize, tokens: &dyn Fn(&str) -> usize
         ),
         none(state.outline.is_empty(), outline),
     );
+    let mut shown = 0;
     if let Some(o) = state.observations.last() {
         let queries: Vec<_> = o.queries.iter().map(|q| format!("\"{q}\"")).collect();
         out.push_str(&format!(
@@ -2705,9 +2877,10 @@ pub fn planner_prompt(state: &State, room: usize, tokens: &dyn Fn(&str) -> usize
             }
             left -= used;
             out.push_str(&line);
+            shown = i + 1;
         }
     }
-    out
+    (out, shown)
 }
 
 /// The bytes of a fact's quote the planner sees: enough to judge it, short enough for many.
@@ -2741,6 +2914,13 @@ fn cited(text: &str) -> BTreeSet<usize> {
 /// `text` citing only `section`'s own facts.
 fn own(text: &str, section: &Planned) -> String {
     citations(text, |n| section.facts.contains(&n).then(|| n.to_string())).0
+}
+
+/// Whether a writer's retry, `last`, is worse than its `first` answer for `section`: blank, or
+/// citing fewer of its facts, as one that cut every sentence it was asked to source.
+fn lost_facts(first: &str, last: &str, section: &Planned) -> bool {
+    let cites = |text: &str| cited(&own(text, section)).len();
+    last.trim().is_empty() || cites(last) < cites(first)
 }
 
 /// The report in Markdown: the sections, the numbered sources, what could not be verified and
@@ -3014,10 +3194,17 @@ pub fn outline(report: &str) -> Option<String> {
         if p.starts_with('#') {
             kept.push(p.to_string());
         } else if i > 0 && body[i - 1].starts_with('#') {
-            let end = (p.match_indices(['.', '!', '?']).map(|(i, _)| i + 1))
-                .find(|&i| p[i..].chars().next().is_none_or(char::is_whitespace))
-                .unwrap_or(p.len());
-            kept.push(p[..p.floor_char_boundary(end.min(FIRST_BYTES))].to_string());
+            let first = sentences(p).first().map_or("", |s| s.trim_end());
+            kept.push(match first.len() > FIRST_BYTES {
+                true => {
+                    let cut = &first[..first.floor_char_boundary(FIRST_BYTES)];
+                    format!(
+                        "{} …",
+                        cut.rsplit_once(' ').map_or(cut, |(c, _)| c).trim_end()
+                    )
+                }
+                false => first.to_string(),
+            });
         }
     }
     kept.extend([stopped.to_string(), saved.to_string()]);
@@ -4088,5 +4275,96 @@ mod tests {
                 format!("- {a} [1]\n- {b} [2]")
             );
         }
+    }
+
+    #[test]
+    fn a_common_first_word_is_no_brand_and_a_kind_of_thing_no_name() {
+        let plain = |name: &str| Subject {
+            name: name.into(),
+            spellings: Vec::new(),
+        };
+        let keeps = |name: &str, page: &str| lock(&[plain(name)], &[page.to_owned()])[0];
+        // "New" in a title is not New York's brand, nor "York" New York.
+        assert_eq!(plain("New York").family(), None);
+        assert!(!plain("New York").written(&words("the walls of York")));
+        assert!(keeps(
+            "Los Angeles",
+            "Los Alamos to Los Angeles by car\nThe road."
+        ));
+        assert!(!keeps(
+            "Harbor Tower",
+            "Eiffel Tower facts\nThe tower opened in 1889."
+        ));
+        assert!(keeps(
+            "Harbor Tower",
+            "Facts\nThe Harbor Tower opened in 1931."
+        ));
+        assert_eq!(
+            named(vec!["new rent rules".into()], &[plain("New York")]),
+            ["new rent rules"]
+        );
+    }
+
+    #[test]
+    fn a_range_of_facts_is_a_source() {
+        let text = "It is 212 metres tall [1-3]. It rose 5% in 1931 [1, 2].";
+        assert_eq!(strip(text), (text.to_string(), 0));
+        assert!(!no_source("It opened in 1931 [2\u{2013}3]."));
+    }
+
+    #[test]
+    fn a_retry_that_cites_less_than_the_first_answer_is_not_kept() {
+        let section = Planned {
+            title: "Tower".into(),
+            facts: vec![1, 2],
+        };
+        let first = "It is 212 metres tall [1]. It has 48 floors [2]. It opened in 1931.";
+        let worse = |last: &str| lost_facts(first, last, &section);
+        assert!(worse(" ") && worse("It is tall [1]."));
+        // [7] is another section's fact.
+        assert!(worse("It is tall [1]. It opened in 1931 [7]."));
+        assert!(!worse("It is 212 metres tall [1]. It has 48 floors [2]."));
+    }
+
+    /// The reader's card joins a score a page lays out over lines; the saved copy keeps the lines,
+    /// so the right score was listed under "Could not verify".
+    #[test]
+    fn a_score_the_card_joined_is_found_in_the_saved_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = ToolCtx {
+            allowed: Vec::new(),
+            data_dir: tmp.path().into(),
+            source: String::new(),
+        };
+        let url = "https://club.example/results";
+        let saved = "Results\nAston Villa\n2\n1\nManchester City\nFull time\n";
+        let page = Page {
+            url: url.into(),
+            final_url: url.into(),
+            title: "Results".into(),
+            text: saved.into(),
+            sha256: larch::bench::hex(&larch::bench::sha256(saved.as_bytes())),
+            fetched_at: "2026-11-01T10:00:00Z".into(),
+            bytes: saved.len() as u64,
+            pdf: false,
+            truncated: false,
+            published: None,
+        };
+        fetch::save(&page, &ctx.data_dir).unwrap();
+        let fact = |n: usize, quote: &str| -> Evidence {
+            serde_json::from_value(json!({"n": n, "url": url, "final_url": url, "title": "",
+                "fetched_at": "", "sha256": page.sha256,
+                "cited": {"claim": "", "quote": quote, "file": web_answer::key(url), "line": n}}))
+            .unwrap()
+        };
+        let ledger = [
+            fact(1, "Aston Villa 2-1 Manchester City"),
+            fact(2, "Aston Villa 1-2 Manchester City"),
+        ];
+        let pages = [(web_answer::key(url), page.clone())];
+        let mut log = Log::new(&ctx, NAME);
+        let (sources, unverified) = checked(&ctx, &pages, &ledger, vec![1, 2], &mut log).unwrap();
+        assert_eq!(sources.iter().map(|e| e.n).collect::<Vec<_>>(), [1]);
+        assert_eq!(unverified.iter().map(|u| u.fact.n).collect::<Vec<_>>(), [2]);
     }
 }
