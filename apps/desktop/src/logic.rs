@@ -1487,9 +1487,18 @@ pub enum Span {
     Math(String),
 }
 
+// Emphasis has no space just inside its marks (CommonMark): `5 * 3 * 2`, `*.log and *.tmp` and
+// `x ** 2` keep their stars. It may hold the other kind, code and spaced stars: `*a **b***`,
+// `**5 * 3**`.
 re!(
     INLINE,
-    r"`([^`\n]+)`|\*\*([^*\n]+)\*\*|(^|[\s(])[*_]([^*_\n]+)[*_]([\s).,;:!?]|$)|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|~~([^~\n]+)~~|\$\$([^$\n]+)\$\$|\\\((.+?)\\\)|\\\$|\$([^\s$](?:[^$\n]*[^\s$\\])?)\$|\$[ \t]+([^\s$](?:[^$\n]*[^\s$\\])?)[ \t]+\$"
+    concat!(
+        r"`([^`\n]+)`",
+        r"|(^|[\s(])(\*(?:\*\*[^*\n]+\*\*|[^*\s])(?:(?:`[^`\n]+`|\*\*|\s\*\s|[^*\n])*[^*\s](?:\*\*)?)?\*|_[^_\s](?:[^_\n]*[^_\s])?_)([\s).,;:!?]|$)",
+        r"|\*\*(\*?[^*\s](?:(?:`[^`\n]+`|\s\*\*\s|\*?[^*\n])*\*?[^*\s])?\*?)\*\*",
+        r"|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|~~([^~\n]+)~~",
+        r"|\$\$([^$\n]+)\$\$|\\\((.+?)\\\)|\\\$|\$([^\s$](?:[^$\n]*[^\s$\\])?)\$|\$[ \t]+([^\s$](?:[^$\n]*[^\s$\\])?)[ \t]+\$"
+    )
 );
 
 /// A line split into spans: inline code, bold, italics, struck text, links and inline math.
@@ -1511,12 +1520,12 @@ pub fn spans(s: &str) -> Vec<(String, Span)> {
         let g = |i: usize| m.get(i).map_or("", |g| g.as_str());
         if m.get(1).is_some() {
             push(g(1), Span::Code);
-        } else if m.get(2).is_some() {
-            push(g(2), Span::Bold);
-        } else if m.get(4).is_some() {
-            push(g(3), Span::Plain);
-            push(g(4), Span::Italic);
-            push(g(5), Span::Plain);
+        } else if m.get(3).is_some() {
+            push(g(2), Span::Plain);
+            push(&g(3)[1..g(3).len() - 1], Span::Italic);
+            push(g(4), Span::Plain);
+        } else if m.get(5).is_some() {
+            push(g(5), Span::Bold);
         } else if m.get(6).is_some() {
             // Only a web page opens on a click: a model (or a page it read) can write any address,
             // and `file:`, `ms-settings:` or a program's path would open or run it.
@@ -2360,6 +2369,40 @@ mod tests {
                 ("f".into(), Span::Strike),
             ]
         );
+    }
+
+    /// A mark with a space just inside it is a sign, not emphasis, as CommonMark has it: sums,
+    /// globs and SQL keep their stars.
+    #[test]
+    fn spaced_asterisks_are_not_emphasis() {
+        for s in [
+            "Area = 5 * 3 * 2 = 30",
+            "2 * 3 = 6 and 4 * 5 = 20",
+            "x ** 2 + y ** 2",
+            "Delete *.log and *.tmp files",
+            "SELECT * FROM a; then SELECT * FROM b",
+            "a _ b _ c",
+            "still **being written",
+            "still *being written",
+            "**kwargs and **",
+        ] {
+            assert_eq!(spans(s), [(s.into(), Span::Plain)]);
+        }
+        let one = |s: &str| spans(s).into_iter().find(|(_, k)| *k != Span::Plain);
+        for (s, want, kind) in [
+            ("**bold**", "bold", Span::Bold),
+            ("**b**", "b", Span::Bold),
+            ("so *it* is", "it", Span::Italic),
+            ("_it_", "it", Span::Italic),
+            ("(_k_)", "k", Span::Italic),
+            ("*i j*", "i j", Span::Italic),
+            ("**a * b**", "a * b", Span::Bold),
+            ("**5*3 = 15**", "5*3 = 15", Span::Bold),
+            ("**x ** 2**", "x ** 2", Span::Bold),
+            ("*a * b*", "a * b", Span::Italic),
+        ] {
+            assert_eq!(one(s), Some((want.into(), kind)), "{s}");
+        }
     }
 
     /// Lists nest by indent and count up from the number they start at, as CommonMark does:
