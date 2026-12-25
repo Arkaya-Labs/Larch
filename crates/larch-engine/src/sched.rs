@@ -598,6 +598,20 @@ fn next_mark(mark: usize, from: usize) -> usize {
     from.checked_div(mark).map_or(0, |q| (q + 1) * mark)
 }
 
+/// What a waiting request's start would reuse ([`Scheduler::matched`]).
+struct Match {
+    /// From the shared cache's `chain`, else from its session's parked sequence.
+    global: bool,
+    /// The tokens it starts after.
+    reuse: usize,
+    /// What the parked sequence alone would give.
+    session_reuse: usize,
+    /// The cached blocks, up to the last checkpoint for a hybrid.
+    chain: Vec<u32>,
+    /// The tokens of the whole cached chain, checkpointed or not (S03's `available`).
+    indexed: usize,
+}
+
 /// What [`Scheduler::start`] would commit for a queued request: the reuse it found and its chunk.
 struct Fit {
     global: bool,
@@ -2585,7 +2599,11 @@ impl Scheduler {
                 return None;
             }
             let r = self.reqs.get(&id)?;
-            let at = r.seq.n_kv;
+            // A waiting request reads on from what its start reuses, which may end inside an image.
+            let at = match r.images.is_empty() || self.running.contains(&id) {
+                true => r.seq.n_kv,
+                false => self.matched(id).reuse,
+            };
             let k = (r.images.iter()).position(|sp| (sp.at + sp.rows) as usize > at)?;
             let sp = &r.images[k];
             let unit = (at.saturating_sub(sp.at as usize) / sp.tile_rows.max(1) as usize) as u32;
@@ -5484,11 +5502,9 @@ impl Scheduler {
         Ok((reuse, len))
     }
 
-    /// The match [`Self::start`] would commit for request `id`, and the chunk of at most `budget`
-    /// tokens it would get, or `Err` when that chunk does not fit (see `start`): None when an
-    /// image waits for its tile, else short of blocks, true when pins going cold would make the
-    /// room. Changes nothing.
-    fn fit(&self, id: u64, budget: usize, lim: &Limits) -> Result<Fit, Option<bool>> {
+    /// Where waiting request `id` would start, and what it reuses to: its session's parked sequence,
+    /// or the shared cache's blocks when those reach further. Changes nothing.
+    fn matched(&self, id: u64) -> Match {
         let r = &self.reqs[&id];
         let prompt = &r.seq.tokens;
         let parked = self.parked.get(&r.session);
@@ -5536,6 +5552,30 @@ impl Scheduler {
         } else {
             session_reuse
         };
+        Match {
+            global,
+            reuse,
+            session_reuse,
+            chain,
+            indexed,
+        }
+    }
+
+    /// The match [`Self::start`] would commit for request `id`, and the chunk of at most `budget`
+    /// tokens it would get, or `Err` when that chunk does not fit (see `start`): None when an
+    /// image waits for its tile, else short of blocks, true when pins going cold would make the
+    /// room. Changes nothing.
+    fn fit(&self, id: u64, budget: usize, lim: &Limits) -> Result<Fit, Option<bool>> {
+        let r = &self.reqs[&id];
+        let prompt = &r.seq.tokens;
+        let parked = self.parked.get(&r.session);
+        let Match {
+            global,
+            reuse,
+            session_reuse,
+            chain,
+            indexed,
+        } = self.matched(id);
         let retained: Vec<_> = if global {
             chain
         } else {
@@ -6513,6 +6553,74 @@ mod tests {
         alone.admit(r);
         let plan = step(&mut alone, &limits, &[90], &mut t);
         assert_eq!(plan.prefill, [(3, 0, 40)]);
+    }
+
+    /// A question about two images another chat already read starts inside the second (the shared
+    /// blocks end before its last rows). It asks the encoder for the image it will read, not the
+    /// first: else, with another chat waiting too, neither ever started.
+    #[test]
+    fn a_start_past_an_image_asks_for_the_one_it_reads() {
+        let mut s = Scheduler::new(64);
+        s.configure_prefix_cache(16);
+        let limits = lim(Policy::DecodeFirst, 8, 512, 0.95);
+        let second = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../larch-model/tests/data/vision/rgba.png"
+        ))
+        .unwrap();
+        let second = Arc::new(larch_model::vision::Image::new(second.into()).unwrap());
+        // One unit each, at 2..12 and 14..50; the question after them differs.
+        let ask = |id: u64| {
+            let (mut r, rx, cancel) = image_req(id);
+            let span = |at, rows, image: &Arc<larch_model::vision::Image>| crate::ImageSpan {
+                at,
+                rows,
+                tile_rows: rows,
+                image: image.clone(),
+                pixels: None,
+            };
+            r.images = vec![span(2, 10, &r.images[0].image), span(14, 36, &second)];
+            r.seq.tokens = (100..150).chain([id as u32; 10]).collect();
+            r.prompt_len = 60;
+            (r, (rx, cancel))
+        };
+        let (r, _first) = ask(1);
+        let mut t = 0;
+        s.admit(r);
+        run_all(&mut s, &limits, &[90], &mut t);
+        // Two more questions, once other images took the encoder's cache.
+        s.slice_images = true;
+        let (r, _a) = ask(2);
+        s.admit(r);
+        let (r, _b) = ask(3);
+        s.admit(r);
+        let mut encoded = 0;
+        while !s.is_idle() {
+            let plan = s.schedule(&limits, t);
+            if !plan.is_empty() {
+                let mut rows = Vec::new();
+                s.logits(&plan, &mut rows);
+                let token = || SampledToken {
+                    id: 90,
+                    logprob: 0.0,
+                    top: Vec::new(),
+                };
+                let sampled: Vec<_> = (rows.iter().filter(|l| l.sample))
+                    .map(|l| (l.id, token()))
+                    .collect();
+                s.complete(&plan, sampled, t);
+            }
+            // As the engine does each step: the unit wanted is encoded, then held.
+            let Some((id, k, unit)) = s.wanted_unit() else {
+                assert!(!plan.is_empty(), "both wait for an image nobody encodes");
+                continue;
+            };
+            let image = *s.reqs[&id].images[k].image.digest();
+            assert_eq!(image, *second.digest(), "only the image it reads");
+            assert!(s.units_ready.insert((image, unit)));
+            encoded += 1;
+        }
+        assert_eq!(encoded, 1);
     }
 
     fn lim(policy: Policy, max_batch_seqs: usize, chunk: usize, watermark: f64) -> Limits {
