@@ -15,6 +15,7 @@ use std::path::Path;
 use larch_kernels::{Device, KError, Stream, Tensor};
 use larch_records::LoadError;
 
+use crate::config::{Arch, ModelConfig};
 use crate::gguf::Gguf;
 use crate::inkling_vision::{self, InklingPixels, InklingVision, InklingVisionConfig};
 use crate::qwen_vision::{self, EncodeJob, QwenPixels, QwenVision, QwenVisionConfig};
@@ -50,6 +51,20 @@ impl ProjectorConfig {
             Self::Qwen(c) => c.proj_dim,
             Self::Inkling(c) => c.proj_dim,
         }
+    }
+
+    /// Whether this projector was made for `model`: its width, and its family's image positions. The
+    /// width alone does not tell: a model reads another family's rows of its own width without an
+    /// error, and wrongly.
+    pub fn fits(&self, model: &ModelConfig) -> bool {
+        let family = match self {
+            // One position a row, after a text model of any plain architecture.
+            Self::InternVl(_) => !model.arch.hybrid() && model.arch != Arch::Inkling2Loop,
+            // A row's place in the image's grid ([`Self::grid_for`]) needs M-RoPE's sections.
+            Self::Qwen(_) => model.rope.sections.is_some(),
+            Self::Inkling(_) => model.arch == Arch::Inkling2Loop,
+        };
+        family && self.proj_dim() == model.d_model
     }
 
     /// Embedding rows of a `w` x `h` image.
@@ -358,5 +373,45 @@ impl Projector {
             Self::Qwen(v) => v.ids(n),
             Self::Inkling(v) => v.ids(n),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tiny;
+
+    /// A projector fits the models of its own family alone, also where the widths agree, and of its
+    /// own width alone.
+    #[test]
+    fn a_projector_fits_its_own_family() {
+        let header = |b: Vec<u8>| Gguf::parse(&b).unwrap();
+        let config = |b| ProjectorConfig::from_gguf(&header(b)).unwrap();
+        let model = |b| ModelConfig::from_gguf(&header(b)).unwrap();
+        let of = |d: u32| {
+            [
+                config(tiny::Projector::new(d, 5).gguf()),
+                config(tiny::Projector::qwen(d, 5).gguf()),
+                config(tiny::Projector::inkling(d, 5).gguf()),
+            ]
+        };
+        let fits = |m: &ModelConfig| of(m.d_model).map(|p| p.fits(m));
+        for arch in [Arch::Llama, Arch::Qwen2, Arch::Qwen3, Arch::Qwen3Moe] {
+            assert_eq!(
+                fits(&model(tiny::gguf(arch, 3))),
+                [true, false, false],
+                "{arch:?}"
+            );
+        }
+        for arch in [Arch::Qwen35, Arch::Qwen35Moe, Arch::Qwen4] {
+            assert_eq!(
+                fits(&model(tiny::gguf(arch, 3))),
+                [false, true, false],
+                "{arch:?}"
+            );
+        }
+        let inkling = model(tiny::inkling_gguf(3));
+        assert_eq!(fits(&inkling), [false, false, true]);
+        assert!(!of(inkling.d_model + 8).iter().any(|p| p.fits(&inkling)));
     }
 }
