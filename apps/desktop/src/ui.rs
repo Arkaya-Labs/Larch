@@ -5816,13 +5816,18 @@ impl Ecl {
                         div()
                             .flex()
                             .gap(u(8.))
-                            .child(button(
-                                th,
-                                "restart",
-                                "Restart Larch",
-                                Btn::Primary,
-                                |_, _, cx| cx.restart(),
-                            ))
+                            .child(
+                                button(
+                                    th,
+                                    "restart",
+                                    "Restart Larch",
+                                    Btn::Primary,
+                                    cx.listener(|s, _, w, cx| {
+                                        s.ask_to_end("Restart", w, cx, |_, cx| cx.restart())
+                                    }),
+                                )
+                                .debug_selector(|| "restart".into()),
+                            )
                             .child(button(
                                 th,
                                 "dismiss-failed",
