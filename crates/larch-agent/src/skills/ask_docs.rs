@@ -3462,13 +3462,23 @@ impl Log {
     }
 }
 
+/// `files` by name, five of them at most and how many more there are: a folder of scans would fill
+/// the answer with them.
+fn named(files: &[String]) -> String {
+    let shown = files[..files.len().min(5)].join(", ");
+    match files.len().saturating_sub(5) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
+
 /// The notes that say what `gather` left out: the files it counted but did not read, the folders
 /// it could not list, and the rest of a walk it stopped.
 pub(crate) fn unread(gathered: &Gathered) -> Vec<String> {
     let mut notes = Vec::new();
     let skipped = gathered.skipped;
     if !gathered.blank.is_empty() {
-        let names: Vec<_> = gathered.blank.iter().map(|f| slashed(f)).collect();
+        let names: Vec<String> = gathered.blank.iter().map(|f| slashed(f)).collect();
         let (were, they) = match names.len() {
             1 => ("was", "it has"),
             _ => ("were", "they have"),
@@ -3476,16 +3486,16 @@ pub(crate) fn unread(gathered: &Gathered) -> Vec<String> {
         notes.push(format!(
             "_{} {were} not read: {they} no text I can read (a scan, or a locked or damaged \
              file)._",
-            names.join(", ")
+            named(&names)
         ));
     }
     if !gathered.oversized.is_empty() {
-        let names: Vec<_> = gathered.oversized.iter().map(|f| slashed(f)).collect();
+        let names: Vec<String> = gathered.oversized.iter().map(|f| slashed(f)).collect();
         let (s, were) = plural(names.len(), "was", "were");
         notes.push(format!(
             "_{} {were} over {} MB, which is more than a text file is read at once, so {} not \
              read. Split {} into smaller files and attach those._",
-            names.join(", "),
+            named(&names),
             MAX_FILE_BYTES >> 20,
             if names.len() == 1 {
                 "it was"
@@ -3506,16 +3516,13 @@ pub(crate) fn unread(gathered: &Gathered) -> Vec<String> {
         ));
     }
     if !gathered.unlisted.is_empty() {
-        let names: Vec<_> = gathered.unlisted.iter().map(|f| slashed(f)).collect();
+        let names: Vec<String> = gathered.unlisted.iter().map(|f| slashed(f)).collect();
         let these = if names.len() == 1 {
             "This folder"
         } else {
             "These folders"
         };
-        notes.push(format!(
-            "_{these} could not be listed: {}._",
-            names.join(", ")
-        ));
+        notes.push(format!("_{these} could not be listed: {}._", named(&names)));
     }
     if gathered.stopped {
         notes.push(format!(

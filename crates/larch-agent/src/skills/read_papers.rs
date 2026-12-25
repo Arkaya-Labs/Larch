@@ -486,7 +486,8 @@ pub(crate) fn text_in(file: &Path, bytes: &[u8], stop: &AtomicBool) -> Result<St
             );
         }
         let text = ask_docs::decoded(bytes);
-        return match text.contains('\0') {
+        // A stray one further in does not make a text file another kind, as `read_file` reads it.
+        return match text.chars().take(8000).any(|c| c == '\0') {
             true => Err("it is not a text file".into()),
             false => Ok(text),
         };
@@ -927,11 +928,11 @@ pub fn extract(text: &str, tokens: u32, focus: Option<&str>) -> (String, bool) {
         return (text.to_owned(), false);
     }
     let mut blocks = blocks_as(text, unmarked);
-    // An appendix holds proofs and extra tables; a summary stops before it. One in the first half
-    // is a line of the contents page, as `without_references` takes a references heading there.
+    // An appendix holds proofs and extra tables; a summary stops before it. One in the first fifth
+    // is a line of the contents page. A long appendix starts before the middle.
     if let Some(at) = (blocks.iter()).position(|b| {
         b.part == Part::Heading
-            && b.start >= text.len() / 2
+            && b.start >= text.len() / 5
             && matches!(b.section.as_str(), "appendix" | "appendices")
     }) {
         blocks.truncate(at);

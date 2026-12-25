@@ -4206,16 +4206,19 @@ mod tests {
         assert_eq!(other_zone(&rule, None), home, "an unknown zone says so");
     }
 
-    /// The service runs only a rule that names the zone rules it was built with, so an edit must
-    /// not hand an older app's name back to it.
+    /// An edited rule names the zone rules this app was built with, not the older app's that saved
+    /// it.
     #[test]
     fn an_edit_renews_the_zone_rules_so_the_service_takes_it() {
         let now = DateTime::from_timestamp(1_794_580_200, 0).unwrap();
         let saved = saved("America/New_York", 7, 45);
-        assert!(saved.next_at_or_after(now).is_err(), "older zone rules");
         let time = NaiveTime::from_hms_opt(7, 45, 0).unwrap();
         let edited = calendar_rule(Some(&saved), None, now, time, 0b111_1111).unwrap();
         assert!(edited.next_at_or_after(now).unwrap().is_some());
+        let Schedule::Calendar { rule_revision, .. } = edited else {
+            panic!("a calendar rule stays one")
+        };
+        assert_eq!(rule_revision, chrono_tz::IANA_TZDB_VERSION);
     }
 
     #[test]

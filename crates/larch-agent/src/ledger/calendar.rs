@@ -153,15 +153,17 @@ impl Calendar {
     /// The year of the day `month`/`day` where the document writes it without one: that of the
     /// one statement period that holds it, so a period across New Year gives each row its own
     /// side of it; else the one year in which the day is inside, or at most `BACK_DAYS` before,
-    /// the other dates written with a year. None when they give none, or more than one.
-    pub fn year(&self, month: i64, day: i64) -> Option<i64> {
+    /// the other dates written with a year. Of more than one ("Rates effective January 1, 2025"
+    /// beside a statement of October 2026) it is `said`, the worker's, if they give that one. None
+    /// when they give none.
+    pub fn year(&self, month: i64, day: i64, said: i64) -> Option<i64> {
         let latest = |last: NaiveDate| latest(month, day, last);
         let one = |mut years: Vec<i32>| {
             years.sort_unstable();
             years.dedup();
             match years.as_slice() {
                 [year] => Some(i64::from(*year)),
-                _ => None,
+                years => (years.iter().any(|y| i64::from(*y) == said)).then_some(said),
             }
         };
         let inside: Vec<i32> = (self.periods.iter())
@@ -186,9 +188,16 @@ impl Calendar {
     pub fn writes(&self, day: NaiveDate) -> bool {
         let (m, d) = (i64::from(day.month()), i64::from(day.day()));
         let year = i64::from(day.year());
-        let bare = self.year(m, d) == Some(year);
+        let bare = self.year(m, d, year) == Some(year);
         (self.lines.iter().flatten().filter_map(|r| only(r)))
             .any(|(a, b, y)| (a, b) == (m, d) && y.map_or(bare, |y| y == year))
+    }
+
+    /// Whether the document may write a date these rules do not read ("5 octobre 2026",
+    /// "20261005"): they read none in it, and it does write the year of `day`.
+    pub fn unread(&self, lines: &[&str], day: NaiveDate) -> bool {
+        let year = day.year().to_string();
+        self.lines.iter().all(Vec::is_empty) && lines.iter().any(|l| l.contains(&year))
     }
 
     /// The lines, counted from 0, that date the document: the first `most` that write a year and
@@ -397,7 +406,7 @@ pub(super) fn starts_dated(line: &str) -> bool {
 /// two-digit year being 20yy. A run of figures that is no such date (a sum, "1.850.000",
 /// "12.05") is none, and neither is "24/7" or a fraction (`FRACTIONS`).
 fn days(line: &str) -> Vec<Written> {
-    let mut out: Vec<Written> = (ask_docs::dates(line).into_iter())
+    let mut out: Vec<Written> = (ask_docs::dates(&full_years(line)).into_iter())
         .map(|(m, d, y)| Written {
             readings: vec![(m, d, y.filter(|y| YEARS.contains(y)))],
             order: None,
@@ -423,6 +432,24 @@ fn days(line: &str) -> Vec<Written> {
         }
     }
     out
+}
+
+/// `line` with the year of a "05-OCT-26" in full, the only way ask-docs reads one.
+fn full_years(line: &str) -> String {
+    let full = |word: &str| {
+        let parts: Vec<&str> = word.split('-').collect();
+        let [d, m, y] = parts[..] else { return None };
+        let year = y.trim_end_matches([',', '.', ';', ':', ')']);
+        (day_of_month(d).is_some()
+            && month_of(&m.to_lowercase()).is_some()
+            && year.len() == 2
+            && year.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| format!("{d}-{m}-20{y}"))
+    };
+    (line.split(' '))
+        .map(|word| full(word).unwrap_or_else(|| word.to_owned()))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The date the figures `token` write, if they are one (`days`).

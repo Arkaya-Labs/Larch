@@ -314,6 +314,14 @@ fn web_ask(before: &[&str]) -> WebAsk {
         [.., "never" | "without"] => true,
         // "Why not google it?"; "if not look it up".
         [.., "why" | "if", "not"] => false,
+        // "Why don't you look it up?" asks, as do "shouldn't you google it?" and "you didn't
+        // search the web" with nothing before them.
+        [.., "why", "don" | "didn", "t"]
+        | [.., "why", "dont"]
+        | [.., "why", "do" | "did", "you", "not"]
+        | ["you", "didn", "t"]
+        | ["you", "did", "not"] => false,
+        ["didn" | "shouldn", "t"] if fill.first() == Some(&"you") => false,
         [.., "not"] => true,
         [.., "no"] => matches!(fill.first(), Some(&("need" | "reason" | "point"))),
         // "I don't want to google it" says who does not search, not that no one may.
@@ -339,9 +347,12 @@ fn web_ask(before: &[&str]) -> WebAsk {
         [
             ..,
             "try" | "need" | "have" | "want" | "like" | "free" | "tool" | "tools" | "web"
-            | "internet" | "google",
+            | "internet" | "google" | "sure" | "forget" | "hesitate" | "remember",
             "to",
         ] => false,
+        // "Help me search the web", "can we search online"; not "how can we search the web".
+        [.., "help", "me" | "us"] => false,
+        [head @ .., "can" | "could", "we"] if head.last() != Some(&"how") => false,
         [
             ..,
             "did" | "do" | "does" | "when" | "if" | "how" | "ever",
@@ -516,10 +527,11 @@ pub(crate) fn about_files(user: &str) -> bool {
 }
 
 /// Whether `user` holds the text it asks about, after a colon: "summarize these notes: buy milk,
-/// call Ana, pay the rent".
+/// call Ana, pay the rent"; not "look in my notes: what's the gate code?".
 fn carries_text(user: &str) -> bool {
-    user.split_once(':')
-        .is_some_and(|(ask, text)| about_files(ask) && text.split_whitespace().count() >= 3)
+    user.split_once(':').is_some_and(|(ask, text)| {
+        about_files(ask) && text.split_whitespace().count() >= 3 && !text.trim_end().ends_with('?')
+    })
 }
 
 /// Words too common to name a paper by its file: "help me write a paper" is not paper.pdf.
@@ -640,9 +652,10 @@ pub(crate) fn force(user: &str, ctx: &ToolCtx, papers: &[String], first: bool) -
     let paper = (read_before && said(user, &PAPER))
         || (papers.iter().map(|p| spoken(p)))
             .any(|p| names_a_paper(p.trim()) && said(user, &[p.trim()]));
+    let files = about_files(user) && plain;
     // Pasted text is the message's own, on one line too, and a link opens without a folder.
-    let files = about_files(user) && plain && !carries_text(user);
-    if ctx.allowed.is_empty() && (outside.is_some() || (files && short(user) && !url)) {
+    let own = url || carries_text(user);
+    if ctx.allowed.is_empty() && (outside.is_some() || (files && short(user) && !own)) {
         Some(Force::Fixed(NO_FOLDER.into()))
     } else if let Some(p) = outside {
         Some(Force::Fixed(format!(
@@ -1481,6 +1494,21 @@ mod tests {
                 "why not google it? what is lupus",
                 "why not ? what is lupus",
             ),
+            ("Why don't you look it up?", "Why don't you ?"),
+            ("Shouldn't you google it?", "Shouldn't you ?"),
+            ("You didn't search the web", "You didn't"),
+            (
+                "Help me search the web for a cheap flight",
+                "Help me for a cheap flight",
+            ),
+            (
+                "Can we search online for a plumber?",
+                "Can we for a plumber?",
+            ),
+            (
+                "Don't forget to look it up: who won?",
+                "Don't forget to : who won?",
+            ),
         ] {
             assert!(asks_web(user), "{user}");
             assert_eq!(limit(user), None, "{user}");
@@ -1502,6 +1530,11 @@ mod tests {
         let unattached = Some(Force::Fixed(NO_FOLDER.into()));
         assert_eq!(
             force("Summarize this document", &ctx, &[], false),
+            unattached
+        );
+        // A question after the colon is not the notes.
+        assert_eq!(
+            force("Look in my notes: what is the gate code?", &ctx, &[], false),
             unattached
         );
     }

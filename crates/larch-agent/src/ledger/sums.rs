@@ -101,9 +101,9 @@ fn beside_a_number(line: &str, start: usize, end: usize) -> bool {
 
 /// The dollar that `text`'s `$` stands for: the one it says its sums are in ("all sums in CAD",
 /// "Currency: AUD", "amounts are in Canadian dollars", "Total (CAD): $145.00"), or the US dollar
-/// when it says nothing. None when it says so of two, or of none and writes the code of another at
-/// some sum with a `$` ("HOTEL TORONTO $145.00 CAD"), as its other `$` may be either. What it says
-/// of foreign or converted amounts is not about its own.
+/// when it says nothing. None when it says so of two. What it says of foreign or converted amounts
+/// is not about its own, nor is one purchase abroad ("HOTEL TORONTO $145.00 CAD"), which would
+/// leave every other `$` of the statement unread.
 pub(super) fn dollar(text: &str) -> Option<Currency> {
     /// The dollars that `$` alone may stand for, and what their countries' are called.
     const NAMES: [(&str, &str); 8] = [
@@ -137,7 +137,6 @@ pub(super) fn dollar(text: &str) -> Option<Currency> {
         "converted",
     ];
     let mut said: Vec<&str> = Vec::new();
-    let mut beside_sums: Vec<&str> = Vec::new();
     let words = |text: &str| -> Vec<String> {
         (text.split(|c: char| !c.is_alphanumeric() && c != '.'))
             .map(|w| w.replace('.', ""))
@@ -166,9 +165,8 @@ pub(super) fn dollar(text: &str) -> Option<Currency> {
                 if let Some(code) = code.filter(|_| own(Name::Sign("", '$'))) {
                     let mut before = words(&line[..start]);
                     before.pop_if(|w| w == code);
-                    match labelled(&before) {
-                        true => said.push(code),
-                        false => beside_sums.push(code),
+                    if labelled(&before) {
+                        said.push(code);
                     }
                 }
             }
@@ -193,10 +191,10 @@ pub(super) fn dollar(text: &str) -> Option<Currency> {
             }
         }
     }
-    let codes = if said.is_empty() { &beside_sums } else { &said };
-    let code = codes.first().copied().unwrap_or("USD");
-    let settled = codes.iter().all(|c| *c == code) && (!said.is_empty() || code == "USD");
-    settled.then(|| code.parse().ok()).flatten()
+    let code = said.first().copied().unwrap_or("USD");
+    (said.iter().all(|c| *c == code))
+        .then(|| code.parse().ok())
+        .flatten()
 }
 
 /// Which way a line says a sum went, by what is written at the sum.

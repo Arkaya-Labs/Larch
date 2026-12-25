@@ -459,9 +459,9 @@ impl<'a> Text<'a> {
         match (line.way, self.minus) {
             _ if line.refund_only => Some(Wrong::Refund),
             (Way::Credit, _) => Some(Wrong::Credit),
-            (Way::Minus, Minus::Spent) => None,
+            // Money spent is what most minuses mean, where the rows do not say.
+            (Way::Minus, Minus::Spent | Minus::Unclear) => None,
             (Way::Minus, Minus::Back) => Some(Wrong::CameIn),
-            (Way::Minus, Minus::Unclear) => Some(Wrong::Unclear),
             (Way::Plus, _) | (Way::Plain, Minus::Spent) if row => Some(Wrong::CameIn),
             _ => None,
         }
@@ -511,14 +511,15 @@ enum Wrong {
 ///   a refund. A negative amount, a refund, needs a word of `REFUND_WORDS` on the line, or a
 ///   credit's mark, or a minus where that is money back, or none where that is money spent; a
 ///   positive one that is no income is none on a line that says `REFUND_ONLY` or marks its sum as
-///   a credit, or as money that came in, or with a minus that may be money back. Income needs a
+///   a credit, or as money that came in, or with a minus that is money back. Income needs a
 ///   word of `INCOME_WORDS` on its line, or a transfer from somewhere, or the lines read to say
 ///   they are a remittance (`REMITTANCE`): a purchase is no income.
 /// - Its date, and its due date if it has one, are days written `YYYY-MM-DD`. When the line
 ///   carries a date, the date is one of them, in the year the line writes, or the document gives
-///   when it writes none (`Calendar::year`), whatever year the worker wrote: it may not have read
-///   the line with the year. When the line carries none, or only the due date, as a bill's line
-///   may, the date is one the document writes somewhere (`Calendar::writes`). A date that may be
+///   when it writes none (`Calendar::year`), whatever year the worker wrote, unless it gives that
+///   one and another: the worker may not have read the line with the year. When the line carries none, or only the due date, as a bill's line
+///   may, the date is one the document writes somewhere (`Calendar::writes`), or may write in a way
+///   not read here (`Calendar::unread`). A date that may be
 ///   two days, or that has no year in the document, is none.
 /// - The due date is on its line, or on the nearest of the lines read that show a date and say it
 ///   is due (`DUE_WORDS`): a bill writes it beside or below its amount, and another bill's, or the
@@ -606,13 +607,15 @@ fn check(doc: &Document, text: &Text, ex: &Excerpt, reported: Reported) -> Resul
         move |readings: &Vec<Date>| readings.iter().any(|r| (r.0, r.1) == when)
     };
     let only_due = said_due.is_some_and(|due| on_line.iter().all(is(due)));
-    let date = match calendar.find(n, said, |m, d| calendar.year(m, d)) {
+    let date = match calendar.find(n, said, |m, d| calendar.year(m, d, i64::from(said.year()))) {
         Found::Day(date) => date,
         // The document's other dates date a line that gives none of its own.
-        _ if on_line.is_empty() || only_due => match calendar.writes(said) {
-            true => said,
-            false => return Err(format!("the document does not write the date {said}")),
-        },
+        _ if on_line.is_empty() || only_due => {
+            match calendar.writes(said) || calendar.unread(&text.lines, said) {
+                true => said,
+                false => return Err(format!("the document does not write the date {said}")),
+            }
+        }
         Found::TwoWays => {
             return Err(format!(
                 "line {n} writes a date that may be two days: nothing says whether its month or \

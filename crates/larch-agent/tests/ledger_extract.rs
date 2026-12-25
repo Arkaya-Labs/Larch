@@ -771,19 +771,54 @@ fn a_debit_written_with_a_minus_is_no_refund() {
         assert_eq!(got.ok().as_deref(), want, "line {line}: {amount}");
     }
 
-    // One row alone does not say what its minus means, so it is neither.
+    // One row alone does not say what its minus means: a payment, as most are, and no refund.
     let alone = "Harrowgate Bank\n10/05/2026 NORTHWIND POWER -$82.15\n";
-    for amount in ["$82.15", "-$82.15"] {
-        let said = entry(2, "charge", "Northwind Power", amount, "2026-10-05");
-        assert_eq!(
-            kept(alone, said),
-            Err("nothing says whether the minus on line 2 is money spent or money back".into())
-        );
-    }
+    let said = |amount| entry(2, "charge", "Northwind Power", amount, "2026-10-05");
+    assert_eq!(kept(alone, said("$82.15")), Ok("$82.15".to_owned()));
+    assert_eq!(
+        kept(alone, said("-$82.15")),
+        Err("nothing says whether the minus on line 2 is money spent or money back".into())
+    );
     // A mail about a refund says it in its own words.
     let mail = "Larkspire Outfitters: your refund of 2026-10-05\nTotal: -$42.00\n";
     let said = entry(2, "charge", "Larkspire Outfitters", "-$42.00", "2026-10-05");
     assert_eq!(kept(mail, said), Ok("-$42.00".to_owned()));
+}
+
+/// What v0.1.5 kept of real statements and receipts, and the stricter reading must not lose.
+#[test]
+fn an_ordinary_statement_keeps_its_rows() {
+    let row =
+        |line, payee: &str, amount: &str, date: &str| entry(line, "charge", payee, amount, date);
+    for (text, said) in [
+        // One purchase abroad says nothing of the other sums.
+        (
+            "Bank\n10/17/2026 HOTEL TORONTO $145.00 CAD\n10/05/2026 ACME STORE $20.00\n",
+            row(3, "Acme Store", "$20.00", "2026-10-05"),
+        ),
+        // Dates these rules do not read.
+        (
+            "Boulangerie Petit\n5 octobre 2026\nTotal: 20.00 EUR\n",
+            row(3, "Boulangerie Petit", "20.00 EUR", "2026-10-05"),
+        ),
+        (
+            "ACME STORE\n20261005\nTotal: $20.00\n",
+            row(3, "Acme Store", "$20.00", "2026-10-05"),
+        ),
+        (
+            "Bank\n05-OCT-26 ACME STORE $20.00\n",
+            row(2, "Acme Store", "$20.00", "2026-10-05"),
+        ),
+        // An older date in the small print.
+        (
+            "Statement date: October 31, 2026\n10/05 ACME STORE $20.00\n\
+             Rates effective January 1, 2025.\n",
+            row(2, "Acme Store", "$20.00", "2026-10-05"),
+        ),
+    ] {
+        let got = kept(text, said);
+        assert!(got.is_ok(), "{got:?} of {text}");
+    }
 }
 
 #[test]

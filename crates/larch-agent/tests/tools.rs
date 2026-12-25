@@ -2124,6 +2124,9 @@ fn a_rewrite_keeps_the_byte_order_mark_and_line_ends() {
     };
     fs::write(&p, "\u{feff}a,b\r\n1,2\r\n").unwrap();
     assert_eq!(write("a,b\n1,3\n"), "\u{feff}a,b\r\n1,3\r\n");
+    // Asked to change the line ends or the mark alone, it does.
+    fs::write(&p, "\u{feff}a,b\r\n1,2\r\n").unwrap();
+    assert_eq!(write("a,b\n1,2\n"), "a,b\n1,2\n");
     // Mixed ends are no style to keep.
     fs::write(&p, "a\r\nb\n").unwrap();
     assert_eq!(write("c\nd\n"), "c\nd\n");

@@ -49,9 +49,13 @@ fn a_day_without_a_year_takes_the_documents() {
         ("Nov 18 4471", (11, 17), None),
     ];
     for (text, (month, day), year) in cases {
-        let got = calendar(text, "USD").year(month, day);
+        let got = calendar(text, "USD").year(month, day, 1999);
         assert_eq!(got, year, "{month}/{day} in {text:?}");
     }
+    // Of the two years it gives, the worker's; not one it does not give.
+    let text = "Statement date: October 31, 2026\nRates effective January 1, 2025";
+    let year = |said| calendar(text, "USD").year(10, 5, said);
+    assert_eq!([2024, 2025, 2026].map(year), [Some(2024), None, Some(2026)]);
 }
 
 #[test]

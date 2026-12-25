@@ -586,6 +586,11 @@ fn as_it_was<'t>(real: &Path, text: &'t str) -> std::borrow::Cow<'t, str> {
     // No file there yet, or one the write's own checks refuse.
     let old = fs::read_to_string(real).unwrap_or_default();
     let mark = old.starts_with('\u{feff}') && !text.starts_with('\u{feff}');
+    // The line ends or the mark are all that changes: the user asked for that.
+    let same = |t: &str| t.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    if same(&old) == same(text) {
+        return text.into();
+    }
     let ends = old.matches('\n').count();
     let windows = ends > 0 && ends == old.matches("\r\n").count() && !text.contains('\r');
     if !mark && !windows {

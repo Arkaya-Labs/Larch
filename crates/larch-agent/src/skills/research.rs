@@ -1545,10 +1545,12 @@ impl Research {
         // One search on the request first, whose titles and snippets show the planner what else
         // its words name (the IS 500 beside the IS F); round 1 takes its hits too. A message
         // longer than a question may hold a pasted text, which is no search provider's to have:
-        // only its first sentence is searched, if that is one.
+        // only its first sentence is searched, if that is one; "Hello!" before it is none.
         let own = match signals::short(request) {
             true => request,
-            false => sentences(request.trim()).first().map_or("", |s| s.trim()),
+            false => (sentences(request.trim()).into_iter().map(str::trim))
+                .find(|s| s.split_whitespace().count() > 3)
+                .unwrap_or_default(),
         };
         let asked: Vec<String> = (Some(own).filter(|q| !q.is_empty() && signals::short(q)))
             .map(String::from)

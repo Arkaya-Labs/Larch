@@ -263,10 +263,11 @@ fn a_dollar_sign_is_the_dollar_the_document_says() {
         ("Foreign transactions in CAD cost 3% more", "USD"),
         ("Purchases made in CAD cost 3% more", "USD"),
         ("Original amount (CAD) | Amount", "USD"),
+        // One purchase abroad does not say it of the others.
+        ("10/05 HOTEL TORONTO $145.00 CAD\n10/06 ACME $20.00", "USD"),
     ] {
         assert_eq!(stands(text), Some(code), "{text}");
     }
-    // It says two, or writes another's code at a `$`: then a `$` alone may be either.
+    // It says two: then a `$` alone may be either.
     assert_eq!(stands("Amounts in CAD\nAmounts in USD"), None);
-    assert_eq!(stands("10/05 HOTEL TORONTO $145.00 CAD"), None);
 }

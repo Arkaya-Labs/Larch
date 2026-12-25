@@ -228,6 +228,17 @@ fn capped(ran: usize, n: usize) -> bool {
 /// A step's error when it kept calling after its tools were taken away: `register_model` then
 /// asks a fresh session for the result from what the calls gave (`STEP_FINAL_RULE`).
 const STEP_OUT_OF_CALLS: &str = "the step kept calling tools after its last call";
+/// Whether a step ended in calls and not in a result: they ran out, one did not read twice, or a
+/// call is its answer.
+fn ends_in_calls(
+    family: Option<crate::parse::Family>,
+    first: &Result<crate::workers::Answer, String>,
+) -> bool {
+    match first {
+        Err(e) => e == STEP_OUT_OF_CALLS || e.starts_with(STEP_BAD_CALL),
+        Ok(answer) => looks_like_call(family, &answer.text),
+    }
+}
 /// The input that carries a step's own tool results into its fresh last turn.
 const STEP_GATHERED: &str = "this_steps_tool_results";
 /// Added to a step's rules for its fresh last turn, after its calls ran out or it answered with a
@@ -1128,13 +1139,9 @@ impl ActivityRegistry {
                 let tokens = |s: &str| larch.prompt_len(larch::Prompt::Text(s.to_owned()), &[], None).map_err(|e| e.to_string());
                 let mut log = StepLog::default();
                 let first = answer_with_tools(&request, &actor, step_tools.as_ref(), family, &params, context_tokens, &tokens, &mut log, local_stop, &mut turn);
-                // Calls that ran out, or a call as the answer: a fresh session, offered no tools,
-                // writes the result from the inputs and what the calls gave.
-                let last = match &first {
-                    Err(e) => e == STEP_OUT_OF_CALLS,
-                    Ok(answer) => looks_like_call(family, &answer.text),
-                };
-                if !last { return first; }
+                // A fresh session, offered no tools, writes the result from the inputs and what the
+                // calls gave.
+                if !ends_in_calls(family, &first) { return first; }
                 trace(&request.attempt_id, serde_json::json!({"why": "fresh last turn", "after": first.as_ref().err(),
                     "gathered": log.gathered.len()}));
                 let final_system = format!("{system} {STEP_FINAL_RULE}");
@@ -3336,6 +3343,9 @@ mod tests {
         assert_eq!(calls, 1);
         let (output, ..) = step(vec![BROKEN_CALL, BROKEN_CALL]);
         assert_eq!(output, Err(STEP_BAD_CALL.into()));
+        // The step's last turn, with no tools, can still give its result.
+        assert!(ends_in_calls(None, &Err(STEP_BAD_CALL.into())));
+        assert!(!ends_in_calls(None, &Err(STEP_BLANK.into())));
     }
 
     #[test]
