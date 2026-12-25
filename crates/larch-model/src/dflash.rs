@@ -1213,13 +1213,16 @@ impl DflashDrafter {
         self.wide = on;
     }
 
-    /// The rows an observe or rebuild pass takes: [`ROWS`], or under [`Self::set_observe_wide`] the
-    /// activations' rows up to [`METAL_MATRIX_ROWS`].
-    fn pass_rows(&self) -> i64 {
-        match self.wide {
+    /// The rows an observe or rebuild pass into `c` takes: [`ROWS`], or under
+    /// [`Self::set_observe_wide`] the activations' rows up to [`METAL_MATRIX_ROWS`]. At most `c`'s
+    /// slots: kv_write takes each slot once a call, and a short window's ring has fewer than a
+    /// wide pass's rows.
+    fn pass_rows(&self, c: &DraftCache) -> i64 {
+        let rows = match self.wide {
             true => self.cap.min(METAL_MATRIX_ROWS),
             false => ROWS,
-        }
+        };
+        rows.min(i64::from(c.pages * PAGE))
     }
 
     /// A context projection (fc, or a layer's K and V) of `x`'s rows into `out`: one mmvq call up
@@ -1590,7 +1593,8 @@ impl DflashDrafter {
             .collect();
         // Passes of ROWS re-read fc, k and v (~130 MB on an 8B drafter) every 16 rows of a prefill
         // chunk; wide ones ([`Self::set_observe_wide`]) every 128 (the activations' rows at 8 seats).
-        for pass in all.chunks(self.pass_rows() as usize) {
+        let most = parts.iter().map(|&(i, _)| self.pass_rows(&caches[i])).min();
+        for pass in all.chunks(most.unwrap_or(ROWS) as usize) {
             let m = pass.len() as i64;
             // The pass's runs of one part's rows: (part, the run's first row among the part's, rows).
             let mut runs: Vec<(usize, u32, i64)> = Vec::new();
@@ -1742,7 +1746,7 @@ impl DflashDrafter {
             return Ok(());
         };
         let (d, held) = (self.sh.d, hold([&*c]));
-        let (pool, rope, pass) = (self.pool(&held, c)?, self.rope(), self.pass_rows());
+        let (pool, rope, pass) = (self.pool(&held, c)?, self.rope(), self.pass_rows(c));
         if c.ring16 {
             // The ring's rows are the projections' input as the live pass normed them: each run of
             // them that does not wrap is projected where it lies.
@@ -3154,6 +3158,26 @@ mod tests {
     }
 
     use super::*;
+
+    /// A wide pass takes no more rows than a short window's ring has slots: 64 for a window of 1.
+    #[test]
+    fn a_wide_pass_names_each_slot_once() {
+        let dev = Device::open(larch_kernels::CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let path = std::env::temp_dir().join(format!("larch-pass-{}.gguf", std::process::id()));
+        for (window, want) in [(1, 64), (100, METAL_MATRIX_ROWS)] {
+            let windows = Value::Arr(vec![Value::U32(window); 2]);
+            let gguf = crate::tiny::dflash_gguf_with(7, "attention.sliding_window", windows);
+            std::fs::write(&path, gguf).unwrap();
+            let mut d = DflashDrafter::load_for(&path, &dev, &s, 8).unwrap();
+            let c = d.cache(&dev, &s, 1024).unwrap();
+            d.set_observe_wide(true);
+            assert_eq!(d.pass_rows(&c), want, "window {window}");
+            d.set_observe_wide(false);
+            assert_eq!(d.pass_rows(&c), ROWS, "window {window}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
 
     /// The narrower tier holds while the anchor and the 63 tokens before it lie below it or among
     /// the specials; one token between, in that window, gives the wider tier back, and one past the
