@@ -840,7 +840,7 @@ impl Model {
     /// What to tell the user, as a title and the run's goal, when `records` replaces this view: a
     /// run that newly needs them, and one that newly failed. The first load after a start tells
     /// in one notice of the runs already waiting: one cut off by the last quit waits from then on
-    /// and holds back its schedule, and nothing else says so.
+    /// and holds back its schedule.
     pub fn alerts(&self, records: &[Record]) -> Vec<(&'static str, String)> {
         let needs = |r: &Record| r.category == Category::NeedsYou;
         if !self.loaded {
