@@ -3657,6 +3657,9 @@ impl Ecl {
             .filter(|t| t.live)
         {
             t.mood()
+        } else if !self.tasks.needs_you().is_empty() {
+            // After a reply being written, whose state would not show while a task waits for days.
+            Mood::Need
         } else if self.sun.mood == Mood::Done
             && self.sun.since.elapsed() < Duration::from_millis(1150)
         {
@@ -3696,9 +3699,45 @@ impl Ecl {
         v.into_iter()
     }
 
-    /// How many things need the user.
+    /// How many things need the user: chats and tasks.
     pub fn need_count(&self) -> usize {
-        self.needs().count()
+        self.needs().count() + self.tasks.needs_you().len()
+    }
+
+    /// Everything waiting on the user, chats first, for Home's card and the popover.
+    fn need_list(&self) -> Vec<Need> {
+        let chats = self.needs().filter_map(|(id, t)| {
+            let (q, from) = t.ask_line()?;
+            Some(Need {
+                id: id.clone(),
+                task: false,
+                q,
+                from,
+                code: matches!(t.ask, Some(Ask::Code { .. })),
+                quick: t.quick_answer(),
+            })
+        });
+        let tasks = self.tasks.needs_you().into_iter().map(|r| Need {
+            id: r.id.clone(),
+            task: true,
+            q: logic::clip(&r.goal, 140),
+            from: format!("Task · {}", r.headline().to_lowercase()),
+            code: false,
+            quick: false,
+        });
+        chats.chain(tasks).collect()
+    }
+
+    /// Opens the chat or the task `id`, which waits on the user.
+    fn open_need(&mut self, id: String, task: bool, cx: &mut Context<Self>) {
+        if !task {
+            return self.open_chat(id, cx);
+        }
+        self.go(Page::Tasks, cx);
+        self.tasks.tab = crate::tasks_model::Tab::Now;
+        self.tasks.selected = Some(id);
+        self.tasks.step = None;
+        self.tasks.composing = false;
     }
 
     /// The assistant's status line: its state and, while it writes, the speed.
@@ -3873,6 +3912,19 @@ impl Ecl {
             cx,
         );
     }
+}
+
+/// One thing waiting on the user: a chat's question, or a task (`task`), by its id.
+#[derive(Clone)]
+struct Need {
+    id: String,
+    task: bool,
+    q: String,
+    /// The chat's title, or what the task waits in.
+    from: String,
+    code: bool,
+    /// Home and the popover may answer it (`Thread::quick_answer`).
+    quick: bool,
 }
 
 /// A place's waiting draft and its images.
@@ -5367,10 +5419,7 @@ impl Ecl {
     }
 
     fn popover(&self, th: &Theme, cx: &mut Context<Self>) -> Div {
-        let needs: Vec<(String, (String, String), bool)> = self
-            .needs()
-            .filter_map(|(id, t)| t.ask_line().map(|l| (id.clone(), l, t.quick_answer())))
-            .collect();
+        let needs = self.need_list();
         let total = needs.len();
         let ix = self.pop_ix.min(total.saturating_sub(1));
         let ink = gpui::rgb(NOTE_INK);
@@ -5392,7 +5441,14 @@ impl Ecl {
                         .child(pop("Nothing needs you right now.".into())),
                 );
         } else {
-            let (id, (q, chat), quick) = needs[ix].clone();
+            let Need {
+                id,
+                task,
+                q,
+                from,
+                quick,
+                ..
+            } = needs[ix].clone();
             let (yes_id, no_id, open_id) = (id.clone(), id.clone(), id.clone());
             body = body
                 .child(
@@ -5409,7 +5465,7 @@ impl Ecl {
                     div()
                         .text_size(u(13.))
                         .text_color(fade(ink, 0.7))
-                        .child(pop(chat)),
+                        .child(pop(from)),
                 )
                 .child(
                     div()
@@ -5433,9 +5489,9 @@ impl Ecl {
                         .child(on_note(button(
                             th,
                             "pop-open",
-                            "Open chat",
+                            if task { "Open task" } else { "Open chat" },
                             Btn::Ghost,
-                            cx.listener(move |s, _, _, cx| s.open_chat(open_id.clone(), cx)),
+                            cx.listener(move |s, _, _, cx| s.open_need(open_id.clone(), task, cx)),
                         )))
                         .when(quick, |d| {
                             d.child(on_note(button(
@@ -6059,14 +6115,7 @@ impl Ecl {
 
     fn needs_card(&self, th: &Theme, cx: &mut Context<Self>) -> Option<Div> {
         let th2 = *th;
-        let items: Vec<(String, String, String, bool, bool)> = self
-            .needs()
-            .filter_map(|(id, t)| {
-                let code = matches!(t.ask, Some(Ask::Code { .. }));
-                t.ask_line()
-                    .map(|(q, c)| (id.clone(), q, c, code, t.quick_answer()))
-            })
-            .collect();
+        let items = self.need_list();
         // Shown when empty too, so Home always says whether anything waits on the user.
         if items.is_empty() {
             return Some(
@@ -6095,13 +6144,22 @@ impl Ecl {
             card(th)
                 .child(eyebrow(
                     th,
-                    if self.prefs.advanced {
+                    // The count, too, when the card leaves some out.
+                    if self.prefs.advanced || items.len() > 3 {
                         format!("Needs you · {}", items.len())
                     } else {
                         "Needs you".into()
                     },
                 ))
-                .children(items.into_iter().take(3).map(|(id, q, chat, code, quick)| {
+                .children(items.into_iter().take(3).map(|need| {
+                    let Need {
+                        id,
+                        task,
+                        q,
+                        from,
+                        code,
+                        quick,
+                    } = need;
                     let (a, b, c, o) = (id.clone(), id.clone(), id.clone(), id.clone());
                     row(div())
                         .child(
@@ -6117,16 +6175,16 @@ impl Ecl {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(q),
                                 )
-                                .child(div().text_size(u(12.5)).text_color(th2.ink3).child(chat)),
+                                .child(div().text_size(u(12.5)).text_color(th2.ink3).child(from)),
                         )
                         // What only the chat's card shows is answered there.
                         .when(!quick, |d| {
                             d.child(div().flex().child(button(
                                 &th2,
                                 format!("n-open-{id}"),
-                                "Open chat",
+                                if task { "Open task" } else { "Open chat" },
                                 Btn::Primary,
-                                cx.listener(move |s, _, _, cx| s.open_chat(o.clone(), cx)),
+                                cx.listener(move |s, _, _, cx| s.open_need(o.clone(), task, cx)),
                             )))
                         })
                         .when(quick, |d| {
@@ -8900,6 +8958,31 @@ mod tests {
             assert!(s.page == Page::Models && s.mtab == MTab::Library);
         });
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A task that waits on the user counts as a chat's question does, and its row opens it.
+    #[gpui::test]
+    fn a_waiting_task_needs_you_on_home(cx: &mut gpui::TestAppContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        app.update_in(cx, |s, w, cx| {
+            s.new_chat(w, cx);
+            s.threads.clear();
+            let mut run = s.tasks.current().expect("the demo has runs").clone();
+            (run.id, run.goal) = ("desktop-7-a".into(), "Sort the invoices".into());
+            (run.status, run.category) = ("waiting".into(), crate::tasks_model::Category::NeedsYou);
+            let mut done = run.clone();
+            (done.id, done.category) = ("b".into(), crate::tasks_model::Category::History);
+            s.tasks.replace(vec![done, run]);
+            assert_eq!(s.need_count(), 1);
+            assert_eq!(s.mood(w, cx), Mood::Need);
+            let needs = s.need_list();
+            assert_eq!(needs[0].q, "Sort the invoices");
+            assert!(needs[0].task && !needs[0].quick);
+            s.open_need(needs[0].id.clone(), true, cx);
+            assert!(s.page == Page::Tasks);
+            assert_eq!(s.tasks.current().map(|r| &*r.id), Some("desktop-7-a"));
+        });
     }
 
     /// At launch a last model that is gone gives way to one of Larch's own, which is said.

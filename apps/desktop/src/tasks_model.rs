@@ -1028,6 +1028,15 @@ impl Model {
         runs
     }
 
+    /// The runs waiting on the user, newest first.
+    pub fn needs_you(&self) -> Vec<&Record> {
+        let mut runs: Vec<&Record> = (self.records.iter())
+            .filter(|r| r.category == Category::NeedsYou)
+            .collect();
+        runs.sort_by_key(|r| std::cmp::Reverse(r.made_ms()));
+        runs
+    }
+
     /// A run that ended on its own and waits on Now until the user files it as done.
     pub fn to_review(&self, r: &Record) -> bool {
         matches!(r.status.as_str(), "succeeded" | "failed")
