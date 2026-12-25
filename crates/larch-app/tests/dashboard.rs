@@ -19,7 +19,7 @@ use chrono::NaiveDate;
 use larch_agent::{
     ledger::{Category, Money, Origin, Summary, store},
     mcp::client::tool_name,
-    tool::{Permission, Tool, ToolCtx, ToolError, ToolSpec},
+    tool::{Permission, Tool, ToolCtx, ToolError, ToolSpec, plain},
 };
 use larch_app::{
     App, CONNECTION_ITEMS, ConnectedServer, ConnectedServers, Event,
@@ -226,7 +226,10 @@ fn sources_are_added_once_kept_and_removed() {
     let list = app.dashboard_add_folder(folder.to_str().unwrap()).unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].kind, DashboardSourceKind::Folder);
-    assert_eq!(Path::new(&list[0].path), folder.canonicalize().unwrap());
+    assert_eq!(
+        Path::new(&list[0].path),
+        plain(folder.canonicalize().unwrap())
+    );
     // The same folder by another spelling is the same source.
     let again = format!("{}/../bills", folder.display());
     assert_eq!(app.dashboard_add_folder(&again).unwrap(), list);
@@ -1232,4 +1235,158 @@ fn a_folder_past_the_files_one_pass_reads_keeps_what_it_read_of_the_rest() {
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(problems[0].1.contains("not read this time"), "{problems:?}");
     assert_eq!(spent(&november(&app), Category::Utilities), [usd("$64.99")]);
+}
+
+/// What the script made of November's fiber bills.
+fn utilities(app: &App) -> Vec<Money> {
+    spent(&november(app), Category::Utilities)
+}
+
+#[test]
+fn a_hidden_folder_inside_another_source_keeps_its_entries() {
+    let dir = Temp::new();
+    let outer = dir.0.join("money");
+    let inner = outer.join(".private");
+    fs::create_dir_all(&inner).unwrap();
+    let bill = inner.join("fiber.txt");
+    fs::write(&bill, "Nimbrel Fiber\n2026-11-04 Monthly service $64.99\n").unwrap();
+    let (app, rx) = app(&dir.0);
+    // The outer folder is read last, and its walk passes over the hidden one.
+    app.dashboard_add_folder(inner.to_str().unwrap()).unwrap();
+    app.dashboard_add_folder(outer.to_str().unwrap()).unwrap();
+    app.dashboard_refresh_with(script_free()).unwrap();
+    ended(&rx);
+    assert_eq!(utilities(&app), [usd("$64.99")]);
+
+    // A file neither finds any more is gone, whichever is read last.
+    fs::remove_file(&bill).unwrap();
+    app.dashboard_refresh_with(script_free()).unwrap();
+    ended(&rx);
+    assert_eq!(november(&app).coverage.read, 0);
+}
+
+/// Linux: macOS and Windows take no such name.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_name_that_is_not_unicode_is_a_problem_and_not_the_end() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = Temp::new();
+    let folder = bills(&dir.0);
+    let odd = std::ffi::OsStr::from_bytes(b"relev\xe9.txt");
+    // Too large to read, which the store keeps by the file's name.
+    fs::write(folder.join(odd), vec![b'a'; (1 << 20) + 1]).unwrap();
+    let (app, rx) = app(&dir.0);
+    app.dashboard_add_folder(folder.to_str().unwrap()).unwrap();
+    app.dashboard_refresh_with(script_free()).unwrap();
+    let (_, problems) = ended(&rx);
+    assert_eq!(utilities(&app), [usd("$64.99")]);
+    assert!(problems[0].1.contains("relev"), "{problems:?}");
+}
+
+#[test]
+fn a_mailbox_cut_short_keeps_what_its_messages_gave() {
+    let dir = Temp::new();
+    let mbox = dir.0.join("inbox.mbox");
+    let message = |n: u32| {
+        format!(
+            "From a@example.invalid Tue Nov 03 09:15:00 2026\nFrom: a@example.invalid\n\
+             Message-ID: <m{n}@example.invalid>\nSubject: Bill {n}\n\n\
+             Nimbrel Fiber\n2026-11-04 Monthly service $64.99\nThank you.\n\n"
+        )
+    };
+    let whole = message(1) + &message(2) + &message(3);
+    fs::write(&mbox, &whole).unwrap();
+    let (app, rx) = app(&dir.0);
+    app.dashboard_add_mail(mbox.to_str().unwrap()).unwrap();
+    app.dashboard_refresh_with(script_free()).unwrap();
+    ended(&rx);
+    assert_eq!(november(&app).coverage.kept, 3);
+
+    // Inside the second message's last line, as while the file is copied.
+    fs::write(&mbox, &whole[..message(1).len() + message(2).len() - 6]).unwrap();
+    app.dashboard_refresh_with(script_free()).unwrap();
+    let (_, problems) = ended(&rx);
+    assert_eq!(november(&app).coverage.kept, 3);
+    assert!(
+        problems[0].1.contains("ends inside a message"),
+        "{problems:?}"
+    );
+
+    // A whole mailbox without the third message: its entry goes.
+    fs::write(&mbox, message(1) + &message(2)).unwrap();
+    app.dashboard_refresh_with(script_free()).unwrap();
+    ended(&rx);
+    assert_eq!(november(&app).coverage.kept, 2);
+}
+
+#[test]
+fn an_attachment_that_was_not_read_is_said() {
+    let dir = Temp::new();
+    let eml = dir.0.join("invoice.eml");
+    fs::write(
+        &eml,
+        "From: a@example.invalid\r\nMessage-ID: <i@example.invalid>\r\n\
+         Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+         --b\r\nContent-Type: text/plain\r\n\r\nYour invoice is attached.\r\n\
+         --b\r\nContent-Type: application/pdf; name=invoice.pdf\r\n\
+         Content-Disposition: attachment\r\n\r\n%PDF\r\n--b--\r\n",
+    )
+    .unwrap();
+    let (app, rx) = app(&dir.0);
+    app.dashboard_add_mail(eml.to_str().unwrap()).unwrap();
+    app.dashboard_refresh_with(script_free()).unwrap();
+    let (_, problems) = ended(&rx);
+    assert!(problems[0].1.contains("(1 here)"), "{problems:?}");
+}
+
+#[test]
+fn removing_a_folder_leaves_none_of_its_statements_text_on_disk() {
+    /// The files under `dir` that hold `text`.
+    fn holding(dir: &Path, text: &str) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for path in fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+            if path.is_dir() {
+                found.extend(holding(&path, text));
+            } else if String::from_utf8_lossy(&fs::read(&path).unwrap()).contains(text) {
+                found.push(path);
+            }
+        }
+        found
+    }
+    let dir = Temp::new();
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/agent/dashboard/docs");
+    let (kept, gone) = (dir.0.join("kept"), dir.0.join("gone"));
+    for (folder, pdf) in [
+        (&kept, "bank-lanterhill-checking-2026-10.pdf"),
+        (&gone, "bank-lanterhill-checking-2026-11.pdf"),
+    ] {
+        fs::create_dir(folder).unwrap();
+        fs::copy(docs.join(pdf), folder.join("bank.pdf")).unwrap();
+    }
+    let (app, rx) = app(&dir.0);
+    app.dashboard_add_folder(kept.to_str().unwrap()).unwrap();
+    let list = app.dashboard_add_folder(gone.to_str().unwrap()).unwrap();
+    app.dashboard_refresh_with(script_free()).unwrap();
+    ended(&rx);
+    let data = dir.0.join("data");
+    assert_eq!(holding(&data, "LANTERHILL").len(), 2, "both are cached");
+    app.dashboard_remove_source(&list[1].id).unwrap();
+    assert_eq!(holding(&data, "LANTERHILL").len(), 1, "the other's stays");
+}
+
+#[test]
+fn a_refresh_that_panics_says_it_ended() {
+    let dir = Temp::new();
+    let folder = bills(&dir.0);
+    let (app, rx) = app(&dir.0);
+    app.dashboard_add_folder(folder.to_str().unwrap()).unwrap();
+    app.dashboard_refresh_with(|_: &str, _: &[String]| panic!("a bug"))
+        .unwrap();
+    let Some(DashboardRefresh::Failed { cancelled, .. }) = refresh_events(&rx).pop() else {
+        panic!("no end");
+    };
+    assert!(!cancelled);
+    app.dashboard_refresh_with(script_free()).unwrap();
+    ended(&rx);
+    assert_eq!(utilities(&app), [usd("$64.99")]);
 }
