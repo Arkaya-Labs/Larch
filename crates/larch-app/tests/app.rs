@@ -553,9 +553,15 @@ fn undo_after_a_reload_never_reverts_the_new_engines_change() {
             .unwrap()
             .value
     };
-    app.load_model(&model).unwrap();
+    // The replies other tests stopped are process-wide (`workers::wait_stopped`), and a load
+    // unloads the engine before it, which one still ending refuses: each load waits for them.
+    let load = || {
+        assert!(larch_agent::workers::wait_stopped(DEADLINE));
+        app.load_model(&model).unwrap();
+    };
+    load();
     let a = set("max_batch_seqs", 4.0);
-    app.load_model(&model).unwrap();
+    load();
     let b = set("prefill_chunk_tokens", 256.0);
     // The new engine numbers its changes afresh, so only the engine tells them apart.
     assert_eq!(a.rev, b.rev);
