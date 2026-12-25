@@ -388,7 +388,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_log_takes_the_lines_after_ready() {
-        let path = std::env::temp_dir().join(format!("larch-tee-{}.log", process::id()));
+        let path = std::env::temp_dir().join(format!("larch-tee-{}.log", std::process::id()));
         let mut child = Command::new("sh")
             .args([
                 "-c",
