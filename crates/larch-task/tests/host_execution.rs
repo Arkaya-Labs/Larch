@@ -29,8 +29,10 @@ static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 struct TestDirectory(PathBuf);
 impl TestDirectory {
     fn new() -> Self {
+        // Short: the service's socket goes in it, whose path macOS caps at 104 bytes, 78 of them
+        // its default temp folder and the socket's own name.
         let path = std::env::temp_dir().join(format!(
-            "larch-host-execution-{}-{}",
+            "lt-exec-{}-{}",
             std::process::id(),
             NEXT_DIR.fetch_add(1, Ordering::Relaxed)
         ));

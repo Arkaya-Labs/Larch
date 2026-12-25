@@ -35,9 +35,11 @@ impl Server {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_nanos();
+            .subsec_nanos();
+        // Short: the service's socket goes in it, whose path macOS caps at 104 bytes, 78 of them
+        // its default temp folder and the socket's own name.
         let root = std::env::temp_dir().join(format!(
-            "vt-host-{}-{}-{nonce}",
+            "lt-{}-{}-{nonce:x}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
