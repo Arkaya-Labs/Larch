@@ -2331,7 +2331,7 @@ fn files_el(s: &Ecl, th: &Theme, repo: &str, cx: &mut Context<Ecl>) -> Div {
                 .text_color(th.ink3)
                 .child("Pick a quant: smaller files need less memory; bigger ones stay closer to the original model."),
         )
-        .children(list.iter().map(|f| {
+        .children(quants(list).map(|f| {
             let (rp, file) = (repo.to_owned(), f.file.clone());
             div()
                 .flex()
