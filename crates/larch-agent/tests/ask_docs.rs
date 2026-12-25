@@ -2,6 +2,8 @@
 //! chunks, their headers and windows, the workers' replies, the line check, the citations, the
 //! conflict rule, scripted runs and the bench validators.
 
+mod common;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -1335,6 +1337,59 @@ fn a_claim_whose_amount_or_date_its_line_lacks_cites_the_nearest_line_that_holds
     assert_eq!(status.cite(&fact(99, "The budget is $25,000")), None);
 }
 
+/// The worker's line stands when it writes the claim's amount or date another way: moved to a
+/// line that writes it as the claim does, a right citation became a wrong one.
+#[test]
+fn a_line_that_writes_the_claims_value_another_way_keeps_its_citation() {
+    let excerpt = |lines: &[&str]| Excerpt {
+        file: "lease.md".into(),
+        header: "# lease.md".into(),
+        first: 1,
+        lines: lines.iter().map(|l| (*l).to_owned()).collect(),
+    };
+    let cited = |lines: &[&str], claim: &str| excerpt(lines).cite(&fact(1, claim)).unwrap().line;
+    let deposit = "The security deposit is $500";
+    for line in [
+        "Security deposit: $ 500.00",
+        "Security deposit: $\u{a0}500",
+        "Security deposit: 500 USD",
+        "Security deposit: 500.00 $",
+        "| Security deposit | 500.00 |",
+    ] {
+        assert_eq!(cited(&[line, "Late fee: $500"], deposit), 1, "{line}");
+    }
+    let start = "The lease starts on 3 November 2026";
+    for line in ["Start: 2026-11-03", "Start: 11/03/2026", "Start: 03.11.26."] {
+        assert_eq!(
+            cited(&[line, "Signed on 3 November 2026"], start),
+            1,
+            "{line}"
+        );
+    }
+    // A line without the value still cites the one that has it.
+    for line in [
+        "Security deposit: see below",
+        "Security deposit: 1,500 USD",
+        "Security deposit: 500 \u{20ac}",
+        "Security deposit: \u{20ac}500",
+        "Unit A500",
+    ] {
+        assert_eq!(cited(&[line, "Deposit: $500"], deposit), 2, "{line}");
+    }
+    for line in [
+        "Start: 2025-11-03",
+        "Start: 2026-11-04",
+        "Version 3.11",
+        "11",
+    ] {
+        assert_eq!(
+            cited(&[line, "Signed on 3 November 2026"], start),
+            2,
+            "{line}"
+        );
+    }
+}
+
 /// The answer turn's system prompt before `NOT_FOUND`, byte for byte as the Mac bench measured it
 /// on m2 at 97dc246.
 const ANSWER_SYSTEM_97DC246: &str = "Answer the user's question from the numbered facts below \
@@ -1565,7 +1620,7 @@ fn a_sentence_saying_the_facts_disagree_is_dropped() {
                [lease-alder-street.md:14] and $18.50 [insurance-renters-renewal.txt:21]. The \
                documents provide conflicting values for the same thing.";
     assert_eq!(
-        without_conflict_talk(q01),
+        without_conflict_talk(q01, ""),
         (
             "The monthly rent for the apartment at 42 Alder Street is $1,850 \
              [lease-alder-street.md:14] and $18.50 [insurance-renters-renewal.txt:21]."
@@ -1577,7 +1632,7 @@ fn a_sentence_saying_the_facts_disagree_is_dropped() {
     let q18 = "Miso weighs 4.6 kg [vet-records-miso.md:17]. The lease and the vet record \
                disagree! One cat is allowed [lease-alder-street.md:34].";
     assert_eq!(
-        without_conflict_talk(q18),
+        without_conflict_talk(q18, ""),
         (
             "Miso weighs 4.6 kg [vet-records-miso.md:17]. One cat is allowed \
              [lease-alder-street.md:34]."
@@ -1588,10 +1643,40 @@ fn a_sentence_saying_the_facts_disagree_is_dropped() {
     let both = "Miso weighs 4.6 kg [vet-records-miso.md:17]. The values conflict at 4.6 kg \
                 [vet-records-miso.md:17].";
     assert_eq!(
-        without_conflict_talk(both),
+        without_conflict_talk(both, ""),
         ("Miso weighs 4.6 kg [vet-records-miso.md:17].".into(), 1)
     );
-    assert_eq!(without_conflict_talk(CITED), (CITED.into(), 0));
+    assert_eq!(without_conflict_talk(CITED, ""), (CITED.into(), 0));
+}
+
+/// "Conflict" is often the documents' or the question's own word: such a sentence is the answer.
+#[test]
+fn a_sentence_that_uses_the_documents_own_word_for_a_conflict_stays() {
+    let kept = |answer: &str, read: &str| {
+        assert_eq!(without_conflict_talk(answer, read), (answer.into(), 0));
+    };
+    let policy = "You must report any conflict of interest within 30 days [handbook.md:12].";
+    kept(
+        policy,
+        "Question: When do I report it?\n\nFacts:\n[1] Report within 30 days (from handbook.md: \
+         \"Any conflict of interest is reported within 30 days.\")\n",
+    );
+    kept(
+        "Yes. The two leases are inconsistent on the notice [a.md:3] [b.md:4].",
+        "Question: Do the leases contradict each other?\n",
+    );
+    // A cited file's name is no sentence about the facts.
+    kept(
+        "Gifts over $50 are reported [conflict-policy.md:4].",
+        "Question: Which gifts are reported?\n",
+    );
+    assert_eq!(
+        without_conflict_talk(
+            "The rent is $1,850 [a.md:3]. The facts conflict.",
+            "Question: Rent?"
+        ),
+        ("The rent is $1,850 [a.md:3].".into(), 1)
+    );
 }
 
 #[test]
@@ -1613,6 +1698,35 @@ fn the_names_of_a_question_are_its_capitalized_words_past_the_first() {
         ["Maple", "Avenue", "2027"]
     );
     assert_eq!(names("Is 1850 or 2100 the fee?"), [""; 0]);
+}
+
+/// An ordinary word taken for a name withholds a right answer: no excerpt says "Much".
+#[test]
+fn a_questions_capitals_that_mark_no_name_name_nothing() {
+    for q in [
+        "HOW MUCH IS THE RENT?",
+        "How Much Is My Rent?",
+        "How Much Is the Water Bill?",
+        "Quick question: What is the rent?",
+        "Two things:\nWhat is the rent?",
+        "the rent\nWhat is it?",
+        "Tell me, What is the rent and How much is the deposit?",
+        "how much is the rent?",
+    ] {
+        assert_eq!(question_names(q), [""; 0], "{q}");
+    }
+    // What a question in ordinary capitals names stays its names, and a year is one in any.
+    assert_eq!(
+        question_names("Quick question: What is the rent at Alder Street?"),
+        ["Alder", "Street"]
+    );
+    assert_eq!(
+        question_names("Rent for Alder Street?"),
+        ["Alder", "Street"]
+    );
+    assert_eq!(question_names("Who is Miso?"), ["Miso"]);
+    assert_eq!(question_names("When did UT play IBM?"), ["UT", "IBM"]);
+    assert_eq!(question_names("WHAT IS THE RENT IN 2027?"), ["2027"]);
 }
 
 /// The excerpt the defaults (window 0) send with line `line` of `file`, as its worker reads it.
@@ -2432,7 +2546,9 @@ fn a_folder_without_documents_says_so() {
         "_No .pdf, .md or .txt file was read from {}._",
         folder.display()
     );
-    assert_eq!(run.markdown, format!("{NOT_FOUND}\n\n{note}"));
+    let scan = "_scan.pdf was not read: it has no text I can read (a scan, or a locked or damaged \
+                file)._";
+    assert_eq!(run.markdown, format!("{NOT_FOUND}\n\n{note}\n\n{scan}"));
 }
 
 #[test]
@@ -2926,6 +3042,166 @@ fn no_folder_named_reads_every_attachment_each_folder_under_its_name() {
     assert_eq!(g.files, 2);
     assert_eq!(g.unlisted, [tmp.path().join("gone")]);
     assert!(g.chunks.iter().any(|c| c.file == Path::new("notes/a.md")));
+}
+
+/// Two attachments of one name are two documents: each keeps its own text, pages and citations,
+/// told apart by the folder above it. A name attached once stays as it is.
+#[test]
+fn attachments_of_one_name_are_told_apart_by_the_folder_above() {
+    let tmp = tempfile::tempdir().unwrap();
+    let write = |path: &str, text: &str| {
+        let path = tmp.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        path
+    };
+    let old = write("2024/lease.txt", "Monthly rent: $1,700.\n");
+    let new = write("2025/lease.txt", "Notes first.\nMonthly rent: $1,850.\n");
+    write("home/docs/a.md", "The alarm code is 4417.\n");
+    write("work/docs/a.md", "The alarm code is 9023.\n");
+    let bill = write("2025/bill.txt", "Power: $90.\n");
+    let read = |allowed: &[PathBuf]| {
+        let ctx = ToolCtx {
+            allowed: allowed.to_vec(),
+            data_dir: tmp.path().join("data"),
+            source: String::new(),
+        };
+        let g = gather_in(&ctx, None, &AtomicBool::default()).unwrap();
+        assert_eq!((g.files, g.texts.len()), (allowed.len(), allowed.len()));
+        // Each chunk's excerpt is its own file's lines.
+        for c in &g.chunks {
+            assert_eq!(excerpt(&g, c, 0).lines.join("\n"), c.text.trim_end());
+            assert!(g.texts[&c.file].contains(&c.text));
+        }
+        (g.texts.into_iter())
+            .map(|(f, t)| (f.to_str().unwrap().replace('\\', "/"), t))
+            .collect::<Vec<_>>()
+    };
+    let is = |file: &str, text: &str| (file.to_owned(), text.to_owned());
+    assert_eq!(
+        read(&[old.clone(), new.clone(), bill]),
+        [
+            is("2024/lease.txt", "Monthly rent: $1,700.\n"),
+            is("2025/lease.txt", "Notes first.\nMonthly rent: $1,850.\n"),
+            is("bill.txt", "Power: $90.\n"),
+        ]
+    );
+    assert_eq!(
+        read(&[tmp.path().join("home/docs"), tmp.path().join("work/docs")]),
+        [
+            is("home/docs/a.md", "The alarm code is 4417.\n"),
+            is("work/docs/a.md", "The alarm code is 9023.\n"),
+        ]
+    );
+    // The folder above has one name too: a number tells them apart.
+    let other = write("old/2024/lease.txt", "Monthly rent: $1,500.\n");
+    assert_eq!(
+        read(&[old, other]),
+        [
+            is("2024/lease.txt", "Monthly rent: $1,700.\n"),
+            is("2024 (2)/lease.txt", "Monthly rent: $1,500.\n"),
+        ]
+    );
+}
+
+/// Notepad's "Unicode" and many exports are UTF-16: read as UTF-8, no word of them was found.
+#[test]
+fn a_utf_16_text_file_is_read_as_its_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    let text = "Miete: 1.850 \u{20ac}\nKaution: 500 \u{20ac}\n";
+    let files = tmp.path().join("docs");
+    fs::create_dir(&files).unwrap();
+    let units = |mark: u16| [mark].into_iter().chain(text.encode_utf16());
+    let little: Vec<u8> = units(0xFEFF).flat_map(u16::to_le_bytes).collect();
+    let big: Vec<u8> = units(0xFEFF).flat_map(u16::to_be_bytes).collect();
+    fs::write(files.join("big.txt"), big).unwrap();
+    fs::write(files.join("little.txt"), little).unwrap();
+    // Any other file is UTF-8, its bad bytes replaced, as before.
+    fs::write(files.join("other.txt"), b"Rent \xff\n").unwrap();
+    let g = gather(&ctx(tmp.path(), &files), files.to_str().unwrap()).unwrap();
+    let read: Vec<&str> = g.texts.values().map(String::as_str).collect();
+    assert_eq!(read, [text, text, "Rent \u{fffd}\n"]);
+}
+
+/// The person hears which files gave no text: the first line, which names them, is the model's.
+#[test]
+fn the_chat_names_the_files_ask_docs_did_not_read() {
+    let fake = common::Fake::new(32768);
+    let mut agent = fake.agent();
+    let ask = common::call("ask_docs", json!({"question": "what is the rent?"}));
+    let note = "_passport.pdf was not read: it has no text I can read (a scan, or a locked or \
+                damaged file)._";
+    fs::write(fake.files().join("passport.pdf"), "%PDF-1.4\n").unwrap();
+    fake.say(&ask);
+    let said = common::text(&common::events(agent.turn("what is the rent?").unwrap()));
+    assert!(said.starts_with("I found no text in these PDFs"), "{said}");
+    assert_eq!(said.matches(note).count(), 1, "{said}");
+    // Beside an answer from the files it did read, too.
+    fs::write(fake.files().join("lease.md"), "Rent: $1,850 a month.\n").unwrap();
+    fake.say(&ask);
+    fake.say(r#"[{"line": 1, "claim": "the rent is $1,850 a month"}]"#);
+    fake.say("The rent is $1,850 [1].");
+    let said = common::text(&common::events(
+        agent.turn("and now, what is the rent?").unwrap(),
+    ));
+    assert!(
+        said.starts_with("The rent is $1,850 [lease.md:1]."),
+        "{said}"
+    );
+    assert_eq!(said.matches(note).count(), 1, "{said}");
+}
+
+/// How many of a paragraph's 12 parts each ask_docs call of one turn read, and the parts any read:
+/// the paragraph is one line of its file, as a PDF's is. `said` is what the model writes.
+fn parts_read(said: &[&str]) -> (Vec<usize>, Vec<u32>) {
+    let fake = common::Fake::new(32768);
+    // One reader at a time takes a whole scripted reply, which is not the grammar's.
+    let config = "tool_grammar = false\nmax_workers = 1\n";
+    fs::create_dir_all(fake.data().join("agent")).unwrap();
+    fs::write(fake.data().join("agent/config.toml"), config).unwrap();
+    let mut agent = fake.agent();
+    let part = |n| {
+        format!(
+            "Rule {n} of the guide: a limit applies. {}",
+            "x ".repeat(480)
+        )
+    };
+    fs::write(
+        fake.files().join("guide.txt"),
+        (1..=12).map(part).collect::<String>(),
+    )
+    .unwrap();
+    said.iter().for_each(|s| fake.say(s));
+    let got = common::events(agent.turn("what is the limit?").unwrap());
+    assert_eq!(fake.unsaid(), 0, "{got:?}");
+    let log = fs::read_dir(fake.data().join("agent/log")).unwrap();
+    let log: String = (log.map(|f| fs::read_to_string(f.unwrap().path()).unwrap())).collect();
+    let calls = (log.lines())
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|e| e["step"] == "rank")
+        .map(|e| e["detail"]["chosen"].as_array().unwrap().len())
+        .collect();
+    let fed = fake.fed();
+    let read = |n: &u32| fed.contains(&format!("Rule {n} of the guide"));
+    (calls, (1..=12).filter(read).collect())
+}
+
+/// Two parts of one long line are two parts: once one was read, the retry took the others for
+/// read, ranked them all again and read the same ones.
+#[test]
+fn a_retry_reads_the_unread_parts_of_a_long_line() {
+    let question = json!({"question": "what is the limit?"});
+    let ask = common::call("ask_docs", question);
+    let again = common::call(
+        "ask_docs",
+        json!({"question": "what is the limit?", "search": "annual limit"}),
+    );
+    let mut said = vec![ask.as_str()];
+    said.extend(["[]"; 7]);
+    said.push(&again);
+    said.extend(["[]"; 5]);
+    said.push("The parts of the guide I read do not say.");
+    assert_eq!(parts_read(&said), (vec![7, 5], (1..=12).collect()));
 }
 
 #[test]
