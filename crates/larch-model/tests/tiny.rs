@@ -370,6 +370,25 @@ fn config_floats_are_finite_and_positive() {
     assert_eq!(c.rope.n_ctx_orig, c.ctx_train);
 }
 
+/// The rope base and the RMS norms' epsilon are the file's (the generated files hold llama.cpp's
+/// default base, so these are edited): another one still gives plausible logits, which no
+/// comparison of the model with itself notices.
+#[test]
+fn rope_base_and_norm_epsilon_are_the_files() {
+    for (arch, name) in ARCHS
+        .into_iter()
+        .zip(["llama", "qwen2", "qwen3", "qwen3moe"])
+    {
+        let bytes = edit(arch, |kv, _| {
+            let eps = format!("{name}.attention.layer_norm_rms_epsilon");
+            set(kv, &eps, Value::F32(1e-5));
+            set(kv, &format!("{name}.rope.freq_base"), Value::F32(5e5));
+        });
+        let c = ModelConfig::from_gguf(&Gguf::parse(&bytes).unwrap()).unwrap();
+        assert_eq!((c.rope.freq_base, c.rms_eps), (5e5, 1e-5), "{arch:?}");
+    }
+}
+
 #[test]
 fn load_rejects_bad_files() {
     let bad_key = Some(LoadError::BadGguf(code::KEY, 0));
@@ -1615,8 +1634,10 @@ fn qk_norms_run_on_qwen3_only() {
     assert_eq!(prefill7(&with_norms, "with-norms"), plain);
 }
 
+/// `rope_freqs.weight` and the scaling keys reach the forward pass, on Q and K alike: factors that
+/// are all 2 give a linear scaling factor of 2's logits, and yarn's are neither's.
 #[test]
-fn rope_freqs_tensor_is_applied() {
+fn rope_freqs_and_scaling_are_applied() {
     // The GGUF converter stores frequency factors in this tensor, without a
     // special scaling-type metadata key.
     let scaled = edit(Arch::Llama, |_, t| {
@@ -1634,6 +1655,20 @@ fn rope_freqs_tensor_is_applied() {
     let got = prefill7(&scaled, "scaled-rope");
     assert!(got.iter().all(|x| x.is_finite()));
     assert_ne!(got, plain, "rope_freqs.weight must affect the forward pass");
+    let by_two = |kind: &str| {
+        let bytes = edit(Arch::Llama, |kv, _| {
+            set(kv, "llama.rope.scaling.type", Value::Str(kind.into()));
+            set(kv, "llama.rope.scaling.factor", Value::F32(2.0));
+            let orig = "llama.rope.scaling.original_context_length";
+            set(kv, orig, Value::U32(8));
+        });
+        prefill7(&bytes, &format!("{kind}-rope"))
+    };
+    let linear = by_two("linear");
+    assert_ne!(linear, plain, "linear scaling must affect the forward pass");
+    agree("factors of 2 as linear scaling by 2", &linear, &got);
+    let yarn = by_two("yarn");
+    assert!(yarn != linear && yarn != plain, "yarn is its own scaling");
 }
 
 /// Taps as [`prefill_taps`] takes them: layers, final state, rows.
