@@ -426,8 +426,9 @@ struct RawDevice {
 }
 
 // SAFETY: every backend's device is safe to use from several threads (Metal and CUDA devices are
-// thread-safe objects; the CPU reference's device holds no mutable state), it is closed exactly
-// once, when the last Arc drops, and `maps` is behind a Mutex.
+// thread-safe objects; a CPU device's one mutable field is the thread count, a word its loader sets
+// before it shares the device), it is closed exactly once, when the last Arc drops, and `maps` is
+// behind a Mutex.
 unsafe impl Send for RawDevice {}
 // SAFETY: as above.
 unsafe impl Sync for RawDevice {}
@@ -709,7 +710,9 @@ impl Buffer {
 /// words are read and written as atomics, and bytes copied in and out, while device ops may read and
 /// write the same memory: Rust keeps no reference into it beyond one word's atomic for one access, so
 /// bytes written while an op reads them cost that op wrong values, never the host's memory safety.
-/// Byte writes take `&mut self`, so no other Rust thread reads or writes this link's bytes meanwhile.
+/// Byte writes take `&mut self`, so no other Rust thread reads or writes this link's bytes meanwhile;
+/// a byte read takes `&self`, so its caller must not store the same words from another thread
+/// ([`Link::read`]).
 pub struct Link {
     _keep: Arc<RawBuffer>,
     host: *mut u8,
@@ -719,7 +722,9 @@ pub struct Link {
 // SAFETY: the memory lives as long as `_keep`; every access is a word's atomic or a byte copy through
 // the raw pointer, and byte writes need `&mut self`, so two Rust threads never race on its bytes.
 unsafe impl Send for Link {}
-// SAFETY: as above: shared, it offers atomics and byte reads only.
+// SAFETY: as above: shared, it offers atomics and byte reads only. A `store` beside a `read` of the
+// same bytes is the one race left to the callers: the links read as bytes (staged states) are never
+// stored to, and the links stored to (the expert store's, the page cache's) are never read as bytes.
 unsafe impl Sync for Link {}
 
 impl Link {
@@ -765,7 +770,10 @@ impl Link {
         Ok(())
     }
 
-    /// Copies the memory from byte `off` into `dst`; `InvalidArg` past the end.
+    /// Copies the memory from byte `off` into `dst`; `InvalidArg` past the end. A plain copy: no other
+    /// thread may [`Link::store`] a word of the range meanwhile.
+    // ponytail: `&self` because Qwen35::read_state reads its staged states through a shared borrow;
+    // take `&mut self` once that holds its links in a RefCell, and the compiler keeps the rule.
     pub fn read(&self, off: u64, dst: &mut [u8]) -> Result<(), KError> {
         let end = off
             .checked_add(dst.len() as u64)
@@ -773,7 +781,8 @@ impl Link {
         if end > self.bytes {
             return Err(KError::InvalidArg);
         }
-        // SAFETY: as in `write`; no Rust thread writes the bytes while `&self` is shared.
+        // SAFETY: as in `write`: no `write` runs while `&self` is shared, and no `store` to these bytes,
+        // by the rule above.
         unsafe {
             ptr::copy_nonoverlapping(self.host.add(off as usize), dst.as_mut_ptr(), dst.len())
         };

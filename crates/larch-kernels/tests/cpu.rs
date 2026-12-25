@@ -809,6 +809,44 @@ fn column_views_keep_the_row_stride() {
     assert_eq!(xt.cols(5, 2).err(), Some(KError::InvalidArg));
 }
 
+/// The store's route writes its link, so a host buffer frozen as a copy source ([`Buffer::share_host`])
+/// is refused there, as it is as the slots: nothing writes it from its share on.
+#[test]
+fn the_store_route_refuses_a_frozen_link() {
+    let (dev, s) = cpu();
+    let bytes = ops::store_link::bytes(8, 1);
+    let mut link = Buffer::alloc_host(&dev, bytes).unwrap();
+    s.upload(&link, 0, &vec![0u8; bytes as usize]).unwrap();
+    let _copy = link.share_host().unwrap();
+    let ids = up(&dev, &s, &[1i32, 0]);
+    let table = up(&dev, &s, &[3i32, 4]); // every pick has a slot: the route would not ask, and return Ok
+    let out = Buffer::alloc(&dev, 8).unwrap();
+    let staging = Buffer::alloc(&dev, 16).unwrap();
+    let slots = Buffer::alloc(&dev, 16).unwrap();
+    let route = ops::StoreRoute {
+        link: &link,
+        off: 0,
+        max_picks: 8,
+        max_copies: 1,
+        staging: &staging,
+        slots: &slots,
+        value: 256,
+        spin: 1,
+    };
+    let got = ops::moe_store_route(
+        &s,
+        &route,
+        &t(&ids, I32, &[1, 2]),
+        1,
+        &t(&table, I32, &[2]),
+        &t(&out, I32, &[1, 2]),
+    );
+    let mut now = vec![1u8; bytes as usize];
+    s.download(&link, 0, &mut now).unwrap();
+    assert_eq!(got, Err(KError::InvalidArg));
+    assert!(now.iter().all(|&b| b == 0), "the frozen link was written");
+}
+
 /// A host buffer of one device ([`Buffer::alloc_host`]) is any CPU device's stream's own until it is
 /// shared ([`Buffer::share_host`]); then it is read-only, and a copy source by range for its own
 /// device's streams ([`Stream::upload_from`]). A plain buffer is never shared, and a range past the

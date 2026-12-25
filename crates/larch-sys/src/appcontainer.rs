@@ -119,7 +119,8 @@ pub fn profile(name: &str) -> io::Result<Profile> {
 /// Lets `profile` traverse `dir` and read its attributes, on that folder alone. SetFileSecurityW
 /// writes just this folder's DACL: icacls and SetNamedSecurityInfo would walk everything beneath
 /// it to re-propagate inheritance, minutes for a user's profile folder. The DACL's protected and
-/// auto-inherited bits are kept.
+/// auto-inherited bits are kept. A folder with no DACL, which is open to everyone, is an error and
+/// stays as it is: a list of this one entry would shut its owner out.
 pub fn let_through(profile: &Profile, dir: &Path) -> io::Result<()> {
     let path = wide(dir.as_os_str());
     let mut needed = 0;
@@ -158,6 +159,11 @@ pub fn let_through(profile: &Profile, dir: &Path) -> io::Result<()> {
     };
     if !read {
         return Err(io::Error::last_os_error());
+    }
+    if present == 0 || dacl.is_null() {
+        return Err(io::Error::other(
+            "the folder has no access list, so everyone may change it; give it one first",
+        ));
     }
     let entry = EXPLICIT_ACCESS_W {
         // SYNCHRONIZE too: CreateFileW asks for it on every synchronous open.
@@ -454,4 +460,74 @@ fn hresult(hr: i32) -> io::Error {
     } else {
         hr as i32
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use windows_sys::Win32::Security::Isolation::DeleteAppContainerProfile;
+
+    use super::*;
+
+    /// Whether `dir` has a DACL.
+    fn has_dacl(dir: &Path) -> bool {
+        let path = wide(dir.as_os_str());
+        let mut sd = [0u64; 512];
+        let (mut needed, mut present, mut defaulted) = (0, 0, 0);
+        let mut dacl = ptr::null_mut();
+        // SAFETY: the path is NUL-terminated, `sd` is writable for the size passed, and the DACL
+        // read points into it.
+        unsafe {
+            let sd = sd.as_mut_ptr().cast();
+            assert_ne!(
+                GetFileSecurityW(
+                    path.as_ptr(),
+                    DACL_SECURITY_INFORMATION,
+                    sd,
+                    4096,
+                    &mut needed
+                ),
+                0
+            );
+            assert_ne!(
+                GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted),
+                0
+            );
+        }
+        present != 0 && !dacl.is_null()
+    }
+
+    /// A folder with no DACL is open to everyone. An entry added to nothing would be the whole list
+    /// and shut its owner out, so the folder is refused and left alone.
+    #[test]
+    fn a_folder_without_an_access_list_is_refused_and_kept() {
+        let name = format!("larch-sys-test-{}", std::process::id());
+        let dir = std::env::temp_dir().join(&name);
+        std::fs::create_dir(&dir).unwrap();
+        let path = wide(dir.as_os_str());
+        let mut sd = SECURITY_DESCRIPTOR::default();
+        let sd = (&raw mut sd).cast();
+        // SAFETY: `sd` is a descriptor-sized local that outlives the calls, given a null DACL.
+        unsafe {
+            assert_ne!(
+                InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION),
+                0
+            );
+            assert_ne!(SetSecurityDescriptorDacl(sd, 1, ptr::null(), 0), 0);
+            assert_ne!(
+                SetFileSecurityW(path.as_ptr(), DACL_SECURITY_INFORMATION, sd),
+                0
+            );
+        }
+        assert!(
+            !has_dacl(&dir),
+            "the folder's DACL is not null to begin with"
+        );
+        let profile = profile(&name).unwrap();
+        let got = let_through(&profile, &dir);
+        let kept = !has_dacl(&dir);
+        // SAFETY: the name is NUL-terminated; the profile is this test's own.
+        unsafe { DeleteAppContainerProfile(wide(OsStr::new(&name)).as_ptr()) };
+        std::fs::remove_dir(&dir).unwrap();
+        assert!(got.is_err() && kept, "{got:?}, folder kept: {kept}");
+    }
 }

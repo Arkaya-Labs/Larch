@@ -51,6 +51,7 @@ fn kernels() {
         "LARCH_HIP_ARCH",
         "LARCH_CMAKE_GENERATOR",
         "LARCH_METAL_MPP_MATH",
+        "MACOSX_DEPLOYMENT_TARGET",
         "CUDACXX",
         "CUDAHOSTCXX",
         "CUDA_PATH",

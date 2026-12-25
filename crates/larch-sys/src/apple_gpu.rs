@@ -108,12 +108,21 @@ pub fn gpu_memory_in_use() -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    /// An Apple GPU's driver reports a plausible figure; a Mac VM's virtual GPU reports none.
+    /// An Apple GPU's driver reports a plausible figure; a Mac VM's virtual GPU reports none. On an Apple
+    /// silicon Mac that is no VM the figure must be there, so a driver that renames a key fails here
+    /// and the plan does not silently lose its room for other apps.
     #[test]
     fn an_apple_gpu_reports_memory_in_use() {
+        let vm = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "kern.hv_vmm_present"])
+            .output()
+            .is_ok_and(|o| o.stdout.trim_ascii() == b"1");
         match super::gpu_memory_in_use() {
-            Some(bytes) => assert!(bytes < 1 << 50, "{bytes}"),
-            None => eprintln!("no AGXAccelerator statistics on this machine"),
+            Some(bytes) => assert!(bytes < 1 << 50 && (vm || bytes > 0), "{bytes}"),
+            None => assert!(
+                vm || cfg!(not(target_arch = "aarch64")),
+                "this Mac's GPU driver no longer reports its memory in use"
+            ),
         }
     }
 }

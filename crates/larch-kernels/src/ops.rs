@@ -394,9 +394,9 @@ pub mod store_link {
     pub const STATUS: u64 = 2;
     /// The host, with an answer: the copies to run.
     pub const COPIES: u64 = 3;
-    /// The device: the call's value, once its live picks are in the picks (every call).
+    /// The device: the call's value, as the call ends (every call): no ask, copy or failure of it follows.
     pub const ROUTED: u64 = 4;
-    /// The device, with `ROUTED`: live rows x used.
+    /// The device, before its first ask: live rows x used.
     pub const PICKS: u64 = 5;
     /// The first pick's word.
     pub const PICK0: u64 = 8;
@@ -449,7 +449,8 @@ pub fn moe_store_route(
     out: &Tensor,
 ) -> Result<(), KError> {
     s.outside_capture()?;
-    if r.slots.inner.readonly {
+    // The call writes both: the link's header and picks, and the copies' slots.
+    if r.link.inner.readonly || r.slots.inner.readonly {
         return Err(KError::InvalidArg);
     }
     for b in [r.link, r.staging, r.slots] {
