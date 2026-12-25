@@ -1,7 +1,9 @@
 """Tests for scripts/bench-join: python3 -m unittest scripts/test_bench_join.py -v"""
 
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import pathlib
 import tempfile
@@ -130,6 +132,17 @@ class Join(unittest.TestCase):
             out = pathlib.Path(d) / "w4-1.json"
             bj.main([str(out), *paths])
             self.assertEqual(json.loads(out.read_text())["summary"]["requests"], 3)
+
+    def test_a_join_above_one_chat_says_it_reads_low(self):
+        with tempfile.TemporaryDirectory() as d:
+            for n, low in ((1, False), (4, True)):
+                paths = []
+                for name, doc in (("a.json", A), ("b.json", B)):
+                    paths.append(str(pathlib.Path(d) / name))
+                    pathlib.Path(paths[-1]).write_text(json.dumps({**doc, "concurrency": n}))
+                with contextlib.redirect_stdout(io.StringIO()) as said:
+                    bj.main([str(pathlib.Path(d) / "out.json"), *paths])
+                self.assertEqual("reads low" in said.getvalue(), low, n)
 
 
 if __name__ == "__main__":

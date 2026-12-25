@@ -298,6 +298,8 @@ def report(paths):
         for wl, n in sorted({k[2:4] for k in got if k[:2] == (machine, alias)}):
             viv, llama, oll = (got.get((machine, alias, wl, n, g)) for g in ENGINES)
             notes += [f"! {c.path.name}: {c.failures} failed requests" for c in (viv, llama, oll) if c and c.failures]
+            notes += [f"< {c.path.name}: tok/s reads low, joined from {len(c.doc['slices'])} slices that each end below {n} "
+                      "chats (bench-join)" for c in (viv, llama, oll) if c and n > 1 and c.doc.get("slices")]
             session = []
             if viv and wl in ("W1", "W2", "W3") and viv.doc.get("build") is None:
                 # Results from before `build` cannot show one binary ran both runs: the gate stays shut.

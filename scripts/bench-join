@@ -4,8 +4,10 @@
     python3 scripts/bench-join <out.json> <part>...
 
 A run longer than one bounded GPU hold runs in contiguous slices of the workload file, each its own hold. The joined
-result is the row as one run would have written it: every request, the summary recomputed by bench.rs's own rules,
-and wall time the sum of the parts' (so the gaps between holds never count). Refuses parts that are not one row's
+result holds every request, the summary recomputed by bench.rs's own rules, and wall time the sum of the parts' (so the
+gaps between holds never count). At one chat at a time that is the row as one run would have written it. Above one it
+reads low: every slice ends with fewer chats than the row's running, where one run does so once. Replaying a W4 at 8
+run's request times gives about 3 % less tok/s for 2 slices and 8 % less for 4. Refuses parts that are not one row's
 N slices, each once, covering the workload without a gap.
 """
 
@@ -115,7 +117,8 @@ def main(argv):
     out.write_text(json.dumps(joined, indent=1) + "\n")
     s = joined["summary"]
     print(f"{out.name}: {s['requests']} requests, {s['failures']} failed, {s['agg_tok_s']:.2f} tok/s over "
-          f"{s['wall_s']:.1f} s in {len(parts)} slices")
+          f"{s['wall_s']:.1f} s in {len(parts)} slices"
+          + (f" (reads low: every slice ends below {joined['concurrency']} chats)" if joined["concurrency"] > 1 else ""))
 
 
 if __name__ == "__main__":

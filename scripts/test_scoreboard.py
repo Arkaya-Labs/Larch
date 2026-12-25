@@ -174,6 +174,12 @@ class Scoreboard(unittest.TestCase):
         self.assertIn("90.0", out)
         self.assertNotIn("77.7", out)
 
+    def test_a_joined_row_above_one_chat_is_noted(self):
+        joined = lambda n: {**run("larch", "chat.jsonl", n, 90.0), "slices": [{"k": 0}, {"k": 1}]}  # noqa: E731
+        out = self.report({"a.json": joined(8), "b.json": joined(1), "c.json": run("larch", "chat.jsonl", 4, 80.0)})
+        self.assertIn("< a.json: tok/s reads low, joined from 2 slices that each end below 8 chats", out)
+        self.assertEqual(out.count("reads low"), 1)
+
     def test_soak_and_cancel_runs_skipped(self):
         # R2/R12 soaks (--duration) and R3 (--cancel-rate) reuse the workload's key but are not its row.
         out = self.report({"a.json": run("larch", "chat.jsonl", 8, 90.0),
