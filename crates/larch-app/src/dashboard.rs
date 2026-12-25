@@ -23,6 +23,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     io::{self, Write},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError, RwLock, TryLockError, Weak,
@@ -42,12 +43,12 @@ use larch_agent::{
         EntryId, Extract, Origin, Source, Summary,
         extract::{self, Document, Extracted, OnWorkers},
         mail::{self, MailError},
-        store::{self, Read, Seen, Store},
+        store::{self, Read, Refreshed, Seen, Store, StoreError},
     },
     mcp::client::tool_name,
     parse::family_for,
     skills::ask_docs::{self, MAX_FILE_BYTES, MAX_FILES, MAX_PDFS},
-    tool::{self, Permission, Tool, ToolCtx, ToolError},
+    tool::{self, Permission, Tool, ToolCtx, ToolError, plain},
     workers::Workers,
 };
 use serde::Serialize;
@@ -303,6 +304,9 @@ pub(crate) struct Slot {
     /// A token for each connected app, by server id, that a call's thread holds while the call
     /// runs: one call to an app at a time, whichever refresh made it (`Pass::call`).
     calls: Mutex<HashMap<String, Arc<()>>>,
+    /// Held to write the store's two files and to read them: a page read between the two renames
+    /// would find entries that disagree with their records, and hide them.
+    files: RwLock<()>,
 }
 
 /// One refresh, which its thread holds until it ends.
@@ -318,6 +322,23 @@ struct Job {
 }
 
 impl Slot {
+    /// The store as the last whole write left it.
+    fn read(&self, data: &Path) -> Result<Store, String> {
+        let _files = self.files.read().unwrap_or_else(PoisonError::into_inner);
+        Store::open(data).map_err(|e| e.to_string())
+    }
+
+    /// `store.refresh` as of now, with no page reading the store meanwhile.
+    fn write(
+        &self,
+        store: &mut Store,
+        seen: &[Seen],
+        read: impl FnOnce(&[(Origin, String)]) -> Vec<Result<Read, String>>,
+    ) -> Result<Refreshed, StoreError> {
+        let _files = self.files.write().unwrap_or_else(PoisonError::into_inner);
+        store.refresh(seen, Utc::now(), read)
+    }
+
     /// Stops the running refresh, if one runs, and waits up to `limit` for it to let go of its
     /// engine, which a batch under extraction holds until its workers' cancelled requests end;
     /// false when it still holds it. The job may still be reading a source, which ends it at its
@@ -537,15 +558,30 @@ fn private_dir(dir: &Path) -> Result<(), String> {
 }
 
 /// The sources the user added, none before the first; a file that does not read is an error, and
-/// stays as it is.
+/// stays as it is. A path v0.1.5 kept in Windows' canonical form (`\\?\C:\…`) reads as the plain one
+/// a source is added by now, with that one's id.
 fn read_added(data: &Path) -> Result<Vec<DashboardSource>, String> {
     let file = dir(data).join(ADDED);
-    match fs::read(&file) {
+    let mut list: Vec<DashboardSource> = match fs::read(&file) {
         Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|e| format!("{} does not read: {e}", file.display())),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(format!("cannot read {}: {e}", file.display())),
+            .map_err(|e| format!("{} does not read: {e}", file.display()))?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("cannot read {}: {e}", file.display())),
+    };
+    for s in &mut list {
+        let path = plain(PathBuf::from(&s.path));
+        if path != Path::new(&s.path) {
+            s.path = path.to_string_lossy().into_owned();
+            s.id = source_id(s.kind, &s.path);
+        }
     }
+    Ok(list)
+}
+
+/// Where the text of the source `id`'s PDFs is cached: beside the store and not with the texts
+/// chats read, so it goes when the source is removed.
+fn texts(data: &Path, id: &str) -> PathBuf {
+    dir(data).join("text").join(id)
 }
 
 /// Saves `list` as the sources the user added.
@@ -621,19 +657,20 @@ fn owns(source: &DashboardSource, origin: &Origin) -> bool {
     }
 }
 
-/// The store's records a refresh keeps as they are: those of a source in `sources`. With `listed`,
-/// a source and the documents it holds now, its records of documents no longer there are left
-/// out, so they go.
+/// The store's records a refresh keeps as they are: those of a source in `sources`. `whole` holds,
+/// for each source this refresh went through whole, by its id, the documents it found there: that
+/// source no longer keeps the others. One folder may lie in another, so a record stays while any
+/// source keeps it.
 fn kept(
     store: &Store,
     sources: &[DashboardSource],
-    listed: Option<(&DashboardSource, &HashSet<Origin>)>,
+    whole: &HashMap<String, HashSet<Origin>>,
 ) -> Vec<Seen> {
     (store.sources().iter())
         .map(|r| &r.origin)
-        .filter(|o| match (o, listed) {
-            (o, Some((source, now))) if owns(source, o) => now.contains(o),
-            (o, _) => sources.iter().any(|s| owns(s, o)),
+        .filter(|&o| {
+            (sources.iter())
+                .any(|s| owns(s, o) && whole.get(&s.id).is_none_or(|found| found.contains(o)))
         })
         .map(|origin| Seen {
             origin: origin.clone(),
@@ -672,7 +709,7 @@ impl App {
     /// that cannot be listed is not added. Its `.pdf`, `.md` and `.txt` files are read at the
     /// next refresh. The sources, the new one last; a folder added before is not added twice.
     pub fn dashboard_add_folder(&self, path: &str) -> Result<Vec<DashboardSource>, String> {
-        let real = fs::canonicalize(path).map_err(|e| format!("cannot add {path}: {e}"))?;
+        let real = plain(fs::canonicalize(path).map_err(|e| format!("cannot add {path}: {e}"))?);
         if !real.is_dir() {
             return Err(format!("{path} is not a folder"));
         }
@@ -690,7 +727,7 @@ impl App {
     /// path, after opening it: a file that is no mail file or cannot be read is not added. Its
     /// messages are read at the next refresh. The sources, as `dashboard_add_folder`.
     pub fn dashboard_add_mail(&self, path: &str) -> Result<Vec<DashboardSource>, String> {
-        let real = fs::canonicalize(path).map_err(|e| format!("cannot add {path}: {e}"))?;
+        let real = plain(fs::canonicalize(path).map_err(|e| format!("cannot add {path}: {e}"))?);
         mail::messages(&real, None).map_err(|e| format!("cannot add {path}: {e}"))?;
         self.add_source(
             DashboardSourceKind::Mail,
@@ -779,8 +816,8 @@ impl App {
         Ok(list)
     }
 
-    /// Takes the source `id` off the dashboard, and its entries out of the store at once; its
-    /// files stay. Refused while a refresh runs, which reads the sources it started with. The
+    /// Takes the source `id` off the dashboard, and its entries and its PDFs' cached texts off the
+    /// disk at once; its own files stay. Refused while a refresh runs, which reads the sources it started with. The
     /// sources left.
     pub fn dashboard_remove_source(&self, id: &str) -> Result<Vec<DashboardSource>, String> {
         let slot = lock(&self.inner.dashboard.job);
@@ -794,11 +831,25 @@ impl App {
         let at = (list.iter().position(|s| s.id == id))
             .ok_or_else(|| format!("No dashboard source has the id {id}."))?;
         list.remove(at);
-        // The entries go first: after a crash between the two writes, the source stays listed
+        // The entries go first: after a crash between the writes, the source stays listed
         // and its documents are read again at the next refresh, rather than its entries showing.
         let mut store = Store::open(data).map_err(|e| e.to_string())?;
-        let seen = kept(&store, &list, None);
-        (store.refresh(&seen, Utc::now(), |_| Vec::new())).map_err(|e| e.to_string())?;
+        let seen = kept(&store, &list, &HashMap::new());
+        (self
+            .inner
+            .dashboard
+            .write(&mut store, &seen, |_| Vec::new()))
+        .map_err(|e| e.to_string())?;
+        let texts = texts(data, id);
+        if let Err(e) = fs::remove_dir_all(&texts)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(format!("cannot delete {}: {e}", texts.display()));
+        }
+        let mut resume = read_resume(data);
+        if resume.remove(id).is_some() {
+            save_resume(data, &resume)?;
+        }
         save_added(data, &list)?;
         Ok(list)
     }
@@ -886,7 +937,7 @@ impl App {
     /// `dashboard_summary` of each of `months`, from one read of the store: the months the page
     /// shows come from one pair of files, read and grouped once.
     pub fn dashboard_summaries(&self, months: &[NaiveDate]) -> Result<Vec<Summary>, String> {
-        let store = Store::open(&self.inner.data).map_err(|e| e.to_string())?;
+        let store = self.inner.dashboard.read(&self.inner.data)?;
         let today = Local::now().date_naive();
         Ok(store.summaries(months, today))
     }
@@ -894,7 +945,7 @@ impl App {
     /// The line each of `ids` stands on, in their order: what a figure on the page rests on. An id
     /// the store no longer holds (a refresh since the page was drawn) is an error.
     pub fn dashboard_entry_sources(&self, ids: &[EntryId]) -> Result<Vec<Source>, String> {
-        let store = Store::open(&self.inner.data).map_err(|e| e.to_string())?;
+        let store = self.inner.dashboard.read(&self.inner.data)?;
         let by_id: HashMap<&EntryId, &Source> =
             store.entries().iter().map(|e| (&e.id, &e.source)).collect();
         (ids.iter())
@@ -954,7 +1005,11 @@ impl Inner {
         let start = Utc::now();
         let mut run = Run::default();
         run.progress.sources_total = sources.len();
-        let ended = self.refresh(&job, &reader, servers, sources, &mut run);
+        // A panic (a bug) ends the refresh as a failure does: the page would wait for its end.
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            self.refresh(&job, &reader, servers, sources, &mut run)
+        }))
+        .unwrap_or_else(|_| Err(Ended::Failed("Larch hit an internal error.".into())));
         *job.engine.write().unwrap_or_else(PoisonError::into_inner) = None;
         let (model, at_once) = reader.described();
         drop(reader);
@@ -1032,8 +1087,9 @@ impl Inner {
         let audit = Audit::new(&self.data);
         let mut store = Store::open(&self.data).map_err(failed)?;
         store.read_by(reader.described().0);
-        let seen = kept(&store, sources, None);
-        (store.refresh(&seen, Utc::now(), |_| Vec::new())).map_err(failed)?;
+        let mut whole = HashMap::new();
+        let seen = kept(&store, sources, &whole);
+        (self.dashboard.write(&mut store, &seen, |_| Vec::new())).map_err(failed)?;
         for (i, source) in sources.iter().enumerate() {
             if stop.load(Ordering::Relaxed) {
                 return Err(Ended::Cancelled);
@@ -1049,6 +1105,7 @@ impl Inner {
                 job,
                 stop,
                 run,
+                whole: &mut whole,
                 now: HashSet::new(),
                 batch: Vec::new(),
                 repeated: 0,
@@ -1089,6 +1146,8 @@ struct Pass<'a> {
     /// The job's stop.
     stop: &'a AtomicBool,
     run: &'a mut Run,
+    /// The documents found in each source this refresh went through whole, by its id (`kept`).
+    whole: &'a mut HashMap<String, HashSet<Origin>>,
     /// The documents the source holds now.
     now: HashSet<Origin>,
     /// New or changed documents not read yet, each with its text's SHA-256.
@@ -1103,7 +1162,14 @@ impl Pass<'_> {
     /// several refreshes. A folder that cannot be listed keeps what was stored of it.
     fn folder(&mut self) -> Result<(), Ended> {
         let root = PathBuf::from(&self.source.path);
-        let ctx = ctx(self.inner, &root);
+        let mut ctx = ctx(self.inner, &root);
+        // The walk leaves out the agent's own notes by the context's data folder, so a folder
+        // that holds them keeps it, and its texts stay with the chats'.
+        let data = fs::canonicalize(&self.inner.data);
+        let holds = |real: PathBuf| data.as_ref().is_ok_and(|d| d.starts_with(real));
+        if !fs::canonicalize(&root).is_ok_and(holds) {
+            ctx.data_dir = texts(&self.inner.data, &self.source.id);
+        }
         let mut resume = read_resume(&self.inner.data);
         let start = resume.get(&self.source.id).cloned();
         let g = ask_docs::gather_from(&ctx, &self.source.path, self.stop, start.as_deref());
@@ -1144,7 +1210,15 @@ impl Pass<'_> {
             self.see(Doc::Text(d))?;
         }
         for u in unread {
-            self.see(Doc::Unread(under(&root, u.origin), u.reason))?;
+            let origin = under(&root, u.origin);
+            // The store's files are JSON, which cannot name a path that is not Unicode.
+            if let Origin::File { path } = &origin
+                && path.to_str().is_none()
+            {
+                self.problem(format!("{} was not read: {}", path.display(), u.reason));
+                continue;
+            }
+            self.see(Doc::Unread(origin, u.reason))?;
         }
         if !passed.is_empty() {
             self.problem(format!(
@@ -1181,12 +1255,17 @@ impl Pass<'_> {
             }
         };
         let (mut errors, mut broken, mut whole) = (Vec::new(), 0, true);
+        let (mut attached, mut cut) = (0, false);
         for message in messages {
             if self.stop.load(Ordering::Relaxed) {
                 return Err(Ended::Cancelled);
             }
+            cut = matches!(message, Err(MailError::Truncated { .. }));
             match message {
-                Ok(m) => self.see(Doc::Text(Document::new(m.origin, m.text)))?,
+                Ok(m) => {
+                    attached += m.attachments;
+                    self.see(Doc::Text(Document::new(m.origin, m.text)))?;
+                }
                 Err(e) => {
                     // These end the reading: the messages after them were not seen.
                     if matches!(
@@ -1204,6 +1283,22 @@ impl Pass<'_> {
                     }
                 }
             }
+        }
+        // The last message is not whole, as while the file is still being copied: the messages
+        // that followed it may come back.
+        if cut {
+            whole = false;
+            self.problem(
+                "The mail file ends inside a message: what was stored of the messages it no longer \
+                 gives stays."
+                    .into(),
+            );
+        }
+        if attached > 0 {
+            self.problem(format!(
+                "Attachments and forwarded messages are not read ({attached} here): an amount that \
+                 only one of them shows is not counted."
+            ));
         }
         if broken > 0 {
             let more = broken - errors.len();
@@ -1493,7 +1588,7 @@ impl Pass<'_> {
             return Err(Ended::Cancelled);
         }
         let in_batch: HashSet<&Origin> = seen.iter().map(|s| &s.origin).collect();
-        let others: Vec<Seen> = (kept(self.store, self.sources, None).into_iter())
+        let others: Vec<Seen> = (kept(self.store, self.sources, self.whole).into_iter())
             .filter(|s| !in_batch.contains(&s.origin))
             .collect();
         seen.extend(others);
@@ -1502,7 +1597,7 @@ impl Pass<'_> {
             progress.kept += read.entries.len();
             progress.dropped += read.dropped.len();
         }
-        let done = (self.store.refresh(&seen, Utc::now(), |stale| {
+        let done = (self.inner.dashboard.write(self.store, &seen, |stale| {
             (stale.iter())
                 .map(|(origin, _)| {
                     (results.remove(origin))
@@ -1531,15 +1626,22 @@ impl Pass<'_> {
         if !whole {
             return Ok(());
         }
-        let seen = kept(self.store, self.sources, Some((self.source, &self.now)));
-        (self.store.refresh(&seen, Utc::now(), |_| Vec::new()))
-            .map(drop)
-            .map_err(|e| Ended::Failed(e.to_string()))
+        let found = std::mem::take(&mut self.now);
+        self.whole.insert(self.source.id.clone(), found);
+        let seen = kept(self.store, self.sources, self.whole);
+        (self
+            .inner
+            .dashboard
+            .write(self.store, &seen, |_| Vec::new()))
+        .map(drop)
+        .map_err(|e| Ended::Failed(e.to_string()))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use larch_agent::ledger::{Category, Entry, Kind, Money};
+
     use super::*;
 
     #[test]
@@ -1635,5 +1737,77 @@ mod tests {
         assert!(owns(&app, &item) && !owns(&app, &message));
         let other = source(DashboardSourceKind::Connection, "t");
         assert!(!owns(&other, &item));
+    }
+
+    #[test]
+    fn a_path_kept_in_windows_canonical_form_reads_as_the_plain_one() {
+        let data =
+            std::env::temp_dir().join(format!("larch-dashboard-added-{}", std::process::id()));
+        let kept = DashboardSource {
+            id: "1234".into(),
+            kind: DashboardSourceKind::Folder,
+            path: r"\\?\C:\Users\a\Bills".into(),
+            connection: None,
+        };
+        save_added(&data, &[kept]).unwrap();
+        let read = read_added(&data);
+        fs::remove_dir_all(&data).unwrap();
+        let read = read.unwrap();
+        assert_eq!(read[0].path, r"C:\Users\a\Bills");
+        // Adding the folder again finds it.
+        assert_eq!(read[0].id, source_id(read[0].kind, &read[0].path));
+    }
+
+    #[test]
+    fn a_page_read_during_a_refresh_sees_one_whole_store() {
+        let data =
+            std::env::temp_dir().join(format!("larch-dashboard-whole-{}", std::process::id()));
+        let slot = Slot::default();
+        let done = AtomicBool::new(false);
+        let torn = thread::scope(|threads| {
+            threads.spawn(|| {
+                let mut store = Store::open(&data).unwrap();
+                for version in 0..200_u32 {
+                    let sha256 = larch::bench::hex(&larch::bench::sha256(&version.to_le_bytes()));
+                    let origin = Origin::File {
+                        path: "/d/bill.txt".into(),
+                    };
+                    let source = Source {
+                        origin: origin.clone(),
+                        sha256: sha256.clone(),
+                        line: 1,
+                        page: None,
+                        quote: "Shop $1.00".into(),
+                    };
+                    let entry = Entry {
+                        id: EntryId::of(&source, Kind::Charge),
+                        kind: Kind::Charge,
+                        payee: "Shop".into(),
+                        amount: Money::parse("$1.00").unwrap(),
+                        date: NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+                        due: None,
+                        category: Category::Other,
+                        source,
+                    };
+                    let seen = [Seen {
+                        origin,
+                        sha256: Some(sha256),
+                    }];
+                    let read = Read {
+                        entries: vec![entry],
+                        dropped: Vec::new(),
+                    };
+                    (slot.write(&mut store, &seen, |_| vec![Ok(read)])).unwrap();
+                }
+                done.store(true, Ordering::Relaxed);
+            });
+            let mut torn = 0;
+            while !done.load(Ordering::Relaxed) {
+                torn += slot.read(&data).unwrap().torn().len();
+            }
+            torn
+        });
+        fs::remove_dir_all(&data).unwrap();
+        assert_eq!(torn, 0);
     }
 }
