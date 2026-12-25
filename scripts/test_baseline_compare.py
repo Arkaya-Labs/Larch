@@ -78,6 +78,14 @@ class BusyRate(unittest.TestCase):
         failed = {**answer(0, 0.0, None, 500.0, 50), "error": "Cancelled"}
         self.assertAlmostEqual(baseline.busy_tok_s({"requests": [*self.even, failed]}), 202.0)
 
+    def test_an_answer_of_no_tokens_gives_none(self):
+        # --natural-eos: the model may end at once, so there is no first token to time.
+        empty = answer(0, 0.0, None, 500.0, 0)
+        self.assertAlmostEqual(baseline.busy_tok_s({"requests": [*self.even, empty]}), 202.0)
+
+    def test_a_one_token_answer_that_ends_the_busy_part_counts(self):
+        self.assertAlmostEqual(baseline.busy_tok_s({"requests": [answer(0, 0.0, 500.0, 500.0, 1)]}), 2.0)
+
     def test_the_published_busy_rates(self):
         # docs/performance.md, Llama 3.1 8B at 8: the mean of 2 runs a side.
         for engine, want in (("larch", 668), ("llama", 628)):

@@ -20,7 +20,7 @@ If it's the only line, or the GPU line shows an error instead:
   says your account can't use the card, add yourself to the `render` group (`sudo usermod -aG render $USER`), log out and in,
   and run it again. For other cards, build from source with `LARCH_BACKEND=HIP`.
 - **AMD on Windows:** the installer has only the CPU build. Build from source with `LARCH_BACKEND=HIP`.
-- **`backend error 1` when a model loads:** this is the `cpu` build, which has no GPU code. Add `--cpu` to run on the
+- **`backend error 1` from `larch serve`:** this is the `cpu` build, which has no GPU code. Add `--cpu` to run on the
   processor, which is slow, or install the build for your GPU.
 - **Older NVIDIA cards** (GTX 10 and 16, RTX 20 series) are not supported.
 
@@ -68,8 +68,8 @@ browser, and doesn't mean the file was changed.
 - **macOS** says it could not verify Larch Setup. [Install](install.md#macos) shows how to open it once.
 - **Windows** may show a SmartScreen window. Click **More info**, then **Run anyway**.
 
-The terminal commands in [Install](install.md#install) avoid the warning. They check the file's signature against the
-Larch release key before running it. To check a file you downloaded yourself, see
+The terminal commands in [Install](install.md#install) avoid the warning. They check the file's SHA-256 and size before
+running it, and Larch Setup then checks the release's signature against the Larch release key before it installs anything. To check a file you downloaded yourself, see
 [Check a download yourself](install.md#check-a-download-yourself). If that check fails, don't run the file.
 
 ## The engine stopped with exit code 3

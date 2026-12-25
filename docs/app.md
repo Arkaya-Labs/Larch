@@ -151,9 +151,10 @@ original again and keeps the copy for later. Deleting a model deletes its faster
 
 A task has a goal and, if you like, your own steps. Each step asks Larch to do something with what the earlier steps found. With
 no steps, Larch plans them from the goal. Steps can search the web and read from MCP servers you trust; they can't read your
-folders yet.
+folders yet. A step that changes something on such a server waits for your approval first.
 
-Press **Start** to run it once, or pick days and a time to repeat it. A repeating task's page has **Run now** and **Turn off**.
+Press **Save task**, then **Start** to run it once. To repeat it, add your own steps, pick days and a time, and press **Save
+schedule**. A new schedule is saved off, so press **Turn on** on its page, which also has **Run now**.
 Tasks run only while the app is open and a model is loaded. A task that needs you stops and waits in **Needs you**.
 
 ## Keyboard

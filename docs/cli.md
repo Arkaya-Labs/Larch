@@ -40,7 +40,7 @@ again. The conversation kept their attention state (the KV cache) from the previ
 | `--mmproj <file>` | Vision projector GGUF for the model, so images in a resumed chat are seen again |
 | `--drafter <file>` | Draft model GGUF for speculative decoding, or `mtp` to use the model's own MTP block. The load keeps it at the most guessing chats (up to eight) whose memory costs no chat, else at one, and loads without it where one would not fit on the GPU; `LARCH_GUESS_CHATS` sets the count by hand |
 | `--drafter-auto <file>` | A draft model that is used only if its memory costs no chat. `--drafter` wins over it |
-| `--cpu` | Run on the processor. Needed with the `cpu` build, where the load otherwise stops with `backend error 1`. Slow: it is the reference the GPU code is checked against |
+| `--cpu` | Run on the processor, slowly. With no usable GPU, `larch chat` does this by itself; `larch serve` needs the option and otherwise stops with `backend error 1` |
 | `--resume <id>` | Continue the transcript with this ID |
 | `--data-dir <dir>` | Base directory for transcripts |
 | `--fail-overflow` | Reject a prompt that is too long. The default drops the oldest exchanges |
@@ -184,8 +184,8 @@ installed Larch, clone the repository and pass the file in the second column wit
 - `--set <knob>=<value>` sets a knob at startup. `--set <knob>=<value>@<seconds>` changes it during the run.
 
 `bench/README.md` has the workload rules, the result schema and the llama.cpp and Ollama baselines.
-`python3 scripts/baseline.py --machine <m> compare <a.json> <b.json>` compares two results of a model in
-`bench/models.toml`; `<m>` is the `--machine` both runs were recorded with. If the two runs
+`python3 scripts/baseline.py --machine <m> compare <a.json> <b.json>` compares two results of a model that has a
+file in `bench/manifest` (today m1, m4, m5 and m13); `<m>` is the `--machine` both runs were recorded with. If the two runs
 differ in model, workload, concurrency or context size, the command refuses.
 
 ## Other commands

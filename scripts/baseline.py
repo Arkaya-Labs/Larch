@@ -645,7 +645,7 @@ def busy_tok_s(d):
     tokens = 0.0
     for r in reqs:
         first, done = r["t_first_ms"], r["t_done_ms"]
-        if first < end:
+        if first is not None and (first < end or done <= end):
             tokens += 1 + (r["gen_tokens"] - 1) * ((min(done, end) - first) / (done - first) if done > first else 1.0)
     return tokens / (end - start) * 1000
 

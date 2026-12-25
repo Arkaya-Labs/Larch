@@ -25,10 +25,12 @@ Each kind of tool has its own rule:
 |---|---|---|
 | Reads | Reading files, searching the web, recalling memory | No, except for a web address you haven't seen, once the chat has read outside content |
 | Changes on this computer | Writing a file | Every time |
-| Saving to memory | `remember`, `forget` | No, when you ask for it and the chat has read nothing but your messages and memory. Otherwise every time |
-| Changes outside this computer | An MCP tool that sends a message or edits a remote document | Every time in a chat. A task runs it only with the access you gave the task |
+| Saving to memory | `remember` | No, while the chat has read nothing but your messages and memory. After that, every time |
+| Deleting from memory | `forget` | Every time |
+| Changes outside this computer | An MCP tool that sends a message or edits a remote document | Every time, in a chat or a task. A task can also use only the servers you trusted when you saved it |
 
-An MCP server says itself which of its tools only read. Larch believes it and runs those without asking.
+An MCP server says itself which of its tools only read. Larch believes it, and runs a tool without asking when the server marks
+it read-only and not open to the outside world. Any other tool asks.
 
 Outside content is anything from beyond your control, such as a web page, an MCP result or a line of your mail or
 documents that memory recall found among the Dashboard's entries. Once a chat has read some, every change asks for the
@@ -61,7 +63,7 @@ finds nothing, Larch goes on to DuckDuckGo and Mojeek.
 Your search query goes to those providers, and each page the agent reads is fetched from its site, from your computer. The
 model decides when to search: it can do so in any chat, without asking you, when a question needs current facts or it doesn't
 know the answer. **Research** always searches. To keep one message off the web in the app, press **Write** before you send
-it. Tasks use the web by default; to stop them, turn off **Let tasks use the web** in the new-task form. It is one switch for
+it (shown while **Settings > General > Advanced** is off). Tasks use the web by default; to stop them, turn off **Let tasks use the web** in the new-task form. It is one switch for
 all tasks.
 
 ## Changing code from the terminal
@@ -84,7 +86,8 @@ The commands it runs are confined:
 - limits on CPU time and number of processes, and on memory except on a Mac,
 - the whole process group is killed on timeout.
 
-They can still read any file your account can. Linux uses `unshare`, Landlock, seccomp and `prlimit`. macOS uses
+On Linux and macOS they can still read any file your account can. On Windows they can read only that folder, the temporary folder
+and your toolchains, and you must first run `larch-agent sandbox-setup` once from an administrator prompt. Linux uses `unshare`, Landlock, seccomp and `prlimit`. macOS uses
 `sandbox-exec`. Windows uses an AppContainer and a Job Object. If the sandbox can't start, the command doesn't run, and the
 agent reports why instead. Ubuntu 23.10 and later block it until you allow unprivileged user namespaces.
 

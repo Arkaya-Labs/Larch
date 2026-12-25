@@ -8,7 +8,7 @@ before 1.0, a minor version can change interfaces and file formats.
 ## 0.1.5 (20 Dec 2026)
 
 ### Install
-- Windows: updating from inside the app no longer fails because the app's own folder is in use. An update that starts from 0.1.4
+- Windows: updating from inside the app no longer fails because the app's own folder is in use. An update that starts from 0.1.4 or older
   can still fail this way, since it runs the older setup: close the app and run the install command again.
 
 ## 0.1.4 (20 Dec 2026)
@@ -28,7 +28,7 @@ before 1.0, a minor version can change interfaces and file formats.
   token and a web search key.
 - Discover and the installer recommend Qwen 4 35B in place of Qwen 3.5 35B, and a Discover row has a menu for the quantization.
   A row no longer offers a repository's small drafter file as the model.
-- Model downloads survive network drops, sleep and a full disk, and a downloaded model loads when none is loaded.
+- Model downloads carry on after a network drop, keep a Mac awake, and say how much space to free on a full disk. A downloaded model loads when none is loaded.
 - A model is paired only with an image projector that fits it, and a refused image says why.
 - A task step on a small model no longer returns its own JSON instructions as the result.
 
@@ -38,8 +38,8 @@ before 1.0, a minor version can change interfaces and file formats.
 - Document answers no longer show the notes that marked a quote or number Larch could not find on its page.
 
 ### Server
-- `larch serve --seats <n>` sets how many chats are answered at once. The default is 16, 8 with a drafter beside the model, or one
-  with `--set max_context` above 32,768.
+- `larch serve --seats <n>` sets how many chats are answered at once. The default is 16 (at most 8 on Qwen 3.5 and 3.6), 8 with a drafter beside
+  the model, or one with `--set max_context` above 32,768.
 - `--fit-context` lets `larch serve` start with a smaller context than `--set max_context` asked for, instead of stopping.
 - A refused start exits with code 78, and `larch supervise` no longer restarts it in a loop.
 
@@ -68,7 +68,7 @@ before 1.0, a minor version can change interfaces and file formats.
 - Windows: the install command works in the PowerShell 5.1 that Windows comes with, and leaves the terminal open.
 
 ### Models
-- Qwen 4 35B: text, images, long contexts through its sparse attention, and guessing.
+- Qwen 4 35B: text, images (not on a Mac), long contexts through its sparse attention, and guessing.
 - Inkling 2 Mini on a Mac, with images.
 - On a Mac, a mixture-of-experts model too large for memory can read its experts from the SSD. On by default for Qwen 4.
 

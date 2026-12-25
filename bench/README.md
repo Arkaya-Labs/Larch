@@ -78,7 +78,7 @@ timed different events, and marks with `*` a first-event TTFT shown beside anoth
 first) / (generated - 1); e2e = done - submit; percentiles are nearest-rank over the successful requests;
 `agg_tok_s` = generated tokens / (last done - first submit). It includes the end of the run, when fewer requests are left than
 clients: an engine that slows down there loses more of it than many chats that keep going would. In `fresh-sweep-2026-11-25`
-that end is 13 to 22 % of llama.cpp's run at 8 and 16 and 3 to 6 % of Larch's. `compare` therefore also prints `busy tok/s`, the rate until
+that end is 13 to 25 % of llama.cpp's run at 8 and 16 and 3 to 6 % of Larch's. `compare` therefore also prints `busy tok/s`, the rate until
 the first client has no more work. Quote both. `fixed` feeds pp + tg tokens per sequence in
 `llama-batched-bench`'s phases (every prompt, then npl-token decode steps), so all three speeds compare with its own.
 

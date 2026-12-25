@@ -44,7 +44,7 @@ the whole run and 5 to 10 % lower among the answers that finished while every ch
 while every chat is busy. One multi-turn chat is even.
 
 **Against vLLM** with AWQ weights of the same 8B model: even on one multi-turn chat, 6 % behind on 4 and 11 % behind on 8. On
-separate prompts Larch was 7, 13 and 9 % behind at 4, 8 and 16. vLLM answered over HTTP and Larch ran in process, which favours Larch a
+separate prompts Larch was 7, 13 and 8 % behind at 4, 8 and 16 (vLLM with an 8,192-token context, Larch with 2,560). vLLM answered over HTTP and Larch ran in process, which favours Larch a
 little.
 
 ### Older results
@@ -62,6 +62,7 @@ higher. The [October vLLM comparison](../bench/results/vllm-5070ti-2026-10-23.md
 | Typical (median) first token at 1 chat: 25 % later. At 4 to 16 it is 21 to 45 % sooner | llama.cpp | November sweep |
 | Fixed pp512/tg128 benchmark at 8 and 16 sequences: 10 to 16 % slower | llama.cpp | November sweep. Mainly prefill |
 | 4 to 16 requests at once: 6 to 13 % behind | vLLM, on AWQ weights | November sweep |
+| Slowest first tokens (p99) on Qwen 2.5 7B at 16: 38 % later | Ollama | November sweep |
 | 1 and 4 chats on Qwen 4 35B-A3B, 24 GB M5 Mac: 16 and 13 % behind | Splash 1.8.0 | [Splash comparison](../bench/results/m18-splash-2026-12-13.md) |
 | Small models (1B, 3B) on an RTX 3050 Laptop | llama.cpp | Measured in October. Later kernel work narrowed the gap; not remeasured since |
 
@@ -84,7 +85,7 @@ larch bench -m <dir>/m1.gguf --engine openai --url http://127.0.0.1:8080 --workl
 - The first line runs Larch inside the benchmark. Several `--concurrency` values write one file each: `w4-c1.json`,
   `w4-c8.json` and `w4-c16.json`. Add `--cpu` on a computer without a supported GPU.
 - The Ollama line takes one `--concurrency` for each run, against a server started with `OLLAMA_NUM_PARALLEL` set to the same
-  number. It asks Ollama for a model named `larch-m1-8192`, which `python3 scripts/baseline.py --machine win5070 --models <dir> ollama`
+  number. It asks Ollama for a model named `larch-m1-8192`, which `python3 scripts/baseline.py --machine win5070 --models <dir> --alias m1 ollama`
   creates from `m1.gguf`.
 - The last line measures a `larch serve` running on its default port, or any OpenAI-compatible server
   at that address. A server that keeps prompt prefixes, as `larch serve` does, could answer a repeated
@@ -96,7 +97,7 @@ mislead you. [bench/README.md](../bench/README.md) has the workloads, the rules,
 llama.cpp on the same prompts.
 
 `python3 scripts/baseline.py --machine win5070 compare a.json b.json` compares a Larch run with a llama.cpp run of the same row
-of a model in `bench/models.toml`. `--machine` is one of `win5070`, `wsl5070`, `win4060`, `sm86`, `mac` and `cpu`, and the runs must
+of a model that has a file in `bench/manifest` (today m1, m4, m5 and m13). `--machine` is one of `win5070`, `wsl5070`, `win4060`, `sm86`, `mac` and `cpu`, and the runs must
 have been made with the same one. It refuses pairs that didn't do the same work, which includes every Ollama
 `batch` run, as Ollama always reuses cached prompts.
 

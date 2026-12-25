@@ -159,8 +159,8 @@ rather than copied verbatim:
   `runtime/model/VerifyBudget`;
 - kernels in `kernels/src/metal/ops.metal` (among them the staged RMS norm, the
   float projection tile and the Gated DeltaNet prompt and check kernels) and the
-  hyper-connection mixes in `kernels/src/metal/qwen4.metal`. The comments beside
-  them name the Splash files they follow and what was changed.
+  hyper-connection mixes in `kernels/src/metal/qwen4.metal`. The comments there
+  and in `args.h` name the Splash kernels they follow.
 
 `kernels/src/metal/splash/VENDORED` describes the changes in the first two groups.
 Splash's licence is reproduced beside it in `kernels/src/metal/splash/LICENSE`, the

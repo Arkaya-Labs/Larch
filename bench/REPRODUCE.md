@@ -1,6 +1,6 @@
 # Reproduce the published numbers
 
-This page has the commands that repeat each speed number in the [README](../README.md#how-fast-it-is),
+This page has the commands that repeat the main speed numbers in the [README](../README.md#how-fast-it-is),
 [Performance](../docs/performance.md) and [Hardware](../docs/hardware.md#measured-speeds) on Larch v0.1.5.
 
 **None of these has been run on v0.1.5 yet.** The published numbers come from the earlier commits named in each section. The Larch
@@ -9,12 +9,13 @@ v0.1.5 can land above or below them.
 
 ## Before you start
 
-Use an installed Larch v0.1.5 (`larch --version` prints `0.1.5`) with the build for your GPU, a clone of this repository for the
+Use an installed Larch v0.1.5 (`larch --version` prints `larch 0.1.5 (0db9df3)`) with the build for your GPU, a clone of this repository for the
 prompts and scripts, and Python 3.11 or newer. Run every command from the clone's top folder, in `bash` (WSL2 on Windows).
 
 ```sh
 git clone https://github.com/Arkaya-Labs/Larch && cd Larch
-M=<folder for the models>; R=<folder for the results>; mkdir -p "$M" "$R"
+M=<folder for the models>; R=<folder for the results>    # paths without spaces
+mkdir -p "$M" "$R"
 P=bench/prompts; W16=bench/results/m18-splash-2026-12-13/w2-chats-16.jsonl
 ```
 
@@ -41,7 +42,7 @@ keep going. `compare` prints both for a pair it accepts. For any other `larch be
 ```sh
 rates() { python3 -c 'import json, sys; sys.path.insert(0, "scripts"); import baseline
 for f in sys.argv[1:]: d = json.load(open(f)); print(f, "whole", round(d["summary"]["agg_tok_s"], 1), "busy", round(baseline.busy_tok_s(d), 1))' "$@"; }
-rates "$R"/m1-*-w4-16-r*.json
+rates "$R"/m1-*-w4-16-r*.json      # once there are results
 ```
 
 ## Llama 3.1 8B and Qwen 2.5 7B on an RTX 5070 Ti
@@ -51,7 +52,7 @@ Report: [fresh-sweep-2026-11-25.md](results/fresh-sweep-2026-11-25.md). `m1` is 
 
 ### Against llama.cpp
 
-Build llama.cpp b12723 and the benchmark driver, then search llama.cpp's flags on your machine (about 10 minutes for each model):
+Build llama.cpp b12723 and the benchmark driver, then search llama.cpp's flags on your machine (about 2.5 minutes for each model on the published machine):
 
 ```sh
 git clone --depth 1 --branch b12723 https://github.com/ggml-org/llama.cpp ../llama.cpp-b12723
@@ -88,12 +89,14 @@ $B/llama-serve-bench run --workload $P/chat.jsonl --concurrency 16 --conversatio
   -m "$M/m1.gguf" -ngl 99 -fa on -ctk f16 -ctv f16 -t 4 -b 2048 -ub 1024 -c 40960 -kvu    # at 8: --concurrency 8 -c 20480
 ```
 
-**The fixed pp512/tg128 shape** (published: even at 1 and 4 sequences, Larch 10 to 16 % slower at 8 and 16). The first line runs
-`llama-batched-bench` and the driver 9 times each. Run the second line 9 times, with a new `<i>` each time:
+**The fixed pp512/tg128 shape** (published: even at 1 and 4 sequences, Larch 10 to 16 % slower at 8 and 16). Alternate the two, 9 times:
 
 ```sh
-$BL --alias m1 --row fixed run
-larch bench -m "$M/m1.gguf" --mode batched --pp 512 --tg 128 --npl 1,4,8,16 --machine wsl5070 --json "$R/m1-larch-w6-r<i>.json"
+for i in 1 2 3 4 5 6 7 8 9; do
+  larch bench -m "$M/m1.gguf" --mode batched --pp 512 --tg 128 --npl 1,4,8,16 --machine wsl5070 --json "$R/m1-larch-w6-r$i.json"
+  $B/llama-serve-bench fixed -m "$M/m1.gguf" -ngl 99 -fa on -ctk f16 -ctv f16 -t 4 -b 2048 -ub 1024 -npp 512 -ntg 128 -npl 1,4,8,16 -c 16384 \
+    --machine wsl5070 --json "$R/m1-llama-w6-r$i.json"
+done
 ```
 
 ### Against Ollama
@@ -103,8 +106,15 @@ tag. Both engines let an answer end by itself here.
 
 ```sh
 git worktree add ../larch-v0.1.5 v0.1.5
-(cd ../larch-v0.1.5 && cargo build --release --locked -p larch --bin larch --example serve_bench)
-python3 scripts/baseline.py --machine wsl5070 --models "$M" --alias m1 ollama     # with Ollama running: creates the larch-m1-8192 model
+(cd ../larch-v0.1.5 && LARCH_BACKEND=CUDA LARCH_CMAKE_GENERATOR=Ninja CUDAHOSTCXX=/usr/bin/g++-14 \
+  cargo build --release --locked -p larch --bin larch --example serve_bench)      # tools: docs/build.md. Leave out CUDAHOSTCXX off WSL
+```
+
+Stop any Ollama that is already running (quit its app, or `sudo systemctl stop ollama`), so that one server creates the model and runs it:
+
+```sh
+python3 scripts/baseline.py --machine wsl5070 --parallel 8 ollama-serve &         # wait until it answers
+python3 scripts/baseline.py --machine wsl5070 --models "$M" --alias m1 ollama     # creates the larch-m1-8192 model
 ```
 
 For `N` = 8 and 16, in the order Larch, Ollama, Ollama, Larch, Larch, Ollama, with a fresh server for every run:
@@ -116,7 +126,7 @@ For `N` = 8 and 16, in the order Larch, Ollama, Ollama, Larch, Larch, Ollama, wi
 larch bench -m "$M/m1.gguf" --engine larch-http --url http://127.0.0.1:11436 --natural-eos --workload batch --prompts $P/chat.jsonl \
   --set max_context=2560 --concurrency $N --machine wsl5070 --json "$R/m1-larch-http-w4-$N-r1.json"
 
-# Ollama: quit its app first, and stop the server after each run
+# Ollama: stop the server after each run
 python3 scripts/baseline.py --machine wsl5070 --parallel $N ollama-serve &
 larch bench -m "$M/m1.gguf" --engine ollama --url http://127.0.0.1:11434 --workload batch --prompts $P/chat.jsonl \
   --set max_context=2560 --concurrency $N --machine wsl5070 --json "$R/m1-ollama-w4-$N-r1.json"
@@ -125,7 +135,7 @@ larch bench -m "$M/m1.gguf" --engine ollama --url http://127.0.0.1:11434 --workl
 The 1-chat cell is the same with `--workload chat --prompts $P/w1-chat.jsonl --concurrency 1`, no `--set`, and
 `serve_bench --context 8192 --sequences 1 --requests 13`.
 
-Published: 649 vs 445 whole and 657 vs 476 busy at 8; 924 vs 537 whole and 934 vs 616 busy at 16; 125 vs 118 on the one chat.
+Published, the medians of 3 runs: 649 vs 445 whole and 657 vs 477 busy at 8; 924 vs 537 whole and 934 vs 616 busy at 16; 125 vs 118 on the one chat.
 `compare` refuses these files by design, because the answers' lengths differ.
 
 What a user gets is `larch serve`, which has not been measured this way. To measure it, start `larch serve -m "$M/m1.gguf" --seats $N --set
@@ -181,7 +191,8 @@ $B/llama-serve-bench run -lv 4 --workload $P/chat.jsonl --concurrency <c> --conv
 | `m13` | 8 | 20480 | 3 | 331 vs 308 |
 
 `--n-cpu-moe` must be the fewest layers whose `CUDA0` buffers, in the `-lv 4` log, fit the free memory the log reports. Search it again on your card.
-At `m13` with 8 at once, 3 went about 1 GB past the free memory, into system RAM; run 4 as well.
+The `m13` rows break this rule, in llama.cpp's favour: 3 went past the free memory at every load, by 271 MiB, 609 MiB and about 1 GB at 1, 4 and
+8. The fewest that fit were 4, 5 and 7 (125, 225 and 239 tok/s); run those as well.
 
 ## Qwen 4 35B-A3B on a 24 GB M5 Mac, against Splash
 
@@ -214,13 +225,15 @@ max_context=4096`.
 
 ## Inkling 2 Mini and Qwen 4 on a 24 GB M5 Pro Mac, against Strata
 
-Published from 16 December 2026: Larch `411b2d1`, Strata 0.1.83 built from its repository at `4f07a6b`. Reports, with the scripts as they were run:
+Published from 16 December 2026: Larch `411b2d1`, Strata 0.1.83 at `4f07a6b`: its Inkling engine built from source
+(`cmake -S engine/src/inkling2`), its Qwen 4 engine the one its setup downloads. Reports, with the scripts as they were run:
 [m16-strata-2026-12-16.md](results/m16-strata-2026-12-16.md) and [m18-strata-2026-12-16.md](results/m18-strata-2026-12-16.md).
 
 **Inkling 2 Mini, the same file**, in the order Strata, Larch, Larch, Strata with 20 seconds between runs. `mac` stands for the machine label the published
 runs called `m5pro`:
 
 ```sh
+python3 scripts/baseline.py --machine mac --models "$M" --alias m16 --alias m18 models
 larch bench -m "$M/m16.gguf" --mode batched --pp 512 --tg 128 --npl 1,4 --machine mac --json "$R/m16-larch-r1.json"
 strata-inkling --bench --native "$M/m16.gguf" --parallel 1 --draft off --prompt-len 512 --gen 128 --max-context 704
 strata-inkling --bench --native "$M/m16.gguf" --parallel 4 --draft off --prompt-len 512 --gen 128 --max-context 704 --kv fp8
@@ -230,7 +243,8 @@ Published: 40 vs 34 at 1 and 80 vs 72 at 4, in decode tokens per second (`speed_
 
 **Qwen 4, two different files.** Prepare Strata with its own `setup.sh --family qwen4-35b-a3b --model Compact --vision no`, then set a context of 8,192 and
 `--vram-reserve-mib 1724` in the config it writes. Start one server at a time (Strata's `serve/server.py`, once as it is and once with `--parallel 8`), and
-alternate the engines, which the published runs did not:
+alternate the engines, which the published runs did not. Before the first timed run on each server, send a short request and then a prompt
+of about 1,000 tokens that no workload shares, as `scripts/run-q4.sh` beside the report does:
 
 ```sh
 larch serve -m "$M/m18.gguf" --port 8093
@@ -248,13 +262,17 @@ Published: 72 vs 54, 128 vs 48, 140 vs 46 and 168 vs 57 tok/s at 1, 4, 8 and 16.
 Published: 26.5 tok/s for one chat after its prompt; over 16, 191 tok/s while all of them answer and 92 tok/s over the whole run.
 
 ```sh
-larch chat -m "$M/m1.gguf" --max-tokens 128 --temperature 0 --no-keep-kv --data-dir "$(mktemp -d)" < prompt.txt      # a prompt of about 50 tokens
-larch bench -m "$M/m1.gguf" --mode serve --prompts fixed16.jsonl --concurrency 16 --machine mac --json "$R/m1-fixed16-c16-r1.json"
+larch chat -m "$M/m1.gguf" --max-tokens 128 --temperature 0 --no-keep-kv --data-dir "$(mktemp -d)" < prompt.txt      # one line of about 50 tokens
+larch bench -m "$M/m1.gguf" --mode serve --prompts fixed16.jsonl --concurrency 16 --machine mac --json "$R/m1-fixed16-c16-r1.json"     # and --concurrency 1
 ```
 
-**RTX 3050 Laptop, Llama 3.2 1B** (13 November 2026, [report](results/tuned-profiles-m0-sm86.md)). Published: 81 and 147 tok/s, each the median of 57 runs.
+`rates` prints the 92, and 23 at 1. The 191 is the rate of the first 16 answers after their prompts, worked out as the report describes.
+
+**RTX 3050 Laptop, Llama 3.2 1B** (13 November 2026, [report](results/tuned-profiles-m0-sm86.md)). Published: 81 and 147 tok/s, the medians of the 56 and 55 valid runs at the
+standard settings.
 
 ```sh
+python3 scripts/baseline.py --machine sm86 --models "$M" --alias m3 models
 larch bench -m "$M/m3.gguf" --workload chat --prompts bench/results/tuned-profiles-m0-sm86/short.jsonl --concurrency 1 --machine sm86 --json "$R/m3-short-r1.json"
 larch bench -m "$M/m3.gguf" --workload chats --prompts $P/w2-chats.jsonl --concurrency 4 --machine sm86 --json "$R/m3-conc-r1.json"
 ```

@@ -17,7 +17,7 @@ It prints one line per device. Your GPU is the `device 0:` line, with its name, 
 brackets (`Cuda` or `Metal`), the driver version and its free and total memory in bytes. The
 `device cpu` line is always there. If that's the only line and you have an NVIDIA card, see
 [GPU not found](troubleshooting.md#larch-doesnt-find-my-gpu). On a computer without a supported GPU, add `--cpu` to the
-`larch chat`, `larch serve` and `larch-agent chat` commands below; it works, but slowly.
+`larch serve` command below; the chats switch to the processor by themselves. It works, but slowly.
 
 ## 2. Download a model
 

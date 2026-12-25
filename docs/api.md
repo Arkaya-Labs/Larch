@@ -190,8 +190,11 @@ do not choose.
 | `401` | The key is missing or wrong |
 | `403` | The server has no key, and the request's `Host` or `Origin` is not this machine |
 | `404` | No such endpoint |
+| `411` | The body was sent in chunks, without `Content-Length` |
 | `413` | The request body is over 16 MiB, images included |
 | `429` | The queue is full (the `max_waiting` knob) |
+| `431` | The request head is too large or incomplete |
+| `500` | Any other engine error |
 | `503` | The engine is loading or restarting |
 
 ## Images

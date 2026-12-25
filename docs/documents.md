@@ -1,7 +1,7 @@
 # Ask about your documents
 
 Larch can read PDFs, papers, notes and web pages and answer questions about them, quoting the text it
-relied on. It reads PDF, Markdown, plain text and TeX files, not Word or PowerPoint files. This part of Larch is called Folio.
+relied on. It reads `.pdf`, `.md` and `.txt` files, not Word or PowerPoint files. This part of Larch is called Folio.
 This page covers how to use it and what to expect with long files.
 
 ## In the app

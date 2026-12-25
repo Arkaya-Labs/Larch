@@ -54,7 +54,7 @@ From a terminal:
 larch chat -m path/to/model.gguf
 ```
 
-On a computer without a supported GPU, add `--cpu`.
+On a computer without a supported GPU this runs on the processor, slowly.
 
 [The quickstart](docs/quickstart.md) takes you from a fresh install to a chat, a document question
 and a local API in about ten minutes.
@@ -108,7 +108,7 @@ earlier llama.cpp run at that setting did 307 tokens per second overall and 327 
 
 **vLLM.** The row is multi-turn chats. vLLM ran AWQ weights rather than the same GGUF, and answered over HTTP while
 Larch ran inside the benchmark, which favours Larch a little. On separate prompts Larch was also behind: by 7 % at 4,
-13 % at 8 and 9 % at 16.
+13 % at 8 and 8 % at 16 (vLLM with an 8,192-token context, Larch with 2,560).
 
 **Splash.** The cells average each side's runs, except Splash's at 16 conversations, which is its best run. The runs at
 1, 4 and 8 chats were about 11 hours apart, so the 8-chat lead is provisional. Splash ran with a 4,096-token context,
@@ -152,7 +152,7 @@ All of these runs are from before v0.1.5, and none has been repeated on it yet.
 [bench/REPRODUCE.md](bench/REPRODUCE.md) has the commands to run each one on v0.1.5.
 
 Where each number comes from, with the method. The raw result files are beside each report, except for the
-two Qwen 3.5 35B-A3B rows, which have only the report:
+two Qwen 3.5 35B-A3B rows: IQ4_XS has only the report, and Q3_K_M has raw files only for earlier runs:
 
 - 8B and 7B: 25 November 2026 (Larch `488cd91`, llama.cpp b12723, Ollama 0.40.18, vLLM 0.34.0), in
   [bench/results/fresh-sweep-2026-11-25.md](bench/results/fresh-sweep-2026-11-25.md).

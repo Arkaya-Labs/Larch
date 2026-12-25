@@ -54,7 +54,8 @@ curl -fsSL https://github.com/Arkaya-Labs/Larch/releases/latest/download/install
 
 The installer then:
 
-1. Downloads `larch-setup` and checks its signature, then opens the Larch Setup window.
+1. Downloads `larch-setup`, checks its SHA-256 and size, and opens the Larch Setup window. Setup checks the release's signature
+   before it installs anything.
 2. Asks whether to install the desktop app, the command line tools (`larch`, `larch-agent`), or both.
 3. Detects your GPU and picks the matching build: CUDA, Metal, HIP (AMD on Linux) or CPU.
 4. Lists models from the catalog, with each model's licence. It goes by your computer's memory, not your graphics card's, so
