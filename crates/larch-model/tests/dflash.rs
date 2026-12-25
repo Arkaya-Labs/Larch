@@ -450,6 +450,42 @@ fn a_mask_token_past_the_vocabulary_is_refused() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// A drafter that cannot run its first pass is refused at load, where the target can still load
+/// without it, not at a request's first guess: the CPU runs every weight format, so a norm that is
+/// not a number stands in for the format a GPU lacks. So is a header whose epsilon or rope base no
+/// pass can use.
+#[test]
+fn a_drafter_that_cannot_run_is_refused_at_load() {
+    let dev = Device::open(CPU).unwrap();
+    let s = Stream::new(&dev).unwrap();
+    let path = std::env::temp_dir().join(format!("larch-first-{}.gguf", std::process::id()));
+    let load = |bytes: &[u8]| {
+        std::fs::write(&path, bytes).unwrap();
+        DflashDrafter::load(&path, &dev, &s)
+    };
+    for good in [tiny::dflash_gguf(7), tiny::dflash2_gguf(7)] {
+        assert!(load(&good).is_ok());
+        // One read by the observe, one by the propose.
+        for name in ["hidden_norm.weight", "output_norm.weight"] {
+            let g = Gguf::parse(&good).unwrap();
+            let at = (g.data_offset + g.tensor(name).unwrap().offset) as usize;
+            let mut bad = good.clone();
+            bad[at..at + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+            assert!(matches!(load(&bad), Err(LoadError::Backend(_))), "{name}");
+        }
+    }
+    for key in ["attention.layer_norm_rms_epsilon", "rope.freq_base"] {
+        for v in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
+            let bad = tiny::dflash_gguf_with(7, key, Value::F32(v));
+            assert!(
+                matches!(load(&bad), Err(LoadError::BadGguf(..))),
+                "{key} {v}"
+            );
+        }
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// Window lists the drafter cannot run are refused at load: mixed windows, a list of the wrong
 /// length or type, and a window whose table would not fit a cache.
 #[test]

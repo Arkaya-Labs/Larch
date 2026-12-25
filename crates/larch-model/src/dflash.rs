@@ -537,6 +537,7 @@ fn open(path: &Path) -> Result<(BufReader<File>, DraftShape), LoadError> {
     let float = |k: &str| {
         g.get(&format!("dflash.{k}"))
             .and_then(Value::as_f32)
+            .filter(|v| v.is_finite() && *v > 0.0)
             .ok_or_else(bad)
     };
     let (d, n_layers, ffn) = (
@@ -645,8 +646,10 @@ fn open(path: &Path) -> Result<(BufReader<File>, DraftShape), LoadError> {
         None => len.saturating_sub(g.data_offset),
         Some(v) => {
             let end = v.pred.0.min(v.succ.0);
-            let host = [v.pred.0, v.succ.0];
-            if (g.tensors.iter()).any(|t| !host.contains(&t.offset) && t.offset + t.bytes > end) {
+            let host = ["selector.pred", "selector.succ"];
+            if (g.tensors.iter())
+                .any(|t| !host.contains(&t.name.as_str()) && t.offset + t.bytes > end)
+            {
                 return Err(bad());
             }
             end
@@ -1005,7 +1008,8 @@ pub struct Ask<'a> {
 }
 
 impl DflashDrafter {
-    /// Loads a drafter GGUF onto `dev`, with activations for one block.
+    /// Loads a drafter GGUF onto `dev`, with activations for one block. Refused where `dev` cannot
+    /// run a first pass of it, so a caller that can do without a drafter still can.
     pub fn load(path: &Path, dev: &Device, s: &Stream) -> Result<DflashDrafter, LoadError> {
         Self::load_for(path, dev, s, 1)
     }
@@ -1144,7 +1148,7 @@ impl DflashDrafter {
                 })
             }
         };
-        Ok(DflashDrafter {
+        let mut drafter = DflashDrafter {
             weights,
             sh,
             sc,
@@ -1155,7 +1159,40 @@ impl DflashDrafter {
             conv_blocks_refused: AtomicBool::new(false),
             ring16: ring_f16(),
             wide: observe_wide(),
-        })
+        };
+        drafter.first_pass(dev, s).map_err(backend)?;
+        Ok(drafter)
+    }
+
+    /// Observes a row of ones and proposes a block after it, so that a drafter this device cannot
+    /// run (a weight format its kernels lack, weights whose sums are not numbers) is refused at its
+    /// load: at a request's first guess the same error is the engine's. The target's embedding and
+    /// head are not here yet: a Q8_0 tile of rows, every value 2^-7, stands in for both. The tile
+    /// and a cache of a page's window go when it returns.
+    fn first_pass(&mut self, dev: &Device, s: &Stream) -> Result<(), KError> {
+        let whole = self.sh.clone();
+        self.sh.vocab = whole.vocab.min(VOCAB_TILE);
+        self.sh.mask_token = 0;
+        self.sh.window = whole.window.min(PAGE);
+        let (vocab, d) = (self.sh.vocab, self.sh.d);
+        let ran = (|| {
+            let block = [&[0u8, 0x20][..], &[1; 32]].concat();
+            let rows = block.repeat((vocab * d / 32) as usize);
+            let tile = Buffer::alloc(dev, rows.len() as u64)?;
+            s.upload(&tile, 0, &rows)?;
+            let tile = Tensor::new(&tile, 0, DType::Q8_0, &[vocab, d])?;
+            let taps = [self.sh.target_layers.len() as i64, d];
+            let taps = Tensor::new(&self.sc.ones, 0, DType::F32, &taps)?;
+            let mut c = self.cache(dev, s, 1)?;
+            self.observe(s, &mut c, &taps, 0..1)?;
+            self.propose(s, &c, &tile, &tile, 0, &[], self.sh.block - 1)
+        })();
+        self.sh = whole;
+        // The CPU reference refuses a NaN logit, a GPU's guesses have it as their chance.
+        match ran?.1.iter().all(|p| p.is_finite()) {
+            true => Ok(()),
+            false => Err(KError::InvalidArg),
+        }
     }
 
     /// Whether the ring caches it makes from now on ([`Self::caches`]) keep each position's
