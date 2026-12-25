@@ -524,7 +524,7 @@ const BF16_TYPE: u32 = gguf::BF16;
 impl Inkling {
     /// Loads an `inkling2_loop` GGUF onto `dev` with scratch for `max_rows` rows a step, checking
     /// every hyperparameter, tensor name, shape, type and byte count against llama.cpp's loader.
-    /// A tensor this port does not read is `BadGguf(TENSOR)`. A type larch has no dtype for is
+    /// A `.scale` this port does not read is `BadGguf(TENSOR)`. A type larch has no dtype for is
     /// `UnsupportedQuant`; a device without this model's ops is `Backend(Unsupported)` before any upload,
     /// not at the first request.
     pub fn load(
@@ -775,10 +775,11 @@ impl Inkling {
             });
         }
 
-        // Every tensor is read or the file is refused: a `.scale` of a weight other than the experts
-        // would be left out of its products, and the logits be wrong with no error.
+        // A `.scale` of a weight other than the experts' would be left out of its products, and the
+        // logits be wrong with no error. Any other tensor larch does not read changes nothing.
         let read: HashSet<&str> = plan.iter().map(|p| p.0.as_str()).collect();
-        if let Some(t) = (g.tensors.iter()).find(|t| !read.contains(t.name.as_str())) {
+        let unread = |n: &str| n.ends_with(".scale") && !read.contains(n);
+        if let Some(t) = g.tensors.iter().find(|t| unread(&t.name)) {
             return Err(LoadError::BadGguf(code::TENSOR, g.data_offset + t.offset));
         }
 

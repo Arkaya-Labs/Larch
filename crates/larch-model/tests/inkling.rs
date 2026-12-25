@@ -383,16 +383,20 @@ fn malformed_keys_are_refused() {
     );
 }
 
-/// A file with a tensor the load does not read is refused: a `.scale` of a weight other than the two
-/// expert stacks, which the forward would leave out, or any other.
+/// A file with a `.scale` of a weight other than the two expert stacks is refused: the forward would
+/// leave it out. Any other tensor larch does not read loads.
 #[test]
-fn unread_tensors_are_refused() {
+fn unread_scales_are_refused() {
     let bytes = tiny::inkling_gguf(SEED);
     assert!(load("read", &bytes).is_ok());
-    for name in ["blk.0.attn_q.scale", "output.scale", "blk.1.extra.weight"] {
-        let more = edit(&bytes, |_, t| {
+    let with = |name: &str| {
+        edit(&bytes, |_, t| {
             t.push((name.into(), vec![1], 0, 4f32.to_le_bytes().to_vec()));
-        });
+        })
+    };
+    assert!(load("unread", &with("blk.1.extra.weight")).is_ok());
+    for name in ["blk.0.attn_q.scale", "output.scale"] {
+        let more = with(name);
         let g = Gguf::parse(&more).unwrap();
         let at = g.data_offset + g.tensor(name).unwrap().offset;
         let r = load("unread", &more).map(|_| ());
