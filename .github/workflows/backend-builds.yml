@@ -142,7 +142,7 @@ jobs:
           if (-not (Test-Path "$root.complete")) {
             if (Test-Path $root) { Remove-Item $root -Recurse -Force }
             $base = "https://developer.download.nvidia.com/compute/cuda/redist"
-            $manifest = Invoke-RestMethod "$base/redistrib_13.4.2.json"
+            $manifest = Invoke-RestMethod "$base/redistrib_13.4.2.json" -MaximumRetryCount 5 -RetryIntervalSec 15
             $unzip = Join-Path $env:RUNNER_TEMP cuda-archives
             foreach ($c in "cuda_nvcc", "cuda_crt", "libnvvm", "cccl", "cuda_cudart", "libcublas", "cuda_cuobjdump") {
               $p = $manifest.$c
@@ -150,8 +150,18 @@ jobs:
               $a = $p.'windows-x86_64'
               if (-not $a) { throw "redistrib_13.4.2.json has no windows-x86_64 archive for $c (it lists: $($p.PSObject.Properties.Name -join ', '))" }
               $zip = Join-Path $env:RUNNER_TEMP (Split-Path $a.relative_path -Leaf)
-              Invoke-WebRequest "$base/$($a.relative_path)" -OutFile $zip
-              if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $a.sha256) { throw "$c sha256 mismatch" }
+              # -MaximumRetryCount covers error answers only; a dropped or cut-short download retries here.
+              for ($try = 1; ; $try++) {
+                try {
+                  Invoke-WebRequest "$base/$($a.relative_path)" -OutFile $zip
+                  if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $a.sha256) { throw "$c sha256 mismatch" }
+                  break
+                } catch {
+                  if ($try -eq 4) { throw }
+                  Write-Host "$c, try ${try}: $_"
+                  Start-Sleep 20
+                }
+              }
               Expand-Archive $zip $unzip
             }
             # Each archive holds one <component>-archive directory; together they form the toolkit tree.

@@ -459,17 +459,23 @@ def upload(release, path, token):
             time.sleep(wait)
 
 
+def fetch(url, path, size=None, **kwargs):
+    """Download one whole file, retrying as retried() does; without a known `size` the server's Content-Length counts."""
+    def call():
+        with request(url, **kwargs) as response, path.open("wb") as out:
+            length = size if size is not None else int(response.headers["Content-Length"] or -1)
+            shutil.copyfileobj(response, out)
+        # A connection closed early ends the copy without an error, so the size decides.
+        if length not in (-1, path.stat().st_size):
+            raise ConnectionError(f"download of {path.name} ended at {path.stat().st_size} of {length} bytes")
+    retried(call)
+
+
 def download(asset, path, token):
     """Download only repository assets without forwarding credentials."""
     if not re.fullmatch(r"https://api\.github\.com/repos/" + re.escape(REPO) + r"/releases/assets/[0-9]+", asset["url"]):
         raise ValueError("asset URL is outside the release repository")
-    def call():
-        with request(asset["url"], token=token, accept="application/octet-stream") as response, path.open("wb") as out:
-            shutil.copyfileobj(response, out)
-        # A connection closed early ends the copy without an error, so the size GitHub recorded decides.
-        if path.stat().st_size != asset["size"]:
-            raise ConnectionError(f"download of {asset['name']} ended at {path.stat().st_size} of {asset['size']} bytes")
-    retried(call)
+    fetch(asset["url"], path, asset["size"], token=token, accept="application/octet-stream")
 
 
 def open_draft(version, token, fresh=False):
@@ -529,8 +535,10 @@ def extract_package(path, dest):
 
 def redist(components, target, prefix):
     """Verify each pinned NVIDIA archive before unpacking it."""
-    with request(f"{CUDA}/redistrib_{CUDA_VERSION}.json") as response:
-        upstream = json.load(response)
+    def index():
+        with request(f"{CUDA}/redistrib_{CUDA_VERSION}.json") as response:
+            return json.load(response)
+    upstream = retried(index)
     prefix.mkdir(parents=True, exist_ok=True)
     provenance = []
     windows = "windows" in target
@@ -540,8 +548,7 @@ def redist(components, target, prefix):
             item = upstream[component][platform]
             url = CUDA + "/" + item["relative_path"]
             download = Path(temp) / Path(item["relative_path"]).name
-            with request(url) as response, download.open("wb") as out:
-                shutil.copyfileobj(response, out)
+            fetch(url, download)
             if sha(download) != item["sha256"]:
                 raise ValueError("NVIDIA redistributable SHA-256 mismatch")
             if windows:
