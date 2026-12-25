@@ -7,7 +7,7 @@
 // ends or the window comes forward; colours need a highlighter, which the app does not carry yet.
 
 use std::cell::Cell;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -568,6 +568,58 @@ pub fn load_edit(path: &str) -> Result<(String, bool), String> {
     endings(text)
 }
 
+/// The folder in the data folder that keeps the edits a quit left unsaved.
+const UNSAVED: &str = "unsaved";
+
+/// Writes `text`, an edit of the file at `path` that was never saved, to a file of its own in
+/// the data folder. The user's file is not touched: they never said to save. Theirs alone to
+/// read, as it may hold what the file's own permissions kept from others.
+fn keep_unsaved(data: &Path, path: &str, text: &str) -> std::io::Result<()> {
+    let dir = data.join(UNSAVED);
+    std::fs::create_dir_all(&dir)?;
+    // The name's end, with the extension: a long name after the date may be longer than allowed.
+    let name = logic::base_name(path);
+    let skip = name.chars().count().saturating_sub(50);
+    let name: String = name.chars().skip(skip).collect();
+    let at = chrono::Local::now().format("%Y-%m-%d-%H%M%S%3f");
+    let mut options = std::fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(dir.join(format!("{at}-{name}")))?;
+    file.write_all(text.as_bytes())?;
+    // The computer may be shutting down.
+    file.sync_all()
+}
+
+/// The newest edit that a quit left unsaved (`keep_unsaved`). Every start tells of it until the
+/// user moves or deletes the file, since a toast is easily missed.
+pub fn unsaved_edit(data: &Path) -> Option<PathBuf> {
+    let files = std::fs::read_dir(data.join(UNSAVED)).ok()?.flatten();
+    // By its date, which leaves out what a file manager puts in a folder it shows.
+    let dated = |name: &str| name.starts_with(|c: char| c.is_ascii_digit());
+    (files.filter(|f| dated(&f.file_name().to_string_lossy())))
+        .map(|f| f.path())
+        .max()
+}
+
+/// Whether a quit has to wait for an edit in the file panel: the window then comes forward and
+/// asks, and quits on a yes. For a Quit that reached no window, as with it minimised.
+pub fn quit_asks(cx: &mut App) -> bool {
+    let windows = cx.windows().into_iter();
+    windows.filter_map(|w| w.downcast::<Ecl>()).any(|w| {
+        let asks = w.update(cx, |s, w, cx| {
+            let held = s.file_held(cx);
+            if held {
+                w.activate_window();
+                s.ask_unsaved("Quit", w, cx, |_, _, cx| cx.quit());
+            }
+            held
+        });
+        asks.unwrap_or(false)
+    })
+}
+
 /// The editor's colours: light ink and a gold caret on the night sky, as the lines are shown.
 pub fn editor_theme(th: &Theme) -> Theme {
     Theme {
@@ -1004,6 +1056,23 @@ impl Ecl {
     /// save still running, which must end before the edit can.
     pub fn file_held(&self, cx: &App) -> bool {
         self.file_dirty(cx) || self.file.edit.as_ref().is_some_and(|e| e.saving)
+    }
+
+    /// Keeps an edit that is not saved as the app quits (`keep_unsaved`): macOS's Dock > Quit, a
+    /// log out or a restart ends the app without a question it could ask. After a yes to "Quit
+    /// without saving?" there is no edit left to keep.
+    pub fn keep_edit(&self, cx: &App) {
+        let (Some(e), Some(i)) = (&self.file.edit, &self.file.editor) else {
+            return;
+        };
+        // The demo saves nothing.
+        if self.core.is_none() || !self.file_dirty(cx) {
+            return;
+        }
+        let text = e.on_disk(&i.read(cx).text);
+        if let Err(why) = keep_unsaved(&self.data, &e.path, &text) {
+            eprintln!("cannot keep the unsaved edit of {}: {why}", e.path);
+        }
     }
 
     /// `file_held`, saying so in a toast: what keeps the panel, and the chat it is beside, from
@@ -2751,6 +2820,65 @@ mod tests {
         });
         cx.run_until_parked();
         (app, cx)
+    }
+
+    /// A quit that no window took still asks about an unsaved edit, and one with nothing unsaved
+    /// goes on.
+    #[gpui::test]
+    fn a_quit_with_no_window_in_front_asks_too(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = editing(cx, &full("notes.txt"), "as loaded", "mine");
+        assert!(cx.cx.update(quit_asks));
+        let asked = cx.pending_prompt().map(|(question, _)| question);
+        assert_eq!(asked.as_deref(), Some("Quit without saving?"));
+        cx.simulate_prompt_answer("Keep editing");
+        cx.run_until_parked();
+        assert!(app.update_in(cx, |s, _, cx| s.file_dirty(cx)));
+
+        app.update_in(cx, |s, _, _| s.file.edit = None);
+        assert!(!cx.cx.update(quit_asks) && !cx.has_pending_prompt());
+    }
+
+    /// An app ended without a question keeps an unsaved edit in a file of its own, and the next
+    /// starts tell of it. The file being edited is left alone.
+    #[gpui::test]
+    fn an_edit_a_quit_leaves_unsaved_is_kept(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("larch-file-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, data) = (dir.join("notes.txt"), dir.join("data"));
+        std::fs::write(&file, "as loaded\r\n").unwrap();
+        let device = larch_app::default_device().unwrap();
+        let core = Arc::new(larch_app::App::new(data.clone(), device, |_| {}).unwrap());
+        let (app, cx) = editing(cx, file.to_str().unwrap(), "as loaded\n", "mine\n");
+        app.update_in(cx, |s, _, _| {
+            (s.core, s.data) = (Some(core), data.clone());
+            s.file.edit.as_mut().unwrap().crlf = true;
+        });
+        assert_eq!(unsaved_edit(&data), None);
+        // What a platform calls as the app ends, a question or not.
+        cx.cx.update(|cx| cx.shutdown());
+
+        let kept = unsaved_edit(&data).expect("the edit was kept");
+        assert!(kept.starts_with(data.join(UNSAVED)));
+        assert!(kept.to_str().unwrap().ends_with("-notes.txt"));
+        assert_eq!(std::fs::read(&kept).unwrap(), b"mine\r\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&kept).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"as loaded\r\n");
+        // Told of again until the user is done with it, and then no more.
+        assert_eq!(unsaved_edit(&data).as_ref(), Some(&kept));
+        std::fs::remove_file(&kept).unwrap();
+        std::fs::write(data.join(UNSAVED).join(".DS_Store"), "").unwrap();
+        assert_eq!(unsaved_edit(&data), None);
+
+        // The longest name a file can have still gets a file.
+        keep_unsaved(&data, &format!("/w/{}.txt", "é".repeat(120)), "x").unwrap();
+        let long = unsaved_edit(&data).unwrap();
+        assert_eq!(long.extension().and_then(|e| e.to_str()), Some("txt"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Reload asks before it replaces what was typed, and a file that can no longer be read

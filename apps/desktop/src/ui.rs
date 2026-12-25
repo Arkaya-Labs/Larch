@@ -624,6 +624,8 @@ pub enum Act {
     Faster(String),
     /// Switch the model at this path to its faster version.
     UseFaster(String),
+    /// Show the file at this path in the system's file manager.
+    Reveal(PathBuf),
 }
 
 /// A short message at the bottom, with at most one button.
@@ -910,6 +912,12 @@ impl Ecl {
             Err(e) => (None, Some(e)),
         };
         let demo = core.is_none() && startup_err.is_none();
+        // First of all at a quit, as the system may end the app during the wait below.
+        cx.on_app_quit(|s, cx| {
+            s.keep_edit(cx);
+            async {}
+        })
+        .detach();
         // A quit stops the task service, so a step mid-effect settles rather than being cut off.
         // Bounded: past 2 s the quit goes on, and the next start recovers the step. App-scoped,
         // not this view's: a title-bar close drops the view before the quit observers run.
@@ -1188,6 +1196,14 @@ impl Ecl {
             s.say(format!("Models run on the CPU, not your GPU: {why}."));
             // Kept for Settings › Advanced, which says it for as long as it holds.
             s.adv.unused_gpu = Some(why);
+        }
+        // An edit the last quit could not ask about, said over the lines above: it is their work.
+        if !demo && let Some(kept) = crate::files::unsaved_edit(&s.data) {
+            let at = crate::pages::home_short(&kept.display().to_string());
+            let text = format!(
+                "Larch closed before an edit was saved. Your text is in {at} until you move or delete it."
+            );
+            s.say_act(text, "Show in folder", Act::Reveal(kept));
         }
         // A new install is welcomed once the core runs, so its answer can be saved. `--demo` has
         // no core and saves nothing; Settings › General replays the tour there.
@@ -2755,6 +2771,7 @@ impl Ecl {
             Act::DownloadAnyway(repo, file) => self.download(repo, file, true, cx),
             Act::Faster(p) => self.make_faster(p, cx),
             Act::UseFaster(p) => self.use_faster(p, true, cx),
+            Act::Reveal(p) => cx.reveal_path(&p),
         }
     }
 

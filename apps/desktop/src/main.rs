@@ -238,8 +238,13 @@ fn main() {
             cx.bind_keys(tour::bindings());
             cx.bind_keys(dashboard::bindings());
             // Cmd-Q and the app menu's Quit: a quit runs the quit observers (ui.rs stops the
-            // tasks), then the process exits and the engine's GPU memory goes with it.
-            cx.on_action(|_: &ui::Quit, cx| cx.quit());
+            // tasks), then the process exits and the engine's GPU memory goes with it. A window in
+            // front has asked about an unsaved edit already (ui.rs); a minimised one asks here.
+            cx.on_action(|_: &ui::Quit, cx| {
+                if !files::quit_asks(cx) {
+                    cx.quit()
+                }
+            });
             cx.set_menus(vec![Menu {
                 name: "Larch".into(),
                 items: vec![MenuItem::action("Quit Larch", ui::Quit)],
