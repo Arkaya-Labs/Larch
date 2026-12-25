@@ -31,7 +31,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 /// The vision projector of [`tiny::inkling_gguf`]: the one kind the app runs on every platform and
 /// so downloads on each (`runs`).
 fn projector() -> Vec<u8> {
-    tiny::Projector::inkling(tiny::D as u32, 9).gguf()
+    tiny::Projector::inkling(tiny::ink::D as u32, 9).gguf()
 }
 
 struct Temp(PathBuf);
