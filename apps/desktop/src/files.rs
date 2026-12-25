@@ -802,10 +802,9 @@ pub fn quoted(th: &Theme, i: usize, q: &Quote, cx: &mut Context<Ecl>) -> Statefu
             .text_color(th.accent)
             .child(label)
     };
-    div()
-        .id(("quoted", i))
-        .w_full()
-        .max_w(u(620.))
+    let card = div()
+        .debug_selector(|| "quoted".into())
+        .flex_basis(u(620.))
         .min_w_0()
         .flex()
         .flex_col()
@@ -856,7 +855,15 @@ pub fn quoted(th: &Theme, i: usize, q: &Quote, cx: &mut Context<Ecl>) -> Statefu
                 .text_size(u(12.))
                 .line_height(u(18.))
                 .child(q.text.clone()),
-        )
+        );
+    // At most 620 wide by shrinking from that basis, as the chat's column does (`chat_page`): the
+    // message was measured too short under `w_full().max_w(..)`.
+    div()
+        .id(("quoted", i))
+        .w_full()
+        .flex()
+        .justify_end()
+        .child(card)
 }
 
 /// Left, top, width and height.

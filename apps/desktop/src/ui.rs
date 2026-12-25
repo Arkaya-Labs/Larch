@@ -6187,47 +6187,55 @@ impl Ecl {
         div()
             .flex()
             .flex_col()
-            .items_center()
             .px(u(40.))
             .pt(u(52.))
+            .debug_selector(|| "home".into())
+            // At most 900 wide by shrinking from a 900 basis, as the chat's column is and for its
+            // reason: under `w_full().max_w(..)` a wide window measured the page too short, and its
+            // end could not be scrolled to.
             .child(
-                div()
-                    .w_full()
-                    .max_w(u(900.))
-                    .flex()
-                    .flex_col()
-                    .gap(u(26.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(u(22.))
-                            .when(self.prefs.sun, |d| {
-                                d.child(tree(self.sun, 84., 225., still, *th, th.app))
-                            })
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(u(6.))
-                                    .child(serif(greet, 46.))
-                                    .child(div().text_size(u(15.)).text_color(th.ink2).child(sub)),
-                            ),
-                    )
-                    .child(self.composer_el(th, cx))
-                    .children(first)
-                    .children(needs)
-                    .children(month)
-                    .child(
-                        div()
-                            .flex()
-                            .gap(u(16.))
-                            .children(cont.map(|c| c.flex_1().min_w_0()))
-                            .when(self.prefs.advanced, |d| {
-                                d.child(self.computer_card(th).flex_1().min_w_0())
-                            }),
-                    ),
+                div().w_full().flex().justify_center().child(
+                    div()
+                        .debug_selector(|| "home-column".into())
+                        .flex_basis(u(900.))
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(u(26.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(u(22.))
+                                .when(self.prefs.sun, |d| {
+                                    d.child(tree(self.sun, 84., 225., still, *th, th.app))
+                                })
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(u(6.))
+                                        .child(serif(greet, 46.))
+                                        .child(
+                                            div().text_size(u(15.)).text_color(th.ink2).child(sub),
+                                        ),
+                                ),
+                        )
+                        .child(self.composer_el(th, cx))
+                        .children(first)
+                        .children(needs)
+                        .children(month)
+                        .child(
+                            div()
+                                .flex()
+                                .gap(u(16.))
+                                .children(cont.map(|c| c.flex_1().min_w_0()))
+                                .when(self.prefs.advanced, |d| {
+                                    d.child(self.computer_card(th).flex_1().min_w_0())
+                                }),
+                        ),
+                ),
             )
     }
 
@@ -6957,6 +6965,7 @@ impl Ecl {
                         .flex()
                         .flex_col()
                         .items_end()
+                        .debug_selector(|| "sent".into())
                         .gap(u(8.))
                         .when(!quotes.is_empty(), |d| {
                             d.child(
@@ -8920,6 +8929,57 @@ mod tests {
             s.delete_clicked("moe", &click(1), cx);
             assert!(s.menu.is_none() && s.armed.is_none());
         });
+    }
+
+    /// On a window wider than their text, Home and a sent quote are as tall as that text drawn at
+    /// its own width: measured at the window's, they came out lines short, and what came last could
+    /// not be scrolled to or lay under the next message.
+    #[gpui::test]
+    fn a_wide_window_measures_text_at_its_own_width(cx: &mut gpui::TestAppContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        let long = "Compare what each paper says ".repeat(12);
+        app.update_in(cx, |s, w, cx| {
+            s.new_chat(w, cx);
+            let mut run = s.tasks.current().expect("the demo has runs").clone();
+            (run.goal, run.status) = (long.clone(), "waiting".into());
+            run.category = crate::tasks_model::Category::NeedsYou;
+            s.tasks.replace(vec![run]);
+        });
+        let at = |w: f32, cx: &mut gpui::VisualTestContext, name: &'static str| {
+            cx.simulate_resize(gpui::size(px(w), px(900.)));
+            app.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            cx.debug_bounds(name).expect("it is drawn")
+        };
+        for w in [1400., 2600.] {
+            let (page, column) = (at(w, cx, "home"), at(w, cx, "home-column"));
+            assert!(
+                column.bottom() <= page.bottom() + px(1.),
+                "{column:?} {page:?}"
+            );
+        }
+        app.update_in(cx, |s, _, cx| {
+            let quote = crate::files::Quote {
+                path: "/w/a.py".into(),
+                lines: Some((1, 1)),
+                text: long,
+            };
+            let mut t = Thread::new("Chat");
+            t.items = vec![Item::User {
+                text: crate::files::quotes_text(&[quote]),
+                files: vec![],
+                images: vec![],
+            }];
+            s.threads.insert("q".into(), t);
+            s.open_chat("q".into(), cx);
+            s.quote_open = Some((0, 0));
+        });
+        let (sent, quoted) = (at(1900., cx, "sent"), at(1900., cx, "quoted"));
+        assert!(
+            quoted.bottom() <= sent.bottom() + px(1.),
+            "{quoted:?} {sent:?}"
+        );
     }
 
     /// Home offers to continue the newest chat that is not put away in the archive.
