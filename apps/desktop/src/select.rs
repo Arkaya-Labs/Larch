@@ -65,6 +65,9 @@ pub struct Selection {
     bg: Cell<Hsla>,
     anchor: Option<(Key, usize)>,
     head: Option<(Key, usize)>,
+    /// The two ends of the word a double click took, or the piece a triple did: a drag from it
+    /// keeps it whole.
+    whole: Option<((Key, usize), (Key, usize))>,
     /// The left button went down on text and is still held.
     pub dragging: bool,
 }
@@ -221,9 +224,11 @@ impl Selection {
             _ => (i, i),
         };
         // Shift extends a selection in the same place only.
-        if !(shift && self.anchor.is_some_and(|(k, _)| place(k) == place(key))) {
+        let extends = shift && self.anchor.is_some_and(|(k, _)| place(k) == place(key));
+        if !extends {
             self.anchor = Some((key, a));
         }
+        self.whole = (clicks > 1 && !extends).then_some(((key, a), (key, h)));
         self.head = Some((key, h));
         self.dragging = true;
         true
@@ -236,7 +241,13 @@ impl Selection {
             return;
         };
         if let Some((key, i, _)) = self.at(p, Some(place(start))) {
-            self.head = Some((key, i));
+            let mut head = (key, i);
+            if let Some((from, to)) = self.whole {
+                let before = head < from;
+                self.anchor = Some(if before { to } else { from });
+                head = if before { head } else { head.max(to) };
+            }
+            self.head = Some(head);
         }
     }
 
@@ -370,6 +381,63 @@ mod tests {
         (lens.iter())
             .flat_map(|&n| plain(&"x".repeat(n), gpui::font("Figtree"), gpui::black()))
             .collect()
+    }
+
+    /// A window that shows `text` as a reply, thread item 0.
+    struct Reply {
+        sel: Selection,
+        text: &'static str,
+    }
+
+    impl gpui::Render for Reply {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            self.sel.restart(gpui::red());
+            let th = crate::theme::Theme::dark(crate::prefs::Prefs::default().dark);
+            crate::ui::markdown(&th, &self.sel, 0, self.text)
+        }
+    }
+
+    impl Reply {
+        /// The middle of the character at byte `i` of the piece at `key`.
+        fn on(&self, key: Key, i: usize) -> Point<Pixels> {
+            let l = self.sel.layout(key).expect("rendered");
+            let (at, next) = (l.position_for_index(i), l.position_for_index(i + 1));
+            let (at, next) = (at.expect("in the text"), next.expect("in the text"));
+            gpui::point((at.x + next.x) / 2., at.y + l.line_height() / 2.)
+        }
+    }
+
+    /// The mouse moves a little before a double click's button is up: the word stays whole, and a
+    /// drag beyond it adds to it on either side.
+    #[gpui::test]
+    fn a_drag_from_a_double_click_keeps_its_word(cx: &mut gpui::TestAppContext) {
+        let (reply, cx) = cx.add_window_view(|_, _| Reply {
+            sel: Selection::default(),
+            text: "say hello there",
+        });
+        reply.update(cx, |r, _| {
+            let key = (0, 0, 0);
+            let copied = |r: &Reply| r.sel.copied().unwrap_or_default();
+            r.sel.down(r.on(key, 6), 2, false);
+            assert_eq!(copied(r), "hello");
+            r.sel.drag(r.on(key, 7));
+            assert_eq!(copied(r), "hello");
+            r.sel.drag(r.on(key, 12));
+            assert_eq!(copied(r), "hello th");
+            r.sel.drag(r.on(key, 1));
+            assert_eq!(copied(r), "ay hello");
+            r.sel.down(r.on(key, 6), 3, false);
+            r.sel.drag(r.on(key, 7));
+            assert_eq!(copied(r), "say hello there");
+            // A plain press after it selects from where it lands.
+            r.sel.down(r.on(key, 6), 1, false);
+            r.sel.drag(r.on(key, 8));
+            assert_eq!(copied(r), "ll");
+        });
     }
 
     fn shape(runs: &[TextRun]) -> Vec<(usize, bool)> {
