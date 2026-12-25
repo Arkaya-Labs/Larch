@@ -789,6 +789,26 @@ class Analysis(unittest.TestCase):
                 self.assertIn("no: too few pairs to show no harm on short,long", text)
                 self.assertIn("none: no candidate passes every test", text)
 
+    def test_a_failed_reference_block_is_no_reference(self):
+        # The candidate is 5 % slower. References that failed requests or timed out read slower still, and must not
+        # clear it.
+        fk = Fakes(self.tmp, noise=0.001, tok_penalty={"256": 0.95})
+        fk.run(types="conc", pairs=9)
+        self.assertEqual(verdict_of(analysis(fk.out / "blocks.csv"), "std-vs-c256", "conc"), "rejected")
+
+        def fail(r):
+            if r["arm"] == "std":
+                r.update(tok_s=str(float(r["tok_s"]) * 0.9),
+                         **({"exit": "1", "failures": "8"} if int(r["pair"]) % 2 else {"exit": "timeout"}))
+
+        text = analysis(self.edited(fk, fail))
+        self.assertNotIn("confirmed", text)
+        self.assertIn("Failed reference blocks, their pairs left out: 9", text)
+        self.assertIn("- std-vs-c256 conc pair 1: exit 1", text)
+        # With no reference left, the candidate's own failures still reject it.
+        text = analysis(self.edited(fk, lambda r: r.update(exit="1", failures="8")))
+        self.assertEqual(verdict_of(text, "std-vs-c256", "conc"), "rejected")
+
     def test_a_failed_aa_block_is_counted_not_a_crash(self):
         # The last A/A pair's second block timed out: no metrics, not voided.
         fk = Fakes(self.tmp)

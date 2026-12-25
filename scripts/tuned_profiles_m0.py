@@ -493,24 +493,29 @@ def num(v):
     return float(v) if v not in ("", None, "None") else None
 
 
+def failures_of(r):
+    """A block's failed requests; a block that failed without counting any (a timeout, a crash) is one."""
+    return int(num(r["failures"]) or 0) or int(r["exit"] not in ("0", ""))
+
+
 def pairs_of(rows, comp, typ, model=None):
-    """[(std row, cand row)] for complete, unvoided pairs in pair order; std is the comparison's first arm."""
+    """[(std row, cand row)] for complete, unvoided pairs in pair order; std is the comparison's first arm. A failed
+    std block did less work than the candidate it would judge, so its pair is left out (`budget` lists it)."""
     by = {}
     for r in rows:
         if r["comp"] == comp and r["type"] == typ and model in (None, r["model"]):
             by.setdefault((int(r["pair"]), int(r["attempt"])), {})[r["arm"]] = r
     std_name = comp.split("-vs-")[0]
     return [(v[std_name], next(x for k, x in v.items() if k != std_name)) for _, v in sorted(by.items())
-            if len(v) == 2 and not any(x["void"] for x in v.values())]
+            if len(v) == 2 and not any(x["void"] for x in v.values()) and not failures_of(v[std_name])]
 
 
 def cand_failures(rows, comp, typ, model=None):
     """Failed candidate blocks, paired or not: a failure whose reference never ran (an interrupted, resumed run)
     still counts, so a rerun cannot retry it away. Voided blocks (environment, not the arm) don't count."""
     std_name = comp.split("-vs-")[0]
-    return sum(int(num(r["failures"]) or 0) + (r["exit"] not in ("0", "") and not num(r["failures"]))
-               for r in rows if r["comp"] == comp and r["type"] == typ and model in (None, r["model"])
-               and r["arm"] != std_name and not r["void"])
+    return sum(failures_of(r) for r in rows if r["comp"] == comp and r["type"] == typ
+               and model in (None, r["model"]) and r["arm"] != std_name and not r["void"])
 
 
 def fmt(x, n=1):
@@ -528,14 +533,13 @@ def analyze(a):
     verdicts, info = {}, {}
     single = a.single_look if a.single_look else [CALIBRATED]
     for model, comp, typ in combos:
-        pr = pairs_of(rows, comp, typ, model)
-        if not pr:
+        pr, fails = pairs_of(rows, comp, typ, model), cand_failures(rows, comp, typ, model)
+        if not pr and not fails:
             continue
         # A block without the metric (a timeout or a failed run) counts as a failure below, not as a pair here.
         both = [(num(s["gap_max"]), num(c["gap_max"])) for s, c in pr]
         both = [(x, y) for x, y in both if x is not None and y is not None]
         sv, cv = [x for x, _ in both], [y for _, y in both]
-        fails = cand_failures(rows, comp, typ, model)
         looks = SINGLE_LOOK if comp in single else LOOKS
         g = gain_verdict(sv, cv, looks) if typ in CONCURRENT and sv else None
         # Too few usable pairs to bound a metric shows no harm no more than it shows harm.
@@ -712,6 +716,10 @@ def budget(rows):
                   f"{statistics.median(num(r['proc_s']) - num(r['wall_s']) for r in b):.1f} |")
     voids = [r for r in rows if r["void"]]
     print(f"\nVoided blocks: {len(voids)}" + "".join(f"\n- {r['comp']} {r['type']} pair {r['pair']}: {r['void']}" for r in voids))
+    refs = [r for r in rows if not r["void"] and r["arm"] == r["comp"].split("-vs-")[0] and failures_of(r)]
+    if refs:
+        print(f"\nFailed reference blocks, their pairs left out: {len(refs)}"
+              + "".join(f"\n- {r['comp']} {r['type']} pair {r['pair']}: exit {r['exit']}" for r in refs))
 
 
 def main():
