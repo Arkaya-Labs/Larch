@@ -4011,6 +4011,10 @@ pub fn markdown(th: &Theme, sel: &Selection, item: usize, text: &str) -> Div {
                             .line_height(u(24.))
                             .children(items.iter().enumerate().map(|(n, li)| {
                                 let bullet = ["•", "◦", "▪"][li.depth % 3];
+                                let key = (item, i, n);
+                                let words = line(&th, sel, key, &li.text, bg).flex_1().min_w_0();
+                                let number = li.mark.as_deref().unwrap_or("-");
+                                sel.leads(key, format!("\n{}{number} ", "   ".repeat(li.depth)));
                                 div()
                                     .flex()
                                     .gap(u(8.))
@@ -4022,11 +4026,7 @@ pub fn markdown(th: &Theme, sel: &Selection, item: usize, text: &str) -> Div {
                                             .text_color(th.ink3)
                                             .child(li.mark.clone().unwrap_or(bullet.into())),
                                     )
-                                    .child(
-                                        line(&th, sel, (item, i, n), &li.text, bg)
-                                            .flex_1()
-                                            .min_w_0(),
-                                    )
+                                    .child(words)
                             }))
                             .into_any_element()
                     }
@@ -4083,6 +4083,7 @@ pub fn markdown(th: &Theme, sel: &Selection, item: usize, text: &str) -> Div {
                                     let key = (item, i, r * cols + c);
                                     let el = sel.linked(key, t, runs, bg, links);
                                     let el = with_math(el, sel, key, maths);
+                                    sel.leads(key, if c == 0 { "\n" } else { "\t" }.into());
                                     match align.get(c) {
                                         Some(logic::Align::Right) => cell.text_right(),
                                         Some(logic::Align::Center) => cell.text_center(),
