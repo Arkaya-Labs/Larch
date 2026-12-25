@@ -722,11 +722,12 @@ static void quant_gemm_matrix() {
 // The matrix and staged tiles' K splits add their parts in partition order, so a call's bits never change from run to
 // run: split shapes (n 67, a ragged last column tile, and n 512, both at k 2048) on quant_gemm's matrix tile at every
 // fragment count (16 to 100 rows: one fragment; 17 and 34 rows, whose last fragment holds one or two rows; 33 and 48;
-// two row groups) and mmvq_verify's staged tile, and n 4096 unsplit (one K partition on 10 to 48 cores) at 33 rows as
-// a control, each LARCH_COMPARE_REPEAT times (default 8), every run's out bitwise the first's. A failing case names its
-// first differing run's count of differing elements and the first one's row and column. Under shader validation on an
-// M5 (9 Dec), 3 of 1,050 runs of quant_gemm q3_k 512 x 2048 at 33 rows differed from the first; a stress run sets
-// LARCH_COMPARE_REPEAT to 1000. An entry the GPU lacks (no tile) prints a skip line.
+// two row groups) and mmvq_verify's staged tile, mmvq's column tile on planes (1 and 2 rows, n 64 in 4 parts), and n
+// 4096 unsplit (one K partition on 10 to 48 cores) at 33 rows as a control, each LARCH_COMPARE_REPEAT times (default
+// 8), every run's out bitwise the first's. A failing case names its first differing run's count of differing elements
+// and the first one's row and column. Under shader validation on an M5 (9 Dec), 3 of 1,050 runs of quant_gemm q3_k
+// 512 x 2048 at 33 rows differed from the first; a stress run sets LARCH_COMPARE_REPEAT to 1000. An entry the GPU
+// lacks (no tile) prints a skip line.
 static void split_repeat() {
   const char* const asked = std::getenv("LARCH_COMPARE_REPEAT");
   const int repeat = asked ? std::max(2, std::atoi(asked)) : 8;
@@ -737,16 +738,27 @@ static void split_repeat() {
     int64_t n;
     std::vector<int64_t> rows;
   };
+  const std::string planes = "mmvq on planes";  // Splash's column tile
   const shape shapes[] = {{"quant_gemm", &larch_quant_gemm, 67, {16, 17, 33, 34, 48, 100}},
                           {"quant_gemm", &larch_quant_gemm, 512, {16, 17, 33, 34, 48, 100}},
                           {"quant_gemm", &larch_quant_gemm, 4096, {33}},
                           {"mmvq_verify", &larch_mmvq_verify, 67, {8, 16, 32}},
-                          {"mmvq_verify", &larch_mmvq_verify, 512, {8, 16, 32}}};
+                          {"mmvq_verify", &larch_mmvq_verify, 512, {8, 16, 32}},
+                          {planes.c_str(), &larch_mmvq, 64, {1, 2}}};
   std::string skipped;
   for (const auto& [entry, call, n, row_counts] : shapes) {
     for (const auto& [q, format] : formats) {
       if (skipped == entry) break;
-      const both w = up(make(q, {n, 2048}, 2)), bias = up(make(LARCH_F32, {n}, 3));
+      const bool pl = entry == planes;
+      host rows_w = make(q, {n, 2048}, pl ? 0 : 2);
+      if (pl) {
+        const std::vector<uint8_t> native = rows_w.data;
+        CHECK(larch_planes_repack(q, native.data(), rows_w.data.data(), uint64_t(n), 2048) == LARCH_OK,
+              "%s: repack %s", entry, format);
+      }
+      both w = up(rows_w);
+      if (pl) w.t[1].dtype = q == LARCH_Q3_K ? LARCH_PL_Q3_K : LARCH_PL_Q4_K;
+      const both bias = up(make(LARCH_F32, {n}, 3));
       for (const int64_t rows : row_counts) {
         const both x = up(make(LARCH_F16, {rows, 2048}, 8)), out = up(make(LARCH_F32, {rows, n}, 7));
         const std::string name = std::string(entry) + " repeat " + format + " " + std::to_string(n) + "x2048, " +
@@ -755,7 +767,7 @@ static void split_repeat() {
         int differ_runs = 0, first_bad = 0;
         size_t bad = 0, bad_at = 0;
         for (int r = 0; r < repeat; ++r) {
-          const larch_status st = call(sides[1].s, &w.t[1], &x.t[1], &bias.t[1], &out.t[1]);
+          const larch_status st = call(sides[1].s, &w.t[1], &x.t[1], pl ? nullptr : &bias.t[1], &out.t[1]);
           if (st == LARCH_ERR_UNSUPPORTED && r == 0) {
             std::printf("skip %s repeat: %s\n", entry, larch_last_error(sides[1].dev));
             skipped = entry;

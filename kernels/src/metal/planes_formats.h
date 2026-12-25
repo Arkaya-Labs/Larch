@@ -284,9 +284,10 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device con
 // split_arrive_last for a threadgroup of which one simdgroup alone stores the partials and arrives.
 inline bool split_arrive_last_simdgroup(device atomic_uint *counter, uint splits, uint lane) {
   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-  simdgroup_barrier(mem_flags::mem_none);
+  simdgroup_barrier(mem_flags::mem_device);  // every lane's partials out before lane 0 counts them in, as st_last's
   uint arrival = 0;
   if (lane == 0) arrival = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
+  simdgroup_barrier(mem_flags::mem_device);
   if (simd_broadcast(arrival, 0) != splits - 1) return false;
   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
   return true;

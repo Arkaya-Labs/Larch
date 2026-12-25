@@ -510,6 +510,10 @@ struct mtl_stream : larch_stream {
   // (but LARCH_METAL_MOE_STAGED_ROWS').
   bool check = false;
   id<MTLBuffer> pf_tail = nil;  // LARCH_METAL_PF_TAIL's tail [PF_SG_ROWS, n] f16, grown on demand
+  // The first command-buffer error a sync saw, which every later sync returns again, as CUDA's lost context does: the
+  // work of a failed buffer is gone for good, and the caller that hears of it need not be the one that ends the
+  // engine (D2). Empty on a healthy stream.
+  std::string lost;
 };
 // An event sits between two command buffers: `prev`, the last one committed before it (nil if none),
 // and `next`, the one later work encodes into. The time from a to b runs from the GPU starting a's next
@@ -1421,19 +1425,17 @@ static larch_status stream_create(larch_device* vd, larch_stream** out) {
 
 static larch_status stream_sync(larch_stream* vs) {
   auto* s = static_cast<mtl_stream*>(vs);
-  larch_status st = LARCH_OK;
   s->kept.chunks.clear();  // past a sync the host may write any shared buffer
   @autoreleasepool {
     flush(s);
     for (id<MTLCommandBuffer> cb in s->pending) {
-      larch_status e = wait(cb);
-      if (st == LARCH_OK) st = e;
+      if (wait(cb) != LARCH_OK && s->lost.empty()) s->lost = larch_last_error(nullptr);
     }
     [s->pending removeAllObjects];
     s->staged = 0;
     s->committed_early = false;
   }
-  return st;
+  return s->lost.empty() ? LARCH_OK : vv_fail(LARCH_ERR_DEVICE_LOST, s->lost);
 }
 
 static void stream_destroy(larch_stream* vs) {
