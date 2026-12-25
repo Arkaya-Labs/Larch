@@ -476,7 +476,7 @@ fn amd_target(gpu: &Gpu, manifest: &Manifest) -> Gpu {
 }
 
 /// How `why` starts when the user picked another flavour than setup did, so `choose_kept` knows it from the receipt.
-const EXPLICIT: &str = "explicit ";
+pub(crate) const EXPLICIT: &str = "explicit ";
 /// `choose` for a change to an installed copy: a flavour the user asked for is kept while the release
 /// has it. Without this an update or a repair picks the GPU build again that this computer failed,
 /// and rolls back every time.
@@ -595,6 +595,8 @@ pub fn choose(
         };
     }
     if selected.is_none() {
+        // What keeps an NVIDIA card out says more than the AMD graphics a processor has built in.
+        let named = gpus.iter().any(|g| g.vendor == "nvidia");
         for gpu in gpus.iter().filter(|g| g.vendor == "amd") {
             let gpu = amd_target(gpu, manifest);
             let access = machine.os != Os::Linux || machine.kfd == KfdAccess::Ready;
@@ -611,6 +613,9 @@ pub fn choose(
                     gpu: Some(gpu),
                 });
                 break;
+            }
+            if named {
+                continue;
             }
             reason = if machine.kfd == KfdAccess::NeedRenderGroup && machine.os == Os::Linux {
                 "add yourself to the render group, then log in again".into()

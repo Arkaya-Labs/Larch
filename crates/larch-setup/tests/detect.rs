@@ -348,6 +348,33 @@ fn the_reason_tells_an_old_driver_from_an_old_card() {
     let why = choose(&m, &release, None).unwrap().why;
     assert!(!why.contains("driver"), "{why}");
 }
+/// The card to act on is the NVIDIA one: a processor's own AMD graphics beside it change nothing.
+#[test]
+fn an_old_nvidia_driver_is_named_beside_amd_graphics() {
+    let release = support::manifest();
+    for (os, kfd) in [
+        (Os::Linux, KfdAccess::NeedRenderGroup),
+        (Os::Windows, KfdAccess::NoDriver),
+    ] {
+        let mut m = machine();
+        m.os = os;
+        m.kfd = kfd;
+        m.os_version = "99999".into();
+        m.gpus = nvidia_smi(fixture!("nvidia-3050")).unwrap();
+        m.gpus[0].driver = Some("572.83".into());
+        m.gpus.push(Gpu {
+            vendor: "amd".into(),
+            name: "AMD Radeon(TM) Graphics".into(),
+            ..m.gpus[0].clone()
+        });
+        let choice = choose(&m, &release, None).unwrap();
+        assert_eq!(choice.flavour, "cpu");
+        assert!(choice.why.contains("driver 572.83"), "{}", choice.why);
+        m.gpus.remove(0);
+        let why = choose(&m, &release, None).unwrap().why;
+        assert!(why.contains("AMD") || why.contains("render group"), "{why}");
+    }
+}
 /// A flavour the user asked for stays through updates and repairs; one setup chose is chosen again.
 #[test]
 fn an_explicit_flavour_is_kept_while_the_release_has_it() {

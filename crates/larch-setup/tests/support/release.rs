@@ -72,13 +72,15 @@ pub fn signing() -> (KeyPair, KeySet) {
     };
     (p, k)
 }
-/// Signs fixture bytes with a version and channel trusted comment.
+/// Signs fixture bytes with a version and channel trusted comment: the channel the bytes name.
 pub fn sign(p: &KeyPair, bytes: &[u8], v: &str) -> Vec<u8> {
+    let body: serde_json::Value = serde_json::from_slice(bytes).unwrap_or_default();
+    let channel = body["channel"].as_str().unwrap_or("stable");
     minisign::sign(
         Some(&p.pk),
         &p.sk,
         Cursor::new(bytes),
-        Some(&format!("version={v} channel=stable gates=test")),
+        Some(&format!("version={v} channel={channel} gates=test")),
         Some("test only"),
     )
     .unwrap()
@@ -247,15 +249,25 @@ impl Server {
     pub fn put(&self, path: &str, bytes: Vec<u8>) {
         self.files.lock().unwrap().insert(path.into(), bytes);
     }
-    /// Publishes a signed fixture pointer and manifest.
+    /// Publishes a signed fixture pointer and manifest on the manifest's channel, under the names
+    /// scripts/release-sign gives them.
     pub fn publish(&self, p: &KeyPair, version: &str, manifest: serde_json::Value) {
+        let channel = manifest["channel"].as_str().unwrap().to_owned();
+        let name = if channel == "candidate" {
+            "manifest-candidate.json"
+        } else {
+            "manifest.json"
+        };
         let bytes = serde_json::to_vec(&manifest).unwrap();
-        let path = format!("/releases/download/v{version}/manifest.json");
+        let path = format!("/releases/download/v{version}/{name}");
         self.put(&path, bytes.clone());
         self.put(&format!("{path}.minisig"), sign(p, &bytes, version));
-        let pointer=serde_json::to_vec(&json!({"schema":1,"channel":"stable","version":version,"manifest_url":format!("{}{path}",self.base),"manifest_sha256":larch_fetch::sha256_bytes(&bytes),"setup":{}})).unwrap();
-        self.put("/channels/stable.json", pointer.clone());
-        self.put("/channels/stable.json.minisig", sign(p, &pointer, version));
+        let pointer=serde_json::to_vec(&json!({"schema":1,"channel":channel,"version":version,"manifest_url":format!("{}{path}",self.base),"manifest_sha256":larch_fetch::sha256_bytes(&bytes),"setup":{}})).unwrap();
+        self.put(&format!("/channels/{channel}.json"), pointer.clone());
+        self.put(
+            &format!("/channels/{channel}.json.minisig"),
+            sign(p, &pointer, version),
+        );
     }
 }
 impl Drop for Server {

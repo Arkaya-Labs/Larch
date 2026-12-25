@@ -347,7 +347,13 @@ impl Client {
         let explicit = version.is_some_and(|v| v != head.pointer.version);
         let selected = version.unwrap_or(&head.pointer.version);
         let url = if explicit {
-            format!("{DOWNLOAD}v{selected}/manifest.json")
+            // scripts/release-sign keeps the candidate's manifest beside the stable one.
+            let name = if channel == "candidate" {
+                "manifest-candidate.json"
+            } else {
+                "manifest.json"
+            };
+            format!("{DOWNLOAD}v{selected}/{name}")
         } else {
             head.pointer.manifest_url.clone()
         };

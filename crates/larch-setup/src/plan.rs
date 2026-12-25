@@ -462,12 +462,17 @@ pub fn plan(
         plan.to
             .components
             .insert(name.clone(), before.component.clone());
+        // A flavour the user asked for is still theirs in the version before.
+        if before.component.flavour != old.detect.flavour
+            || !old.detect.why.starts_with(crate::detect::EXPLICIT)
+        {
+            plan.to.detect.why = if before.component.flavour == "cpu" {
+                format!("rolled back {name}; CPU mode is slow")
+            } else {
+                format!("rolled back {name}; checked runtime dependencies")
+            };
+        }
         plan.to.detect.flavour = before.component.flavour.clone();
-        plan.to.detect.why = if before.component.flavour == "cpu" {
-            format!("rolled back {name}; CPU mode is slow")
-        } else {
-            format!("rolled back {name}; checked runtime dependencies")
-        };
         let (mut changed, removed) =
             sync_runtimes(&mut plan, &old, release, choice, paths, os, request)?;
         for removed in removed {
