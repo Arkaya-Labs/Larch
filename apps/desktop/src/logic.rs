@@ -420,7 +420,7 @@ macro_rules! re {
         static $name: LazyLock<Regex> = LazyLock::new(|| Regex::new($re).expect("a valid regex"));
     };
 }
-re!(FENCE, r"^\s*(```|~~~)");
+re!(FENCE, r"^\s*(?:`{3,}[^`]*$|~~~)");
 re!(SOURCES, r"(?i)^(?:#{1,4}\s+)?Sources\s*:?\s*$");
 re!(UNVERIFIED, r"(?i)^(?:#{1,4}\s+)?Could not verify\s*:?\s*$");
 re!(
@@ -1104,7 +1104,7 @@ pub fn reply_words(text: &str) -> String {
                 let l = line.trim();
                 (l.len() < n || !l.bytes().all(|b| b == ch)).then_some((ch, n))
             }
-            None => (MD_FENCE.captures(line)).map(|f| (f[1].as_bytes()[0], f[1].len())),
+            None => fence(line).map(|(ch, n, _)| (ch, n)),
         };
     }
     match open {
@@ -1223,6 +1223,15 @@ re!(
 re!(TABLE_SEP, r"^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$");
 re!(QUOTE, r"^\s{0,3}> ?");
 
+/// The code fence `line` opens: its character, its length and its language. Backticks with
+/// another after them on the line hold code in a sentence and open none, as CommonMark has it.
+fn fence(line: &str) -> Option<(u8, usize, String)> {
+    let f = MD_FENCE.captures(line)?;
+    let ch = f[1].as_bytes()[0];
+    let rest = &line[f.get(1)?.end()..];
+    (ch == b'~' || !rest.contains('`')).then(|| (ch, f[1].len(), f[2].to_owned()))
+}
+
 /// Whether `t`, between two `$$`, stands between price levels (`$$–$$`, `($$) and ($$)`) and is
 /// no formula.
 fn between_prices(t: &str) -> bool {
@@ -1289,7 +1298,7 @@ fn math_block(lines: &[&str], i: usize) -> Option<(String, String, usize)> {
 }
 
 fn block_start(t: &str) -> bool {
-    MD_FENCE.is_match(t)
+    fence(t).is_some()
         || HEADING.is_match(t) && t.chars().take_while(|c| *c == '#').count() <= 4
         || RULE.is_match(t)
         || QUOTE.is_match(t)
@@ -1338,8 +1347,7 @@ pub fn md_blocks(text: &str) -> Vec<Block> {
             i += 1;
             continue;
         }
-        if let Some(f) = MD_FENCE.captures(t) {
-            let (ch, n) = (f[1].as_bytes()[0], f[1].len());
+        if let Some((ch, n, lang)) = fence(t) {
             let mut j = i + 1;
             let mut body = Vec::new();
             while j < lines.len() {
@@ -1352,13 +1360,10 @@ pub fn md_blocks(text: &str) -> Vec<Block> {
             }
             let body = body.join("\n");
             // A ```math fence still open shows as code until it closes (`math_block`).
-            out.push(if &f[2] == "math" && j < lines.len() {
+            out.push(if lang == "math" && j < lines.len() {
                 Block::Math(body)
             } else {
-                Block::Code {
-                    lang: f[2].to_owned(),
-                    body,
-                }
+                Block::Code { lang, body }
             });
             i = j + 1;
             continue;
@@ -1512,7 +1517,7 @@ pub enum Span {
 re!(
     INLINE,
     concat!(
-        r"`([^`\n]+)`",
+        r"(`{2,}[^\n]+?`{2,}|`[^`\n]+`)",
         r"|(^|[\s(])(\*(?:\*\*[^*\n]+\*\*|[^*\s])(?:(?:`[^`\n]+`|\*\*|\s\*\s|[^*\n])*[^*\s](?:\*\*)?)?\*|_[^_\s](?:[^_\n]*[^_\s])?_)([\s).,;:!?]|$)",
         r"|\*\*(\*?[^*\s](?:(?:`[^`\n]+`|\s\*\*\s|\*?[^*\n])*\*?[^*\s])?\*?)\*\*",
         r"|\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|~~([^~\n]+)~~",
@@ -1538,7 +1543,10 @@ pub fn spans(s: &str) -> Vec<(String, Span)> {
         push(&s[at..whole.start()], Span::Plain);
         let g = |i: usize| m.get(i).map_or("", |g| g.as_str());
         if m.get(1).is_some() {
-            push(g(1), Span::Code);
+            // Two backticks or more hold code with a backtick in it, with a space at each end.
+            let code = g(1).trim_matches('`');
+            let bare = code.strip_prefix(' ').and_then(|c| c.strip_suffix(' '));
+            push(bare.unwrap_or(code), Span::Code);
         } else if m.get(3).is_some() {
             push(g(2), Span::Plain);
             push(&g(3)[1..g(3).len() - 1], Span::Italic);
@@ -2600,6 +2608,42 @@ mod tests {
         // Long inline math stays as written.
         let long = format!("${}$", "x+".repeat(200) + "x");
         assert_eq!(spans(&long), [(long.clone(), Span::Plain)]);
+    }
+
+    /// Code between triple backticks on one line is a code span: it opens no block, so it and the
+    /// text after it stay, here, in a saved reply and in the outline.
+    #[test]
+    fn triple_backticks_closed_on_their_line_open_no_block() {
+        let text = "```{\"a\": 1}``` is the body.\n\nSecond.\n\n## Heading";
+        assert_eq!(
+            md_blocks(text),
+            [
+                Block::Para(vec!["```{\"a\": 1}``` is the body.".into()]),
+                Block::Para(vec!["Second.".into()]),
+                Block::Heading(2, "Heading".into())
+            ]
+        );
+        assert_eq!(parse_answer(text).sections.len(), 1);
+        assert_eq!(
+            spans("```npm install``` installs it, ``a`b`` too"),
+            [
+                ("npm install".into(), Span::Code),
+                (" installs it, ".into(), Span::Plain),
+                ("a`b".into(), Span::Code),
+                (" too".into(), Span::Plain)
+            ]
+        );
+        assert_eq!(
+            reply_words("```ls``` lists it.\n<tool_call>\n{\"name\": \"bash\"}"),
+            "```ls``` lists it."
+        );
+        // The fence a reply is still writing, and one whose words hold no backtick, open a block.
+        for open in ["```py", "~~~ `x`\ny", "````md\n```\nx"] {
+            assert!(
+                matches!(&md_blocks(open)[..], [Block::Code { .. }]),
+                "{open}"
+            );
+        }
     }
 
     /// Price levels are text, in a line and as a legend's lines; a formula beside them still
