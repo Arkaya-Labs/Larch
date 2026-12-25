@@ -1811,7 +1811,9 @@ impl<'a> Turn<'a> {
                     return Ok(self.send(Next::Tools(vec![(id, content)])));
                 }
                 let unseen = self.agent.unseen(&call);
+                let unsaid = self.agent.unsaid_year(&call);
                 let mut content = match permission {
+                    _ if unsaid.is_some() => self.not_run(&call, None, unsaid.as_ref()),
                     // The skill reads for a while: the caller shows the call first.
                     Permission::Read if SKILLS.contains(&call.name.as_str()) => {
                         let spoke = !step.text[..step.shown].trim().is_empty();
@@ -3269,6 +3271,26 @@ impl Agent {
     fn unseen(&self, call: &ToolCall) -> Option<String> {
         let url = self.registry.get(&call.name)?.opens(&call.args)?;
         self.seen().refuses(url)
+    }
+
+    /// Why a `remember` call goes back to the model before it saves: its fact names a year that is
+    /// not this one and that nothing the model was given says. A fact the user told in December 2026
+    /// was saved "in December 2025" (15 Dec 2026): a small model writes the year it knows best.
+    /// This refusal names the year, so the same call again saves it: the model may have worked it
+    /// out ("two years ago").
+    fn unsaid_year(&self, call: &ToolCall) -> Option<ToolError> {
+        let text = (call.name == "remember").then(|| call.args["text"].as_str())??;
+        let (today, history) = (today(), self.session.history());
+        let said = |year: &str| {
+            today.starts_with(year)
+                || (history.iter()).any(|m| m.role != Role::Assistant && m.content.contains(year))
+        };
+        let year = (web_answer::YEAR.find_iter(text)).find(|y| !said(y.as_str()))?;
+        Some(ToolError::Invalid(format!(
+            "not saved yet: nobody said {}, and today is {today}; save it again with the right \
+             date, or as it is if that is right",
+            year.as_str()
+        )))
     }
 
     /// The answer an earlier web_answer call in this chat gave to `call`'s question, in any case
