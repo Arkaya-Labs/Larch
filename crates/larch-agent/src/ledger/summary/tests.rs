@@ -777,6 +777,122 @@ fn subscriptions_and_their_price_changes() {
     }
 }
 
+/// Each subscription's amount, cadence and last day, and each price change, of October 2026 from
+/// charges at one payee, each a named plan's (`true`) or not.
+fn rows_of(
+    charges: &[(bool, i64, NaiveDate)],
+    month: NaiveDate,
+) -> (
+    Vec<(Money, Option<Cadence>, NaiveDate)>,
+    Vec<(Money, Money)>,
+) {
+    let entries: Vec<Entry> = (charges.iter())
+        .map(|&(named, minor, date)| {
+            let kind = if named {
+                Kind::Subscription
+            } else {
+                Kind::Charge
+            };
+            entry("statements/card.txt", kind, "Rivermart", usd(minor), date)
+        })
+        .collect();
+    let s = summarize(&entries, month, month);
+    let rows = (s.subscriptions.iter()).map(|r| (r.amount, r.cadence, r.last_seen));
+    let changes = s.price_changes.iter().map(|c| (c.was, c.now));
+    (rows.collect(), changes.collect())
+}
+
+#[test]
+fn what_else_a_payee_sells_is_no_part_of_its_plan() {
+    let on = |m, d| day(2026, m, d);
+    let monthly = Some(Cadence::Monthly);
+    let cases = [
+        (
+            "a plan, then shopping in its first month",
+            vec![
+                (true, 1_499, on(10, 3)),
+                (false, 3_120, on(10, 9)),
+                (false, 8_312, on(10, 16)),
+            ],
+            vec![(usd(1_499), None, on(10, 3))],
+            vec![],
+        ),
+        (
+            "a storage plan, and a laptop from the same payee",
+            vec![
+                (true, 299, on(9, 3)),
+                (true, 299, on(10, 3)),
+                (false, 129_900, on(10, 20)),
+            ],
+            vec![(usd(299), monthly, on(10, 3))],
+            vec![],
+        ),
+        (
+            "a plan that went on under another kind of entry",
+            vec![
+                (true, 299, on(9, 3)),
+                (false, 299, on(10, 3)),
+                (false, 129_900, on(10, 20)),
+            ],
+            vec![(usd(299), monthly, on(10, 3))],
+            vec![],
+        ),
+        (
+            "a plan no entry names, and one more thing bought in its last month",
+            vec![
+                (false, 3_000, on(8, 5)),
+                (false, 3_000, on(9, 5)),
+                (false, 3_000, on(10, 5)),
+                (false, 800, on(10, 21)),
+            ],
+            vec![(usd(3_000), monthly, on(10, 5))],
+            vec![],
+        ),
+        (
+            "the named plan's own raise",
+            vec![(true, 999, on(9, 5)), (true, 1_299, on(10, 5))],
+            vec![(usd(1_299), monthly, on(10, 5))],
+            vec![(usd(999), usd(1_299))],
+        ),
+    ];
+    for (name, charges, rows, changes) in cases {
+        assert_eq!(rows_of(&charges, on(10, 1)), (rows, changes), "{name}");
+    }
+}
+
+#[test]
+fn a_plan_is_listed_until_it_misses_a_charge() {
+    let streamed = [(12, 2025), (1, 2026), (2, 2026)].map(|(m, y)| (true, 1_549, day(y, m, 5)));
+    let row = (usd(1_549), Some(Cadence::Monthly), day(2026, 2, 5));
+    // March's charge may not be on a statement yet; April says there was none.
+    for (month, rows) in [(2, vec![row]), (3, vec![row]), (4, vec![]), (11, vec![])] {
+        let got = rows_of(&streamed, day(2026, month, 1));
+        assert_eq!(got.0, rows, "2026-{month}");
+    }
+}
+
+#[test]
+fn a_yearly_plan_is_yearly_whatever_day_it_charges() {
+    let charges = [
+        (true, 9_600, day(2025, 11, 5)),
+        (true, 12_000, day(2026, 11, 5)),
+    ];
+    let row = |minor, y| (usd(minor), Some(Cadence::Yearly), day(y, 11, 5));
+    let raise = vec![(usd(9_600), usd(12_000))];
+    // From the second charge to the month it is due again, and not after.
+    for month in [day(2026, 11, 1), day(2027, 6, 1), day(2027, 11, 1)] {
+        assert_eq!(
+            rows_of(&charges, month),
+            (vec![row(12_000, 2026)], raise.clone()),
+            "{month}"
+        );
+    }
+    assert_eq!(rows_of(&charges, day(2027, 12, 1)), (vec![], vec![]));
+    // One charge says nothing of how often it comes.
+    let once = (usd(9_600), None, day(2025, 11, 5));
+    assert_eq!(rows_of(&charges, day(2026, 10, 1)), (vec![once], vec![]));
+}
+
 #[test]
 fn bills_and_renewals_by_their_due_dates() {
     let bill = |payee: &str, due| {

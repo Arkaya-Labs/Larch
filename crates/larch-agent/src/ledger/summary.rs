@@ -24,18 +24,21 @@
 //! - **Currencies** are never added together: a figure has one sum per currency. A group that
 //!   would take a sum past what an `i64` holds is left out of the figure and listed in
 //!   `Coverage::dropped`.
-//! - **Subscriptions.** A payee's spending groups with a positive amount, dated in the
-//!   `SUBSCRIPTION_MONTHS` months that end with the month's end, are a subscription when in at
-//!   least `RECURRING_IN` of the last `RECURRING_MONTHS` months (the month and the ones before
-//!   it) the payee has exactly one group, and two of those, in the same currency, are within
-//!   `TOLERANCE_PERCENT` of the larger, and its latest is no regular bill (`BILL_CATEGORIES`:
-//!   rent, utilities and insurance, which `bills` lists); its cadence is then monthly. They are
-//!   one too when any of
-//!   their entries is of kind `Subscription`; its cadence is then that of the shortest gap
-//!   between two of the groups (`cadence`), or none. A row has the latest group's payee, amount
-//!   and date, and the ids of all the payee's groups in those months.
-//! - **Price changes.** A subscription whose latest group's amount differs at all from the one
-//!   before it in the same currency: was, now, and the ids of both groups.
+//! - **Subscriptions.** A payee's spending groups with a positive amount are a subscription when
+//!   in at least `RECURRING_IN` of the last `RECURRING_MONTHS` months (the month and the ones
+//!   before it) the payee has exactly one group, and two of those, in the same currency, are
+//!   within `TOLERANCE_PERCENT` of the larger, and the latest is no regular bill
+//!   (`BILL_CATEGORIES`: rent, utilities and insurance, which `bills` lists); its cadence is then
+//!   monthly. They are one too when any of their entries is of kind `Subscription`; its cadence
+//!   is then that of the shortest gap between two of the plan's groups (`cadence`), or none. The
+//!   plan's groups are those within the tolerance of one that made it a subscription, and with
+//!   no entry of that kind a month's only one: what else the payee sold is no part of it. A row
+//!   has the latest of them's payee, amount and date, and the ids of those in the
+//!   `SUBSCRIPTION_MONTHS` months that end with the month's end; a yearly plan's charge before
+//!   its latest may be up to `YEARLY_MONTHS` back. A plan is listed until a month passes in which
+//!   it was due and did not charge (`still_on`).
+//! - **Price changes.** A subscription whose latest group's amount differs at all from the
+//!   plan's one before it in the same currency: was, now, and the ids of both groups.
 //! - **Bills** due from `today` to `DUE_WITHIN_DAYS` days after it, both days included, soonest
 //!   first: bill groups at the earliest due date their entries give. A bill without a due date,
 //!   or overdue, is not listed.
@@ -67,9 +70,13 @@ pub const RECURRING_IN: usize = 2;
 /// rounding, not a different purchase.
 pub const TOLERANCE_PERCENT: i128 = 5;
 
-/// Months, ending with the summarized one, whose charges a subscription row covers: a yearly
-/// plan stays listed until a year passes without its charge.
+/// Months, ending with the summarized one, whose charges a subscription row covers.
 pub const SUBSCRIPTION_MONTHS: u32 = 12;
+
+/// Months, ending with the summarized one, that a yearly plan's charge before its latest is
+/// looked for in: two charges a year apart are never both in `SUBSCRIPTION_MONTHS`, and the
+/// latest is in them for a year.
+const YEARLY_MONTHS: u32 = 2 * SUBSCRIPTION_MONTHS + 1;
 
 /// Why a group was left out of a figure whose sum it would take past an `i64`.
 pub const TOO_LARGE: &str = "left out of a total, which it would take past what the ledger counts";
@@ -322,14 +329,26 @@ pub fn cadence(dates: &[NaiveDate]) -> Option<Cadence> {
     }
 }
 
+/// The first day a plan of `cadence` may have charged last to be listed in the month from `first`
+/// on: a plan leaves the list once a month passes in which it was due and did not charge. One
+/// whose cadence is not known may be yearly, so it stays as long as one.
+fn still_on(cadence: Option<Cadence>, first: NaiveDate) -> NaiveDate {
+    let months = match cadence {
+        Some(Cadence::Weekly | Cadence::Monthly) => 1,
+        Some(Cadence::Quarterly) => 4,
+        Some(Cadence::Yearly) => SUBSCRIPTION_MONTHS,
+        None => SUBSCRIPTION_MONTHS - 1,
+    };
+    months_before(first, months)
+}
+
 /// The payee's subscription row and its price change, if its groups (by date, positive, in the
-/// subscription months) make one: see the module's rules. `first` is the summarized month's
+/// last `YEARLY_MONTHS`) make one: see the module's rules. `first` is the summarized month's
 /// first day.
 fn recurring(gs: &[&Group], first: NaiveDate) -> Option<(Subscription, Option<PriceChange>)> {
-    let latest = gs.last()?;
     // The groups of each of the last months, by how many months before `first` they are.
     let mut by_month: BTreeMap<u32, Vec<&Group>> = BTreeMap::new();
-    for g in gs {
+    for &g in gs {
         let back =
             (first.year() - g.date().year()) * 12 + first.month() as i32 - g.date().month() as i32;
         if let Ok(back) = u32::try_from(back)
@@ -338,32 +357,53 @@ fn recurring(gs: &[&Group], first: NaiveDate) -> Option<(Subscription, Option<Pr
             by_month.entry(back).or_default().push(g);
         }
     }
-    let singles: Vec<Money> = (by_month.values())
+    let singles: Vec<&Group> = (by_month.values())
         .filter(|gs| gs.len() == 1)
-        .map(|gs| gs[0].amount())
+        .map(|gs| gs[0])
         .collect();
-    let bill = BILL_CATEGORIES.contains(&latest.first().category);
-    let charged = !bill
-        && singles.len() >= RECURRING_IN
-        && singles.iter().enumerate().any(|(i, a)| {
-            singles[i + 1..]
-                .iter()
-                .any(|b| a.currency == b.currency && near(a.minor, b.minor))
-        });
-    let named = gs
-        .iter()
-        .any(|g| g.members.iter().any(|e| e.kind == Kind::Subscription));
-    if !charged && !named {
-        return None;
-    }
+    let like = |a: &Group, b: &Group| {
+        let (a, b) = (a.amount(), b.amount());
+        a.currency == b.currency && near(a.minor, b.minor)
+    };
+    let same = |a: &Group, b: &Group| a.first().id == b.first().id;
+    let alike: Vec<&Group> = (singles.iter().copied())
+        .filter(|a| singles.iter().any(|b| !same(a, b) && like(a, b)))
+        .collect();
+    // The latest month is the first of `by_month`.
+    let bill = (singles.first()).is_some_and(|g| BILL_CATEGORIES.contains(&g.first().category));
+    let charged = !bill && singles.len() >= RECURRING_IN && !alike.is_empty();
+    let named: Vec<&Group> = (gs.iter().copied())
+        .filter(|g| g.members.iter().any(|e| e.kind == Kind::Subscription))
+        .collect();
+    // The plan's own charges: a payee that sells a plan may sell other things, and one of those
+    // is neither its price nor its cadence. A month's one charge at a payee with no named plan is
+    // the plan's at a new price.
+    let plan: Vec<&Group> = (gs.iter().copied())
+        .filter(|g| {
+            named.iter().any(|n| like(g, n))
+                || charged
+                    && (alike.iter().any(|a| like(g, a))
+                        || named.is_empty() && singles.iter().any(|a| same(g, a)))
+        })
+        .collect();
+    let latest = plan.last()?;
+    let since = months_before(first, SUBSCRIPTION_MONTHS - 1);
+    let recent: Vec<NaiveDate> = (plan.iter().map(|g| g.date()))
+        .filter(|d| *d >= since)
+        .collect();
+    let all: Vec<NaiveDate> = plan.iter().map(|g| g.date()).collect();
     let cadence = match charged {
         true => Some(Cadence::Monthly),
-        false => cadence(&gs.iter().map(|g| g.date()).collect::<Vec<_>>()),
+        // A yearly plan's charge before its latest is older than the months a row covers.
+        false => cadence(&recent).or(cadence(&all).filter(|c| *c == Cadence::Yearly)),
     };
+    if latest.date() < still_on(cadence, first) {
+        return None;
+    }
+    let covers = |g: &&&Group| g.date() >= since || cadence == Some(Cadence::Yearly);
     let now = latest.amount();
-    let before = gs[..gs.len() - 1]
-        .iter()
-        .rev()
+    let before = (plan[..plan.len() - 1].iter().rev())
+        .filter(covers)
         .find(|g| g.amount().currency == now.currency);
     let change = before.filter(|b| b.amount() != now).map(|b| PriceChange {
         payee: latest.first().payee.clone(),
@@ -376,7 +416,7 @@ fn recurring(gs: &[&Group], first: NaiveDate) -> Option<(Subscription, Option<Pr
         amount: now,
         cadence,
         last_seen: latest.date(),
-        entries: gs.iter().flat_map(|g| g.ids()).collect(),
+        entries: plan.iter().filter(covers).flat_map(|g| g.ids()).collect(),
     };
     Some((row, change))
 }
@@ -438,7 +478,7 @@ fn month_of(
         }
     }
 
-    let since = months_before(first, SUBSCRIPTION_MONTHS - 1);
+    let since = months_before(first, YEARLY_MONTHS - 1);
     let mut payees: BTreeMap<&str, Vec<&Group>> = BTreeMap::new();
     for g in groups {
         if class(g.first().kind) == Class::Spending
