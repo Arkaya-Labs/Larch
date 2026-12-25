@@ -7,7 +7,7 @@ use std::io::BufReader;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use larch_kernels::{Backend, Buffer, CPU, DType, Device, KError, KvPool, Stream, Tensor};
+use larch_kernels::{Backend, Buffer, CPU, DType, Device, KError, KvPool, Stream, Tensor, ops};
 use larch_model::gguf::{Gguf, Value, code, write};
 use larch_model::oracle::{self, Dump, Top, compare};
 use larch_model::{EmbedRun, Inkling, InklingCfg, Model, StateBatch, StepBatch, Tokenizer, tiny};
@@ -129,6 +129,15 @@ struct Run {
 impl Run {
     fn new(path: &Path) -> Run {
         Run::on(path, CPU, CTX, SEQS)
+    }
+
+    /// The model `bytes` hold, from a file of its own.
+    fn of(tag: &str, bytes: &[u8]) -> Run {
+        let p = temp(tag);
+        std::fs::write(&p, bytes).unwrap();
+        let run = Run::new(&p);
+        std::fs::remove_file(&p).unwrap();
+        run
     }
 
     /// The model on device `ordinal` with `seqs` sequences of up to `ctx` positions.
@@ -522,21 +531,128 @@ fn a_split_file_answers_as_the_whole() {
 }
 
 /// One prefill, chunks of 7, and a prefill then one-row decode steps give the same logits, bit for bit: the
-/// state, the KV and the attention see the same inputs however the rows are split.
+/// state, the KV and the attention see the same inputs however the rows are split. On a loop core of one
+/// depth-mix block and of two.
 #[test]
 fn every_split_of_a_sequence_agrees() {
-    let p = tiny_file("split");
-    let mut run = Run::new(&p);
-    std::fs::remove_file(&p).unwrap();
-    let toks = tokens(40, 1);
-    let whole = run.sequence(1, &toks, ROWS as usize);
-    same(&whole, &run.sequence(1, &toks, 7), "chunks of 7");
-    run.model.reset_state(&run.s, 2).unwrap();
-    let mut rows = run.step(&[prefill(2, 0, &toks[..30])]);
-    for (i, &t) in toks.iter().enumerate().skip(30) {
-        rows.extend(run.step(&[decode(2, i as i32, t)]));
+    for gguf in [tiny::inkling_gguf, tiny::inkling_gguf_two_blocks] {
+        let mut run = Run::of("split", &gguf(SEED));
+        let toks = tokens(40, 1);
+        let whole = run.sequence(1, &toks, ROWS as usize);
+        same(&whole, &run.sequence(1, &toks, 7), "chunks of 7");
+        run.model.reset_state(&run.s, 2).unwrap();
+        let mut rows = run.step(&[prefill(2, 0, &toks[..30])]);
+        for (i, &t) in toks.iter().enumerate().skip(30) {
+            rows.extend(run.step(&[decode(2, i as i32, t)]));
+        }
+        same(&whole, &rows, "decode after a prefill");
     }
-    same(&whole, &rows, "decode after a prefill");
+}
+
+/// What a pass mixes in of the previous one is its blocks and its output, weighed by the layers' message
+/// queries: other queries give other logits. On a core of one block the output is all there is, and a mix
+/// of one state is that state whatever the queries.
+#[test]
+fn a_pass_mixes_the_blocks_of_the_previous_one() {
+    let toks = tokens(20, 5);
+    let answers = |bytes: &[u8]| Run::of("bank", bytes).sequence(0, &toks, ROWS as usize);
+    let negated = |bytes: &[u8]| {
+        edit(bytes, |_, tensors| {
+            for t in (tensors.iter_mut()).filter(|t| t.0.ends_with("loop_msg_query.weight")) {
+                t.3.chunks_exact_mut(4).for_each(|v| v[3] ^= 0x80);
+            }
+        })
+    };
+    let one = tiny::inkling_gguf(SEED);
+    same(&answers(&one), &answers(&negated(&one)), "one block");
+    let two = tiny::inkling_gguf_two_blocks(SEED);
+    assert!(answers(&two) != answers(&negated(&two)), "two blocks");
+}
+
+/// Image rows take the place of their tokens' normed embeddings: rows that hold what the model makes of
+/// some tokens answer, bit for bit, as those tokens, in one step and cut by a step's end. Another image
+/// gives other logits from its first row on.
+#[test]
+fn image_rows_stand_in_for_their_tokens() {
+    let bytes = tiny::inkling_gguf(SEED);
+    let mut run = Run::of("embeds", &bytes);
+    let d = i64::from(run.model.config().d_model);
+    let (toks, image) = (tokens(30, 2), 9..21);
+    let whole = run.sequence(0, &toks, ROWS as usize);
+    // The image's own tokens are 0, as the engine packs them.
+    let mut fed = toks.clone();
+    fed[image.clone()].fill(0);
+    let mut answer = |rows: &[i32], chunk: usize| {
+        let (table, ids) = (normed(&run, &bytes, rows), iota(&run, rows.len()));
+        run.model.reset_state(&run.s, 1).unwrap();
+        let mut out = Vec::new();
+        for start in (0..fed.len()).step_by(chunk) {
+            let end = (start + chunk).min(fed.len());
+            let (lo, hi) = (image.start.max(start), image.end.min(end));
+            let runs: Vec<EmbedRun> = (lo < hi)
+                .then(|| EmbedRun {
+                    row: (lo - start) as u32,
+                    table: (Tensor::new(&table, 0, DType::F32, &[rows.len() as i64, d]))
+                        .and_then(|t| t.rows((lo - image.start) as i64, (hi - lo) as i64))
+                        .unwrap(),
+                    ids: Tensor::new(&ids, 0, DType::I32, &[(hi - lo) as i64]).unwrap(),
+                })
+                .into_iter()
+                .collect();
+            out.extend(run.step_embeds(&[prefill(1, start as i32, &fed[start..end])], &runs));
+        }
+        out
+    };
+    same(
+        &answer(&toks[image.clone()], ROWS as usize),
+        &whole,
+        "whole",
+    );
+    same(&answer(&toks[image.clone()], 16), &whole, "cut at row 16");
+    let other = answer(&tokens(image.len(), 3), ROWS as usize);
+    same(
+        &other[..image.start],
+        &whole[..image.start],
+        "before the image",
+    );
+    for row in image.start..toks.len() {
+        assert!(other[row] != whole[row], "row {row} ignores the image");
+    }
+}
+
+/// The i32 `0..n` on `run`'s device.
+fn iota(run: &Run, n: usize) -> Buffer {
+    let b = Buffer::alloc(run.s.device(), n as u64 * 4).unwrap();
+    run.s
+        .upload(&b, 0, &(0..n as i32).collect::<Vec<_>>())
+        .unwrap();
+    b
+}
+
+/// What the model of `bytes` makes of `toks` before its first layer, embedded and normed: f32 `[n, d]`.
+fn normed(run: &Run, bytes: &[u8], toks: &[i32]) -> Buffer {
+    let (g, s) = (Gguf::parse(bytes).unwrap(), &run.s);
+    let alloc = |n: u64| Buffer::alloc(s.device(), n).unwrap();
+    let weight = |name: &str| {
+        let t = g.tensor(name).unwrap();
+        let (b, at) = (alloc(t.bytes), (g.data_offset + t.offset) as usize);
+        s.upload(&b, 0, &bytes[at..at + t.bytes as usize]).unwrap();
+        (b, t.shape())
+    };
+    let (embd, norm) = (
+        weight("token_embd.weight"),
+        weight("token_embd_norm.weight"),
+    );
+    let (n, d) = (toks.len() as i64, norm.1[0]);
+    let [ids, raw, out] = [n, n * d, n * d].map(|n| alloc(n as u64 * 4));
+    s.upload(&ids, 0, toks).unwrap();
+    let t = |b, dt, shape: &[i64]| Tensor::new(b, 0, dt, shape).unwrap();
+    let rows = t(&raw, DType::F32, &[n, d]);
+    let table = t(&embd.0, DType::Q8_0, &embd.1);
+    ops::embed(s, &table, &t(&ids, DType::I32, &[n]), &rows).unwrap();
+    let (w, eps) = (t(&norm.0, DType::F32, &norm.1), run.model.config().rms_eps);
+    ops::rmsnorm_f32(s, &rows, &w, eps, &t(&out, DType::F32, &[n, d])).unwrap();
+    out
 }
 
 /// A sequence decoded a token a step far past its window ring (the tiny model's: 6 blocks, 96 positions)
@@ -671,13 +787,15 @@ fn a_check_step_is_unsupported() {
 /// then, with `tools/llama-logits` built at b12723 (`-DLLAMA_TAG=b12723`), for each model `<m>` (`tiny`,
 /// `tiny-nvfp4`): `llama-logits <dir>/<m>.gguf prompts.jsonl --threads 1 > <m>.b12723.cpu.jsonl`, the same
 /// with `--fa off` into `<m>.b12723.cpu-fa0.jsonl` and with `--batch 7 --ubatch 7 --threads 4` into
-/// `<m>.b12723.cpu-ub7.jsonl`.
+/// `<m>.b12723.cpu-ub7.jsonl`. `tiny-two-blocks` has no dumps yet: with them it joins [`MODELS`].
 #[test]
 #[ignore = "writes the generated GGUFs for llama.cpp's dumps: LARCH_INKLING_TINY_OUT"]
 fn write_tiny_ggufs() {
     let dir = PathBuf::from(std::env::var("LARCH_INKLING_TINY_OUT").unwrap());
     std::fs::write(dir.join("tiny.gguf"), tiny::inkling_gguf(SEED)).unwrap();
     std::fs::write(dir.join("tiny-nvfp4.gguf"), tiny::inkling_gguf_nvfp4(SEED)).unwrap();
+    let two = tiny::inkling_gguf_two_blocks(SEED);
+    std::fs::write(dir.join("tiny-two-blocks.gguf"), two).unwrap();
 }
 
 /// Step times of an `inkling2_loop` GGUF on a device: each of 1 and 8 sequences (LARCH_STEP_SEQS, a comma list)

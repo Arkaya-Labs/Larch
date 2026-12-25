@@ -566,7 +566,14 @@ pub mod ink {
 /// the sink and dynamic-tap projections bf16, the controllers, router, norms, queries, biases and
 /// convolutions f32, as in the released files; layers below [`ink::SCALED`] scale each expert.
 pub fn inkling_gguf(seed: u64) -> Vec<u8> {
-    inkling(seed, false)
+    inkling(seed, false, 1)
+}
+
+/// [`inkling_gguf`] with a loop core of two depth-mix blocks (layers 2 to 5; the coda 6 and 7). The
+/// released files' core has several, so a pass mixes in more of the previous one than its output. No
+/// llama.cpp dump of it yet.
+pub fn inkling_gguf_two_blocks(seed: u64) -> Vec<u8> {
+    inkling(seed, false, 2)
 }
 
 /// [`inkling_gguf`] with layer 0's experts in NVFP4, as the released files keep their scaled layers' (so
@@ -574,20 +581,23 @@ pub fn inkling_gguf(seed: u64) -> Vec<u8> {
 /// layer's experts in four bits the random model is chaotic enough that llama.cpp's own runs of it agree
 /// on top-1 at 74 % of positions, too few decisive ones for a gate.
 pub fn inkling_gguf_nvfp4(seed: u64) -> Vec<u8> {
-    inkling(seed, true)
+    inkling(seed, true, 1)
 }
 
-fn inkling(seed: u64, nvfp4: bool) -> Vec<u8> {
+/// The generated model with a loop core of `core` depth-mix blocks.
+fn inkling(seed: u64, nvfp4: bool, core: u32) -> Vec<u8> {
     use ink::*;
+    let loop_end = LOOP_START + core * BLOCK;
+    let layers = loop_end + (LAYERS - LOOP_END);
     let name = "inkling2_loop";
     let k = |key: &str| format!("{name}.{key}");
     let u = |v: u64| Value::U32(v as u32);
-    let per_layer = |v: u64| Value::Arr(vec![Value::I32(v as i32); LAYERS as usize]);
+    let per_layer = |v: u64| Value::Arr(vec![Value::I32(v as i32); layers as usize]);
     let swa = |i: u32| !FULL.contains(&i);
     let tokens = (0..=255u8).map(|b| Value::Str(byte_token(b))).collect();
     let kv = vec![
         ("general.architecture".to_string(), Value::Str(name.into())),
-        (k("block_count"), Value::U32(LAYERS)),
+        (k("block_count"), Value::U32(layers)),
         (k("context_length"), Value::U32(CTX)),
         (k("embedding_length"), u(D)),
         (k("feed_forward_length"), u(FFN)),
@@ -606,11 +616,11 @@ fn inkling(seed: u64, nvfp4: bool) -> Vec<u8> {
         (k("attention.sliding_window"), Value::U32(WINDOW)),
         (
             k("attention.sliding_window_pattern"),
-            Value::Arr((0..LAYERS).map(|i| Value::Bool(swa(i))).collect()),
+            Value::Arr((0..layers).map(|i| Value::Bool(swa(i))).collect()),
         ),
         (k("loop.count"), Value::U32(PASSES)),
         (k("loop.start"), Value::U32(LOOP_START)),
-        (k("loop.end"), Value::U32(LOOP_END)),
+        (k("loop.end"), Value::U32(loop_end)),
         (k("loop.gate_rank"), u(GATE_RANK)),
         (k("loop.varying"), Value::Bool(false)),
         (k("vocab_size"), Value::U32(VOCAB_PADDED)),
@@ -661,7 +671,7 @@ fn inkling(seed: u64, nvfp4: bool) -> Vec<u8> {
     b.vector("output_norm.weight".into(), D, 1.0);
     // Queries of about unit score spread over normalised states.
     b.f32("output_res_query.weight".into(), &[D], 3.0);
-    for i in 0..LAYERS {
+    for i in 0..layers {
         let n = |s: &str| format!("blk.{i}.{s}");
         b.q8(n("attn_q.weight"), &[D, qd], 0.1);
         b.q8(n("attn_k.weight"), &[D, kvd], 0.1);
@@ -713,7 +723,7 @@ fn inkling(seed: u64, nvfp4: bool) -> Vec<u8> {
             b.vector(n("ffn_gate_up_exps.scale"), e, 1.0);
             b.vector(n("ffn_down_exps.scale"), e, 1.0);
         }
-        if (LOOP_START..LOOP_END).contains(&i) {
+        if (LOOP_START..loop_end).contains(&i) {
             b.f32(n("loop_msg_query.weight"), &[D, 4], 3.0);
             for c in ["q", "k", "v", "ffn"] {
                 b.f32(
