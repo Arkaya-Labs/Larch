@@ -44,7 +44,8 @@ Do these once, before the first release. They are repository settings, so a PR c
 
 ## Release steps
 
-Use `X.Y.Z` for the version. Run the local steps from a checkout of the tagged commit.
+Use `X.Y.Z` for the version. Run the local steps from a checkout of the tagged commit that has the tag
+itself (`git fetch --tags`): `release-sign` ships the tag's install scripts.
 
 1. **Tag.** On the commit to ship (usually the tip of `dev`):
 
@@ -132,13 +133,13 @@ Use `X.Y.Z` for the version. Run the local steps from a checkout of the tagged c
 
 ## What a release contains
 
-- One archive per component and flavour, the `larch-setup` bootstrap for each target, and the CUDA
-  and HIP runtimes.
+- One archive per component and flavour, the `larch-setup` bootstrap and the installer window
+  (`larch-installer`, a disk image on macOS) for each target, and the CUDA and HIP runtimes.
 - `manifest.json` and `manifest.json.minisig`: the signed list of every file, hash and size. Setup
   checks this signature with the compiled-in key before it installs anything.
 - `SHA256SUMS` and `SHA256SUMS.minisig`: the sums of the manifest, the install scripts, the setup
-  bootstraps and every archive, signed with the same offline key.
-- `install.sh` and `install.ps1`, so each release has a fixed install URL.
+  bootstraps, the installer windows and every archive, signed with the same offline key.
+- `install.sh` and `install.ps1` as the tag has them, so each release has a fixed install URL.
 - The gate record, also kept at `gates/X.Y.Z.md` on the `channels` branch.
 
 Users can check a download by hand with

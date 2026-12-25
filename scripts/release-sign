@@ -20,7 +20,7 @@ spec.loader.exec_module(r)
 # The channel the install gates run on before a release is signed for its real channel. Its files are a
 # public prerelease; only `--channel candidate` installs them.
 CANDIDATE = "candidate"
-# Shipped as release assets, so `releases/latest/download/install.sh` always names the newest one.
+# Shipped as release assets, from the tag, so `releases/latest/download/install.sh` always names the newest one.
 INSTALLERS = ("install.sh", "install.ps1")
 # The installer window's bundle, in setup's package and alone in the Mac disk image.
 MAC_SETUP = "Larch Setup.app"
@@ -207,6 +207,13 @@ def verified(args, temp, token):
             if not bundle or disk_image(image) != bundle:
                 raise ValueError("Mac disk image differs from the setup archive")
             downloads.append(image)
+        else:
+            suffix = ".exe" if "windows" in target else ""
+            window = temp / ("larch-installer-" + target + suffix)
+            download(item(release, window.name), window, token)
+            if ["larch-installer" + suffix, r.sha(window), window.stat().st_size] not in expected:
+                raise ValueError("installer window differs from the setup archive: " + window.name)
+            downloads.append(window)
     return release, manifest, setup, downloads
 
 
@@ -268,10 +275,12 @@ def signed(args, temp, manifest, setup, name, comment, primary):
     return [manifest_path, Path(str(manifest_path) + ".minisig"), pointer_path, Path(str(pointer_path) + ".minisig")]
 
 
-def installers(release, token):
-    """Ship the install scripts beside the release, so every version has a stable install URL."""
-    for name in INSTALLERS:
-        r.upload(release, r.ROOT / "scripts" / name, token)
+def installers(version, temp):
+    """Write the tag's own install scripts to `temp`, so what ships does not depend on the local checkout."""
+    paths = [temp / name for name in INSTALLERS]
+    for path in paths:
+        path.write_bytes(r.run("git", "-C", r.ROOT, "show", "v" + version + ":scripts/" + path.name, stdout=subprocess.PIPE).stdout)
+    return paths
 
 
 def sums(manifest, setup, files, temp):
@@ -348,10 +357,11 @@ def candidate(args):
         manifest["channel"] = CANDIDATE
         # Every built flavour installs here: this channel is where its gates run.
         manifest["gated"] = sorted({f for fs in manifest["flavours"].values() for f in fs})
+        # Shipped beside the release, so every version has a stable install URL.
+        scripts = installers(args.version, temp)
         files = signed(args, temp, manifest, setup, "manifest-" + CANDIDATE + ".json", "version=" + args.version + " channel=" + CANDIDATE, primary)
-        for path in files[:2]:
+        for path in files[:2] + scripts:
             r.upload(release, path, token)
-        installers(release, token)
         channel_commit(args.version, CANDIDATE, {path.name:path.read_bytes() for path in files[2:]}, token)
         # A prerelease, not a draft: installs look assets up by tag, which finds published releases only.
         r.api("releases/" + str(release["id"]), token, {"draft":False, "prerelease":True}, method="PATCH")
@@ -373,13 +383,13 @@ def publish(args):
         gate_body, gated = gates(args, manifest["flavours"])
         manifest["gated"] = [f for f in gated if any(f in fs for fs in manifest["flavours"].values())]
         comment = "version=" + args.version + " channel=" + args.channel + " gates=" + hashlib.sha256(gate_body).hexdigest()
+        scripts = installers(args.version, temp)
         files = signed(args, temp, manifest, setup, "manifest.json", comment, primary)
         # The list is signed too: an unsigned list would let anyone who can replace an asset replace its sum.
-        checksums = sums(manifest, setup, files[:1] + downloads + [r.ROOT / "scripts" / n for n in INSTALLERS], temp)
+        checksums = sums(manifest, setup, files[:1] + downloads + scripts, temp)
         sign(checksums, args.secret_key, comment, primary)
-        for path in files + [args.gate_record, checksums, Path(str(checksums) + ".minisig")]:
+        for path in files + [args.gate_record, checksums, Path(str(checksums) + ".minisig")] + scripts:
             r.upload(release, path, token)
-        installers(release, token)
         channel_commit(args.version, args.channel, {path.name:path.read_bytes() for path in files[2:]} | {"gates/" + args.version + ".md":gate_body}, token)
         body = notes(args.version, manifest["flavours"], manifest["gated"], primary)
         r.api("releases/" + str(release["id"]), token, {"draft":False, "prerelease":False, "body":body}, method="PATCH")

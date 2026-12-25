@@ -48,13 +48,17 @@ class FakeGitHub:
             body = b"setup " + target.encode()
             self.add("larch-setup-" + target + (".exe" if "windows" in target else ""), body)
             # Setup's package also carries the installer window, for the uninstall entry and launchers.
-            files = [[exe, hashlib.sha256(body).hexdigest(), len(body)], ["larch-installer", "0" * 64, 1]]
+            window = b"window " + target.encode()
+            files = [[exe, hashlib.sha256(body).hexdigest(), len(body)],
+                     [exe.replace("setup", "installer"), hashlib.sha256(window).hexdigest(), len(window)]]
             if "apple" in target:
                 # On macOS the window is a bundle, and the disk image holds the same bundle.
                 files[1:] = [[rs.MAC_SETUP + "/Contents/Info.plist", "1" * 64, 2],
                              [rs.MAC_SETUP + "/Contents/MacOS/larch-installer", "2" * 64, 3]]
                 self.image = [list(f) for f in files[1:]]
                 self.add("larch-installer-" + target + ".dmg", b"disk image")
+            else:
+                self.add(exe.replace("setup", "installer-" + target), window)
             components["setup"][target + "-cpu"] = self.archive(f"setup-{target}-cpu-{V}.tar.zst", b"pack " + body, files)
         manifest = {"schema": 1, "version": V, "channel": "stable", "components": components, "runtimes": {},
                     "flavours": flavours, "gated": []}
@@ -121,6 +125,8 @@ def signing(gh):
     stack.enter_context(mock.patch.object(rs, "compiled_keys", lambda: ["PRIMARY", "BACKUP"]))
     stack.enter_context(mock.patch.object(rs, "disk_image", lambda path: gh.image))
     stack.enter_context(mock.patch.object(rs, "sign", lambda path, key, comment, primary: pathlib.Path(str(path) + ".minisig").write_text(comment)))
+    # The fake version has no tag: the checkout's scripts stand in for the tag's.
+    stack.enter_context(mock.patch.object(rs, "installers", lambda version, temp: [r.ROOT / "scripts" / n for n in rs.INSTALLERS]))
     return stack
 
 
@@ -179,6 +185,43 @@ class MacOnly(unittest.TestCase):
             self.assertNotIn("candidate.json", gh.channels)
 
 
+class Shipped(unittest.TestCase):
+    def test_an_installer_window_that_differs_from_the_setup_package_is_refused_before_signing(self):
+        for target in ("x86_64-pc-windows-msvc.exe", "x86_64-unknown-linux-gnu"):
+            gh = FakeGitHub()
+            gh.add("larch-installer-" + target, b"cut")
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temp, signing(gh):
+                key = pathlib.Path(temp) / "primary.key"
+                key.write_text("secret")
+                args = argparse.Namespace(version=V, channel="stable", gate_record=None, secret_key=key)
+                with self.assertRaisesRegex(ValueError, "installer window differs"):
+                    rs.candidate(args)
+                self.assertNotIn("candidate.json", gh.channels)
+
+    def test_the_install_scripts_are_the_tags_not_the_checkouts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root, out = pathlib.Path(temp) / "checkout", pathlib.Path(temp) / "out"
+            (root / "scripts").mkdir(parents=True)
+            out.mkdir()
+
+            def git(*args):
+                r.run("git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.autocrlf=false",
+                      "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args)
+
+            git("init", "-q")
+            for name in rs.INSTALLERS:
+                (root / "scripts" / name).write_bytes(b"tagged\r\n")
+            git("add", ".")
+            git("commit", "-q", "-m", "tagged")
+            git("tag", "v" + V)
+            for name in rs.INSTALLERS:
+                (root / "scripts" / name).write_bytes(b"edited after the tag\n")
+            with mock.patch.object(r, "ROOT", root):
+                self.assertEqual([p.read_bytes() for p in rs.installers(V, out)], [b"tagged\r\n"] * 2)
+                with self.assertRaises(rs.subprocess.CalledProcessError):
+                    rs.installers("9.9.9", out)
+
+
 def mac_image(root):
     """A disk image root as a clean build mounts it: the bundle, an executable installer, volume metadata."""
     program = root / rs.MAC_SETUP / "Contents/MacOS/larch-installer"
@@ -227,14 +270,7 @@ class MacDiskImage(unittest.TestCase):
 class CandidateThenPublish(unittest.TestCase):
     def test_candidate_signs_every_built_flavour_then_publish_promotes_the_same_bytes_with_only_gated_ones(self):
         gh = FakeGitHub()
-        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {"RELEASES_WRITE": "t"}), \
-                mock.patch.object(r, "api", gh.api), \
-                mock.patch.object(r, "upload", lambda release, path, token: gh.add(path.name, path.read_bytes())), \
-                mock.patch.object(r, "inventory", lambda path: gh.inventory[path.name]), \
-                mock.patch.object(rs, "download", lambda asset, path, token: path.write_bytes(gh.blobs[asset["id"]])), \
-                mock.patch.object(rs, "compiled_keys", lambda: ["PRIMARY", "BACKUP"]), \
-                mock.patch.object(rs, "disk_image", lambda path: gh.image), \
-                mock.patch.object(rs, "sign", lambda path, key, comment, primary: pathlib.Path(str(path) + ".minisig").write_text(comment)):
+        with tempfile.TemporaryDirectory() as temp, signing(gh):
             temp = pathlib.Path(temp)
             key = temp / "primary.key"
             key.write_text("secret")
@@ -271,7 +307,8 @@ class CandidateThenPublish(unittest.TestCase):
             self.assertEqual(gh.asset("SHA256SUMS.minisig").decode(), gh.asset("manifest.json.minisig").decode())
             self.assertEqual(gh.asset("install.ps1"), (r.ROOT / "scripts/install.ps1").read_bytes())
             sums = dict(reversed(line.split("  ")) for line in gh.asset("SHA256SUMS").decode().splitlines())
-            for name in ("manifest.json", "install.sh", "larch-setup-x86_64-pc-windows-msvc.exe", f"cli-x86_64-unknown-linux-gnu-cuda-{V}.tar.zst"):
+            for name in ("manifest.json", "install.sh", "larch-setup-x86_64-pc-windows-msvc.exe", "larch-installer-x86_64-pc-windows-msvc.exe",
+                         "larch-installer-x86_64-unknown-linux-gnu", "larch-installer-aarch64-apple-darwin.dmg", f"cli-x86_64-unknown-linux-gnu-cuda-{V}.tar.zst"):
                 self.assertEqual(sums[name], hashlib.sha256(gh.asset(name)).hexdigest(), name)
 
             with self.assertRaisesRegex(ValueError, "draft or a candidate"):
