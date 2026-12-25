@@ -226,6 +226,9 @@ if(LARCH_BUILD_TESTS)
   # fast_mmvq_id runs in ~10 s on the CPU build; a lost pool wake hangs it, which must fail, not stall CI.
   # It runs alone under `ctest --parallel`, so the other tests' threads never push it past that timeout.
   set_tests_properties(fast_mmvq_id PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+  target_link_libraries(cpu_pool PRIVATE ${CMAKE_DL_LIBS})
+  # cpu_pool ends in exit() while a pool job runs, in well under a second; a pool that waits for the job there hangs.
+  set_tests_properties(cpu_pool PROPERTIES TIMEOUT 30)
   # verify skips (77) where GPU 0 is absent or neither CUDA nor Metal with the staged tile: HIP has no mmvq_verify.
   # verify pins rows byte-equal to each row alone (exact checks); Splash's staged expert tile (Metal,
   # LARCH_METAL_MOE_STAGED_ROWS, fast checks) is not row-invariant, so every verify run turns it off.
