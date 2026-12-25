@@ -87,9 +87,16 @@ pub struct ModelConfig {
     pub hc: u32,
 }
 
+/// The most blocks a split model's first header may count past the tensors it lists itself:
+/// llama.cpp's LLAMA_MAX_LAYERS.
+const MAX_BLOCKS: usize = 512;
+
 impl ModelConfig {
     /// `UnsupportedArch` for an architecture or rope scaling this crate does not run; `BadGguf(KEY, 0)`
-    /// for a missing or out-of-range key.
+    /// for a missing or out-of-range key. `g` may be a split model's first header alone, as a reader
+    /// that lists or matches models takes it: what the tensors of other parts would tell comes from
+    /// keys, and `tie_embeddings` is false where the output matrix may be among them. A load reads
+    /// every part's tensors ([`crate::gguf::ModelFile::open`]) and is checked against them.
     pub fn from_gguf(g: &Gguf) -> Result<ModelConfig, LoadError> {
         let arch_name = g
             .get("general.architecture")
@@ -120,11 +127,15 @@ impl ModelConfig {
         };
         let need = |k: &str| u(k)?.filter(|&v| v > 0).ok_or(bad);
 
+        let count = |k: &str| g.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let elsewhere =
+            count("split.count") > 1 && count("split.tensors.count") > g.tensors.len() as u64;
         // Qwen 3.5 GGUFs may append multi-token-prediction blocks, which the main pass never runs.
         // Every block has tensors of its own, so the table (bounded by the file's size) bounds the
         // count: a hostile count must not size the loader's per-layer loops.
         let blocks = need("block_count")?;
-        if blocks as usize > g.tensors.len() {
+        let most = if elsewhere { MAX_BLOCKS } else { 0 };
+        if blocks as usize > g.tensors.len().max(most) {
             return Err(bad);
         }
         let n_layers = blocks
@@ -136,9 +147,15 @@ impl ModelConfig {
         let n_kv_heads = u("attention.head_count_kv")?.unwrap_or(n_heads);
         let head_dim = u("attention.key_length")?.unwrap_or(d_model / n_heads);
         let ctx_train = need("context_length")?;
+        // The embedding has a row a token of the tokenizer: llama.cpp loads no other.
+        let tokens = || {
+            let tokens = g.get("tokenizer.ggml.tokens").and_then(Value::as_arr);
+            (tokens.map(|a| a.len() as u64)).or(get("vocab_size").and_then(Value::as_u64))
+        };
         let vocab = g
             .tensor("token_embd.weight")
             .and_then(|t| t.dims.get(1).copied())
+            .or_else(|| tokens().filter(|_| elsewhere))
             .and_then(|v| u32::try_from(v).ok())
             .filter(|&v| v > 0)
             .ok_or(LoadError::BadGguf(code::MISSING_TENSOR, 0))?;
@@ -198,7 +215,7 @@ impl ModelConfig {
                 arch,
                 Arch::Qwen3 | Arch::Qwen3Moe | Arch::Qwen35 | Arch::Qwen35Moe | Arch::Qwen4
             ),
-            tie_embeddings: g.tensor("output.weight").is_none(),
+            tie_embeddings: !elsewhere && g.tensor("output.weight").is_none(),
             rope,
             // transformers, vLLM and SGLang refuse a count of 1: there is nothing to mix.
             hc: match arch {

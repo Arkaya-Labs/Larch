@@ -181,6 +181,66 @@ fn a_name_given_twice_is_refused() {
     );
 }
 
+/// A split model whose first part holds no tensors (`gguf-split --no-tensor-first-split`) gives its
+/// config from that part's header alone, the same one the whole model gives, and loads. Only a
+/// header that says its tensors are in other parts does: a file without them is refused, and so is
+/// a block count past any model's.
+#[test]
+fn a_first_part_without_tensors_gives_the_config() {
+    let cfg = |b: &[u8]| ModelConfig::from_gguf(&Gguf::parse(b).unwrap());
+    for arch in [Arch::Llama, Arch::Qwen3Moe, Arch::Qwen35Moe, Arch::Qwen4] {
+        let name = tiny_arch(arch);
+        let keys = |no: u16, tensors: usize| {
+            [
+                ("split.no".to_string(), Value::U16(no)),
+                ("split.count".to_string(), Value::U16(2)),
+                (
+                    "split.tensors.count".to_string(),
+                    Value::I32(tensors as i32),
+                ),
+            ]
+        };
+        let tokens = Value::Arr(vec![Value::Str("t".into()); tiny::VOCAB as usize]);
+        for (key, vocab) in [
+            ("tokenizer.ggml.tokens".to_string(), tokens),
+            (format!("{name}.vocab_size"), Value::U32(tiny::VOCAB)),
+        ] {
+            let whole = edit(arch, |kv, _| kv.push((key, vocab)));
+            let first = edit_bytes(&whole, |kv, t| {
+                kv.extend(keys(0, t.len()));
+                t.clear();
+            });
+            let rest = edit_bytes(&whole, |kv, t| *kv = keys(1, t.len()).to_vec());
+            assert_eq!(cfg(&first), cfg(&whole), "{arch:?}");
+            assert!(cfg(&whole).is_ok(), "{arch:?}");
+            let path = write_split(&[first.clone(), rest], &format!("empty-first-{arch:?}"));
+            let dev = Device::open(CPU).unwrap();
+            let s = Stream::new(&dev).unwrap();
+            let loaded = Transformer::load(&path, &dev, &s, MAX_ROWS).map(|_| ());
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+            assert_eq!(loaded, Ok(()), "{arch:?}");
+            let blocks = |n: u32| {
+                let b = edit_bytes(&first, |kv, _| {
+                    set(kv, &format!("{name}.block_count"), Value::U32(n));
+                    kv.retain(|e| !e.0.ends_with(".compress_ratios"));
+                });
+                cfg(&b).map(|c| c.n_layers)
+            };
+            assert_eq!(blocks(512), Ok(512), "{arch:?}");
+            assert_eq!(blocks(513), Err(LoadError::BadGguf(code::KEY, 0)));
+            let alone = edit_bytes(&first, |kv, _| set(kv, "split.count", Value::U16(0)));
+            assert!(cfg(&alone).is_err(), "{arch:?} with no other part");
+        }
+    }
+}
+
+/// `arch`'s name in a GGUF's keys.
+fn tiny_arch(arch: Arch) -> String {
+    let g = Gguf::parse(&tiny::gguf(arch, 1)).unwrap();
+    let name = g.get("general.architecture").and_then(Value::as_str);
+    name.unwrap().to_owned()
+}
+
 /// Loads `bytes` onto the CPU reference, with room beyond the largest mmvq crossover.
 fn load(bytes: &[u8], name: &str) -> Result<(Stream, Transformer), LoadError> {
     load_placed(bytes, name, Placement::default())
