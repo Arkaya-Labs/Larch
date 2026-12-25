@@ -79,13 +79,15 @@ jobs:
       # On a PR: tests=false, as ci.yml's macOS job runs the same Rust tests. rust=false when the PR
       # changes only CUDA/HIP kernels, the kernel tests or the kernel CMake (no Rust or Metal code
       # the Mac runs). kernels=false when it changes neither kernels/ nor this workflow. A push to
-      # dev or a manual run runs every step; a release skips the tests. --no-renames lists both paths of a moved file.
+      # dev or a manual run runs every step; a release runs its Rust tests in the package job
+      # instead. --no-renames lists both paths of a moved file.
       - name: scope
         id: scope
         shell: bash
         run: |
           rust=true tests=true kernels=true
-          # A release builds and packages only: the tag's commit passed the tests on its PR and dev push.
+          # In a release this job only lints and builds: the package job below runs the Rust tests on
+          # the tag, and the kernel tests ran on its commit's PR and dev push.
           if [ "${{ inputs.release }}" = true ]; then
             tests=false kernels=false
           fi
@@ -109,8 +111,16 @@ jobs:
       # larch-sys's build script compiles the Metal kernels here, so a PR still builds them.
       - if: steps.scope.outputs.rust == 'true'
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      # As in ci.yml: nextest gives the tests with a time limit the machine to themselves
+      # (.config/nextest.toml), and cargo test runs the doctests, which nextest does not.
+      - uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
+        if: steps.scope.outputs.rust == 'true' && steps.scope.outputs.tests == 'true'
+        with:
+          tool: cargo-nextest@0.9.150
       - if: steps.scope.outputs.rust == 'true' && steps.scope.outputs.tests == 'true'
-        run: cargo test --no-fail-fast
+        run: cargo nextest run --locked --workspace --profile ci
+      - if: steps.scope.outputs.rust == 'true' && steps.scope.outputs.tests == 'true'
+        run: cargo test --locked --workspace --doc --no-fail-fast
       # The desktop app is its own workspace with its own lock, which only a release built: a
       # stale pin there broke the app unseen (#357).
       - name: check the desktop app (its own workspace and lock)
@@ -151,8 +161,12 @@ jobs:
         run: xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
       - run: rustup toolchain install  # the channel in rust-toolchain.toml
       # Tests first: the workspace build unifies features and relinks release/larch*, so the
-      # build after it leaves the -p binaries that ship.
-      - run: cargo test --locked --release --workspace
+      # build after it leaves the -p binaries that ship. nextest and doctests as in the job above.
+      - uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
+        with:
+          tool: cargo-nextest@0.9.150
+      - run: cargo nextest run --locked --release --workspace --profile ci
+      - run: cargo test --locked --release --workspace --doc --no-fail-fast
       - run: cargo build --locked --release -p larch -p larch-agent
         if: ${{ !inputs.release }}
       # Loose files, as the Windows and Linux packages hold; no ._* AppleDouble files.

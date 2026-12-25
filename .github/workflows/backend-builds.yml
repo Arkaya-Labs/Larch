@@ -167,9 +167,18 @@ jobs:
       # and relinks release\larch*, so the build after it leaves the -p binaries that ship.
       # Not on a PR: ci.yml runs the same tests on the CPU reference there. Not in a release either:
       # the tag's commit already passed them on its PR and its dev push.
+      # nextest as in ci.yml: it gives the tests with a time limit the machine to themselves
+      # (.config/nextest.toml). It runs no doctests, so cargo test runs those.
+      - uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
+        if: github.event_name != 'pull_request' && !inputs.release
+        with:
+          tool: cargo-nextest@0.9.150
       - name: test on the CPU reference (no GPU on the runner)
         if: github.event_name != 'pull_request' && !inputs.release
-        run: cargo test --release --workspace
+        run: cargo nextest run --locked --release --workspace --profile ci
+      - name: doctests
+        if: github.event_name != 'pull_request' && !inputs.release
+        run: cargo test --locked --release --workspace --doc --no-fail-fast
       # A release builds the canonical archives instead (last steps); release.yml's audit runs these
       # checks on them.
       - name: build
@@ -289,9 +298,18 @@ jobs:
       # Tests first, as on Windows: the build after them leaves the -p binaries that ship.
       # Not on a PR: ci.yml runs the same tests on the CPU reference there. Not in a release either:
       # the tag's commit already passed them on its PR and its dev push.
+      # nextest as in ci.yml: it gives the tests with a time limit the machine to themselves
+      # (.config/nextest.toml). It runs no doctests, so cargo test runs those.
+      - uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
+        if: github.event_name != 'pull_request' && !inputs.release
+        with:
+          tool: cargo-nextest@0.9.150
       - name: test on the CPU reference (no GPU on the runner)
         if: github.event_name != 'pull_request' && !inputs.release
-        run: cargo test --release --workspace
+        run: cargo nextest run --locked --release --workspace --profile ci
+      - name: doctests
+        if: github.event_name != 'pull_request' && !inputs.release
+        run: cargo test --locked --release --workspace --doc --no-fail-fast
       # A release builds the canonical archives instead (below); release.yml's audit runs these
       # checks on them.
       - name: build

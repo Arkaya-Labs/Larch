@@ -1,5 +1,5 @@
-# cargo-nextest, as ci.yml runs it (`cargo nextest run --profile ci`). Each test runs in its own
-# process, and the test binaries run side by side.
+# cargo-nextest, as ci.yml, macos.yml and backend-builds.yml run it (`cargo nextest run --profile ci`).
+# Each test runs in its own process, and the test binaries run side by side.
 
 [profile.ci]
 # Every test runs, so one failure does not hide the rest (cargo test --no-fail-fast before).
