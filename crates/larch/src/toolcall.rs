@@ -904,6 +904,11 @@ fn xml_call_regex(name: &str, params: &Value) -> Result<String, GrammarError> {
             false => optional.push(param),
         }
     }
+    // The optional ones are written out again after each required one. Past this many copies they
+    // take the most of the size a grammar may have, so such a tool's required ones may be left out.
+    if needed.len() * optional.len() > 64 {
+        optional.append(&mut needed);
+    }
     let any = match optional.is_empty() {
         true => String::new(),
         false => format!("(?:{})*", optional.join("|")),
@@ -1553,6 +1558,24 @@ mod tests {
         for city in ["</parameter>", "a\n</parameter>\nb"] {
             assert!(!ok(&g, &text(city)), "{city:?}");
         }
+    }
+
+    /// A tool with many parameters of both kinds keeps a grammar that fits: the optional ones are
+    /// not written out again after each of many required ones.
+    #[test]
+    fn many_xml_parameters_keep_the_grammar_small() {
+        let key = |i: usize| format!("p{i:03}");
+        let props: serde_json::Map<_, _> = (0..200)
+            .map(|i| (key(i), json!({"type": "string"})))
+            .collect();
+        let required: Vec<String> = (0..100).map(key).collect();
+        let params = json!({"type": "object", "properties": props, "required": required});
+        let tool = json!({"type": "function", "function": {"name": "big", "parameters": params}});
+        let g = grammar(Family::Qwen3, &[tool], true, Mode::Auto).unwrap();
+        assert!(g.pattern.len() < 100_000, "{}", g.pattern.len());
+        let text = |args| render(Family::Qwen3, true, &call("big", args));
+        assert!(ok(&g, &text(json!({"p150": "a", "p007": "b"}))));
+        assert!(!ok(&g, &text(json!({"other": "a"}))));
     }
 
     #[test]
