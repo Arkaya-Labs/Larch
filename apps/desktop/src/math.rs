@@ -6,7 +6,7 @@
 //! hold the text a copy takes.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use gpui::{Hsla, Image, ImageFormat, Rgba};
@@ -28,10 +28,39 @@ pub const INLINE_EM: f32 = 16.;
 /// gpui rasterizes an SVG image at its own size.
 const SHARP: f64 = 2.;
 
-/// Formulas drawn so far, by source, color and size: the chat renders every item each frame, and
-/// a formula is laid out once. Only formulas that drew are kept: one that fails is cheap to fail
-/// again (RaTeX stops early), and keeping failures would fill the cache.
-type Cache = HashMap<(String, u32, u32, bool), Formula>;
+/// A formula's source, color, size and whether it is inline.
+type Key = (String, u32, u32, bool);
+
+/// Formulas drawn so far: the chat renders every item each frame, and a formula is laid out once.
+/// Only formulas that drew are kept: one that fails is cheap to fail again (RaTeX stops early),
+/// and keeping failures would fill the cache.
+#[derive(Default)]
+struct Drawn {
+    formulas: HashMap<Key, Formula>,
+    /// The keys, oldest first.
+    order: VecDeque<Key>,
+    /// The size of the formulas' SVGs.
+    bytes: usize,
+}
+
+/// The SVGs kept, in bytes: some 4000 formulas of 15 KB. A chat with more than fit lays them out
+/// again on every frame.
+const MAX_DRAWN: usize = 64 << 20;
+
+impl Drawn {
+    /// Keeps `f`, which `key` did not hold yet; the oldest go when it is one too many.
+    fn keep(&mut self, key: Key, f: Formula) {
+        self.bytes += f.image.bytes().len();
+        self.order.push_back(key.clone());
+        self.formulas.insert(key, f);
+        while self.bytes > MAX_DRAWN
+            && let Some(old) = self.order.pop_front()
+        {
+            let old = self.formulas.remove(&old);
+            self.bytes -= old.map_or(0, |f| f.image.bytes().len());
+        }
+    }
+}
 
 /// The largest formula drawn, in design pixels; past it the reply shows the source. gpui keeps
 /// every image's raster for the life of the app and its GPU atlas holds at most 16384 px a side,
@@ -44,7 +73,7 @@ const MAX_H: f64 = 2000.;
 const MAX_SOURCE: usize = 4000;
 
 thread_local! {
-    static DRAWN: RefCell<Cache> = RefCell::new(HashMap::new());
+    static DRAWN: RefCell<Drawn> = RefCell::default();
 }
 
 /// `tex` as a display formula in `color`, its em `size` px; None when RaTeX cannot parse it (a
@@ -68,18 +97,11 @@ pub fn lossy(tex: &str, unicode: &str) -> bool {
 fn cached(tex: &str, color: Hsla, size: f32, inline: bool) -> Option<Formula> {
     let rgba = Rgba::from(color);
     let key = (tex.to_owned(), rgba_u32(rgba), size.to_bits(), inline);
-    if let Some(f) = DRAWN.with(|d| d.borrow().get(&key).cloned()) {
+    if let Some(f) = DRAWN.with(|d| d.borrow().formulas.get(&key).cloned()) {
         return Some(f);
     }
     let f = draw(tex, rgba, size, inline)?;
-    DRAWN.with(|d| {
-        let mut d = d.borrow_mut();
-        // Hundreds of distinct formulas: start over rather than grow.
-        if d.len() >= 512 {
-            d.clear();
-        }
-        d.insert(key, f.clone());
-    });
+    DRAWN.with(|d| d.borrow_mut().keep(key, f.clone()));
     Some(f)
 }
 
@@ -838,6 +860,26 @@ mod tests {
         // Too big to draw: the reply shows the source.
         assert!(display(r"\rule{600em}{600em}", ink, 18.).is_none());
         assert!(display(r"\hspace{2000em}x", ink, 18.).is_none());
+    }
+
+    /// A chat with many formulas lays each out once, not all of them again on every frame.
+    #[test]
+    fn a_long_maths_chat_keeps_its_formulas() {
+        let draw = |n: usize| inline(&format!(r"\frac{{{n}}}{{7}}"), gpui::black()).expect("drawn");
+        let first = draw(0);
+        (1..600).for_each(|n| drop(draw(n)));
+        assert!(Arc::ptr_eq(&first.image, &draw(0).image));
+        // Past the limit only the oldest go.
+        let svg = vec![0; MAX_DRAWN / 4];
+        let big = Formula {
+            image: Arc::new(Image::from_bytes(ImageFormat::Svg, svg)),
+            ..first
+        };
+        let mut drawn = Drawn::default();
+        let key = |n: u32| (String::new(), n, 0, false);
+        (0..6).for_each(|n| drawn.keep(key(n), big.clone()));
+        assert!((0..6).all(|n| drawn.formulas.contains_key(&key(n)) == (n >= 2)));
+        assert_eq!((drawn.order.len(), drawn.bytes), (4, MAX_DRAWN));
     }
 
     /// Nesting thousands deep would overflow the stack (Windows' main thread has 1 MB); past
