@@ -628,11 +628,15 @@ pub fn choose(
         }
     }
     if machine.os == Os::Macos {
-        selected = Some(Choice {
-            flavour: "metal".into(),
-            gpu: None,
-            why: "Apple silicon with supported macOS".into(),
-        });
+        if available(machine, manifest, "metal") {
+            selected = Some(Choice {
+                flavour: "metal".into(),
+                gpu: None,
+                why: "Apple silicon with supported macOS".into(),
+            });
+        } else {
+            reason = "this release has no Metal build that passed its tests".into();
+        }
     }
     let mut choice = selected.unwrap_or(Choice {
         flavour: "cpu".into(),

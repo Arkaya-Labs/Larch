@@ -212,6 +212,12 @@ fn os_floors_precede_overrides_and_windows_amd_uses_manifest_ids() {
     m.os_version = "26.0".into();
     m.arm64 = true;
     assert_eq!(choose(&m, &release, None).unwrap().flavour, "metal");
+    // A release whose Metal build did not pass its gate still installs, on the processor.
+    let mut ungated = release.clone();
+    ungated.gated.retain(|f| f != "metal");
+    let choice = choose(&m, &ungated, None).unwrap();
+    assert_eq!(choice.flavour, "cpu");
+    assert!(choice.why.contains("no Metal build"), "{}", choice.why);
     m.os_version = "25.9".into();
     assert!(choose(&m, &release, None).is_err());
     m.os_version = "26.0".into();
