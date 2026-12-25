@@ -323,6 +323,7 @@ def run_block(a, out, typ, arm, sets, tag):
     if row["void"]:
         return row
     js = out / f"{tag}.json"
+    js.unlink(missing_ok=True)  # an earlier run's: a block that writes none must not read it
     cmd = [a.bin, "bench", "-m", a.model, "--workload", workload, "--concurrency", str(conc), "--machine", a.machine,
            "--json", str(js)]
     if prompts:

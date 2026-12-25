@@ -550,6 +550,16 @@ class Runner(unittest.TestCase):
         text = analysis(fk.out / "blocks.csv")
         self.assertEqual(verdict_of(text, "std-vs-c256", "conc"), "rejected")
 
+    def test_a_timeout_reads_no_earlier_result(self):
+        # The directory holds an earlier run's result under this block's name (its blocks.csv was moved away).
+        fk = Fakes(self.tmp)
+        fk.run(pairs=1)
+        (fk.out / "blocks.csv").unlink()
+        fk.state.write_text(json.dumps({**json.loads(fk.state.read_text()), "mode": {"256": "hang"}}))
+        fk.run("--timeout", "1", pairs=1)
+        bad = [r for r in fk.rows() if r["arm"] == "c256"][0]
+        self.assertEqual((bad["exit"], bad["tok_s"], bad["json"]), ("timeout", "", ""))
+
     def test_hold_deadline_exits_3(self):
         fk = Fakes(self.tmp)
         self.assertEqual(fk.run("--hold-min", "0", pairs=2), 3)
