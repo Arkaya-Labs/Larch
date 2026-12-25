@@ -10,6 +10,7 @@ import os
 import pathlib
 import re
 import tempfile
+import textwrap
 import threading
 import unittest
 import urllib.request
@@ -232,6 +233,34 @@ class Workflow(unittest.TestCase):
                 needs = re.search(r"(?m)^    needs: \[(.*)\]$", self.JOBS[stage])[1].split(", ")
                 self.assertEqual(sorted(needs), sorted(order[:order.index(stage)]))
                 self.assertIn("!contains(needs.*.result, 'cancelled')", re.search(r"(?m)^    if: (.*)$", self.JOBS[stage])[1])
+
+
+    def outputs(self, flavours):
+        """Run the version job's own script on a rules.json that declares `flavours`; returns its outputs."""
+        script = textwrap.dedent(re.search(r"(?s)python3 - <<'PY'\n(.*?)\n *PY\n", self.TEXT)[1])
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            (root / "scripts").mkdir()
+            (root / "scripts/release-manifest.py").write_bytes((HERE / "release-manifest.py").read_bytes())
+            (root / "crates/larch-setup/release").mkdir(parents=True)
+            (root / "crates/larch-setup/release/rules.json").write_text(json.dumps(RULES | {"flavours": flavours}))
+            env = dict(os.environ, GITHUB_REPOSITORY=rm.REPO, RELEASE_TAG="v" + V, GITHUB_OUTPUT=str(root / "out"), PYTHONDONTWRITEBYTECODE="1")
+            rm.run(rm.sys.executable, "-c", script, cwd=root, env=env)
+            return dict(line.split("=", 1) for line in (root / "out").read_text().splitlines())
+
+    def test_a_release_builds_only_the_gpu_flavours_rules_json_declares(self):
+        builds = (HERE.parent / ".github/workflows/backend-builds.yml").read_text()
+        both = {"x86_64-unknown-linux-gnu": ["cpu", "cuda", "hip"], "x86_64-pc-windows-msvc": ["cpu", "cuda"]}
+        for name, target, flavour in (("hip_linux", "x86_64-unknown-linux-gnu", "hip"), ("cuda_linux", "x86_64-unknown-linux-gnu", "cuda"),
+                                      ("cuda_windows", "x86_64-pc-windows-msvc", "cuda")):
+            with self.subTest(name=name):
+                self.assertEqual(self.outputs(both)[name], "true")
+                without = both | {target: [f for f in both[target] if f != flavour]}
+                found = self.outputs(without)
+                self.assertEqual((found[name], found["backends"]), ("false", "true"))
+                # The answer reaches the job that builds it.
+                self.assertIn(f"      {name}: ${{{{ needs.version.outputs.{name} == 'true' }}}}\n", self.JOBS["backends"])
+                self.assertIn(f"  {name.replace('_', '-')}:\n    needs: scope\n    if: needs.scope.outputs.run == 'true' && (!inputs.release || inputs.{name})\n", builds)
 
 
 if __name__ == "__main__":

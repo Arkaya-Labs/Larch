@@ -43,6 +43,9 @@ jobs:
       runtimes: ${{ steps.version.outputs.runtimes }}
       runners: ${{ steps.version.outputs.runners }}
       backends: ${{ steps.version.outputs.backends }}
+      cuda_windows: ${{ steps.version.outputs.cuda_windows }}
+      cuda_linux: ${{ steps.version.outputs.cuda_linux }}
+      hip_linux: ${{ steps.version.outputs.hip_linux }}
       metal: ${{ steps.version.outputs.metal }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -69,8 +72,11 @@ jobs:
                'cpu':[{'runner':runner[t], 'target':t} for t, fs in flavours.items() if 'cpu' in fs],
                'runtimes':[{'runner':runner[t], 'target':t, 'flavour':f} for t, fs in flavours.items() for f in fs if f in ('cuda', 'hip')],
                'runners':sorted({runner[t] for t in flavours}),
-               # backend-builds.yml builds every CUDA and HIP flavour together, so any one of them runs it.
+               # backend-builds.yml runs if any CUDA or HIP flavour is declared, and builds only those that are.
                'backends':any(f in ('cuda', 'hip') for fs in flavours.values() for f in fs),
+               'cuda_windows':'cuda' in flavours.get('x86_64-pc-windows-msvc', []),
+               'cuda_linux':'cuda' in flavours.get('x86_64-unknown-linux-gnu', []),
+               'hip_linux':'hip' in flavours.get('x86_64-unknown-linux-gnu', []),
                'metal':'metal' in flavours.get('aarch64-apple-darwin', [])}
           with Path(os.environ['GITHUB_OUTPUT']).open('a') as stream:
             for key, value in out.items(): stream.write(key+'='+(value if isinstance(value, str) else json.dumps(value))+'\n')
@@ -96,6 +102,9 @@ jobs:
       release: true
       tag: ${{ needs.version.outputs.tag }}
       version: ${{ needs.version.outputs.version }}
+      cuda_windows: ${{ needs.version.outputs.cuda_windows == 'true' }}
+      cuda_linux: ${{ needs.version.outputs.cuda_linux == 'true' }}
+      hip_linux: ${{ needs.version.outputs.hip_linux == 'true' }}
   metal:
     needs: version
     permissions:
