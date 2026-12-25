@@ -4,6 +4,8 @@
 
 mod board;
 mod engine;
+mod estimate;
+pub use estimate::{FitEstimate, Machine, fit_estimate};
 #[cfg(any(test, debug_assertions, feature = "fault-inject"))]
 mod fault;
 mod fit;
@@ -1539,10 +1541,15 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     // here when it gains them.
     if c.arch == larch_model::Arch::Inkling2Loop {
         let (seqs, budget) = (weights.seqs.clone(), weights.budget.clone());
+        let ledger = weights.ledger.clone();
         let load: Loader = Box::new(move |dev: &Device, s: &Stream, rows| {
             let props = |d| device_props(d).map_err(|e| LoadError::Backend(e.code()));
             let mut m = larch_model::Inkling::load(&path, dev, s, rows)?;
             m.alloc_state(s, 1)?;
+            let place = |m: &larch_model::Inkling| {
+                ledger.lock().expect("load ledger").weights_on_device = m.device_bytes();
+            };
+            place(&m);
             let after = props(dev)?;
             let (ctx, fraction) = *budget.lock().expect("load budget");
             let scratch = fit::serving_scratch(&after, m.config(), None, rows, ctx);
@@ -1562,6 +1569,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             let slots = (1 + more).min(seats) as u32;
             if slots > 1 {
                 m.alloc_state(s, slots)?;
+                place(&m);
             }
             Ok(Box::new(m) as Box<dyn Model>)
         });

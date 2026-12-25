@@ -529,34 +529,21 @@ fn model_card(s: &Ecl, th: &Theme, m: &ModelEntry, cx: &mut Context<Ecl>) -> Div
         s.st.model.as_ref() == Some(&m.path) || (copy.is_some() && s.st.model.as_ref() == copy);
     let loading = running && s.st.health == Health::Loading;
     let have = s.gpu_bytes();
+    let (fit, words) = logic::fit_words(&m.fit);
     let (fit, fit_c, right, frac) = match &m.fit {
-        Fit::Fits { max_seqs, .. } => (
-            "Fits",
+        Fit::Fits { need_bytes, .. } => (
+            fit,
             th.keep,
-            format!(
-                "room for {max_seqs} chat{} at once",
-                if *max_seqs == 1 { "" } else { "s" }
-            ),
-            have.map(|h| m.size_bytes as f32 / h as f32),
+            words,
+            have.map(|h| *need_bytes as f32 / h as f32),
         ),
-        Fit::TooBig {
-            need_bytes,
-            have_bytes,
-        } => (
-            "Too big",
-            th.lose,
-            format!(
-                "needs {} of {}",
-                logic::gb(*need_bytes),
-                logic::gb(*have_bytes)
-            ),
-            Some(1.),
-        ),
+        Fit::TooBig { .. } => (fit, th.lose, words, Some(1.)),
         Fit::Unknown if !m.supported => {
             ("Not supported yet", th.lose, home_short(&m.library), None)
         }
-        Fit::Unknown => ("Not checked", th.ink3, String::new(), None),
+        Fit::Unknown => (fit, th.ink3, words, None),
     };
+    let too_big = matches!(m.fit, Fit::TooBig { .. });
     let tok = (s.prefs.tok_s.get(match copy.filter(|_| running) {
         Some(c) if s.st.model.as_ref() == Some(c) => c,
         _ => &m.path,
@@ -626,7 +613,7 @@ fn model_card(s: &Ecl, th: &Theme, m: &ModelEntry, cx: &mut Context<Ecl>) -> Div
             &frac.map_or(Vec::new(), |f| {
                 vec![(
                     f,
-                    if fit == "Too big" {
+                    if too_big {
                         th.lose.into()
                     } else {
                         th.accent.into()
@@ -907,11 +894,6 @@ struct Row<'a> {
 
 fn rows(s: &Ecl) -> Vec<Row<'_>> {
     let have = s.gpu_room();
-    let ctx = s
-        .knobs
-        .iter()
-        .find(|k| k.name == "max_context")
-        .map_or(8192., |k| k.value);
     s.hf.results
         .iter()
         .filter(|m| !hidden_repo(&m.repo))
@@ -957,7 +939,8 @@ fn rows(s: &Ecl) -> Vec<Row<'_>> {
                 }
             };
             let fits = match (r.info, r.file) {
-                (Some(i), _) => i.supported && have.is_none_or(|h| floor_bytes(i, ctx) <= h),
+                // One the engine cannot tell stays, marked "Not checked".
+                (Some(i), _) => i.supported && !matches!(i.fit, Fit::TooBig { .. }),
                 // The rule the row's file was picked by; an MoE waits for its header, since its
                 // experts can stay in host memory.
                 (None, Some(f)) => {
@@ -989,11 +972,6 @@ fn discover(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
         s.st.device.clone()
     };
     let have = s.gpu_room();
-    let ctx = s
-        .knobs
-        .iter()
-        .find(|k| k.name == "max_context")
-        .map_or(8192., |k| k.value);
     let rs = rows(s);
     let filter_pill =
         |id: &str, label: String, on: bool, f: Box<dyn Fn(&mut Ecl)>, cx: &mut Context<Ecl>| {
@@ -1125,6 +1103,10 @@ fn discover(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                                 "No GGUF files".into()
                             }
                             (None, _) => "Listing its files…".into(),
+                            // Its size does not say: experts can stay off the GPU.
+                            (Some(f), _) if larch_app::is_moe(&r.m.repo, &r.m.arch) => {
+                                format!("{} · checking", logic::gb(f.size_bytes))
+                            }
                             (Some(f), Some(h)) if f.size_bytes + logic::GIB as u64 > h => {
                                 format!("Too big, about {} · checking", logic::gb(f.size_bytes))
                             }
@@ -1139,70 +1121,55 @@ fn discover(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                     .text_color(th2.lose)
                     .child(cannot_run(i)),
                 (Some(i), _) => {
-                    let need = need_bytes(i, ctx);
-                    match have {
-                        Some(h) => {
-                            // An MoE too big whole still fits with experts in host memory.
-                            let split = need > h && floor_bytes(i, ctx) <= h;
-                            let need = if split { floor_bytes(i, ctx) } else { need };
-                            let ok = need <= h;
-                            let room = i.kv_bytes_per_token.filter(|k| *k > 0).map(|k| {
-                                let free = h
-                                    .saturating_sub(i.weights_bytes + (logic::GIB / 2.) as u64)
-                                    / k;
-                                i.context_length.map_or(free, |c| free.min(c))
-                            });
+                    let (word, words) = logic::fit_words(&i.fit);
+                    let (color, words, share) = match &i.fit {
+                        Fit::Fits {
+                            need_bytes,
+                            kv_tokens,
+                            cpu_layers,
+                            ssd_bytes,
+                            ..
+                        } => {
+                            let room = i.context_length.map_or(*kv_tokens, |c| c.min(*kv_tokens));
+                            let words = match (ssd_bytes, cpu_layers) {
+                                (0, 0) if room < 16384 => format!("tight, {}", logic::fmt_k(room)),
+                                (0, 0) => format!("room for {}", logic::fmt_k(room)),
+                                (0, _) => "some experts on the CPU".to_owned(),
+                                _ => "some experts on the SSD".to_owned(),
+                            };
+                            let share = have.map(|h| *need_bytes as f32 / h as f32);
+                            (th2.keep, words, share)
+                        }
+                        Fit::TooBig { .. } => (th2.lose, words, Some(1.)),
+                        Fit::Unknown => {
+                            let size = format!("{} of weights", logic::gb(i.weights_bytes));
+                            (th2.ink3, size, None)
+                        }
+                    };
+                    let line = match i.fit {
+                        Fit::TooBig { .. } => th2.lose,
+                        _ => th2.accent,
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(u(6.))
+                        .children(share.map(|f| bar(&th2, &[(f, line.into())], 6.)))
+                        .child(
                             div()
                                 .flex()
-                                .flex_col()
-                                .gap(u(6.))
-                                .child(bar(
-                                    &th2,
-                                    &[(
-                                        need as f32 / h as f32,
-                                        if ok {
-                                            th2.accent.into()
-                                        } else {
-                                            th2.lose.into()
-                                        },
-                                    )],
-                                    6.,
-                                ))
+                                .flex_wrap()
+                                .gap_x(u(4.))
+                                .text_size(u(13.))
                                 .child(
                                     div()
-                                        .flex()
-                                        .gap(u(4.))
-                                        .text_size(u(13.))
-                                        .child(
-                                            div()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(if ok { th2.keep } else { th2.lose })
-                                                .child(if ok { "Fits" } else { "Too big" }),
-                                        )
-                                        .child(div().text_color(th2.ink2).child(
-                                            match (ok, room) {
-                                                (true, _) if split => {
-                                                    "· some experts on the CPU".to_owned()
-                                                }
-                                                (true, Some(r)) if r < 16384 => {
-                                                    format!("· tight, {}", logic::fmt_k(r))
-                                                }
-                                                (true, Some(r)) => {
-                                                    format!("· room for {}", logic::fmt_k(r))
-                                                }
-                                                (true, None) => String::new(),
-                                                (false, _) => {
-                                                    format!("· needs {}", logic::gb(need))
-                                                }
-                                            },
-                                        )),
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(color)
+                                        .child(word),
                                 )
-                        }
-                        None => div()
-                            .text_size(u(13.))
-                            .text_color(th2.ink2)
-                            .child(format!("Needs {}", logic::gb(need))),
-                    }
+                                .child(div().text_color(th2.ink2).child("·"))
+                                .child(div().min_w_0().text_color(th2.ink2).child(words)),
+                        )
                 }
             };
             let action: AnyElement = match r.file {

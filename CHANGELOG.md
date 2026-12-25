@@ -33,6 +33,10 @@ before 1.0, a minor version can change interfaces and file formats.
   days, price changes and renewals, and every figure opens the lines it came from. The model reads
   with no tools, and a number is kept only where Larch finds it on the line the model cited. It
   runs on the loaded model while the app is open. See [Dashboard](docs/dashboard.md).
+- **Models** and **Discover** say whether a model fits this computer, before it is downloaded and
+  after, from the engine's own plan of the load: how many chats it has room for, whether part of it
+  runs on the CPU or is read from the SSD, or what it is short of. Every downloaded model used to
+  say "Not checked". One the engine cannot plan for still does.
 - Home's **This month** card shows the month's spending, bills due and price changes.
 - **Tools > Connect an app** installs an app's own MCP server from the MCP registry in one click and
   opens its sign-in, starting with Notion.

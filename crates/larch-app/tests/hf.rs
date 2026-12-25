@@ -15,7 +15,8 @@ use std::{
 };
 
 use larch_app::{App, Event, contract::*};
-use larch_kernels::CPU;
+use larch_engine::Machine;
+use larch_kernels::{Backend, CPU, Device, DeviceProps};
 use larch_model::{
     Arch,
     gguf::{Gguf, Value, write},
@@ -424,6 +425,8 @@ fn inspect_reads_the_header_with_ranges() {
             context_length: Some(tiny::CTX.into()),
             expert_bytes: 0,
             unloadable: vec![],
+            // No GPU to plan on.
+            fit: Fit::Unknown,
         }
     );
     assert!(!m.quant.is_empty() && m.weights_bytes > 0);
@@ -438,6 +441,127 @@ fn inspect_reads_the_header_with_ranges() {
     );
     assert_eq!(app.hf_inspect("org/model", "model-Q4_K_M.gguf").unwrap(), m);
     assert_eq!(hub.ranges(path).len(), 2);
+}
+
+/// Whether a model fits is known before it is downloaded, from the header alone, and is what the
+/// list says once it is there; asked again, it goes by the memory free then, and by no new request.
+#[test]
+fn a_remote_models_fit_is_its_downloaded_files() {
+    let hub = Hub::start();
+    let (app, _rx, dir) = app(&hub);
+    let model = tiny::gguf(Arch::Qwen3Moe, 3);
+    // Also in two parts, whose experts are not all in the first.
+    let parts = tiny::split(&model, 2);
+    let names = [1, 2].map(|i| format!("two-0000{i}-of-00002.gguf"));
+    let files = [
+        ("one.gguf", &model),
+        (&names[0], &parts[0]),
+        (&names[1], &parts[1]),
+    ];
+    hub.tree(
+        "org/moe",
+        files
+            .iter()
+            .map(|(n, b)| entry(n, b, Some(sha(b))))
+            .collect(),
+        json!([]),
+    );
+    for (name, bytes) in files {
+        let path = format!("/org/moe/resolve/main/{name}");
+        hub.route(&path, file(bytes.clone()));
+        fs::write(dir.0.join("models").join(name), bytes).unwrap();
+    }
+    let gb = 1u64 << 30;
+    let cpu = Device::open(CPU).unwrap();
+    let card = |free| Machine {
+        props: DeviceProps {
+            backend: Backend::Cuda,
+            flags: 0,
+            vram_total: 8 * gb,
+            vram_free: free,
+            ..cpu.props().unwrap()
+        },
+        others: 0,
+        ram: Some(16 * gb),
+    };
+    let seen = |name: &str| {
+        let fit = app.hf_inspect("org/moe", name).unwrap().fit;
+        let list = app.list_models().unwrap();
+        let local = list.iter().find(|m| m.path.ends_with(name)).unwrap();
+        assert_eq!(local.fit, fit, "{name}");
+        fit
+    };
+    for name in ["one.gguf", &names[0]] {
+        // No GPU to plan on.
+        app.set_machine(Machine {
+            props: cpu.props().unwrap(),
+            ..card(0)
+        });
+        assert_eq!(seen(name), Fit::Unknown);
+        let path = format!("/org/moe/resolve/main/{name}");
+        let read = hub.ranges(&path).len();
+        app.set_machine(card(7 * gb));
+        assert!(
+            matches!(
+                seen(name),
+                Fit::Fits {
+                    max_seqs: 16,
+                    cpu_layers: 0,
+                    ..
+                }
+            ),
+            "{name}"
+        );
+        // Another program has the card, which is big enough.
+        app.set_machine(card(gb / 4));
+        let Fit::TooBig {
+            need_bytes,
+            have_bytes,
+            short,
+        } = seen(name)
+        else {
+            panic!("{name} fits");
+        };
+        assert!(need_bytes > have_bytes && need_bytes < gb);
+        assert_eq!((have_bytes, short), (gb / 4, Short::GpuNow));
+        // With just that much free the CPU runs experts, for which the computer needs memory.
+        app.set_machine(card(need_bytes));
+        let fit = seen(name);
+        assert!(
+            matches!(
+                fit,
+                Fit::Fits {
+                    cpu_layers: 1..,
+                    max_seqs: 1..,
+                    ..
+                }
+            ),
+            "{fit:?}"
+        );
+        app.set_machine(Machine {
+            ram: Some(1),
+            ..card(need_bytes)
+        });
+        assert!(matches!(
+            seen(name),
+            Fit::TooBig {
+                have_bytes: 1,
+                short: Short::Memory,
+                ..
+            }
+        ));
+        let mut small = card(gb / 4);
+        small.props.vram_total = gb / 4;
+        app.set_machine(small);
+        assert!(matches!(
+            seen(name),
+            Fit::TooBig {
+                short: Short::Gpu,
+                ..
+            }
+        ));
+        assert_eq!(hub.ranges(&path).len(), read, "{name}");
+    }
 }
 
 /// Inkling 2's experts count toward what the device must hold (the engine cannot leave them in host

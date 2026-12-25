@@ -219,23 +219,48 @@ pub struct Faster {
     pub building: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(
     rename_all = "camelCase",
     rename_all_fields = "camelCase",
     tag = "kind"
 )]
 pub enum Fit {
+    /// The engine's plan of the load, for the context the app loads with.
     Fits {
+        /// The least GPU memory it takes: one chat's.
+        need_bytes: u64,
         kv_bytes: u64,
+        /// The tokens `kv_bytes` hold, every chat's together.
+        kv_tokens: u64,
+        /// Whole chats of that context at once.
         max_seqs: u32,
+        /// Layers whose experts the CPU runs.
+        cpu_layers: u32,
+        /// Bytes of experts read from the SSD as they are used.
+        ssd_bytes: u64,
     },
     TooBig {
         need_bytes: u64,
         have_bytes: u64,
+        short: Short,
     },
-    /// Not checked: unsupported, or the device could not be read.
+    /// Not checked: unsupported, a model or device the engine cannot plan for, or one it could not
+    /// read.
+    #[default]
     Unknown,
+}
+
+/// What a model that does not fit is short of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Short {
+    /// The GPU's memory.
+    Gpu,
+    /// GPU memory that other programs hold now: it would fit without them.
+    GpuNow,
+    /// The computer's own memory, which holds the experts the CPU runs.
+    Memory,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -695,6 +720,9 @@ pub struct RemoteModel {
     /// loads them all.
     #[serde(default)]
     pub unloadable: Vec<String>,
+    /// Whether it fits here, as `ModelEntry::fit` says once it is downloaded.
+    #[serde(default)]
+    pub fit: Fit,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -853,10 +881,11 @@ mod tests {
         let f = Fit::TooBig {
             need_bytes: 2,
             have_bytes: 1,
+            short: Short::GpuNow,
         };
         assert_eq!(
             serde_json::to_string(&f).unwrap(),
-            r#"{"kind":"tooBig","needBytes":2,"haveBytes":1}"#
+            r#"{"kind":"tooBig","needBytes":2,"haveBytes":1,"short":"gpuNow"}"#
         );
         assert_eq!(serde_json::to_string(&Health::Ready).unwrap(), r#""ready""#);
         let tests = |failing: Vec<String>| Tests {

@@ -127,7 +127,7 @@ impl AssetSource for Assets {
 }
 
 fn core(emit: impl Fn(larch_app::Event) + Send + Sync + 'static) -> Result<larch_app::App, String> {
-    let data = larch_app::handoff::data_dir().map_err(|e| e.to_string())?;
+    let data = larch_fetch::data_dir().map_err(|e| e.to_string())?;
     larch_app::App::new(data, larch_app::default_device()?, emit)
 }
 

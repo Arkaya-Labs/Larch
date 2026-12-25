@@ -28,7 +28,7 @@ use larch_model::{
 use serde::Deserialize;
 
 use crate::{
-    App, Event, Inner, contract::*, known_types, quant_label, runnable, trunk, unloadable,
+    App, Event, Inner, contract::*, fit, known_types, quant_label, runnable, trunk, unloadable,
 };
 
 const TICK: Duration = Duration::from_millis(250);
@@ -41,7 +41,7 @@ pub(crate) struct Hub {
     at: Mutex<At>,
     /// Each repo's GGUFs as last listed, with the part sizes and LFS hashes downloads verify.
     trees: Mutex<HashMap<String, Vec<Remote>>>,
-    inspected: Mutex<HashMap<(String, String), RemoteModel>>,
+    inspected: Mutex<HashMap<(String, String), Arc<Inspected>>>,
     /// Whether each repo projector read so far is one the app loads ([`Hub::loads`]).
     projectors: Mutex<HashMap<(String, String), bool>>,
     /// Bumped by [`Hub::forget`] (a new Hub or token): a listing or header read that started
@@ -49,6 +49,16 @@ pub(crate) struct Hub {
     epoch: AtomicU64,
     jobs: Mutex<Vec<Job>>,
     next_id: AtomicU64,
+}
+
+/// A remote model as its headers describe it, kept so that asking again reads the Hub no more.
+struct Inspected {
+    /// Without its `fit`, which changes with what the machine has free.
+    model: RemoteModel,
+    /// Every part's tensors under the first part's keys, but the tokenizer's (a few MB).
+    header: Gguf,
+    len: u64,
+    one_file: bool,
 }
 
 /// The Hub in use: its address, the agents made for it, and the token saved in Settings with the
@@ -976,10 +986,25 @@ impl App {
     /// What `file` of `repo` holds, from the headers of all its parts (one range request each, for
     /// a few MiB at most). Parts after the first carry only their tensor tables.
     pub fn hf_inspect(&self, repo: &str, file: &str) -> Result<RemoteModel, String> {
+        let i = self.inspected(repo, file)?;
+        let fit = match self.inner.machine().filter(|_| i.model.supported) {
+            Some(m) => {
+                let opts = self.inner.load_options(Path::new(file));
+                fit::check(&i.header, i.len, i.one_file, &opts, &m)
+            }
+            None => Fit::Unknown,
+        };
+        Ok(RemoteModel {
+            fit,
+            ..i.model.clone()
+        })
+    }
+
+    fn inspected(&self, repo: &str, file: &str) -> Result<Arc<Inspected>, String> {
         let hub = &self.inner.hub;
         let key = (repo.to_owned(), file.to_owned());
-        if let Some(m) = lock(&hub.inspected).get(&key) {
-            return Ok(m.clone());
+        if let Some(i) = lock(&hub.inspected).get(&key) {
+            return Ok(i.clone());
         }
         let epoch = hub.epoch();
         let remote = hub.remote(repo, file)?;
@@ -1050,9 +1075,22 @@ impl App {
                 .sum(),
             unloadable: unloadable(loaded),
             arch,
+            fit: Fit::Unknown,
         };
-        hub.keep(&hub.inspected, epoch, key, m.clone());
-        Ok(m)
+        let one_file = heads.len() == 1;
+        let len = heads.iter().map(|(_, len)| len).sum();
+        let mut heads = heads.into_iter().map(|(g, _)| g);
+        let mut header = heads.next().ok_or_else(|| no_file(repo, file))?;
+        header.kv.retain(|k, _| !k.starts_with("tokenizer."));
+        header.tensors.extend(heads.flat_map(|g| g.tensors));
+        let i = Arc::new(Inspected {
+            model: m,
+            header,
+            len,
+            one_file,
+        });
+        hub.keep(&hub.inspected, epoch, key, i.clone());
+        Ok(i)
     }
 
     /// Starts downloading `file` of `repo` (every part) into `library`, or with None into the
