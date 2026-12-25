@@ -1914,6 +1914,29 @@ fn a_call_that_names_a_result_after_the_cutoff_is_not_withdrawn() {
     assert_eq!(calls(&got).len(), 1, "{got:?}");
 }
 
+/// With documents too long to hold, a figure given with no tool may be one of theirs: the step
+/// goes again held to some tool, which the model picks, and not to a web search.
+#[test]
+fn a_figure_from_memory_with_long_documents_is_looked_up_with_any_tool() {
+    let fake = Fake::new(32768);
+    let config = fake.data().join("agent/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(config, "docs_route = \"large\"\n").unwrap();
+    fs::write(fake.files().join("lease.md"), "Rent is $1,200 a month.\n").unwrap();
+    let mut agent = fake.agent();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    (agent.read_documents(&[], &stop, &mut |_| {}, &mut || {})).unwrap();
+    fake.say("The rent for Oak Street is $1,500 a month.");
+    fake.say(&spaced("read_file", json!({"path": "lease.md"})));
+    fake.say("The rent is $1,200 a month.");
+    let got = events(agent.turn("What is the rent for Oak Street?").unwrap());
+    let looking = AgentEvent::Notice("Looking it up before I answer.".into());
+    assert!(got.contains(&looking), "{got:?}");
+    let names: Vec<String> = calls(&got).into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names, ["read_file"], "{got:?}");
+    assert_eq!(text(&got), "The rent is $1,200 a month.");
+}
+
 /// A year with no event result next to it is an ordinary reply.
 #[test]
 fn a_date_alone_streams_untouched() {
@@ -7148,6 +7171,84 @@ fn a_documents_answer_whose_sentence_fails_its_check_is_written_again_from_there
         "_Number not found anywhere in the text: 1500._"
     );
     assert_eq!(fake.unsaid(), 0);
+}
+
+/// A retry that writes nothing leaves the answer that was written, not an empty reply.
+#[test]
+fn a_documents_answer_whose_retry_says_nothing_still_shows() {
+    let fake = Fake::new(32768);
+    let mut agent = fake.agent();
+    agent.pin_documents(Some(pinned_docs())).unwrap();
+    let wrong = "Rent is $1,500 a month [p. 1].";
+    fake.say(wrong);
+    fake.say("");
+    let got = events(agent.turn("What is the rent?").unwrap());
+    assert_eq!(text(&got), wrong, "{got:?}");
+    assert_eq!(roles(&agent), ["system", "user", "assistant"]);
+    assert_eq!(agent.history()[2].content, wrong);
+}
+
+/// A number the user gave earlier in the chat, and today's year, are not the documents' to back:
+/// an answer that repeats them beside a citation is right as it is.
+#[test]
+fn a_documents_answer_may_repeat_what_the_user_said_and_todays_year() {
+    let fake = Fake::new(32768);
+    let mut agent = fake.agent();
+    agent.pin_documents(Some(pinned_docs())).unwrap();
+    fake.say("Noted.");
+    events(agent.turn("I make $165,000 a year.").unwrap());
+    let year = &larch::bench::utc_now()[..4];
+    let answer = format!(
+        "With $165,000 a year, rent of $1,200 a month is fine [p. 1]. As of {year}, the lease \
+         still runs, to 3 March 2027 [p. 1]."
+    );
+    fake.say(&answer);
+    let got = events(agent.turn("Can I afford it?").unwrap());
+    assert_eq!(text(&got), answer, "{got:?}");
+    assert!(
+        !got.contains(&AgentEvent::Notice(larch_agent::FIXING.into())),
+        "{got:?}"
+    );
+    assert_eq!(fake.unsaid(), 0);
+}
+
+/// A figure or a result the prompt already holds (the chat's documents, a message, a memory) is
+/// not the model's own memory: the answer stands, and nothing goes to a web search.
+#[test]
+fn an_answer_from_the_chats_own_text_is_not_withdrawn_for_a_web_search() {
+    use larch_agent::folio::{Rep, source};
+    let fake = Fake::new(32768);
+    let mut agent = fake.agent();
+    agent.replace_tool(Box::new(SearchDown));
+    let year = &larch::bench::utc_now()[..4];
+    let text_of =
+        format!("Rent for Oak Street is $1,200 a month.\nAcme launched the X5 in {year}.\n");
+    let docs = vec![source::doc(0, "a.md", "sha", Rep::Text, text_of)];
+    agent.pin_documents(Some(docs)).unwrap();
+    let mut asks = |question: &str, answer: &str| {
+        fake.say(answer);
+        let got = events(agent.turn(question).unwrap());
+        assert_eq!(text(&got), answer, "{got:?}");
+        assert!(calls(&got).is_empty(), "{got:?}");
+    };
+    asks(
+        "What is the rent for Oak Street?",
+        "The rent for Oak Street is $1,200 a month [p. 1].",
+    );
+    asks(
+        "What did Acme do?",
+        &format!("Acme launched the X5 in {year} [p. 1]."),
+    );
+    // With no documents, what the user said earlier.
+    agent.pin_documents(None).unwrap();
+    let mut asks = |question: &str, answer: &str| {
+        fake.say(answer);
+        let got = events(agent.turn(question).unwrap());
+        assert_eq!(text(&got), answer, "{got:?}");
+        assert!(calls(&got).is_empty(), "{got:?}");
+    };
+    asks("Remember for now: Sarah was born in 1990.", "Noted.");
+    asks("When was Sarah born?", "Sarah was born in 1990.");
 }
 
 #[test]

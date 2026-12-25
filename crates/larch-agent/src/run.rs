@@ -2,7 +2,7 @@
 //! back, until the model answers.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -290,9 +290,13 @@ pub(crate) struct Run {
     empty: Option<(&'static str, String)>,
     /// The model steps this turn has finished.
     steps: u32,
-    /// The checked start of a documents answer whose next sentence failed its check (C2): the
-    /// turn's one retry writes the answer on from there, shown after it. Set, the retry is spent.
-    fix: Option<String>,
+    /// The checked start of a documents answer whose next sentence failed its check (C2), and that
+    /// sentence: the turn's one retry writes the answer on from the start, shown after it. Set, the
+    /// retry is spent.
+    fix: Option<(String, String)>,
+    /// What a documents answer may repeat that its documents do not say (`user_said`), read once a
+    /// turn.
+    said: Option<String>,
     /// The chat's documents' headings and labels (`folio::map::labels`), read once a turn for
     /// the checks of its answer's sentences.
     sections: Option<Vec<(String, folio::Range)>>,
@@ -1222,7 +1226,7 @@ impl<'a> Turn<'a> {
                 step.pieces += 1;
                 // Checked at each sentence's end, before its last piece shows.
                 if delta.contains(['.', '!', '?', '\n'])
-                    && let Some((hit, mode)) = self.agent.hit(&step.text)
+                    && let Some((hit, mode)) = self.agent.hit(&step, false)
                 {
                     return self.withdraw(step, hit, mode);
                 }
@@ -1246,7 +1250,7 @@ impl<'a> Turn<'a> {
                 timings,
                 thinking,
                 ..
-            }) => match self.agent.hit(&step.text) {
+            }) => match self.agent.hit(&step, true) {
                 Some((hit, mode)) => self.withdraw(step, hit, mode),
                 None => match self
                     .after_empty(&mut step)
@@ -1296,11 +1300,12 @@ impl<'a> Turn<'a> {
         if whole > step.checked {
             let answer = format!(
                 "{}{}",
-                a.run.fix.as_deref().unwrap_or_default(),
+                a.run.fix.as_ref().map_or("", |(start, _)| start),
                 &step.text[..whole]
             );
             let sections = (a.run.sections).get_or_insert_with(|| folio::map::labels(docs));
-            let problems = folio::cite::to_fix(&answer, docs, &a.run.task, sections);
+            let said = (a.run.said).get_or_insert_with(|| user_said(&step.before, &a.run.task));
+            let problems = folio::cite::to_fix(&answer, docs, said, sections);
             if !problems.is_empty() && a.run.fix.is_none() {
                 return Err(problems);
             }
@@ -1329,7 +1334,7 @@ impl<'a> Turn<'a> {
         let why = format!("documents check: {}", problems.join("; "));
         self.audit_step(None, None, Some(why), None, None);
         self.events.push_back(AgentEvent::Notice(FIXING.into()));
-        self.agent.run.fix = Some(text[..checked].to_owned());
+        self.agent.run.fix = Some((text[..checked].to_owned(), failed.to_owned()));
         State::Send(Next::User(format!(
             "A check of your answer against the documents found: {}. Write your answer again \
              from \"{from}\" to its end, and nothing before that: take each quote and number \
@@ -1391,6 +1396,7 @@ impl<'a> Turn<'a> {
         self.audit_step(None, None, Some(hit.why().into()), None, None);
         let correction = match hit {
             Hit::DeniedFiles => "Correction: I can read your files. Reading now.",
+            Hit::Figure if self.agent.large.is_some() => "Looking it up before I answer.",
             Hit::Figure => "Checking the web before I answer.",
             _ => "Correction: I can search the web. Searching now.",
         };
@@ -1486,7 +1492,7 @@ impl<'a> Turn<'a> {
 
     fn finished(
         &mut self,
-        step: Box<Step>,
+        mut step: Box<Step>,
         terminal: Terminal,
         usage: Usage,
         timings: Timings,
@@ -1645,20 +1651,29 @@ impl<'a> Turn<'a> {
                 let docs = &a.pinned.as_ref().expect("pinned").0;
                 let start = a.run.fix.clone();
                 let answer = match &start {
-                    Some(start) => format!("{start}{}", step.text.trim_start()),
+                    Some((start, failed)) => {
+                        // A retry that wrote nothing: the sentence shows as it was, for the check
+                        // may be wrong, and an answer that stops short says nothing of it.
+                        if step.text.trim().is_empty() {
+                            step.text.clone_from(failed);
+                            step.shown = 0;
+                        }
+                        format!("{start}{}", step.text.trim_start())
+                    }
                     None => step.text.clone(),
                 };
+                let said = (a.run.said).get_or_insert_with(|| user_said(&step.before, &a.run.task));
                 // The last sentence, which streaming leaves to the end (C2); a cut answer has
                 // none whole.
                 if start.is_none() && !cut {
                     let sections = (a.run.sections).get_or_insert_with(|| folio::map::labels(docs));
-                    let problems = folio::cite::to_fix(&answer, docs, &a.run.task, sections);
+                    let problems = folio::cite::to_fix(&answer, docs, said, sections);
                     if !problems.is_empty() {
                         return Ok(self.fix(step, problems));
                     }
                 }
                 let notes = folio::notes(&answer, docs, cut);
-                let checks = folio::check_notes(&answer, docs, &a.run.task);
+                let checks = folio::check_notes(&answer, docs, said);
                 if !checks.is_empty() {
                     let event = AuditEvent {
                         kind: EventKind::Step,
@@ -3337,15 +3352,20 @@ impl Agent {
         }
     }
 
-    /// The check a watched step's `text` trips (`signals::check_reply`) before anything that may
-    /// begin a call, which is no reply, with the hold its message goes again under; none when the
-    /// call grammar cannot hold it.
-    fn hit(&self, text: &str) -> Option<(Hit, Mode)> {
+    /// The check the text of a watched `step` trips (`signals::check_reply`) before anything that
+    /// may begin a call, which is no reply, with the hold its message goes again under; none when
+    /// the call grammar cannot hold it. `ended`: the step's text is whole.
+    fn hit(&self, step: &Step, ended: bool) -> Option<(Hit, Mode)> {
         if !self.run.watch {
             return None;
         }
         let allow = self.allow();
-        let reply = &text[..shown(text, !allow.is_empty())];
+        let mut reply = &step.text[..shown(&step.text, !allow.is_empty())];
+        // A documents answer shows a whole sentence at a time (`checked`), and what a sentence
+        // cites comes at its end.
+        if self.pinned.is_some() && !ended {
+            reply = &reply[..folio::cite::settled(reply)];
+        }
         let mut hit = signals::check_reply(reply, &self.run.task, self.cutoff_year(), &allow)?;
         if hit != Hit::DeniedFiles {
             // A sentence this chat's search already said needs no new search (a user, 31 Oct): the M5
@@ -3368,12 +3388,77 @@ impl Agent {
                 .filter(|s| !said(s))
                 .collect();
             hit = signals::check_reply(&unsaid, &self.run.task, self.cutoff_year(), &allow)?;
+            // Nor does one that says what the chat holds already: its documents, a memory or an
+            // earlier message is not the model's own recall.
+            if matches!(hit, Hit::Figure | Hit::AfterCutoff) {
+                let recalled: String = (folio::cite::cited_sentences(&unsaid).iter())
+                    .filter(|s| !self.given(s, &step.before))
+                    .map(String::as_str)
+                    .collect();
+                let cutoff = self.cutoff_year();
+                hit = signals::check_reply(&recalled, &self.run.task, cutoff, &allow)?;
+            }
         }
         let force = match hit {
             Hit::DeniedFiles => Force::Any,
+            // Documents read by parts may be what holds it: the model picks the tool.
+            Hit::Figure if self.large.is_some() => Force::Any,
             _ => Force::Tool(web_answer::TOOL),
         };
         Some((hit, self.mode(force)?))
+    }
+
+    /// Whether the chat holds every number `sentence` gives, one at least: on the place of its
+    /// documents it cites, or in one text the prompt has, a document, an earlier message or a line
+    /// of the system prompt (its memories). Years alone are too common to say so: that text must
+    /// have the sentence's names and lone digits too, and a word of it. Today's date is no source.
+    fn given(&self, sentence: &str, before: &[ChatMessage]) -> bool {
+        let bare = folio::cite::uncited(sentence);
+        let numbers = read_papers::unchecked(&bare, "");
+        if numbers.is_empty() {
+            return false;
+        }
+        let docs = self.pinned.as_ref().map_or(&[][..], |(docs, _)| docs);
+        let sections = self.run.sections.as_deref().unwrap_or_default();
+        if folio::cite::on_its_place(sentence, docs, sections) {
+            return true;
+        }
+        let words = |text: &str| -> HashSet<String> {
+            (text.split(|c: char| !c.is_alphanumeric()))
+                .filter(|w| !w.is_empty())
+                .map(str::to_lowercase)
+                .collect()
+        };
+        let years = numbers.iter().all(|n| web_answer::YEAR.is_match(n));
+        let (mut must, mut one) = (HashSet::new(), HashSet::new());
+        if years {
+            must = words(&signals::named(&bare).join(" "));
+            let all = words(&bare);
+            must.extend(
+                (all.iter())
+                    .filter(|w| w.len() == 1 && w.parse::<u8>().is_ok())
+                    .cloned(),
+            );
+            one = (all.into_iter())
+                .filter(|w| w.len() > 3 && w.parse::<u32>().is_err())
+                .collect();
+        }
+        let holds = |text: &str| {
+            read_papers::unchecked(&bare, text).is_empty()
+                && (!years || {
+                    let have = words(text);
+                    must.is_subset(&have) && !one.is_disjoint(&have)
+                })
+        };
+        let own = (self.pinned.as_ref()).map_or(self.system_prompt(), |(_, plain)| plain);
+        let lines = own.lines().filter(|l| !l.starts_with("Today is "));
+        let said = (before.iter())
+            .filter(|m| m.role != Role::System)
+            .map(|m| m.content.as_str());
+        (docs.iter().map(|d| d.text.as_str()))
+            .chain(lines)
+            .chain(said)
+            .any(holds)
     }
 
     /// The year the model's knowledge ends (`knows_until`).
@@ -4512,6 +4597,18 @@ fn top_level(folder: &Path) -> std::io::Result<(Vec<String>, usize)> {
     let more = names.len().saturating_sub(CLUES);
     names.truncate(CLUES);
     Ok((names, more))
+}
+
+/// What the user said in the chat `before` this turn and in its `task`, and this year: numbers of
+/// theirs, or a date, that a documents answer may give though its documents do not.
+fn user_said(before: &[ChatMessage], task: &str) -> String {
+    let today = today();
+    (before.iter())
+        .filter(|m| m.role == Role::User)
+        .map(|m| m.content.as_str())
+        .chain([task, &today[..4]])
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Today's date, `YYYY-MM-DD`, in UTC as the daily notes are; `LARCH_TODAY` pins it, so a

@@ -731,7 +731,7 @@ pub(crate) fn states_figure(reply: &str, user: &str) -> bool {
 /// The names `text` gives: capitalized words of two or more letters past a sentence's start
 /// ("I'm" aside), words with a capital inside ("iPhone"), words of two or more capitals, model
 /// numbers that start with letters ("XM5", "F-150"), and years.
-fn named(text: &str) -> Vec<&str> {
+pub(crate) fn named(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = true;
     for raw in text.split_whitespace() {

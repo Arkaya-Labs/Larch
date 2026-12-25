@@ -181,6 +181,9 @@ pub fn text(
         Some(text) => text,
         None => {
             let text = read_papers::text_in(file, &bytes, stop)?;
+            if stop.load(Ordering::Relaxed) {
+                return Err(larch::EngineError::Cancelled.to_string());
+            }
             // A cache that cannot be written only costs the next read another extraction.
             let _ = save(data_dir, file, stamp, &text);
             text
@@ -375,29 +378,41 @@ pub fn add(data_dir: &Path, chat_id: &str, mut entry: Entry) -> io::Result<usize
     Ok(index)
 }
 
-/// Deletes what the extract cache keeps of the file at `path`: its text and the text OCR read from
-/// its pictures, for each time a chat's source record says it read it. The records themselves
-/// stay, so a document keeps its letter. Returns the SHA-256 of each snapshot that was read.
-pub fn forget(data_dir: &Path, path: &Path) -> io::Result<Vec<String>> {
+/// Every entry of every chat's source record.
+fn entries(data_dir: &Path) -> Vec<Entry> {
     let Ok(records) = fs::read_dir(data_dir.join("agent/docs")) else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
+    // A blob folder is no record, and each is replaced whole (`add`).
+    (records.flatten())
+        .filter_map(|r| serde_json::from_slice::<Vec<Entry>>(&fs::read(r.path()).ok()?).ok())
+        .flatten()
+        .collect()
+}
+
+/// Every local file a chat's source record names, there or not.
+pub fn files(data_dir: &Path) -> Vec<PathBuf> {
+    (entries(data_dir).into_iter())
+        .filter(|e| e.stamp.is_some())
+        .map(|e| PathBuf::from(e.source))
+        .collect()
+}
+
+/// Deletes what the extract cache keeps of the file at `path`: its text and the text OCR read from
+/// its pictures, for each time a chat's source record says it read it, and its text as the file
+/// is now, which ask_docs reads with no record. The records themselves stay, so a document keeps
+/// its letter. Returns the SHA-256 of each snapshot a record names.
+pub fn forget(data_dir: &Path, path: &Path) -> io::Result<Vec<String>> {
+    if let Some(stamp) = fs::metadata(path).ok().and_then(|m| Stamp::of(&m)) {
+        remove(&cached_at(data_dir, path, stamp))?;
+    }
     let source = path.display().to_string();
     let mut shas = Vec::new();
-    for record in records.flatten() {
-        let Ok(json) = fs::read(record.path()) else {
-            continue;
-        };
-        // A blob folder or a record being rewritten is no record; the next call sees it whole.
-        let Ok(entries) = serde_json::from_slice::<Vec<Entry>>(&json) else {
-            continue;
-        };
-        for e in entries.iter().filter(|e| e.source == source) {
-            if let Some(stamp) = e.stamp {
-                remove(&cached_at(data_dir, path, stamp))?;
-            }
-            shas.push(e.sha256.clone());
+    for e in (entries(data_dir).into_iter()).filter(|e| e.source == source) {
+        if let Some(stamp) = e.stamp {
+            remove(&cached_at(data_dir, path, stamp))?;
         }
+        shas.push(e.sha256);
     }
     shas.sort();
     shas.dedup();
@@ -418,22 +433,19 @@ pub fn forget(data_dir: &Path, path: &Path) -> io::Result<Vec<String>> {
 pub fn forget_chat(data_dir: &Path, chat_id: &str) -> io::Result<()> {
     let dir = super::cache::dir(data_dir);
     super::cache::keep_plan(&dir, chat_id, None)?;
+    // Another chat's `add` between the records' read and the deletes would lose the link it adds.
+    let _held = RECORD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let links: Vec<String> = (load(data_dir, chat_id).unwrap_or_default().into_iter())
         .filter(|e| e.stamp.is_none())
         .map(|e| e.sha256)
         .collect();
     remove(&record_at(data_dir, chat_id))?;
-    let mut named = Vec::new();
-    if let Ok(records) = fs::read_dir(data_dir.join("agent/docs")) {
-        for record in records.flatten() {
-            if let Ok(entries) =
-                serde_json::from_slice::<Vec<Entry>>(&fs::read(record.path()).unwrap_or_default())
-            {
-                named.extend(entries.into_iter().map(|e| e.sha256));
-            }
-        }
-    }
-    let gone: Vec<String> = links.into_iter().filter(|h| !named.contains(h)).collect();
+    let named = entries(data_dir);
+    let gone: Vec<String> = (links.into_iter())
+        .filter(|h| !named.iter().any(|e| e.sha256 == *h))
+        .collect();
     for sha in &gone {
         remove(&blob(data_dir, sha))?;
     }

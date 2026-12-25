@@ -52,12 +52,12 @@ pub struct Checked {
 }
 
 /// A citation as the reader writes it, 1-based pages or printed labels, or a part by its label:
-/// "[p. 12]", "[pp. 12-13]", "[B, p. iv]", "[§4.1]", "[Section 4.1]", "[B, Table 3]". What
+/// "[p. 12]", "[pp. 12-13]", "[B, p. iv]", "[p. F-3]", "[§4.1]", "[Section 4.1]", "[B, Table 3]". What
 /// follows a page after a comma is the section the reader names ("[p. 12, Section 3]"): the page
 /// is the span.
 static CITE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\[(?:([A-Z]{1,2}),\s*)?(?:pp?\.\s*([0-9A-Za-z]+)(?:\s*[\-\u{2013}]\s*([0-9A-Za-z]+))?(?:,[^\[\]]*)?|(§\s*[0-9A-Z][0-9.]*[a-z]?|[A-Z][a-z]+\s+(?:[0-9]+|[A-Z])[0-9.]*[a-z]?))\]",
+        r"\[(?:([A-Z]{1,2}),\s*)?(?:pp?\.\s*([A-Z]-[0-9]+|[0-9A-Za-z]+)(?:\s*[\-\u{2013}]\s*([A-Z]-[0-9]+|[0-9A-Za-z]+))?(?:,[^\[\]]*)?|(§\s*[0-9A-Z][0-9.]*[a-z]?|[A-Z][a-z]+\s+(?:[0-9]+|[A-Z])[0-9.]*[a-z]?))\]",
     )
     .expect("a valid pattern")
 });
@@ -293,7 +293,8 @@ pub fn numbers(
 /// found is not proven to be the right one: it is the one the page it cites gives. A sentence
 /// with no citation that names a place is checked against every document; a number the user
 /// gave in `asked` (the turn's question) is theirs to repeat; and one the answer worked out from
-/// two numbers it gives that are on their places (`worked_out`) is checked by that sum. A wrong
+/// two numbers it gives that are on their places (`worked_out`) is checked by that sum, and one
+/// that says its place's own in another form or follows from it (`follows`) by that. A wrong
 /// number from another page passed while any page had it (the mutation check, 7 Dec: 142 of
 /// 152).
 fn misses(answer: &str, docs: &[Doc], asked: &str, sections: &[(String, Range)]) -> Vec<Miss> {
@@ -355,7 +356,10 @@ fn misses(answer: &str, docs: &[Doc], asked: &str, sections: &[(String, Range)])
         if said.len() < words.len() {
             said.push_str("...");
         }
-        for n in missing.iter().filter(|n| !worked_out(n, &found)) {
+        let place_of = place.as_deref().unwrap_or(&all);
+        for n in (missing.iter())
+            .filter(|n| !worked_out(n, bare, &found) && !follows(n, bare, place_of, &all))
+        {
             let elsewhere = place.is_some() && read_papers::unchecked(n, &all).is_empty();
             out.push(Miss {
                 number: n.clone(),
@@ -436,6 +440,30 @@ pub fn settled(text: &str) -> usize {
         }
     }
     end
+}
+
+/// Whether `sentence`, with the citations after it, cites a place of `docs` and every number it
+/// gives is on it: what it says is the documents', not the model's own memory.
+pub(crate) fn on_its_place(sentence: &str, docs: &[Doc], sections: &[(String, Range)]) -> bool {
+    CITE.captures_iter(sentence)
+        .any(|c| spans(&c, docs, sections).is_ok())
+        && misses(sentence, docs, "", sections).is_empty()
+}
+
+/// `text` without its citations.
+pub(crate) fn uncited(text: &str) -> String {
+    CITE.replace_all(text, " ").into_owned()
+}
+
+/// The sentences of `text`, each with the citations written after its stop.
+pub(crate) fn cited_sentences(text: &str) -> Vec<String> {
+    let pieces = sentences(text);
+    (pieces.iter().enumerate())
+        .map(|(k, piece)| match pieces.get(k + 1) {
+            Some(next) => format!("{piece} {}", leading_cites(next)),
+            None => (*piece).to_owned(),
+        })
+        .collect()
 }
 
 /// `answer`, ask_docs's on `docs` read by parts (`[a.pdf, p. 3]`, `[a.pdf, p. 3; b.pdf, p. 9]`
@@ -531,34 +559,211 @@ const WORKED_FROM: usize = 12;
 
 /// Whether `number`, as the answer writes it, is what two of `found` give by one step of
 /// arithmetic, to the digits it is written with: their sum, difference, product, ratio, or the
-/// ratio or change as a percentage ("rose 18%" from 4.2 and 4.956). A wrong sum is still missing.
-// ponytail: one step from two numbers; a total of three or a figure in "millions" of one written
-// in full is still noted. Chain steps or read units when the note is seen on a right answer.
-fn worked_out(number: &str, found: &[f64]) -> bool {
+/// ratio or change as a percentage ("rose 18%" from 4.2 and 4.956); or, in a sentence `said` of
+/// months, weeks or years, one of `found` over the year's 12 months or 52 weeks ("$1,200 a month,
+/// or $14,400 a year"). A wrong sum is still missing.
+// ponytail: one step from two numbers; a total of three is still noted. Chain steps when the note
+// is seen on a right answer.
+fn worked_out(number: &str, said: &str, found: &[f64]) -> bool {
+    static RATE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:years?|yearly|annual|annually|months?|monthly|weeks?|weekly)\b")
+            .expect("a valid pattern")
+    });
     let Ok(n) = number.parse::<f64>() else {
         return false;
     };
     if found.len() > WORKED_FROM {
         return false;
     }
-    let decimals = number.split_once('.').map_or(0, |(_, d)| d.len());
-    let close = |x: f64| x.is_finite() && (x.abs() - n).abs() <= 0.5 * 0.1f64.powi(decimals as i32);
-    (found.iter().enumerate()).any(|(i, &a)| {
-        (found[i + 1..].iter()).any(|&b| {
-            let steps = [
-                a + b,
-                a - b,
-                a * b,
-                a / b,
-                b / a,
-                a / b * 100.0,
-                b / a * 100.0,
-                (a - b) / b * 100.0,
-                (b - a) / a * 100.0,
-            ];
-            steps.into_iter().any(close)
+    let close = |x: f64| x.is_finite() && (x.abs() - n).abs() <= half_a_digit(number);
+    let rated = RATE.is_match(said)
+        && (found.iter()).any(|a| {
+            [a * 12.0, a / 12.0, a * 52.0, a / 52.0]
+                .into_iter()
+                .any(close)
+        });
+    rated
+        || (found.iter().enumerate()).any(|(i, &a)| {
+            (found[i + 1..].iter()).any(|&b| {
+                let steps = [
+                    a + b,
+                    a - b,
+                    a * b,
+                    a / b,
+                    b / a,
+                    a / b * 100.0,
+                    b / a * 100.0,
+                    (a - b) / b * 100.0,
+                    (b - a) / a * 100.0,
+                ];
+                steps.into_iter().any(close)
+            })
         })
-    })
+}
+
+/// Half of the last digit `number` is written to: what rounding to it may move a value by.
+fn half_a_digit(number: &str) -> f64 {
+    let decimals = number.split_once('.').map_or(0, |(_, d)| d.len());
+    0.5 * 0.1f64.powi(decimals as i32)
+}
+
+/// Whether `number`, of the sentence `said`, says what `place`, the text its numbers must be in,
+/// gives another way: a number spelled out there ("ninety days"); a year that is one there plus or
+/// less a stated time ("five years" from 2023); or a figure in millions, say, of one there written
+/// in full, or in the units the documents (`all`) say their tables are in ("in thousands").
+fn follows(number: &str, said: &str, place: &str, all: &str) -> bool {
+    spelled(number, said, place)
+        || years_on(number, said, place)
+        || in_units(number, said, place, all)
+}
+
+/// Number words under a hundred: the tens, and the ones below twenty by their value.
+const TENS: [&str; 8] = [
+    "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+];
+const ONES: [&str; 19] = [
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+];
+
+/// A number below a hundred in words, as a pattern matches it ("thirty-six").
+static WORDS: LazyLock<String> = LazyLock::new(|| {
+    let (tens, ones) = (TENS.join("|"), ONES.join("|"));
+    format!(r"(?:{tens})(?:[\s-](?:{ones}))?|{ones}")
+});
+
+/// The value of `word`, digits or a match of `WORDS`.
+fn small(word: &str) -> Option<u32> {
+    if let Ok(n) = word.parse() {
+        return Some(n);
+    }
+    let one = |w: &str| ONES.iter().position(|o| w.eq_ignore_ascii_case(o));
+    let ten = |w: &str| TENS.iter().position(|t| w.eq_ignore_ascii_case(t));
+    let mut parts = word.split(|c: char| c == '-' || c.is_whitespace());
+    let first = parts.next()?;
+    let value = match ten(first) {
+        Some(t) => (t + 2) * 10 + parts.next().and_then(one).map_or(0, |o| o + 1),
+        None => one(first)? + 1,
+    };
+    u32::try_from(value).ok()
+}
+
+/// Whether `place` spells out `number`, a whole one below a hundred, of the same thing as the
+/// sentence `said`: the word after both is one ("90 days", "ninety (90) days", "50%").
+fn spelled(number: &str, said: &str, place: &str) -> bool {
+    static WORD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"(?i)\b({}|[0-9]{{2}})\b\s*(?:\([0-9]{{1,3}}%?\))?[\s-]*(%|[a-z]+)",
+            *WORDS
+        ))
+        .expect("a valid pattern")
+    });
+    let Some(n) = number.parse().ok().filter(|n| (10..100).contains(n)) else {
+        return false;
+    };
+    let after = |c: &Captures| match &c[2] {
+        "%" => "percent".to_owned(),
+        word => word.to_lowercase().trim_end_matches('s').to_owned(),
+    };
+    let digits = |c: &Captures| c[1].starts_with(|c: char| c.is_ascii_digit());
+    let of: Vec<String> = (WORD.captures_iter(said))
+        .filter(|c| &c[1] == number)
+        .map(|c| after(&c))
+        .collect();
+    (WORD.captures_iter(place))
+        .any(|c| !digits(&c) && small(&c[1]) == Some(n) && of.contains(&after(&c)))
+}
+
+/// Whether `number` is a year that lies a time stated in `said` or `place` from a year of either:
+/// "began in 2023" with "a five-year term" gives 2028, and 18 months from 2023 end in 2024 or 2025.
+/// A year apart must be said by `said` itself: most contracts' pages say "one year" somewhere.
+fn years_on(number: &str, said: &str, place: &str) -> bool {
+    static YEAR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b(?:1[89]|2[01])[0-9]{2}\b").expect("a valid pattern"));
+    static TIME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"(?i)\b({}|[0-9]{{1,3}})\s*(?:\([0-9]{{1,3}}\))?[\s-]*(?:[a-z]+\s+)?(year|month)s?\b",
+            *WORDS
+        ))
+        .expect("a valid pattern")
+    });
+    if !YEAR.is_match(number) {
+        return false;
+    }
+    let Ok(year) = number.parse::<u32>() else {
+        return false;
+    };
+    let gaps: Vec<u32> = [said, place]
+        .into_iter()
+        .flat_map(|t| YEAR.find_iter(t))
+        .filter_map(|m| Some(m.as_str().parse::<u32>().ok()?.abs_diff(year)))
+        .filter(|&gap| gap > 0)
+        .collect();
+    let stated = |c: Captures| {
+        let n = small(&c[1])?;
+        Some(match c[2].eq_ignore_ascii_case("year") {
+            true => (n, n),
+            false => (n / 12, n.div_ceil(12)),
+        })
+    };
+    if gaps.is_empty() {
+        return false;
+    }
+    let lies = |text: &str, least: u32| {
+        (TIME.captures_iter(text).filter_map(stated))
+            .any(|(a, z)| (gaps.iter()).any(|&g| g >= least && (g == a || g == z)))
+    };
+    lies(said, 1) || lies(place, 2)
+}
+
+/// Whether `said` gives `number` in thousands, millions, billions or trillions and `place` has it,
+/// to the digits it is written with, in full or in the units `all` says its tables are in.
+fn in_units(number: &str, said: &str, place: &str, all: &str) -> bool {
+    static UNIT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)([0-9][0-9,]*(?:\.[0-9]+)?)[\s-]*(thousand|million|billion|trillion)\b")
+            .expect("a valid pattern")
+    });
+    static TABLES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\bin (thousand|million|billion)s\b").expect("a valid pattern")
+    });
+    static NUMBER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[0-9][0-9,]*(?:\.[0-9]+)?").expect("a valid pattern"));
+    let size = |unit: &str| match unit.to_ascii_lowercase().as_str() {
+        "thousand" => 1e3,
+        "million" => 1e6,
+        "billion" => 1e9,
+        _ => 1e12,
+    };
+    let Some((n, unit)) = (UNIT.captures_iter(said))
+        .find(|c| c[1].replace(',', "") == number)
+        .and_then(|c| Some((number.parse::<f64>().ok()?, size(&c[2]))))
+    else {
+        return false;
+    };
+    let mut scales = vec![1.0];
+    scales.extend(TABLES.captures_iter(all).map(|c| size(&c[1])));
+    scales.sort_by(f64::total_cmp);
+    scales.dedup();
+    (NUMBER.find_iter(place))
+        .filter_map(|m| m.as_str().replace(',', "").parse::<f64>().ok())
+        .any(|x| (scales.iter()).any(|s| (x * s / unit - n).abs() <= half_a_digit(number)))
 }
 
 /// The document (its position in `docs`) and the byte ranges citation `c` names, or why it
@@ -1128,6 +1333,16 @@ mod tests {
         let a = [a];
         let n = |said: &str| check(said, &a, &sections).notes;
         assert_eq!(n(r#""Roman page text" [p. iv]"#), [""; 0]);
+        // A filing's appendix numbers its own pages: "F-3".
+        let mut filing = [doc(0, &["Intro.", "Revenue was 4,210 in all of 2023."])];
+        filing[0].pages[1].label = Some("F-3".into());
+        let quote = r#""Revenue was 4,210 in all of 2023" [p. F-3]"#;
+        let checked = check(quote, &filing, &[]);
+        assert!(
+            checked.ran && checked.notes.is_empty(),
+            "{:?}",
+            checked.notes
+        );
         let across = r#""Results end here and go on""#;
         assert_eq!(n(&format!("{across} [pp. 2-3]")), [""; 0]);
         assert_eq!(n(&format!("{across} [p. 2\u{2013}3]")), [""; 0]);
@@ -1226,6 +1441,49 @@ mod tests {
             on("Rent is $1,200 and the deposit is $2,500.", ""),
             missing("2500")
         );
+    }
+
+    /// A year a stated number of years from one the text has, a month's or a week's amount for the
+    /// year, and a figure written in millions of one the text writes in thousands or in full are the
+    /// text's own; one that is off by anything is not.
+    #[test]
+    fn a_later_year_a_yearly_amount_and_a_figure_in_millions_are_worked_out_too() {
+        let a = [doc(
+            0,
+            &[
+                "The five-year period began in 2023. Rent is $1,200 a month. In thousands, revenue \
+               was 4,210. Assets were 1,234,567,000. Notice is ninety days \
+                (Section 10.29). It renews for one year.",
+            ],
+        )];
+        let on = |answer: &str| {
+            let sentence = format!("{answer} [p. 1].");
+            to_fix(&sentence, &a, "", &[]).len()
+        };
+        for right in [
+            "The five-year period began in 2023 and ends in 2028",
+            "Since 2023, 5 years run to 2028",
+            "Rent is $1,200 a month, or $14,400 a year",
+            "Revenue was $4.21 million",
+            "Revenue was about $4.2 million",
+            "Assets were $1.23 billion",
+            "Notice is 90 days",
+        ] {
+            assert_eq!(on(right), 0, "{right}");
+        }
+        for wrong in [
+            "The five-year period began in 2023 and ends in 2029",
+            "Rent is $1,200 a month, or $15,400 a year",
+            "Revenue was $4.31 million",
+            "Assets were $1.33 billion",
+            "Notice is 60 days",
+            // The page's "ninety" is days, its 10.29 a section, and its "one year" a renewal's.
+            "The deposit is $90",
+            "Notice is 29 days",
+            "The five-year period began in 2024",
+        ] {
+            assert_eq!(on(wrong), 1, "{wrong}");
+        }
     }
 
     /// A cited sentence's numbers are checked on the page it cites, and the note says where a

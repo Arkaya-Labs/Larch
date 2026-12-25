@@ -2604,12 +2604,15 @@ impl AskDocs {
             // A quote or number of the answer that its cited page does not back (C2): the writer,
             // told each, writes it once more, thinking off, before it shows. What it still gets
             // wrong is noted under it.
-            let problems = match source.check {
+            let problems_of = |a: &Answer| match source.check {
                 Some(check) if a.finish != Finish::Length => {
                     check(&cite(a.text.trim(), &request.facts).0, &facts)
                 }
                 _ => Vec::new(),
             };
+            let problems = problems_of(&a);
+            // The retry's turn when its answer is not the one shown, for the log.
+            let mut dropped = None;
             if !problems.is_empty() {
                 log.write(AuditEvent {
                     wall_ms: Some(ms(start)),
@@ -2625,10 +2628,20 @@ impl AskDocs {
                      cite that fact, or say that the documents do not show it.",
                     problems.join("; ")
                 );
-                let again = write(thinking, Some((a.text.trim(), &fix)), log)?;
-                // An empty retry leaves the answer as it was, with its notes.
-                if !again.text.trim().is_empty() {
-                    a = again;
+                // The answer stays as it was unless the retry mends it: one that fails (its prompt
+                // is longer), is empty or cut, or has as many problems is no better, and the check
+                // may be the one that is wrong.
+                match write(thinking, Some((a.text.trim(), &fix)), log) {
+                    Ok(again)
+                        if again.finish != Finish::Length
+                            && !again.text.trim().is_empty()
+                            && problems_of(&again).len() < problems.len() =>
+                    {
+                        a = again;
+                    }
+                    Ok(again) => dropped = Some(again),
+                    Err(SkillError::Engine(e)) if e != EngineError::Cancelled => {}
+                    Err(e) => return Err(e),
                 }
             }
             let max_tokens = answer_params(self.family, thinking, namespace).max_tokens;
@@ -2689,15 +2702,16 @@ impl AskDocs {
                      facts' values are for different things._"
                 ));
             }
+            let last = dropped.as_ref().unwrap_or(&a);
             log.write(AuditEvent {
                 wall_ms: Some(ms(start)),
                 detail: Some(json!({
                     "unknown_citations": unknown,
                     "conflict_sentences_dropped": unfounded,
                     "names_not_cited": missing,
-                    "thinking_tokens": thought(larch, &a),
+                    "thinking_tokens": thought(larch, last),
                 })),
-                ..turn("answer", &a, error)
+                ..turn("answer", last, error)
             })?;
             if missing.is_empty() {
                 text.trim().to_string()

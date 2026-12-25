@@ -418,7 +418,7 @@ fn docx_lines(xml: &str) -> String {
     let (mut out, mut rest, mut in_text, mut cells) = (String::new(), xml, false, 0usize);
     while let Some(open) = rest.find('<') {
         if in_text {
-            out.push_str(&unescape(&rest[..open]));
+            out.push_str(&crate::web::extract::decode(&rest[..open]));
         }
         let Some(close) = rest[open..].find('>') else {
             break;
@@ -451,47 +451,6 @@ fn docx_lines(xml: &str) -> String {
             _ => {}
         }
     }
-    out
-}
-
-/// `text` with XML's five named entities and its character references replaced.
-fn unescape(text: &str) -> String {
-    if !text.contains('&') {
-        return text.to_owned();
-    }
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(at) = rest.find('&') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let Some(end) = rest.find(';') else {
-            break;
-        };
-        let entity = &rest[1..end];
-        let c = match entity {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            _ => (entity.strip_prefix("#x").or(entity.strip_prefix("#X")))
-                .map(|h| u32::from_str_radix(h, 16))
-                .or_else(|| entity.strip_prefix('#').map(str::parse))
-                .and_then(Result::ok)
-                .and_then(char::from_u32),
-        };
-        match c {
-            Some(c) => {
-                out.push(c);
-                rest = &rest[end + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
-        }
-    }
-    out.push_str(rest);
     out
 }
 
@@ -2025,6 +1984,20 @@ mod tests {
         assert_eq!(
             super::docx_lines(xml),
             "Rent\t $1,850 & \"fees\" \u{2014} due\nKept\nafter a break\nFee\t$75 late\nLast <line>\n"
+        );
+    }
+
+    /// A body of bare "&" signs, which no Word file has but a made one may, takes time by its
+    /// length, not by its square (minutes for this one).
+    #[test]
+    fn a_word_body_of_ampersands_reads_in_linear_time() {
+        let xml = format!("<w:p><w:t>{};</w:t></w:p>", "&".repeat(2_000_000));
+        let start = std::time::Instant::now();
+        assert_eq!(super::docx_lines(&xml).len(), 2_000_002);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
         );
     }
 

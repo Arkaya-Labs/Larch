@@ -1873,9 +1873,9 @@ impl Agent {
         if let Some(held) = &mut self.held
             && held.same(&docs, &env)
         {
-            // A refused read keeps the record: the next open may load into that plan again.
-            held.hold(&env, on, unpin_others)
-                .map_err(AgentError::Documents)?;
+            if let Err(e) = held.hold(&env, on, unpin_others) {
+                return self.by_parts(docs, e, &env, on);
+            }
             // A read too slow to wait for left the set to be read by section (`Kind::Large`).
             if held.kind == folio::held::Kind::Large && self.large.is_none() {
                 let note = folio::large_note(&held.docs);
@@ -1887,8 +1887,10 @@ impl Agent {
         if let Some(mut old) = self.held.take() {
             old.release(&env, on, false);
         }
-        let held =
-            folio::held::Held::open(&env, docs, on, unpin_others).map_err(AgentError::Documents)?;
+        let held = match folio::held::Held::open(&env, docs.clone(), on, unpin_others) {
+            Ok(held) => held,
+            Err(e) => return self.by_parts(docs, e, &env, on),
+        };
         let (shown, large) = match held.kind {
             folio::held::Kind::Large => (None, Some(folio::large_note(&held.docs))),
             _ => (Some(held.docs.clone()), None),
@@ -1896,6 +1898,31 @@ impl Agent {
         self.held = Some(held);
         self.frame_documents(shown, large)?;
         self.keep_plan(on);
+        Ok(())
+    }
+
+    /// Leaves `docs`, which the engine could not hold (`why`: its memory is full of other chats'
+    /// documents, say), to ask_docs for this question, as a large set is, and says so: an answer
+    /// from their parts, not an error in place of one or an answer without them. The next question
+    /// tries to hold them again. A stopped read is the caller's to end the turn on; its plan's
+    /// record stays, as the next open may load into that plan again.
+    fn by_parts(
+        &mut self,
+        docs: Vec<folio::Doc>,
+        why: skill::SkillError,
+        env: &folio::held::Env,
+        on: &mut dyn FnMut(AgentEvent),
+    ) -> Result<(), AgentError> {
+        if matches!(why, skill::SkillError::Engine(EngineError::Cancelled)) {
+            return Err(AgentError::Documents(why));
+        }
+        let note = folio::large_note(&docs);
+        self.held = Some(folio::held::Held::by_parts(docs, env));
+        self.frame_documents(None, Some(note))?;
+        on(AgentEvent::Notice(format!(
+            "The documents could not be read whole ({why}), so this question searches them by \
+             section."
+        )));
         Ok(())
     }
 

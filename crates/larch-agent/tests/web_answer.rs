@@ -1548,6 +1548,37 @@ fn a_quote_the_page_does_not_hold_is_written_again_once() {
     assert_eq!(fake.unsaid(), 0);
 }
 
+/// The answer that was written stands when its retry is no better, or fails: the retry is there to
+/// mend it, not to lose it.
+#[test]
+fn a_retry_that_is_worse_or_fails_leaves_the_first_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_tower, found) = site(&[(TOWER, MD, TOWER_PAGE)]);
+    let fake = Fake::new(32768);
+    let first = "The tower is \"212 metres tall\" [1] and \"painted a bright shade of green\" [1].";
+    fake.say(first);
+    fake.say(
+        "It is \"painted a very bright green\" [1] and \"the tallest tower in all the land\" [1].",
+    );
+    let run = read(&fake, tmp.path(), &found, TOWER_QUESTION);
+    assert_eq!(run.answer, first);
+    assert_eq!(
+        notes(&run.markdown),
+        ["_A quote could not be found on page [1]._"]
+    );
+    assert_eq!(fake.unsaid(), 0);
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = Fake::with_template(
+        32768,
+        "{% for m in messages %}{% if 'A check of your answer' in m.content %}\
+         {{ raise_exception('the retry fails') }}{% endif %}{{ m.role }}: {{ m.content }}\n\
+         {% endfor %}",
+    );
+    fake.say(first);
+    let run = read(&fake, tmp.path(), &found, TOWER_QUESTION);
+    assert_eq!(run.answer, first);
+}
+
 /// The notes under a plain answer: its paragraphs in italics.
 fn notes(markdown: &str) -> Vec<&str> {
     (markdown.split("\n\n"))

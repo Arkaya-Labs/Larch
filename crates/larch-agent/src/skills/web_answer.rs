@@ -1016,8 +1016,8 @@ impl WebAnswer {
         let cards = [noted(&cards), snippet_cards].concat();
         // A quote not on the page it cites, or a number on no page, is the reader's to fix once,
         // thinking off and told each, before the answer shows (C2); what it still gets wrong is
-        // noted under it.
-        let mut fixed = false;
+        // noted under it. The first answer, after its count of problems, waits in `first`.
+        let mut first = None;
         let (sources, text, mut notes, quoted, error) = loop {
             let max_tokens =
                 ask_docs::answer_params(self.docs.family, thinking, namespace).max_tokens;
@@ -1146,10 +1146,17 @@ impl WebAnswer {
             } else {
                 None
             };
-            if fixed || problems.is_empty() || a.finish == Finish::Length {
-                break (sources, text, notes, quoted, error);
+            let empty = text.is_empty();
+            let read = (sources, text, notes, quoted, error);
+            // A retry no better than the first answer (as many problems, cut or empty) leaves it
+            // as it was: the check may be the one that is wrong.
+            if let Some((was, kept)) = first {
+                let mended = problems.len() < was && !empty && a.finish != Finish::Length;
+                break if mended { read } else { kept };
             }
-            fixed = true;
+            if problems.is_empty() || a.finish == Finish::Length {
+                break read;
+            }
             log.write(AuditEvent {
                 wall_ms: Some(ms(start)),
                 detail: Some(
@@ -1164,10 +1171,15 @@ impl WebAnswer {
              say that the pages do not show it.",
                 problems.join("; ")
             );
-            match send(thinking, Some((a.text.trim(), &fix)), log)? {
-                Some(again) if !again.text.trim().is_empty() => a = again,
-                // A retry too long for the room, or empty: the answer stands, with its notes.
-                _ => break (sources, text, notes, quoted, error),
+            match send(thinking, Some((a.text.trim(), &fix)), log) {
+                Ok(Some(again)) => {
+                    first = Some((problems.len(), read));
+                    a = again;
+                }
+                Err(e @ SkillError::Engine(EngineError::Cancelled)) => return Err(e),
+                Err(e @ SkillError::Log(_)) => return Err(e),
+                // A retry too long for the room, or one that failed: the answer stands.
+                _ => break read,
             }
         };
         let thinking_tokens = ask_docs::thought(larch, &a);

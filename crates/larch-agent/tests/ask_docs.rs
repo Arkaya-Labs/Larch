@@ -1897,6 +1897,8 @@ fn scripted() -> Larch {
          {{%- elif 'Forget' in messages[0].content %}}{{% for i in range(5000) %}}x{{% endfor %}}\
          {{%- elif 'Question: How much is the rent?' in messages[0].content %}}<cue1>\
          {{%- else %}}<cue0>{{% endif -%}}\
+         {{%- elif 'cannot retry' in messages[1].content and messages|length > 2 %}}\
+         {{{{ raise_exception('the retry fails') }}}}\
          {{%- elif 'at length' in messages[1].content %}}<cue4>\
          {{%- elif 'Say nothing' in messages[1].content %}}<cue5>\
          {{%- elif {disagree} in messages[1].content %}}<cue2>\
@@ -2078,6 +2080,31 @@ fn an_answer_on_a_chats_documents_that_fails_their_check_is_written_once_more() 
         .filter(|e| e.step.as_deref() == Some("answer"))
         .count();
     assert_eq!(answers, 1);
+}
+
+/// A retry that fails (its prompt no longer fits, say) leaves the answer that was written, not an
+/// error in place of it.
+#[test]
+fn an_answer_whose_retry_fails_still_shows() {
+    use larch_agent::folio::{Rep, source};
+    let tmp = tempfile::tempdir().unwrap();
+    let paged = format!("{LEASE}\u{c}Page two.\n");
+    let folder = folder(tmp.path(), &[("lease.md", &paged)]);
+    let other = paged.replace("1,450", "1,540");
+    let docs = [source::doc(0, "lease.md", "sha", Rep::Text, other)];
+    let input = SkillInput {
+        folder: folder.to_str().unwrap().into(),
+        question: "How much is the rent? cannot retry".into(),
+        search: String::new(),
+    };
+    let workers = Workers {
+        max_workers: 3,
+        prefix_cache: false,
+    };
+    let (larch, ctx) = (scripted(), ctx(tmp.path(), &folder));
+    let run = unheld(AskDocs::default()).run_on(&larch, &ctx, workers, &input, &docs);
+    let run = run.expect("the first answer");
+    assert!(run.markdown.contains("$1,450"), "{}", run.markdown);
 }
 
 #[test]

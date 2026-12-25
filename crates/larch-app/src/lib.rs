@@ -1661,15 +1661,23 @@ impl App {
 
     /// Deletes the chat's transcript; refused while a reply is being written.
     pub fn delete_chat(&self, id: &str) -> Result<(), String> {
+        let refused = |st: &State| -> Result<(), String> {
+            if st.busy(id) {
+                return Err(BUSY.into());
+            }
+            // Its worktree would stay on disk with nothing left to decide it; a change made in
+            // place is kept.
+            match st.packet_waits(id) {
+                true => Err(PARKED.into()),
+                false => Ok(()),
+            }
+        };
+        // A chat that stays keeps its read at attach. The state is let go while that read stops:
+        // it takes the state between pages.
+        refused(&*self.inner.ready()?)?;
+        self.inner.stop_preparing(id, None);
         let mut st = self.inner.ready()?;
-        if st.busy(id) {
-            return Err(BUSY.into());
-        }
-        // Its worktree would stay on disk with nothing left to decide it; a change made in
-        // place is kept.
-        if st.packet_waits(id) {
-            return Err(PARKED.into());
-        }
+        refused(&st)?;
         st.codes.remove(id);
         // Closing unlocks the transcript first.
         st.chats.remove(id);
@@ -1767,28 +1775,7 @@ impl App {
         // As `shown` gives it: a folder's trailing separator is no part of the path.
         list.retain(|p| p != Path::new(path));
         self.inner.save_attached(chat_id, &list)?;
-        // A read at attach stops first, between files and pages, and is waited for (`STOPPING`
-        // at most), so it writes nothing of the file after `forget`.
-        let preparing = || {
-            self.inner
-                .preparing
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-        };
-        let stops: Vec<Arc<AtomicBool>> = (preparing().iter())
-            .filter(|(chat, p, _)| chat == chat_id && p == Path::new(path))
-            .map(|(_, _, stop)| stop.clone())
-            .collect();
-        stops.iter().for_each(|s| s.store(true, Ordering::Relaxed));
-        let until = Instant::now() + STOPPING;
-        let running = || {
-            preparing()
-                .iter()
-                .any(|(_, _, s)| stops.iter().any(|t| Arc::ptr_eq(s, t)))
-        };
-        while running() && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        self.inner.stop_preparing(chat_id, Some(Path::new(path)));
         // After the list is saved, which `forget` reads to keep what another chat still holds.
         larch_agent::folio::forget(&self.inner.data, Path::new(path))
             .map_err(|e| format!("cannot forget what the chat read of {path}: {e}"))?;
@@ -2728,6 +2715,25 @@ impl Inner {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             jobs.retain(|(_, _, s)| !Arc::ptr_eq(s, &ours));
+        }
+    }
+
+    /// Stops the chat's reads at attach (`prepare`), of `path` alone when one is given, and waits
+    /// for them (`STOPPING` at most), so they write nothing of the documents after what the chat
+    /// read of them is deleted. A read stops between files and pages, and takes the state between
+    /// pages: call this without it.
+    fn stop_preparing(&self, chat_id: &str, path: Option<&Path>) {
+        let preparing = || (self.preparing.lock()).unwrap_or_else(PoisonError::into_inner);
+        let stops: Vec<Arc<AtomicBool>> = (preparing().iter())
+            .filter(|(chat, p, _)| chat == chat_id && path.is_none_or(|path| p == path))
+            .map(|(_, _, stop)| stop.clone())
+            .collect();
+        stops.iter().for_each(|s| s.store(true, Ordering::Relaxed));
+        let until = Instant::now() + STOPPING;
+        let running =
+            || (preparing().iter()).any(|(_, _, s)| stops.iter().any(|t| Arc::ptr_eq(s, t)));
+        while running() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 

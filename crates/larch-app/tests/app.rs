@@ -2504,6 +2504,33 @@ fn an_attached_document_is_read_before_any_question() {
     assert_eq!(record[0].letter, "A");
 }
 
+/// A chat deleted while what is attached is still being read: the read stops, and nothing of the
+/// documents is written after the chat is gone.
+#[test]
+fn deleting_a_chat_stops_the_read_of_its_documents() {
+    let dir = Temp::new();
+    let app = App::new(dir.0.clone(), CPU, |_| {}).unwrap();
+    let id = app.new_chat(None).unwrap();
+    let papers = dir.0.join("papers");
+    fs::create_dir(&papers).unwrap();
+    let text = "Rent is $1,200 a month.\n".repeat(40_000);
+    for i in 0..20 {
+        fs::write(papers.join(format!("{i:02}.md")), &text).unwrap();
+    }
+    app.attach(&id, papers.to_str().unwrap()).unwrap();
+    let extracts = || fs::read_dir(dir.0.join("agent/extract")).map_or(0, |d| d.count());
+    let end = Instant::now() + DEADLINE;
+    while extracts() == 0 {
+        assert!(Instant::now() < end, "the read never began");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    app.delete_chat(&id).unwrap();
+    // Longer than the read took to write its first file, several times over.
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(extracts(), 0);
+    assert!(!larch_agent::folio::source::record_at(&dir.0, &id).exists());
+}
+
 #[test]
 fn detaching_a_file_forgets_what_the_chat_read_of_it_and_deleting_the_chat_its_record() {
     use larch_agent::folio::{source, store};
