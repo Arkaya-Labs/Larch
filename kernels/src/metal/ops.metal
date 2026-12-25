@@ -3751,7 +3751,7 @@ template [[host_name("vv_attn_q8")]] kernel decltype(attn_one<true>) attn_one<tr
 // consecutive q rows of one sequence (staged once as f16) and walks the positions they see one pool block
 // (ATTN_FLASH_BLOCK slots, which for one kv head are kv_heads * hd halves apart) at a time, reading K and V in
 // place: S = Q K^T and O += P V are MPP matmul2d with f32 accumulate, and the online softmax between them is f32
-// through threadgroup memory (P is rounded to f16 for its multiply, which ops.cpp's attn_prefill tolerance allows).
+// through threadgroup memory (P is staged as f16, times ATTN_P_SCALE).
 // DK is head_dim rounded up to 64, 128 or 256 (in tiles of ATTN_FLASH_ROWS256 rows). Tile x counts the sequences'
 // row tiles in order; the host launches an upper bound, and the tiles past the last return at once.
 template <int DK>
@@ -3840,7 +3840,7 @@ kernel void attn_flash(bytes_in q [[buffer(0)]], device half* kp [[buffer(1)]], 
     for (uint c = 0; c < CPT; ++c) {
       const float e = exp(x[c] - mn);
       sum += e;
-      ps[r * LP + CPT * part + c] = half(e);
+      ps[r * LP + CPT * part + c] = half(e * ATTN_P_SCALE);
     }
     for (ushort o_ = 1; o_ < TPR; o_ *= 2) sum += simd_shuffle_xor(sum, o_);
     l = l * corr + sum;
@@ -3858,7 +3858,7 @@ kernel void attn_flash(bytes_in q [[buffer(0)]], device half* kp [[buffer(1)]], 
     pv.run(pt, vt, o);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);  // every thread's last read of rescale is done before l
-  if (part == 0) rescale[r] = l;
+  if (part == 0) rescale[r] = l * ATTN_P_SCALE;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
   for (uint16_t i = 0; i < o.get_capacity(); ++i) {
@@ -3974,7 +3974,7 @@ kernel void attn_flash_q8(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], b
     for (uint c = 0; c < CPT; ++c) {
       const float e = exp(x[c] - mn);
       sum += e;
-      ps[r * LP + CPT * part + c] = half(e);
+      ps[r * LP + CPT * part + c] = half(e * ATTN_P_SCALE);
     }
     for (ushort o_ = 1; o_ < TPR; o_ *= 2) sum += simd_shuffle_xor(sum, o_);
     l = l * corr + sum;
@@ -3992,7 +3992,7 @@ kernel void attn_flash_q8(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], b
     pv.run(pt, vt, o);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);  // every thread's last read of rescale is done before l
-  if (part == 0) rescale[r] = l;
+  if (part == 0) rescale[r] = l * ATTN_P_SCALE;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
   for (uint16_t i = 0; i < o.get_capacity(); ++i) {
@@ -4011,8 +4011,8 @@ template [[host_name("vv_attn_flash256_q8")]] kernel decltype(attn_flash_q8<256>
 // rows need not match decode bit for bit (larch.h). Threadgroup (unit x split, tile): tile counts the sequences' tiles
 // of RT = BR / ATTN_GROUP span rows in order (the host launches an upper bound, and the tiles past the last return at
 // once); unit is a kv head's group of up to ATTN_GROUP q heads (head_group). Its BR fused rows are (span row j, head
-// g) at j * ATTN_GROUP + g, so S = Q K^T and O += P V (MPP matmul2d with f32 accumulate, P rounded to f16 for its
-// multiply as attn_flash's) read each pool block's K and V once for every row and head of the tile, as Splash's
+// g) at j * ATTN_GROUP + g, so S = Q K^T and O += P V (MPP matmul2d with f32 accumulate, P staged as attn_flash's,
+// f16 times ATTN_P_SCALE) read each pool block's K and V once for every row and head of the tile, as Splash's
 // paged and draft attention do. Row j of sequence s sits at p = start[s] + j and keeps larch_attn's positions: those
 // before start[s], then the span rows i <= j, or with a.masked those whose bit i its mask entry sets; with a.window
 // only positions p' with p - p' < window. The split takes a contiguous share of the blocks the tile sees and writes
@@ -4149,7 +4149,7 @@ kernel void attn_span(bytes_in q [[buffer(0)]], device half* kp [[buffer(1)]], d
     for (uint c = 0; c < CPT; ++c) {
       const float e = any ? exp(x[c] - mn) : 0.0f;
       sum += e;
-      ps[r * 2 * LS + part + TPR * c] = half(e);
+      ps[r * 2 * LS + part + TPR * c] = half(e * ATTN_P_SCALE);
     }
     for (ushort o_ = 1; o_ < TPR; o_ *= 2) sum += simd_shuffle_xor(sum, o_);
     l = l * corr + sum;
@@ -4172,7 +4172,8 @@ kernel void attn_span(bytes_in q [[buffer(0)]], device half* kp [[buffer(1)]], d
     if (!o.is_valid_element(i)) continue;
     const auto at_i = o.get_multidimensional_index(i);
     const uint row = uint(at_i[1]), d = uint(at_i[0]), rj = row / G, rg = row % G;
-    if (rj < rows && rg < h.ng && d < a.hd) share(partial, a, first + j0 + rj, h.h0 + rg, split)[2 + d] = o[i];
+    if (rj < rows && rg < h.ng && d < a.hd)
+      share(partial, a, first + j0 + rj, h.h0 + rg, split)[2 + d] = o[i] / ATTN_P_SCALE;
   }
 }
 // _n: a block a step (LARCH_METAL_SPAN_WIDE=0), for A/B timing.
@@ -4333,7 +4334,7 @@ kernel void attn_span_q8(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], by
     for (uint c = 0; c < CPT; ++c) {
       const float e = any ? exp(x[c] - mn) : 0.0f;
       sum += e;
-      ps[r * 2 * LS + part + TPR * c] = half(e);
+      ps[r * 2 * LS + part + TPR * c] = half(e * ATTN_P_SCALE);
     }
     for (ushort o_ = 1; o_ < TPR; o_ *= 2) sum += simd_shuffle_xor(sum, o_);
     l = l * corr + sum;
@@ -4371,7 +4372,8 @@ kernel void attn_span_q8(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], by
     if (!o.is_valid_element(i)) continue;
     const auto at_i = o.get_multidimensional_index(i);
     const uint row = uint(at_i[1]), d = uint(at_i[0]), rj = row / G, rg = row % G;
-    if (rj < rows && rg < h.ng && d < a.hd) share(partial, a, first + j0 + rj, h.h0 + rg, split)[2 + d] = o[i];
+    if (rj < rows && rg < h.ng && d < a.hd)
+      share(partial, a, first + j0 + rj, h.h0 + rg, split)[2 + d] = o[i] / ATTN_P_SCALE;
   }
 }
 template [[host_name("vv_attn_span64_q8")]] kernel decltype(attn_span_q8<64>) attn_span_q8<64>;
@@ -4384,9 +4386,10 @@ template [[host_name("vv_attn_span256_q8")]] kernel decltype(attn_span_q8<256>) 
 // keeps their Q (f16) and O (f32) in 8x8 matrices. Per pool block the threads stage its K and V slots in
 // threadgroup memory, zero past the last slot the tile sees and past head_dim (so P's zeros never meet garbage
 // rows), then each simdgroup on its own: S = Q K^T, the online softmax of its rows (4 lanes a row), O = diag(corr) O
-// + P V. P is rounded to f16 for its multiply, as attn_flash does. Our CUDA attn_prefill_tc_k's shape. At DK 256
-// (Qwen 3.5's full attention) K and V take turns in one block's space and Q's tile loads in two halves, which
-// keeps the threadgroup memory near 16 KB.
+// + P V. P stays f32, as S. O's product with diag(corr) reads every row of the simdgroup for each, so a row whose
+// scores are NaN keeps P and corr 0 there, and its l alone, NaN, makes its output NaN. Our CUDA attn_prefill_tc_k's
+// shape. At DK 256 (Qwen 3.5's full attention) K and V take turns in one block's space and Q's tile loads in two
+// halves, which keeps the threadgroup memory near 16 KB.
 // With Q8 it reads q8_0 pages: Q, K and V stage in f32 (flash_stage), so S and P V meet the decoded values (f16, as
 // kv_pages<true> reads them) without a further rounding; threadgroup memory stays under 23 KB at each DK.
 template <int DK, bool Q8>
@@ -4416,10 +4419,10 @@ kernel void attn_flash_sg(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], b
   threadgroup T4 kv4[KVN * L / 4];  // a block's K slots then (not SPLIT) its V slots; Q's tile before the first
   threadgroup T* kvs = (threadgroup T*)kv4;
   threadgroup float sb[ATTN_FLASH_SG * 8 * LS];  // a simdgroup's 8 rows of S, then of O on the way out
-  threadgroup half pb[ATTN_FLASH_SG * 8 * LP];   // a simdgroup's 8 rows of P
-  threadgroup float db[ATTN_FLASH_SG * 64];      // a simdgroup's diag(corr), then diag(1 / l)
+  threadgroup float pb[ATTN_FLASH_SG * 8 * LP];  // a simdgroup's 8 rows of P
+  threadgroup float db[ATTN_FLASH_SG * 64];      // a simdgroup's diag(corr), then its rows' 1 / l on the diagonal
   threadgroup float* ss = sb + sg * 8 * LS;
-  threadgroup half* ps = pb + sg * 8 * LP;
+  threadgroup float* ps = pb + sg * 8 * LP;
   threadgroup float* dg = db + sg * 64;
   static_assert(QR <= KVN, "a pass of Q's tile fits the K and V space");
   simdgroup_matrix<T, 8, 8> qm[D8];
@@ -4501,13 +4504,13 @@ kernel void attn_flash_sg(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], b
     for (uint c = 0; c < 4; ++c) {
       const float e = exp(x[c] - mn);
       sum += e;
-      ps[rr * LP + 4 * part + c] = half(e);
+      ps[rr * LP + 4 * part + c] = isnan(e) ? 0.0f : e;
     }
     sum += simd_shuffle_xor(sum, ushort(1));
     sum += simd_shuffle_xor(sum, ushort(2));
     l = l * corr + sum;
     m = mn;
-    if (part == 0) dg[rr * 9] = corr;
+    if (part == 0) dg[rr * 9] = isnan(corr) ? 0.0f : corr;
     simdgroup_barrier(mem_flags::mem_threadgroup);
     if (!simd_all(corr == 1.0f)) {  // rarer as the rows' maxima settle
       simdgroup_float8x8 dm;
@@ -4536,7 +4539,7 @@ kernel void attn_flash_sg(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], b
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     threadgroup const T* vs = kvs + (SPLIT ? 0 : BT * L);
-    simdgroup_half8x8 pm0, pm1;
+    simdgroup_float8x8 pm0, pm1;
     simdgroup_load(pm0, ps, LP);
     simdgroup_load(pm1, ps + 8, LP);
     for (uint d = 0; d < D8; ++d) {
@@ -4550,15 +4553,13 @@ kernel void attn_flash_sg(bytes_in q [[buffer(0)]], bytes_in kp [[buffer(1)]], b
   simdgroup_barrier(mem_flags::mem_threadgroup);  // every lane's last read of dg
   if (part == 0) dg[rr * 9] = 1.0f / l;
   simdgroup_barrier(mem_flags::mem_threadgroup);
-  simdgroup_float8x8 dm;
-  simdgroup_load(dm, dg, 8);
   for (uint d = 0; d < D8; ++d) {
-    simdgroup_multiply(om[d], dm, om[d]);
     simdgroup_store(om[d], ss, 8);
     simdgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = lane; i < 64; i += 32) {
       const uint row = 8 * sg + i / 8, dd = 8 * d + i % 8;
-      if (row < rows && dd < a.hd) ((device half*)(out + u64(first + j0 + row) * a.out_rs))[h * a.hd + dd] = half(ss[i]);
+      if (row < rows && dd < a.hd)
+        ((device half*)(out + u64(first + j0 + row) * a.out_rs))[h * a.hd + dd] = half(ss[i] * dg[i / 8 * 9]);
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
   }

@@ -1004,6 +1004,72 @@ static void attn_prefill_flash() {
         "attn_prefill with q_lens past q's rows writes past out");
 }
 
+// A softmax tail far below its max still counts (larch.h: f32 sums): position 0 of `past` holds `gap` nats more score
+// than every other and a zero value, the others value 16, so each output is 16 times the tail's mass, past x e^-gap
+// over the sum: 1.3e-4 at 20 nats, still a normal f16. A weight kept as f16 beside the max's 1 is 0 from 17.4 nats
+// and loses bits from 9.7. Prefill's tiles, larch_attn's span and decode, over f16 and q8_0 pages.
+static void attn_tail_weights() {
+  constexpr uint32_t blocks = 256, hd = 64;
+  constexpr int64_t past = blocks * 16, rows = 32, heads = 2;
+  std::vector<int32_t> order(blocks);
+  std::iota(order.begin(), order.end(), 0);
+  std::vector<int32_t> orders, seen;
+  for (int64_t r = 0; r < rows; ++r) {
+    orders.insert(orders.end(), order.begin(), order.end());
+    seen.push_back(int32_t(past - rows + r + 1));
+  }
+  const both table = up(ints({1, blocks}, order)), start = up(ints({1}, {int32_t(past - rows)})),
+             len = up(ints({1}, {int32_t(rows)})), tables = up(ints({rows, blocks}, orders)), lens = up(ints({rows}, seen));
+  host qh = make(LARCH_F16, {rows, heads, hd});
+  std::fill(qh.data.begin(), qh.data.end(), uint8_t(0));
+  const uint16_t one = to_h(1);
+  for (int64_t i = 0; i < rows * heads; ++i) std::memcpy(&qh.data[size_t(i * hd) * 2], &one, 2);
+  const both q = up(qh);
+  for (const bool q8 : {false, true}) {
+    for (const float gap : {12.0f, 17.4f, 20.0f}) {
+      // Slot values repeat along head_dim, so a q8_0 block is a scale and 32 equal codes; the sink's key has only its
+      // first element set.
+      host k = q8 ? make(LARCH_Q8_0, {past * hd / 32, 32}) : make(LARCH_F16, {past * hd}), v = k;
+      std::fill(k.data.begin(), k.data.end(), uint8_t(0));
+      std::fill(v.data.begin(), v.data.end(), uint8_t(0));
+      if (q8) {
+        const uint16_t kd = to_h(gap / 127), vd = to_h(0.25f);
+        std::memcpy(&k.data[0], &kd, 2);
+        k.data[2] = 127;
+        for (int64_t b = hd / 32; b < past * hd / 32; ++b) {
+          std::memcpy(&v.data[size_t(b) * 34], &vd, 2);
+          std::fill_n(&v.data[size_t(b) * 34 + 2], 32, uint8_t(64));
+        }
+      } else {
+        const uint16_t kv = to_h(gap), vv = to_h(16);
+        std::memcpy(&k.data[0], &kv, 2);
+        for (int64_t i = hd; i < past * hd; ++i) std::memcpy(&v.data[size_t(i) * 2], &vv, 2);
+      }
+      const both kb = up(k, 0), vb = up(v, 0);
+      larch_kv_pool pool[2];
+      for (int i = 0; i < 2; ++i)
+        pool[i] = {kb.t[i].buf, vb.t[i].buf, blocks, 16, 1, 1, hd, q8 ? LARCH_Q8_0 : LARCH_F16, 0};
+      const std::string name = std::string("attention tail ") + (q8 ? "q8_0" : "f16") + ", " +
+                               std::to_string(gap).substr(0, 4) + " nats below the max: ";
+      const both p = up(make(LARCH_F16, {rows, heads, hd})), a = up(make(LARCH_F16, {rows, heads, hd})),
+                 d = up(make(LARCH_F16, {rows, heads, hd}));
+      run(name + "prefill", [&](int i) {
+        return larch_attn_prefill(sides[i].s, &q.t[i], &pool[i], &table.t[i], &start.t[i], &len.t[i], 1, &p.t[i]);
+      });
+      same(name + "prefill", p, 2e-3, 1e-3);
+      run(name + "span", [&](int i) {
+        return larch_attn(sides[i].s, &q.t[i], &pool[i], &table.t[i], &start.t[i], &len.t[i], nullptr, nullptr, 0, 0,
+                          1, &a.t[i]);
+      });
+      same(name + "span", a, 2e-3, 1e-3);
+      run(name + "decode", [&](int i) {
+        return larch_attn_decode(sides[i].s, &q.t[i], &pool[i], &tables.t[i], &lens.t[i], 0, 1, &d.t[i]);
+      });
+      same(name + "decode", d, 2e-3, 1e-3);
+    }
+  }
+}
+
 // q8_0 pages (larch.h larch_kv_pool): a pool of n_blocks blocks of 16 slots over 2 layers, used at layer 1, of
 // random blocks (each an f16 scale and 32 random int8), the same bytes on both sides.
 static pool2 make_pool_q8(uint32_t n_blocks, uint32_t kv_heads, uint32_t hd) {
@@ -1642,6 +1708,7 @@ static void run_compare() {
   mmvq_zero_rows();
   attn_decode_splits();
   attn_prefill_flash();
+  attn_tail_weights();
   kv_q8();
   wide_heads();
   gdn_chunks();

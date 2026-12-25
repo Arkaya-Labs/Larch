@@ -348,6 +348,10 @@ struct proj_args {
 #define ATTN_FLASH_ROWS256 16
 #define ATTN_FLASH_SG 4
 #define ATTN_FLASH_BLOCK 16
+/// The tensor kernels' P (a softmax weight over its row's max, 0 to 1) is an f16 tensor. Times 2^15 it keeps f16's 11
+/// bits down to 29 log2 below the max and is 0 only past 40 (unscaled: 14 and 25), so a long context's many small
+/// weights still count; the sums carry the scale until they are divided by the row's total, or stored.
+#define ATTN_P_SCALE 32768.0f
 #define ATTN_FEW_ROWS 16  // attn_prefill calls of at most this many rows take split-K (backend.mm)
 
 /// Span attention (vv_attn_span, larch_attn at splits 0 or with a window): a threadgroup fuses ATTN_FLASH_ROWS
