@@ -376,7 +376,10 @@ fn a_join_keeps_every_number_as_its_step_wrote_it() {
         ("tracking", "9400111899223100001234"),
         ("version", "3.10"),
         ("iban", r#"{"digits": 370400440532013000123456}"#),
-        ("plain", r#"{"note": "3.10 \"at\" 9400111899223100001234", "n": [1, -2.5]}"#),
+        (
+            "plain",
+            r#"{"note": "3.10 \"at\" 9400111899223100001234", "n": [1, -2.5]}"#,
+        ),
     ];
     let ids = results.map(|(id, _)| id);
     let mut nodes: Vec<Node> = (ids.iter())

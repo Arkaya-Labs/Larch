@@ -888,10 +888,7 @@ fn reply_bytes(reply: &Response) -> serde_json::Result<Vec<u8>> {
 /// Settles, as one that did not happen, each effect an earlier start left unresolved that `driver`
 /// says only read. A run with an unresolved effect can be neither resumed nor deleted, and nobody
 /// can look up whether a page was read. Its run stays as it was: the user retries it.
-fn settle_reads(
-    actor: &ActorHandle,
-    driver: &dyn crate::execution::Driver,
-) -> Result<(), String> {
+fn settle_reads(actor: &ActorHandle, driver: &dyn crate::execution::Driver) -> Result<(), String> {
     use crate::types::{EffectStatus, RunStatus};
     for run in actor.list()? {
         // The states `ReconcileEffect` takes; no attempt is live yet.

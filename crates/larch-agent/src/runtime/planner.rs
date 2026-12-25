@@ -381,13 +381,27 @@ pub fn parse_initial_execution(
     let inline =
         serde_json::from_str::<serde_json::Value>(response).is_ok_and(|v| v.get("nodes").is_some());
     let invalid = |e: serde_json::Error| format!("invalid planning response: {e}");
-    let proposal: ProposedExecution = if inline {
+    let mut proposal: ProposedExecution = if inline {
         serde_json::from_str::<InlineExecution>(response)
             .map_err(invalid)?
             .try_into()?
     } else {
         serde_json::from_str(response).map_err(invalid)?
     };
+    // A tool step's arguments name the steps whose results they take (`{{id}}`), and a step gets
+    // only those it depends on: with one the planner left out, the braces themselves were sent.
+    let ids: BTreeSet<String> = (proposal.graph.nodes.iter().map(|n| n.id.clone())).collect();
+    for node in &mut proposal.graph.nodes {
+        let activity = (proposal.activities.get(&node.id)).filter(|a| a.kind == TOOL_STEP);
+        if let Some(arguments) = activity.and_then(|a| a.payload.get("arguments")) {
+            super::driver::filled(arguments.clone(), &mut |id| {
+                if ids.contains(id) && !node.depends_on.iter().any(|d| d == id) {
+                    node.depends_on.push(id.into());
+                }
+                None
+            });
+        }
+    }
     let graph = initial(definition, proposal.graph, max_nodes)?;
     if graph
         .nodes
@@ -492,7 +506,7 @@ pub fn generate_initial_execution<A: crate::runtime::inference::Admission>(
             "planner requires finite limits, activity kinds, and no unmanaged tools".into(),
         );
     }
-    let system = &execution_system(allowed_kinds, max_nodes, &[], &[]);
+    let system = &super::driver::dated(&execution_system(allowed_kinds, max_nodes, &[], &[]));
     let params = constrained(params, allowed_kinds, max_nodes, &[])?;
     let kinds = serde_json::to_string(allowed_kinds).map_err(|e| e.to_string())?;
     let packet = super::context::ContextPacket::fit_for_session(
@@ -674,7 +688,12 @@ impl LarchPlanner {
             }
         }
         let tools: Vec<String> = by_grant.values().flatten().cloned().collect();
-        let system = &execution_system(&self.allowed_kinds, self.max_nodes, &tools, &writes);
+        let system = &super::driver::dated(&execution_system(
+            &self.allowed_kinds,
+            self.max_nodes,
+            &tools,
+            &writes,
+        ));
         let params = constrained(
             self.params.clone(),
             &self.allowed_kinds,
@@ -795,14 +814,28 @@ impl LarchPlanner {
         let answer = match answer {
             Ok(answer) => answer,
             Err(error) => {
-                actor.execute(
-                    run_id.into(),
-                    CommandEnvelope {
-                        id: format!("recover:{attempt_id}"),
-                        expected_revision: current.revision,
-                        command: Command::Recover,
-                    },
-                )?;
+                // What a budgeted attempt spent before the error is unknown, which only `Recover`
+                // settles; it keeps no reason.
+                if budgeted {
+                    actor.execute(
+                        run_id.into(),
+                        CommandEnvelope {
+                            id: format!("recover:{attempt_id}"),
+                            expected_revision: current.revision,
+                            command: Command::Recover,
+                        },
+                    )?;
+                } else {
+                    fail_attempt(
+                        actor,
+                        run_id,
+                        &attempt_id,
+                        epoch,
+                        current.revision,
+                        &error,
+                        false,
+                    )?;
+                }
                 return Err(error);
             }
         };

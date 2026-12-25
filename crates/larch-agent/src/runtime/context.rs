@@ -42,7 +42,7 @@ impl ContextPacket {
         // as its value: as a string it was escaped again, every quote and newline of its text
         // twice over, which the model read as `\\\"` and paid for in context.
         let artifacts: Vec<serde_json::Value> = (self.artifacts.iter())
-            .map(|a| serde_json::from_str(a).unwrap_or_else(|_| a.as_str().into()))
+            .map(|a| larch_task::reducer::as_json(a))
             .collect();
         serde_json::json!({"goal":self.goal,"acceptance":self.acceptance,
             "untrusted_artifacts":artifacts,"untrusted_history":self.history})
