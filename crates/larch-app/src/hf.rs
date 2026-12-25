@@ -1743,6 +1743,17 @@ mod tests {
     }
 
     #[test]
+    fn cancel_ends_the_check_of_a_finished_file() {
+        let file = std::env::temp_dir().join(format!("larch-hash-file-{}", std::process::id()));
+        fs::write(&file, "gguf").unwrap();
+        let checked = [false, true].map(|stop| hash_file(&file, &AtomicBool::new(stop)));
+        fs::remove_file(&file).unwrap();
+        let whole = larch::bench::hex(&larch::bench::sha256(b"gguf"));
+        assert!(matches!(&checked[0], Ok(sha256) if *sha256 == whole));
+        assert!(matches!(checked[1], Err(Stop::Cancelled)));
+    }
+
+    #[test]
     fn finished_parts_are_recorded_in_the_model_index() {
         let data = std::env::temp_dir().join(format!("larch-model-index-{}", std::process::id()));
         fs::create_dir(&data).unwrap();

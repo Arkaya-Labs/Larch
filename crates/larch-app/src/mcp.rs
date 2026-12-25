@@ -1636,6 +1636,13 @@ for line in sys.stdin:
         assert!(!commit_sign_in(&h.entries, "r", began, || unreachable!()));
     }
 
+    #[test]
+    fn asking_for_one_more_scope_keeps_those_given() {
+        assert_eq!(with_scopes("write", "read list"), "write read list");
+        assert_eq!(with_scopes("read write", " read"), "read write");
+        assert_eq!(with_scopes("write", ""), "write");
+    }
+
     /// Waits for `done`, at most `secs` seconds; whether it came.
     fn within(secs: u64, done: impl Fn() -> bool) -> bool {
         let end = std::time::Instant::now() + Duration::from_secs(secs);
