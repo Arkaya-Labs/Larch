@@ -103,7 +103,7 @@
         if ($terminal) { & $exe install --bootstrap @pass }
         $result = $LASTEXITCODE
     } catch {
-        if ($comingSoon) { [Console]::Error.WriteLine("larch setup: Larch for Windows is coming soon; this release does not include it. See https://github.com/$repo") } else { [Console]::Error.WriteLine('larch setup: download or verification failed; check the release source and retry') }
+        if ($comingSoon) { [Console]::Error.WriteLine("larch setup: Larch for Windows is coming soon; this release does not include it. See https://github.com/$repo") } else { [Console]::Error.WriteLine("larch setup: $($_.Exception.GetBaseException().Message); check the connection and retry") }
         $result = 1
     } finally {
         Remove-Item -LiteralPath $temp -Recurse -Force

@@ -54,6 +54,8 @@ trap 'rm -r -- "$temp"' EXIT
 # The one place the release repository is named here.
 repo=Arkaya-Labs/Larch
 api=https://api.github.com/repos/$repo
+# A dropped connection or a busy server is tried again before the install stops.
+retry=(--retry 3 --connect-timeout 30)
 get() {
   local url=$1 dest=$2 accept=$3
   if [ -n "${LARCH_RELEASES_TOKEN:-}" ]; then
@@ -61,16 +63,16 @@ get() {
     # Config arrives on stdin, so the credential is never a file or a command argument.
     local redirect
     redirect=$(printf 'header = "Authorization: Bearer %s"\n' "$LARCH_RELEASES_TOKEN" |
-      curl --config - --fail --silent --show-error --proto '=https' \
+      curl --config - "${retry[@]}" --fail --silent --show-error --proto '=https' \
         --user-agent larch-setup-bootstrap --header "Accept: $accept" --output "$dest" \
         --write-out '%{redirect_url}' "$url")
     if [ -n "$redirect" ]; then
       case "$redirect" in https://*) ;; *) fail 'release redirect must use HTTPS' ;; esac
-      curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+      curl "${retry[@]}" --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
         --user-agent larch-setup-bootstrap --header "Accept: $accept" --output "$dest" "$redirect"
     fi
   else
-    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    curl "${retry[@]}" --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
       --user-agent larch-setup-bootstrap --header "Accept: $accept" --output "$dest" "$url"
   fi
 }
