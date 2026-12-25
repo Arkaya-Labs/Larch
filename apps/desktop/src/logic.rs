@@ -1348,6 +1348,8 @@ pub fn md_blocks(text: &str) -> Vec<Block> {
             continue;
         }
         if let Some((ch, n, lang)) = fence(t) {
+            // The indent of the list step it stands under is not the code's.
+            let indent = &t[..t.len() - t.trim_start().len()];
             let mut j = i + 1;
             let mut body = Vec::new();
             while j < lines.len() {
@@ -1355,7 +1357,8 @@ pub fn md_blocks(text: &str) -> Vec<Block> {
                 if l.len() >= n && l.bytes().all(|b| b == ch) {
                     break;
                 }
-                body.push(lines[j]);
+                let same = (lines[j].chars().zip(indent.chars())).take_while(|(a, b)| a == b);
+                body.push(&lines[j][same.map(|(c, _)| c.len_utf8()).sum()..]);
                 j += 1;
             }
             let body = body.join("\n");
@@ -2644,6 +2647,22 @@ mod tests {
                 "{open}"
             );
         }
+    }
+
+    /// Code under a list step loses the step's indent, so a copy runs; its own indent stays.
+    #[test]
+    fn code_in_a_list_step_loses_the_steps_indent() {
+        let b = md_blocks(
+            "- a\n\n  ```py\n  def f():\n      return 1\n\n short\n  ```\n```\n  kept\n```",
+        );
+        let code = |b: &Block| match b {
+            Block::Code { body, .. } => body.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(code(&b[1]), "def f():\n    return 1\n\nshort");
+        assert_eq!(code(&b[2]), "  kept");
+        assert_eq!(code(&md_blocks("\t```\n\tx\n\t\ty")[0]), "x\n\ty");
+        assert_eq!(code(&md_blocks("\u{3000}```\n\u{3001}x")[0]), "\u{3001}x");
     }
 
     /// Price levels are text, in a line and as a legend's lines; a formula beside them still
