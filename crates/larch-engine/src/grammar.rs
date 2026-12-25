@@ -19,9 +19,10 @@ use serde_json::{Map, Value};
 use crate::sample::{Row, sample, top};
 use crate::{MAX_SCORE_IDS, SampledToken, SamplingParams};
 
-/// The DFA's (and its determinization's) memory limit; a pattern past it is refused. 64 MiB: the
-/// app's chat-title pattern is about 17 MB alone and 33.8 MB inside Inkling 2's message tags
-/// (`Runtime::framed`), so at 32 MiB every Inkling title failed ("invalid request 21").
+/// The DFA's (and its determinization's) memory limit; a pattern past it is refused. 64 MiB: a
+/// pattern that repeats a Unicode class is large (the app's first one for chat titles was 17 MB
+/// alone and 33.8 MB inside Inkling 2's message tags, `Runtime::framed`), so at 32 MiB every
+/// Inkling title failed ("invalid request 21").
 const DFA_LIMIT: usize = 64 << 20;
 /// Whitespace between JSON tokens: one space, or one newline and at most 16 spaces of indent, so
 /// a model cannot loop on whitespace.
