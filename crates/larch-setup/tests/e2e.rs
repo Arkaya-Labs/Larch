@@ -338,7 +338,8 @@ const LARCH_DIRS: [&str; 9] = [
     "runtime-service",
     "mcp-logs",
 ];
-const LARCH_FILES: [&str; 8] = [
+const LARCH_FILES: [&str; 9] = [
+    "hf-token.json",
     "mcp.json.bad",
     "desktop.json.bad",
     "settings.json",
@@ -463,6 +464,121 @@ fn purge_asks_once_and_deletes_only_the_files_its_plan_named() {
     }
     assert!(!data.exists(), "data directory left behind");
 }
+/// Installs, then stops an uninstall part way, as closing the installer window does.
+fn stopped_uninstall() -> Fixture {
+    let f = Fixture::new();
+    f.initial();
+    f.good(&["install", "--cli", "--app", "--flavour", FLAVOUR, "--yes"]);
+    let out = f
+        .command(&["uninstall", "--yes"])
+        .env("LARCH_SETUP_CRASH_AT", "1")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(f.root.join("journal.json").exists());
+    f
+}
+/// The next command finishes a stopped uninstall to the end: no empty record that reads as
+/// "installed" stays, whichever command it is.
+#[test]
+fn a_stopped_uninstall_is_finished_by_the_next_command() {
+    let f = stopped_uninstall();
+    let out = f.good(&["recover", "--json"]);
+    assert_eq!(lines(&out), [serde_json::Value::Null]);
+    assert!(!f.root.join("receipt.json").exists());
+    assert!(!f.root.join("cli").exists() && !f.root.join("manifest.json").exists());
+
+    let f = stopped_uninstall();
+    f.good(&["uninstall", "--yes"]);
+    assert_eq!(files_under(&f.root), [""; 0]);
+
+    // From the installed setup, whose own file the rest of the uninstall deletes.
+    #[cfg(unix)]
+    {
+        let f = stopped_uninstall();
+        let out = f
+            .command_at(installed_setup(&f), &["uninstall", "--yes"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        assert!(!f.root.exists(), "install root left behind");
+    }
+
+    let f = stopped_uninstall();
+    let out = f.run(&["repair", "--yes"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("Nothing is installed"), "{err}");
+
+    let f = stopped_uninstall();
+    f.good(&["install", "--cli", "--flavour", FLAVOUR, "--yes"]);
+    assert_eq!(f.receipt().components.len(), 2);
+}
+/// An empty record without a journal (a purge that stopped) is not an installed copy either.
+#[test]
+fn a_record_with_no_components_is_not_installed() {
+    let f = Fixture::new();
+    f.initial();
+    f.good(&["install", "--cli", "--flavour", FLAVOUR, "--yes"]);
+    let mut receipt = f.receipt();
+    receipt.components.clear();
+    let bytes = serde_json::to_vec(&receipt).unwrap();
+    fs::write(f.root.join("receipt.json"), bytes).unwrap();
+    let status = f.good(&["status", "--json"]);
+    assert_eq!(lines(&status), [serde_json::Value::Null]);
+    f.good(&["recover", "--json"]);
+    assert!(!f.root.join("receipt.json").exists());
+}
+/// The data can still be deleted after an uninstall that kept it.
+#[test]
+fn a_purge_after_the_uninstall_deletes_the_data() {
+    let f = Fixture::new();
+    let (data, model, unknown) = purge_fixture(&f);
+    f.good(&["uninstall", "--yes"]);
+    assert!(model.exists());
+    let out = f.run(&["uninstall", "--yes"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("Nothing is installed"), "{err}");
+    f.good(&["uninstall", "--purge", "--yes"]);
+    assert_purged(&f, &data, &model);
+    assert!(unknown.iter().all(|p| p.exists()));
+}
+/// One file that cannot be deleted leaves the others deleted and Larch removed, and is named.
+#[cfg(unix)]
+#[test]
+fn a_purge_goes_on_past_a_file_it_cannot_delete() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let (data, model, _) = purge_fixture(&f);
+    let chat = data.join("chat");
+    let mode = |m| fs::set_permissions(&chat, fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    // Root ignores the folder's mode, so the case cannot be set up there.
+    if fs::write(chat.join("probe"), "").is_ok() {
+        fs::remove_file(chat.join("probe")).unwrap();
+        mode(0o755);
+        eprintln!("not checked: running as root");
+        return;
+    }
+    let out = f.run(&["uninstall", "--purge", "--yes", "--json"]);
+    mode(0o755);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    let last = lines(&out).pop().unwrap();
+    assert_eq!(
+        (&last["event"], &last["removed"]),
+        (&"error".into(), &true.into())
+    );
+    let left = chat.join("known");
+    assert!(err.contains("Larch was removed"), "{err}");
+    assert!(err.contains(left.to_str().unwrap()), "{err}");
+    assert_eq!(fs::read_to_string(left).unwrap(), "fixture");
+    for name in LARCH_DIRS.iter().chain(&LARCH_FILES) {
+        assert!(*name == "chat" || !data.join(name).exists(), "{name} left");
+    }
+    assert!(!model.exists());
+    assert!(!f.root.exists(), "install root left behind");
+}
 /// Puts this build of setup where the install put setup's (a fake), so a command runs from the
 /// installed setup, as `larch-setup` on PATH does; an uninstall's Delete steps check no hashes.
 #[cfg(unix)]
@@ -535,13 +651,15 @@ fn purge_leaves_a_symlinked_models_folders_index() {
     let outside = f.temp.0.join("outside-models");
     fs::rename(data.join("models"), &outside).unwrap();
     std::os::unix::fs::symlink(&outside, data.join("models")).unwrap();
-    let out = f.run(&["uninstall", "--purge", "--yes"]);
+    let plan = &lines(&f.good(&["uninstall", "--yes", "--dry-run", "--json"]))[0];
+    assert_eq!(plan["data_size"], 0, "counted a model it does not delete");
+    let out = f.run(&["uninstall", "--purge", "--yes", "--json"]);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{err}");
-    assert!(err.contains(&format!(
-        "Left model outside the data directory: {}",
-        model.display()
-    )));
+    let left = format!("Left model outside the data directory: {}", model.display());
+    assert!(err.contains(&left), "{err}");
+    let told = |l: &serde_json::Value| l["event"] == "warning" && l["message"] == left.as_str();
+    assert!(lines(&out).iter().any(told));
     for name in ["m3.gguf", "index.json", ".index.lock"] {
         assert!(
             outside.join(name).exists(),

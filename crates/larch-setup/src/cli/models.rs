@@ -150,8 +150,7 @@ pub(super) fn command(
                 drop(t);
                 return running::forward(child);
             }
-            running::clean_old(&t)?;
-            recover(&t, roots)?;
+            begin(&t, roots, args.json)?;
             let _machine = detect::detect_machine()?;
             let client = Client::from_env()?;
             let manifest = saved(&client, t.root())?;
@@ -164,9 +163,38 @@ pub(super) fn command(
         }
     }
 }
-/// Bytes of models recorded in the data directory's index.
+/// The path an index entry or a receipt names; a relative one is under `models`.
+fn model_path(models: &Path, file: &str) -> Result<PathBuf> {
+    let p = PathBuf::from(file);
+    Ok(if p.is_absolute() {
+        p
+    } else {
+        models.join(manifest::relative_path(file)?)
+    })
+}
+/// Whether the folder holding `p` really is in `dir`, not reached through a link out of it.
+fn inside(dir: &Path, p: &Path) -> bool {
+    let real = |p: &Path| fs::canonicalize(p).ok();
+    match (p.parent().and_then(real), real(dir)) {
+        (Some(parent), Some(dir)) => parent.starts_with(dir),
+        _ => false,
+    }
+}
+/// Whether a purge deletes the model at `p`: one in the data directory's own models folder. One
+/// Larch only lists, in another app's folder or behind a link, stays.
+fn purges(data: &Path, p: &Path) -> bool {
+    p.starts_with(data.join("models")) && inside(data, p)
+}
+/// Bytes of the recorded models a purge deletes.
 pub(super) fn data_size(roots: &Roots) -> Result<u64> {
-    Ok(index(roots)?.iter().map(|e| e.size).sum())
+    let data = roots.data_dir();
+    let mut size = 0;
+    for e in index(roots)? {
+        if purges(&data, &model_path(&data.join("models"), &e.file)?) {
+            size += e.size;
+        }
+    }
+    Ok(size)
 }
 /// Asks the one installation-data question with a default of keeping everything.
 pub(super) fn ask_purge(roots: &Roots) -> Result<bool> {
@@ -177,20 +205,29 @@ pub(super) fn ask_purge(roots: &Roots) -> Result<bool> {
         roots.data_dir().display()
     ))
 }
-fn known_tree(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.is_dir() => {
-            fs::remove_dir_all(path)?;
-            txn::sync_parent(path)?;
+/// Deletes `path`, a folder with everything in it, never through a link. What cannot be deleted is
+/// added to `left`, and the rest still goes.
+fn delete(path: &Path, left: &mut Vec<String>) {
+    let result = match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => fs::remove_dir_all(path).or_else(|_| {
+            for entry in fs::read_dir(path)? {
+                delete(&entry?.path(), left);
+            }
+            match fs::remove_dir(path) {
+                // The files in it are in `left`.
+                Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
+                other => other,
+            }
+        }),
+        Ok(_) => fs::remove_file(path),
+        Err(e) => Err(e),
+    };
+    match result.and_then(|()| txn::sync_parent(path)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            left.push(format!("{}: {e}", path.display()));
         }
-        Ok(_) => {
-            fs::remove_file(path)?;
-            txn::sync_parent(path)?;
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+        _ => {}
     }
-    Ok(())
 }
 fn unknown(dir: &Path, known: &BTreeSet<PathBuf>, out: &mut Vec<PathBuf>) -> Result<()> {
     if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
@@ -213,7 +250,9 @@ fn unknown(dir: &Path, known: &BTreeSet<PathBuf>, out: &mut Vec<PathBuf>) -> Res
 /// What Larch writes in the data directory (the CLI, agent, app and task service), which a purge
 /// deletes whole without naming its files. Not `dashboard`: docs/dashboard.md promises its files are
 /// named in the plan and deleted only on a yes, so they are unrecognized here.
-const TREES: [&str; 15] = [
+const TREES: [&str; 16] = [
+    // The Hugging Face sign-in token.
+    "hf-token.json",
     "chat",
     "agent",
     "memory",
@@ -232,33 +271,17 @@ const TREES: [&str; 15] = [
     "desktop.json.bad",
     "faster",
 ];
-/// The index entries, and every recorded model file: the index's and the receipt's.
-fn recorded(
-    roots: &Roots,
-    receipt: Option<&Receipt>,
-) -> Result<(Vec<larch_fetch::IndexEntry>, BTreeSet<PathBuf>)> {
-    let entries = index(roots)?;
+/// Every recorded model file: the index's and the receipt's.
+fn recorded(roots: &Roots, receipt: Option<&Receipt>) -> Result<BTreeSet<PathBuf>> {
     let models = roots.data_dir().join("models");
     let mut files = BTreeSet::new();
-    for e in &entries {
-        let p = PathBuf::from(&e.file);
-        files.insert(if p.is_absolute() {
-            p
-        } else {
-            models.join(manifest::relative_path(&e.file)?)
-        });
+    for e in index(roots)? {
+        files.insert(model_path(&models, &e.file)?);
     }
-    if let Some(r) = receipt {
-        for m in &r.models {
-            let p = PathBuf::from(&m.file);
-            files.insert(if p.is_absolute() {
-                p
-            } else {
-                models.join(manifest::relative_path(&m.file)?)
-            });
-        }
+    for m in receipt.iter().flat_map(|r| &r.models) {
+        files.insert(model_path(&models, &m.file)?);
     }
-    Ok((entries, files))
+    Ok(files)
 }
 /// What a purge deletes without naming each file: the model index, the data trees, and a failed
 /// download's `.part` and `.part.etag` (larch_fetch::part_path) anywhere under `models`.
@@ -311,70 +334,60 @@ pub(super) fn plan_purge(
 fn unrecognized(roots: &Roots, receipt: Option<&Receipt>) -> Result<Vec<PathBuf>> {
     let data = roots.data_dir();
     let mut known = known(&data)?;
-    known.extend(recorded(roots, receipt)?.1);
+    known.extend(recorded(roots, receipt)?);
     let mut out = Vec::new();
     unknown(&data, &known, &mut out)?;
     Ok(out)
 }
 /// Purges recorded model files and the data trees, and of the unrecognized files only those in
-/// `delete`, the ones the plan named and the user agreed to; any other is left and reported.
-pub(super) fn purge(roots: &Roots, receipt: Option<&Receipt>, delete: &[PathBuf]) -> Result<()> {
+/// `named`, the ones the plan named and the user agreed to; any other is left and reported. A file
+/// that cannot be deleted does not stop the rest: they are all named in the error.
+pub(super) fn purge(
+    roots: &Roots,
+    receipt: Option<&Receipt>,
+    named: &[PathBuf],
+    json: bool,
+) -> Result<()> {
     let data = roots.data_dir();
     if !data.exists() {
         return Ok(());
     }
-    let (entries, files) = recorded(roots, receipt)?;
-    let models = data.join("models");
-    let canonical = fs::canonicalize(&data)?;
-    // The folder holding `p` really is in the data directory, not reached through a symlink out of it.
-    let inside = |p: &Path| {
-        p.parent()
-            .and_then(|p| fs::canonicalize(p).ok())
-            .is_some_and(|p| p.starts_with(&canonical))
-    };
-    for p in files {
-        if !(p.starts_with(&models) && inside(&p)) {
-            eprintln!("Left model outside the data directory: {}", p.display());
-            continue;
-        }
-        if fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
-            eprintln!("Left unexpected model directory: {}", p.display());
-            continue;
-        }
-        match fs::remove_file(&p) {
-            Ok(()) => txn::sync_parent(&p)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        for e in entries.iter().filter(|e| {
-            let entry = Path::new(&e.file);
-            if entry.is_absolute() {
-                entry == p
-            } else {
-                models.join(entry) == p
+    let mut left = Vec::new();
+    let mut in_place = Vec::new();
+    for p in recorded(roots, receipt)? {
+        if !purges(&data, &p) {
+            if p.exists() {
+                in_place.push(p);
             }
-        }) {
-            larch_fetch::index_remove(&data, &e.file)
-                .map_err(|e| Error::Refused(format!("model index: {e}")))?;
+        } else if fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+            eprintln!("Left unexpected model directory: {}", p.display());
+        } else {
+            delete(&p, &mut left);
         }
+    }
+    for p in in_place {
+        let message = format!("Left model outside the data directory: {}", p.display());
+        eprintln!("{message}");
+        emit_warning(json, &message);
     }
     // The index and its lock go too (reading the index made the lock), so nothing of Larch's is left;
     // a symlinked models folder keeps its index with the models left outside the data directory.
-    for p in known(&data)?.iter().filter(|p| inside(p)) {
-        known_tree(p)?;
+    for p in known(&data)?.iter().filter(|p| inside(&data, p)) {
+        delete(p, &mut left);
     }
     // The files the plan named and the user approved; one that has since become a folder, or is
     // reached through a symlink out of the data directory, is left, and reported with the rest.
-    for p in delete
+    for p in named
         .iter()
-        .filter(|p| inside(p) && !fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
+        .filter(|p| inside(&data, p) && !fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
     {
-        match fs::remove_file(p) {
-            Ok(()) => txn::sync_parent(p)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+        delete(p, &mut left);
     }
     files::empty_dirs(&data)?;
-    files::leftovers(&data)
+    files::leftovers(&data)?;
+    if left.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::DataLeft(left.join("; ")))
+    }
 }

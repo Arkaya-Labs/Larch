@@ -190,7 +190,8 @@ pub(crate) fn clean_staging(t: &Transaction, roots: &Roots, keep: Option<&str>) 
     }
     empty_dirs(&t.root().join(".staging"))
 }
-/// Removes empty directories only; foreign files and symlinks survive.
+/// Removes empty directories only; foreign files and symlinks survive. One that cannot be removed
+/// (Windows keeps a program's working folder) is only empty, so it is named and left.
 pub(crate) fn empty_dirs(root: &Path) -> Result<()> {
     if !fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
         return Ok(());
@@ -202,17 +203,17 @@ pub(crate) fn empty_dirs(root: &Path) -> Result<()> {
         }
     }
     match fs::remove_dir(root) {
-        Ok(()) => Ok(()),
         Err(e)
-            if matches!(
+            if !matches!(
                 e.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
             ) =>
         {
-            Ok(())
+            eprintln!("Left folder {}: {e}", root.display());
         }
-        Err(e) => Err(e.into()),
+        _ => {}
     }
+    Ok(())
 }
 /// Reports every remaining non-directory without following a symlink.
 pub(crate) fn leftovers(root: &Path) -> Result<()> {

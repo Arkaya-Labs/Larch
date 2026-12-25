@@ -27,6 +27,9 @@ pub enum Error {
     /// Metadata is not valid JSON for its schema.
     #[error("invalid release JSON: {0}")]
     Json(#[from] serde_json::Error),
+    /// The uninstall is done, but a purge could not delete all of the data.
+    #[error("Larch was removed, but some of its data could not be deleted: {0}")]
+    DataLeft(String),
     /// A trust or compatibility rule refused the operation.
     #[error("{0}")]
     Refused(String),
