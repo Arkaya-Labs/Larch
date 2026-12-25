@@ -917,6 +917,109 @@ impl Drop for Reaped {
     }
 }
 
+/// Runs `command`, which must end by itself within a minute rather than wait on a lock.
+fn ends(command: &mut Command) -> Output {
+    let child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut child = Reaped(Some(child));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while child.child().try_wait().unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "still running");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    child.output()
+}
+/// The app and the installer window both check for updates as they open: on a slow network an
+/// uninstall or a repair must not be refused meanwhile.
+#[test]
+fn an_update_check_holds_no_lock_while_it_waits_for_the_network() {
+    let f = Fixture::new();
+    let (app, setup) = f.initial();
+    f.good(&["install", "--cli", "--yes", "--flavour", FLAVOUR]);
+    f.publish("1.2.4", &app, &setup);
+    let server_files = f.server.files.lock().unwrap();
+    let asked = f.server.requests.lock().unwrap().len();
+    let child = f
+        .command(&["update", "--check", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut check = Reaped(Some(child));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while f.server.requests.lock().unwrap().len() == asked {
+        assert!(check.child().try_wait().unwrap().is_none());
+        assert!(std::time::Instant::now() < deadline, "no request");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    drop(Transaction::acquire(&f.root).expect("the check holds the lock"));
+    drop(server_files);
+    let out = check.output();
+    assert!(out.status.success());
+    assert_eq!(lines(&out)[0]["version"], "1.2.4");
+}
+/// The installer window reads the status first: it opens while another setup works.
+#[test]
+fn status_answers_while_another_setup_holds_the_lock() {
+    let f = Fixture::new();
+    f.initial();
+    f.good(&["install", "--cli", "--yes", "--flavour", FLAVOUR]);
+    let _guard = Transaction::acquire(&f.root).unwrap();
+    let out = ends(&mut f.command(&["status", "--json"]));
+    let got: Receipt = serde_json::from_value(lines(&out)[0].clone()).unwrap();
+    assert_eq!(got, f.receipt());
+}
+/// The cache only saves a download, so one that does not read is as good as none.
+#[test]
+fn a_damaged_check_cache_does_not_stop_update_checks() {
+    let f = Fixture::new();
+    f.initial();
+    f.good(&["install", "--cli", "--yes", "--flavour", FLAVOUR]);
+    let cache = f.root.join("check-cache.json");
+    fs::write(&cache, "{").unwrap();
+    f.good(&["update", "--check"]);
+    let cached: serde_json::Value = serde_json::from_slice(&fs::read(cache).unwrap()).unwrap();
+    assert_eq!(cached["pointer"]["version"], "1.2.3");
+}
+/// "Restart to update" quits the app first, so whatever stops the update the app must come back,
+/// with the marker it shows a failed update for.
+#[test]
+fn a_relaunching_update_that_cannot_start_reopens_the_app() {
+    let f = Fixture::new();
+    let (app, setup) = f.initial();
+    f.good(&["install", "--app", "--cli", "--flavour", FLAVOUR, "--yes"]);
+    f.publish("1.2.4", &app, &setup);
+    let receipt = f.receipt();
+    let marker = f.root.join("relaunch-marker");
+    let reopened = |out: Output| {
+        assert!(!out.status.success());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !fs::read_to_string(&marker).is_ok_and(|s| s == "--setup-error") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the app was not reopened: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        fs::remove_file(&marker).unwrap();
+    };
+    let update = ["update", "--relaunch-app", "--yes"];
+    // `larch serve` in a terminal keeps the installation in use.
+    let held = fs::File::open(f.root.join(".lock")).unwrap();
+    held.lock_shared().unwrap();
+    reopened(ends(
+        f.command(&update).env("LARCH_SETUP_TEST_WAIT_MS", "300"),
+    ));
+    drop(held);
+    // An unfinished journal that does not read.
+    fs::write(f.root.join("journal.json"), "{}").unwrap();
+    reopened(ends(&mut f.command(&update)));
+    assert_eq!(f.receipt(), receipt);
+}
 #[test]
 fn a_second_setup_process_exits_busy_while_the_first_fetches() {
     let f = Fixture::new();

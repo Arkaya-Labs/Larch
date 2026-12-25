@@ -623,6 +623,19 @@ pub struct Holder {
 /// Lists installed images without terminating or signalling any process.
 pub fn holders(root: &Path, os: Os) -> Result<Vec<Holder>> {
     let mut result = Vec::new();
+    // As named, and as the system names it: a home folder can be a link (/home on Fedora Atomic).
+    let mut roots = vec![root.to_owned()];
+    if os == Os::Macos {
+        // The app is not under the root there.
+        roots.push(Roots::from_env()?.home.join("Applications/Larch.app"));
+    }
+    roots.extend(
+        roots
+            .clone()
+            .iter()
+            .filter_map(|r| fs::canonicalize(r).ok()),
+    );
+    let installed = |image: &Path| roots.iter().any(|r| image.starts_with(r));
     match os {
         Os::Linux => {
             let entries = match fs::read_dir("/proc") {
@@ -636,7 +649,7 @@ pub fn holders(root: &Path, os: Os) -> Result<Vec<Holder>> {
                     continue;
                 };
                 if let Ok(path) = fs::read_link(entry.path().join("exe"))
-                    && path.starts_with(root)
+                    && installed(&path)
                 {
                     result.push(Holder {
                         pid,
@@ -655,7 +668,7 @@ pub fn holders(root: &Path, os: Os) -> Result<Vec<Holder>> {
                     let line = line.trim();
                     if let Some((pid, path)) = line.split_once(char::is_whitespace)
                         && let Ok(pid) = pid.parse()
-                        && Path::new(path.trim()).starts_with(root)
+                        && installed(Path::new(path.trim()))
                     {
                         result.push(Holder {
                             pid,

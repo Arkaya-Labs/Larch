@@ -364,6 +364,10 @@ fn holders_name_an_installed_image_without_signalling_it() {
         got.iter()
             .any(|p| p.pid == child.id() && p.name == "holder")
     );
+    // The same folder through a link, as /home is on some systems.
+    let link = temp.0.join("link");
+    std::os::unix::fs::symlink(&temp.0, &link).unwrap();
+    assert_eq!(holders(&link, Os::Linux).unwrap(), got);
     assert!(child.try_wait().unwrap().is_none());
     writeln!(child.stdin.take().unwrap(), "exit").unwrap();
     assert!(child.wait().unwrap().success());

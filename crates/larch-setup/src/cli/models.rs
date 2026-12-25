@@ -133,7 +133,7 @@ pub(super) fn command(
 ) -> Result<()> {
     match command {
         ModelCommand::List => {
-            let _guard = files::shared(root)?;
+            let _guard = files::try_shared(root)?;
             let client = Client::from_env()?;
             for m in saved(&client, root)?.models {
                 println!(

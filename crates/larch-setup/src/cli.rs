@@ -18,7 +18,7 @@ use std::{
     env, fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 #[derive(Parser)]
 #[command(
@@ -193,24 +193,38 @@ fn request(command: &Command) -> Result<Request> {
         }
     })
 }
+/// How long an update waits for the app that asked for it to quit, and setup's copy for the setup
+/// that started it. Past it something else, such as `larch serve` in a terminal, keeps the
+/// installation in use and may for days, while the app stays closed.
+const QUIT: Duration = Duration::from_secs(30);
+/// How long any other command waits: an update check or a download that is only starting holds the
+/// lock for a moment.
+const MOMENT: Duration = Duration::from_secs(1);
 /// The installation lock for this command, or with `child` for the copy of setup that runs it;
-/// `wait` waits for it.
+/// `wait` waits for it `QUIT` long.
 fn acquire(root: &Path, wait: bool, child: bool) -> Result<Transaction> {
-    // Held until this copy has the lock its parent lets go.
+    // Held until this copy has the lock its parent lets go. The wait starts once it has its turn.
     let _turn = if child {
         running::take_turn(root)?
     } else {
         None
     };
+    let quit = QUIT;
+    #[cfg(any(test, feature = "test-roots"))]
+    let quit = env::var("LARCH_SETUP_TEST_WAIT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(quit, Duration::from_millis);
+    let deadline = Instant::now() + if wait { quit } else { MOMENT };
     let mut shown = false;
     loop {
         match running::acquire(root, child) {
-            Err(Error::Busy) if wait => {
-                if !shown {
+            Err(Error::Busy) if Instant::now() < deadline => {
+                if wait && !shown {
                     eprintln!("Waiting for the app and installation lock to close");
                     shown = true;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(100));
             }
             Err(Error::Busy) => {
                 let holders = effects::holders(root, Os::current()?)?;
@@ -505,6 +519,39 @@ fn mutate(
     flavour: Option<&str>,
     interactive: bool,
 ) -> Result<()> {
+    let relaunch = matches!(
+        command,
+        Command::Update {
+            relaunch_app: true,
+            ..
+        }
+    );
+    // The app quit to be updated, so it must come back however the update ends, even when it could
+    // not start: read before the lock, as the receipt is replaced whole.
+    let app = relaunch
+        .then(|| files::receipt(root).ok().flatten())
+        .flatten()
+        .and_then(|r| r.components.get("app").cloned());
+    let txn = args.txn_id.clone().unwrap_or_else(id);
+    let outcome = change(args, command, roots, root, flavour, interactive, &txn);
+    // On Windows the copy `change` started has relaunched it, unless none could be started.
+    let handed_over = cfg!(windows) && !args.txn_child && !args.dry_run;
+    if let Some(app) = app
+        && (outcome.is_err() || !handed_over)
+    {
+        running::launch(&app, outcome.is_err().then_some(txn.as_str()), roots)?;
+    }
+    outcome
+}
+fn change(
+    args: &Args,
+    command: &Command,
+    roots: &Roots,
+    root: &Path,
+    flavour: Option<&str>,
+    interactive: bool,
+    txn: &str,
+) -> Result<()> {
     let mut req = request(command)?;
     let relaunch = matches!(
         command,
@@ -515,12 +562,11 @@ fn mutate(
     );
     running::leave_install()?;
     let t = acquire(root, relaunch || args.txn_child, args.txn_child)?;
-    let txn = args.txn_id.clone().unwrap_or_else(id);
     let os = Os::current()?;
     if cfg!(windows) && !args.txn_child && !args.dry_run {
         let child = running::restart(
             &t,
-            &txn,
+            txn,
             os,
             if interactive { Some(command) } else { None },
             args,
@@ -529,309 +575,297 @@ fn mutate(
         return running::forward(child);
     }
     let (old, finished) = begin(&t, roots, args.json)?;
-    let app = old.as_ref().and_then(|r| r.components.get("app")).cloned();
-    let outcome = (|| -> Result<()> {
-        if let (
-            None,
-            Request::Uninstall {
-                component: None,
-                purge,
-            },
-        ) = (&old, &req)
-        {
-            return uninstall_rest(t, roots, args, *purge, finished);
-        }
-        if old.is_none() && !matches!(req, Request::Install { .. }) {
-            return Err(Error::Refused("nothing is installed; run install".into()));
-        }
-        let machine = detect::detect_machine()?;
-        let mut client = Client::from_env()?;
-        let channel = match command {
-            Command::Install { channel, .. } => channel.as_str(),
-            _ => old.as_ref().map_or("stable", |r| r.channel.as_str()),
+    if let (
+        None,
+        Request::Uninstall {
+            component: None,
+            purge,
+        },
+    ) = (&old, &req)
+    {
+        return uninstall_rest(t, roots, args, *purge, finished);
+    }
+    if old.is_none() && !matches!(req, Request::Install { .. }) {
+        return Err(Error::Refused("nothing is installed; run install".into()));
+    }
+    let machine = detect::detect_machine()?;
+    let mut client = Client::from_env()?;
+    let channel = match command {
+        Command::Install { channel, .. } => channel.as_str(),
+        _ => old.as_ref().map_or("stable", |r| r.channel.as_str()),
+    };
+    let offline = matches!(
+        req,
+        Request::Uninstall { .. } | Request::Pin(_) | Request::Unpin | Request::Rollback { .. }
+    ) || matches!(&req,Request::Modify{add,..} if add.is_empty());
+    let release = if offline {
+        None
+    } else {
+        let selected = match command {
+            Command::Install { version, .. } => version.as_deref(),
+            _ => None,
         };
-        let offline = matches!(
-            req,
-            Request::Uninstall { .. } | Request::Pin(_) | Request::Unpin | Request::Rollback { .. }
-        ) || matches!(&req,Request::Modify{add,..} if add.is_empty());
-        let release = if offline {
-            None
-        } else {
-            let selected = match command {
-                Command::Install { version, .. } => version.as_deref(),
-                _ => None,
+        Some(client.release(channel, selected)?)
+    };
+    let manifest = match &release {
+        Some(r) => r.manifest.clone(),
+        None => saved(&client, t.root())?,
+    };
+    if manifest.channel != channel {
+        return Err(Error::Refused(
+            "stored release channel differs from the receipt".into(),
+        ));
+    }
+    if args.bootstrap {
+        let r = release
+            .as_ref()
+            .ok_or_else(|| Error::Refused("bootstrap requires install".into()))?;
+        client.bootstrap(&r.head, &machine.target, &env::current_exe()?)?;
+    }
+    let choice = if matches!(
+        req,
+        Request::Uninstall { .. } | Request::Pin(_) | Request::Unpin
+    ) {
+        detect::Choice {
+            flavour: "cpu".into(),
+            gpu: None,
+            why: "maintenance of recorded files; existing backends are preserved".into(),
+        }
+    } else {
+        match &old {
+            Some(r) if !matches!(req, Request::Install { .. }) => {
+                detect::choose_kept(&machine, &manifest, &r.detect)?
+            }
+            _ => detect::choose(&machine, &manifest, flavour)?,
+        }
+    };
+    if let Request::Install { cli, app, .. } = &mut req
+        && !*cli
+        && !*app
+    {
+        if !cfg!(windows) && !args.txn_child && !args.dry_run {
+            let key = format!("{}-cpu", machine.target);
+            let a = manifest
+                .components
+                .get("setup")
+                .and_then(|m| m.get(&key))
+                .ok_or_else(|| {
+                    Error::Refused("release has no setup archive for this target".into())
+                })?;
+            let version =
+                plan::artifact_version(a, "setup", &machine.target, "cpu", &manifest.version)?;
+            let files = manifest::inventory(&a.files)?;
+            let changed = match old.as_ref().and_then(|r| r.components.get("setup")) {
+                Some(c) => {
+                    c.version != version
+                        || c.flavour != "cpu"
+                        || manifest::inventory(&c.files)? != files
+                }
+                None => true,
             };
-            Some(client.release(channel, selected)?)
-        };
-        let manifest = match &release {
-            Some(r) => r.manifest.clone(),
-            None => saved(&client, t.root())?,
-        };
-        if manifest.channel != channel {
-            return Err(Error::Refused(
-                "stored release channel differs from the receipt".into(),
-            ));
-        }
-        if args.bootstrap {
-            let r = release
-                .as_ref()
-                .ok_or_else(|| Error::Refused("bootstrap requires install".into()))?;
-            client.bootstrap(&r.head, &machine.target, &env::current_exe()?)?;
-        }
-        let choice = if matches!(
-            req,
-            Request::Uninstall { .. } | Request::Pin(_) | Request::Unpin
-        ) {
-            detect::Choice {
-                flavour: "cpu".into(),
-                gpu: None,
-                why: "maintenance of recorded files; existing backends are preserved".into(),
+            if changed {
+                return running::restart(&t, txn, os, None, args).map(drop);
             }
+        }
+        if args.yes {
+            *cli = true;
+            *app = true;
         } else {
-            match &old {
-                Some(r) if !matches!(req, Request::Install { .. }) => {
-                    detect::choose_kept(&machine, &manifest, &r.detect)?
-                }
-                _ => detect::choose(&machine, &manifest, flavour)?,
-            }
-        };
-        if let Request::Install { cli, app, .. } = &mut req
-            && !*cli
-            && !*app
-        {
-            if !cfg!(windows) && !args.txn_child && !args.dry_run {
-                let key = format!("{}-cpu", machine.target);
-                let a = manifest
-                    .components
-                    .get("setup")
-                    .and_then(|m| m.get(&key))
-                    .ok_or_else(|| {
-                        Error::Refused("release has no setup archive for this target".into())
-                    })?;
-                let version =
-                    plan::artifact_version(a, "setup", &machine.target, "cpu", &manifest.version)?;
-                let files = manifest::inventory(&a.files)?;
-                let changed = match old.as_ref().and_then(|r| r.components.get("setup")) {
-                    Some(c) => {
-                        c.version != version
-                            || c.flavour != "cpu"
-                            || manifest::inventory(&c.files)? != files
-                    }
-                    None => true,
-                };
-                if changed {
-                    return running::restart(&t, &txn, os, None, args).map(drop);
-                }
-            }
-            if args.yes {
-                *cli = true;
-                *app = true;
-            } else {
-                eprint!("Install CLI, app, or both? [both] ");
-                io::stderr().flush()?;
-                let mut line = String::new();
-                io::stdin().read_line(&mut line)?;
-                (*cli, *app) = match line.trim() {
-                    "cli" => (true, false),
-                    "app" => (false, true),
-                    "both" | "" => (true, true),
-                    _ => return Err(Error::Refused("choose cli, app, or both".into())),
-                };
-            }
+            eprint!("Install CLI, app, or both? [both] ");
+            io::stderr().flush()?;
+            let mut line = String::new();
+            io::stdin().read_line(&mut line)?;
+            (*cli, *app) = match line.trim() {
+                "cli" => (true, false),
+                "app" => (false, true),
+                "both" | "" => (true, true),
+                _ => return Err(Error::Refused("choose cli, app, or both".into())),
+            };
         }
-        let paths = files::snapshot(t.root(), roots, &machine.target, &txn, os)?;
-        let mut plan = plan::plan(old.as_ref(), &manifest, &req, &choice, &paths, os)?;
-        let purge = matches!(
-            req,
-            Request::Uninstall {
-                component: None,
-                purge: true
-            }
-        );
-        if args.dry_run {
-            for line in &plan.lines {
-                eprintln!("{}", crate::log::sentence(line));
-            }
-            emit(
-                args.json,
-                review(&plan, &choice, &manifest, &machine, roots, root, &paths)?,
-            );
-            // The purge lines are the plan's too: text on stderr, so --json is unchanged.
-            if purge {
-                models::plan_purge(roots, old.as_ref(), args.yes)?;
-            }
-            return Ok(());
+    }
+    let paths = files::snapshot(t.root(), roots, &machine.target, txn, os)?;
+    let mut plan = plan::plan(old.as_ref(), &manifest, &req, &choice, &paths, os)?;
+    let purge = matches!(
+        req,
+        Request::Uninstall {
+            component: None,
+            purge: true
         }
-        // Deleting setup's own files (an uninstall) needs the run copy as much as replacing them
-        // when the installed setup runs it (from PATH, or the installed Larch Setup window): it
-        // would delete itself, then fail to find itself. A copy outside setup's folder (a downloaded
-        // installer window, a test build) deletes them in place.
-        let setup = paths.dest("setup", os);
-        let exe = fs::canonicalize(env::current_exe()?)?;
-        let installed = fs::canonicalize(&setup).is_ok_and(|s| exe.starts_with(s));
-        let changes_setup = plan.steps.iter().any(|s| match s {
-            txn::Step::Rename { to, .. } => to == &setup,
-            txn::Step::Delete { path } => installed && path.starts_with(&setup),
-            _ => false,
-        });
-        if !cfg!(windows) && changes_setup && !args.txn_child {
-            return running::restart(
-                &t,
-                &txn,
-                os,
-                if interactive { Some(command) } else { None },
-                args,
-            )
-            .map(drop);
-        }
+    );
+    if args.dry_run {
         for line in &plan.lines {
             eprintln!("{}", crate::log::sentence(line));
         }
-        if let Request::Uninstall {
-            component: None, ..
-        } = &req
-            && let Some(r) = &old
-        {
-            for (name, c) in &r.components {
-                eprintln!(
-                    "Remove {name}: {} bytes at {}",
-                    c.files.iter().map(|f| f.2).sum::<u64>(),
-                    c.dest.display()
-                );
-            }
-        }
-        let purge = purge
-            || (matches!(
-                req,
-                Request::Uninstall {
-                    component: None,
-                    ..
-                }
-            ) && !args.yes
-                && models::ask_purge(roots)?);
-        let unrecognized = if purge {
-            models::plan_purge(roots, old.as_ref(), args.yes)?
-        } else {
-            Vec::new()
-        };
-        if !args.yes && !ask("Apply this plan?")? {
-            eprintln!("Nothing changed.");
-            return Ok(());
-        }
-        let model = if interactive {
-            models::pick(&manifest, machine.memory)?
-        } else {
-            None
-        };
-        reuse(&t, &paths, &plan, roots)?;
-        if plan.required_space()? > free_space(t.root(), &paths, &plan)? {
-            return Err(Error::Refused(
-                "not enough free space including the ten percent safety margin".into(),
-            ));
-        }
-        if os == Os::Macos
-            && plan.downloads.iter().any(|(n, _)| n == "app")
-            && plan.required_space()? > free_space(&paths.dest("app", os), &paths, &plan)?
-        {
-            return Err(Error::Refused(
-                "not enough free space on the Applications volume".into(),
-            ));
-        }
-        if let Some(r) = &release {
-            store_release(&paths, r, &mut plan)?;
-        }
-        let archives = match stage(&t, &paths, &plan, &mut client, os, args.json) {
-            Ok(archives) => archives,
-            Err(e) => {
-                files::clean_staging(&t, roots, None)?;
-                return Err(e);
-            }
-        };
-        emit(args.json, serde_json::json!({"event": "apply"}));
-        let mut h = hooks(plan.to.clone(), old.clone(), txn.clone(), roots)?;
-        let journal = Journal::new(
-            txn.clone(),
-            t.receipt_digest()?,
-            plan.to.clone(),
-            plan.steps,
+        emit(
+            args.json,
+            review(&plan, &choice, &manifest, &machine, roots, root, &paths)?,
         );
-        let result = t.run(journal, &mut h);
-        if let Err(error) = result {
-            files::clean_staging(&t, roots, None)?;
-            if h.failed_gpu() {
-                emit(args.json, serde_json::json!({"event": "gpu_failed"}));
-                eprintln!(
-                    "GPU acceptance was refused and rolled back; install the cpu flavour as a new transaction with larch-setup install --flavour cpu"
-                );
-            }
-            if h.failed_gpu()
-                && !args.yes
-                && ask(
-                    "GPU acceptance failed and was rolled back. Install the cpu flavour as a new transaction?",
-                )?
-            {
-                drop(t);
-                let retry = Args {
-                    txn_child: true,
-                    txn_id: None,
-                    bootstrap: false,
-                    yes: args.yes,
-                    json: args.json,
-                    dry_run: false,
-                    command: None,
-                    interactive_install: false,
-                };
-                let command = Command::Install {
-                    cli: plan.to.components.contains_key("cli"),
-                    app: plan.to.components.contains_key("app"),
-                    flavour: Some("cpu".into()),
-                    channel: channel.into(),
-                    version: None,
-                };
-                return mutate(&retry, &command, roots, root, Some("cpu"), false);
-            }
-            return Err(error);
+        // The purge lines are the plan's too: text on stderr, so --json is unchanged.
+        if purge {
+            models::plan_purge(roots, old.as_ref(), args.yes)?;
         }
-        for warning in h.report_warnings() {
-            emit_warning(args.json, &warning);
+        return Ok(());
+    }
+    // Deleting setup's own files (an uninstall) needs the run copy as much as replacing them
+    // when the installed setup runs it (from PATH, or the installed Larch Setup window): it
+    // would delete itself, then fail to find itself. A copy outside setup's folder (a downloaded
+    // installer window, a test build) deletes them in place.
+    let setup = paths.dest("setup", os);
+    let exe = fs::canonicalize(env::current_exe()?)?;
+    let installed = fs::canonicalize(&setup).is_ok_and(|s| exe.starts_with(s));
+    let changes_setup = plan.steps.iter().any(|s| match s {
+        txn::Step::Rename { to, .. } => to == &setup,
+        txn::Step::Delete { path } => installed && path.starts_with(&setup),
+        _ => false,
+    });
+    if !cfg!(windows) && changes_setup && !args.txn_child {
+        return running::restart(
+            &t,
+            txn,
+            os,
+            if interactive { Some(command) } else { None },
+            args,
+        )
+        .map(drop);
+    }
+    for line in &plan.lines {
+        eprintln!("{}", crate::log::sentence(line));
+    }
+    if let Request::Uninstall {
+        component: None, ..
+    } = &req
+        && let Some(r) = &old
+    {
+        for (name, c) in &r.components {
+            eprintln!(
+                "Remove {name}: {} bytes at {}",
+                c.files.iter().map(|f| f.2).sum::<u64>(),
+                c.dest.display()
+            );
         }
-        files::clean_downloads(&archives)?;
-        files::empty_dirs(&t.root().join(".staging"))?;
-        if matches!(
+    }
+    let purge = purge
+        || (matches!(
             req,
             Request::Uninstall {
                 component: None,
                 ..
             }
-        ) {
-            cleanup_install(&t, roots)?;
-            leave(
-                t,
-                old.as_ref(),
-                roots,
-                purge.then_some(unrecognized.as_slice()),
-                args.json,
-            )?;
-        } else {
-            if let Some(model) = model
-                && let Err(e) = models::get(&t, roots, &model, true, args.json)
-            {
-                return Err(Error::Refused(format!(
-                    "components committed; model download failed: {e}; retry model get"
-                )));
-            }
-            if args.json {
-                println!("{}", serde_json::to_string(&t.receipt()?)?);
-            } else {
-                eprintln!("Committed transaction {txn}");
-            }
-        }
-        Ok(())
-    })();
-    if relaunch && let Some(app) = app {
-        running::launch(&app, outcome.is_err().then_some(txn.as_str()), roots)?;
+        ) && !args.yes
+            && models::ask_purge(roots)?);
+    let unrecognized = if purge {
+        models::plan_purge(roots, old.as_ref(), args.yes)?
+    } else {
+        Vec::new()
+    };
+    if !args.yes && !ask("Apply this plan?")? {
+        eprintln!("Nothing changed.");
+        return Ok(());
     }
-    outcome
+    let model = if interactive {
+        models::pick(&manifest, machine.memory)?
+    } else {
+        None
+    };
+    reuse(&t, &paths, &plan, roots)?;
+    if plan.required_space()? > free_space(t.root(), &paths, &plan)? {
+        return Err(Error::Refused(
+            "not enough free space including the ten percent safety margin".into(),
+        ));
+    }
+    if os == Os::Macos
+        && plan.downloads.iter().any(|(n, _)| n == "app")
+        && plan.required_space()? > free_space(&paths.dest("app", os), &paths, &plan)?
+    {
+        return Err(Error::Refused(
+            "not enough free space on the Applications volume".into(),
+        ));
+    }
+    if let Some(r) = &release {
+        store_release(&paths, r, &mut plan)?;
+    }
+    let archives = match stage(&t, &paths, &plan, &mut client, os, args.json) {
+        Ok(archives) => archives,
+        Err(e) => {
+            files::clean_staging(&t, roots, None)?;
+            return Err(e);
+        }
+    };
+    emit(args.json, serde_json::json!({"event": "apply"}));
+    let mut h = hooks(plan.to.clone(), old.clone(), txn.into(), roots)?;
+    let journal = Journal::new(txn.into(), t.receipt_digest()?, plan.to.clone(), plan.steps);
+    let result = t.run(journal, &mut h);
+    if let Err(error) = result {
+        files::clean_staging(&t, roots, None)?;
+        if h.failed_gpu() {
+            emit(args.json, serde_json::json!({"event": "gpu_failed"}));
+            eprintln!(
+                "GPU acceptance was refused and rolled back; install the cpu flavour as a new transaction with larch-setup install --flavour cpu"
+            );
+        }
+        if h.failed_gpu()
+            && !args.yes
+            && ask(
+                "GPU acceptance failed and was rolled back. Install the cpu flavour as a new transaction?",
+            )?
+        {
+            drop(t);
+            let retry = Args {
+                txn_child: true,
+                txn_id: None,
+                bootstrap: false,
+                yes: args.yes,
+                json: args.json,
+                dry_run: false,
+                command: None,
+                interactive_install: false,
+            };
+            let command = Command::Install {
+                cli: plan.to.components.contains_key("cli"),
+                app: plan.to.components.contains_key("app"),
+                flavour: Some("cpu".into()),
+                channel: channel.into(),
+                version: None,
+            };
+            return mutate(&retry, &command, roots, root, Some("cpu"), false);
+        }
+        return Err(error);
+    }
+    for warning in h.report_warnings() {
+        emit_warning(args.json, &warning);
+    }
+    files::clean_downloads(&archives)?;
+    files::empty_dirs(&t.root().join(".staging"))?;
+    if matches!(
+        req,
+        Request::Uninstall {
+            component: None,
+            ..
+        }
+    ) {
+        cleanup_install(&t, roots)?;
+        leave(
+            t,
+            old.as_ref(),
+            roots,
+            purge.then_some(unrecognized.as_slice()),
+            args.json,
+        )?;
+    } else {
+        if let Some(model) = model
+            && let Err(e) = models::get(&t, roots, &model, true, args.json)
+        {
+            return Err(Error::Refused(format!(
+                "components committed; model download failed: {e}; retry model get"
+            )));
+        }
+        if args.json {
+            println!("{}", serde_json::to_string(&t.receipt()?)?);
+        } else {
+            eprintln!("Committed transaction {txn}");
+        }
+    }
+    Ok(())
 }
 /// Runs the documented CLI; executable boundaries report a single sanitized failure line.
 pub fn run() -> Result<()> {
@@ -855,11 +889,7 @@ pub fn run() -> Result<()> {
     let command = args.command.as_ref().unwrap();
     match command {
         Command::Status => {
-            let _guard = if root.join(".lock").exists() {
-                Some(files::shared(&root)?)
-            } else {
-                None
-            };
+            // Setup replaces the receipt whole, so it reads while another setup works.
             let r = files::receipt(&root)?.filter(|r| !r.components.is_empty());
             if args.json {
                 println!("{}", serde_json::to_string(&r)?);
@@ -877,7 +907,7 @@ pub fn run() -> Result<()> {
             Ok(())
         }
         Command::Recover => {
-            let t = acquire(&root, args.txn_child)?;
+            let t = acquire(&root, args.txn_child, args.txn_child)?;
             if cfg!(windows) && !args.txn_child {
                 let child = running::restart(&t, &id(), Os::current()?, None, &args)?;
                 drop(t);

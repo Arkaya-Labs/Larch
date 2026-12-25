@@ -230,14 +230,17 @@ pub(crate) fn leftovers(root: &Path) -> Result<()> {
     }
     Ok(())
 }
-/// Acquires an existing lock shared for read-only cache and status work.
-pub(crate) fn shared(root: &Path) -> Result<File> {
+/// Takes the existing lock shared to read or cache files, or says that setup is changing them.
+pub(crate) fn try_shared(root: &Path) -> Result<File> {
     let f = OpenOptions::new()
         .read(true)
         .write(true)
         .open(root.join(".lock"))?;
-    f.lock_shared()?;
-    Ok(f)
+    match f.try_lock_shared() {
+        Ok(()) => Ok(f),
+        Err(fs::TryLockError::WouldBlock) => Err(Error::Busy),
+        Err(fs::TryLockError::Error(e)) => Err(e.into()),
+    }
 }
 /// Cleans known staging downloads after commit, leaving anything unrecognized.
 pub(crate) fn clean_downloads(paths: &[PathBuf]) -> Result<()> {
