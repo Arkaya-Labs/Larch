@@ -1281,24 +1281,29 @@ fn a_split_prompt_chunk_reads_its_cold_experts_in_place() {
 #[test]
 fn tensor_slot_prefill_is_bit_identical_at_64_and_512_rows() {
     // Child processes isolate the slot setting from parallel tests in this binary.
-    if std::env::var("LARCH_PREFILL_STREAM_SLOTS").is_err() {
+    let Ok(slots) = std::env::var("LARCH_PREFILL_STREAM_SLOTS") else {
         for slots in ["1", "2"] {
-            assert!(
-                std::process::Command::new(std::env::current_exe().unwrap())
-                    .args([
-                        "--exact",
-                        "tensor_slot_prefill_is_bit_identical_at_64_and_512_rows"
-                    ])
-                    .env("LARCH_PREFILL_STREAM_SLOTS", slots)
-                    .status()
-                    .unwrap()
-                    .success(),
-                "{slots} slots"
-            );
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tensor_slot_prefill_is_bit_identical_at_64_and_512_rows",
+                ])
+                .env("LARCH_PREFILL_STREAM_SLOTS", slots)
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&child.stdout);
+            // A name that matches no test exits 0 too.
+            let ran = child.status.success() && out.contains("1 passed");
+            assert!(ran, "{slots} slots: {}: {out}", child.status);
         }
         return;
-    }
+    };
     let bytes = tiny::gguf(Arch::Qwen3Moe, 1);
+    // The pool holds `slots` of the largest experts tensor, beside the copy stream's workspace.
+    let g = Gguf::parse(&bytes).unwrap();
+    let experts = g.tensors.iter().filter(|t| t.name.contains("_exps."));
+    let slot = experts.map(|t| t.bytes).max().unwrap();
+    let pool = slots.parse::<u64>().unwrap() * slot + (32 << 20);
     for rows in [64usize, 512] {
         let tokens: Vec<i32> = (0..rows).map(|i| (i % V) as i32).collect();
         let tables: Vec<[i32; MAX_BLOCKS]> = (0..rows / 64)
@@ -1329,10 +1334,13 @@ fn tensor_slot_prefill_is_bit_identical_at_64_and_512_rows() {
                 .unwrap(),
             );
             if stream_rows > 0 {
+                assert_eq!(r.model.stream_pool_want().0, pool, "{slots} slots");
                 assert!(r.model.alloc_stream_pool(&r.s).unwrap());
             }
             r.clear_kv();
-            r.step(&[], &prefill, &want)
+            let got = r.step(&[], &prefill, &want);
+            assert_eq!(r.model.streamed_steps(), u64::from(stream_rows > 0));
+            got
         };
         let (got, cold) = (run(64), run(0));
         let first = got.iter().zip(&cold).position(|(a, b)| a != b);
