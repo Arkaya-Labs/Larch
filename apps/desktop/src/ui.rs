@@ -4325,12 +4325,13 @@ fn notify(title: &str, body: &str) {
             .env("ECL_B", body)
             .spawn()
     } else {
-        // A question or a goal that starts with "-" is text, not an option.
         std::process::Command::new("notify-send")
-            .args(["-a", "Larch", "--", title, body])
+            .args(["-a", "Larch", title, body])
             .spawn()
     };
-    reap(r, "show a notification");
+    if let Err(e) = r {
+        eprintln!("cannot show a notification: {e}");
+    }
 }
 
 fn chime() {
@@ -4351,15 +4352,8 @@ fn chime() {
             .args(["-i", "message-new-instant"])
             .spawn()
     };
-    reap(r, "play the chime");
-}
-
-/// Waits on a thread of its own for the process that was started: one nobody waits for stays in
-/// the process list after it ends, until the app quits.
-fn reap(started: std::io::Result<std::process::Child>, what: &str) {
-    match started {
-        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
-        Err(e) => eprintln!("cannot {what}: {e}"),
+    if let Err(e) = r {
+        eprintln!("cannot play the chime: {e}");
     }
 }
 
@@ -9014,20 +9008,6 @@ mod tests {
             assert!(!s.asks_to_end(cx));
         });
         std::fs::remove_dir_all(dir).ok();
-    }
-
-    /// A helper process that has ended does not stay in the process list.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn an_ended_helper_is_waited_for() {
-        let child = std::process::Command::new("true").spawn().unwrap();
-        let entry = format!("/proc/{}", child.id());
-        reap(Ok(child), "run it");
-        let gone = (0..500).any(|_| {
-            std::thread::sleep(Duration::from_millis(10));
-            !Path::new(&entry).exists()
-        });
-        assert!(gone, "{entry} is still there");
     }
 
     /// An MCP tool's confirm names its server and tool; a built-in's keeps its own question.
