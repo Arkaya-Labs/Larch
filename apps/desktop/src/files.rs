@@ -350,7 +350,7 @@ fn picture(p: &Path) -> Body {
             if bytes.len() > images::MAX_BYTES {
                 return Err("That image is larger than 32 MB.".into());
             }
-            images::preview(format, bytes)
+            images::whole(format, bytes)
         });
     match read {
         Ok(i) => Body::Image(i),

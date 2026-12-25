@@ -7,6 +7,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{Image, ImageFormat};
+use image::ImageDecoder;
+use image::metadata::Orientation;
 
 /// `larch::session::MAX_MESSAGE_IMAGES`.
 pub const MAX_IMAGES: usize = 8;
@@ -73,11 +75,52 @@ pub fn readable(bytes: Vec<u8>) -> Result<(Vec<u8>, ImageFormat), String> {
     Ok((png, ImageFormat::Png))
 }
 
-/// What a chip or a saved message shows for an image of `format`: its bytes as they are, except a
-/// GIF, which shows its first frame (all the model reads) as a PNG. gpui decodes every frame of a
-/// GIF at the full canvas and keeps them all, so a few KB of one-pixel frames on a 4096 x 4096
-/// canvas would hold gigabytes.
+/// The longer side of what a chip or a message shows, in pixels: a message draws a picture at
+/// most 220 wide, so this is sharp on any screen.
+const PREVIEW_SIDE: u32 = 640;
+
+/// What a chip or a saved message shows for an image of `format`: a PNG of `PREVIEW_SIDE` at
+/// most, the way up its camera noted, which gpui does not look at. gpui decodes a picture whole
+/// and keeps it until the app quits, in memory and again on the GPU: 46 MB each time for a
+/// phone's photo. A picture that is small already is shown as it is, and so is one that does not
+/// decode here; a GIF is its first frame or an error, as in [`whole`]. Not for the UI thread: it
+/// decodes the whole picture.
 pub fn preview(format: ImageFormat, bytes: Vec<u8>) -> Result<Arc<Image>, String> {
+    let gif = matches!(format, ImageFormat::Gif);
+    match small(&bytes, gif) {
+        Ok(Some(png)) => Ok(Arc::new(Image::from_bytes(ImageFormat::Png, png))),
+        Err(e) if gif => Err(format!("That image could not be read: {e}")),
+        _ => Ok(Arc::new(Image::from_bytes(format, bytes))),
+    }
+}
+
+/// `bytes`, an image, as a PNG for [`preview`]; None when it is small and upright as it is and
+/// `always` does not ask for one.
+fn small(bytes: &[u8], always: bool) -> image::ImageResult<Option<Vec<u8>>> {
+    let mut decoder = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()?
+        .into_decoder()?;
+    let turn = (decoder.orientation()).unwrap_or(Orientation::NoTransforms);
+    let (w, h) = decoder.dimensions();
+    let large = w.max(h) > PREVIEW_SIDE;
+    if !always && !large && turn == Orientation::NoTransforms {
+        return Ok(None);
+    }
+    let mut image = image::DynamicImage::from_decoder(decoder)?;
+    if large {
+        image = image.thumbnail(PREVIEW_SIDE, PREVIEW_SIDE);
+    }
+    image.apply_orientation(turn);
+    let mut png = Vec::new();
+    image.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)?;
+    Ok(Some(png))
+}
+
+/// What the file panel shows for an image of `format`, at its full size: its bytes as they are,
+/// except a GIF, which shows its first frame (all the model reads) as a PNG. gpui decodes every
+/// frame of a GIF at the full canvas and keeps them all, so a few KB of one-pixel frames on a
+/// 4096 x 4096 canvas would hold gigabytes.
+pub fn whole(format: ImageFormat, bytes: Vec<u8>) -> Result<Arc<Image>, String> {
     if !matches!(format, ImageFormat::Gif) {
         return Ok(Arc::new(Image::from_bytes(format, bytes)));
     }
@@ -300,6 +343,78 @@ mod tests {
         let png = preview(ImageFormat::Png, vec![1, 2]).unwrap();
         assert_eq!(png.bytes, vec![1, 2]);
         assert!(preview(ImageFormat::Gif, b"GIF89a".to_vec()).is_err());
+    }
+
+    /// A photo is shown from a small copy, which keeps its shape and what is clear in it; a
+    /// picture that is small is never made larger.
+    #[test]
+    fn a_large_picture_previews_small() {
+        let encode = |img: &image::DynamicImage, f| {
+            let mut b = Vec::new();
+            img.write_to(&mut Cursor::new(&mut b), f).unwrap();
+            b
+        };
+        let shown = |format, bytes| {
+            let shown = preview(format, bytes).unwrap();
+            (shown.format, image::load_from_memory(&shown.bytes).unwrap())
+        };
+        // Clear on the left, red on the right.
+        let photo = image::RgbaImage::from_fn(1600, 1200, |x, _| match x {
+            0..800 => image::Rgba([0, 0, 0, 0]),
+            _ => image::Rgba([255, 0, 0, 255]),
+        });
+        let (format, small) = shown(
+            ImageFormat::Png,
+            encode(&photo.into(), image::ImageFormat::Png),
+        );
+        assert_eq!(format, ImageFormat::Png);
+        assert_eq!((small.width(), small.height()), (640, 480));
+        let small = small.to_rgba8();
+        assert_eq!(small.get_pixel(10, 10).0[3], 0);
+        assert_eq!(small.get_pixel(630, 470).0, [255, 0, 0, 255]);
+
+        let grey = |w, h| image::DynamicImage::from(image::GrayImage::new(w, h));
+        for (own, f) in [
+            (ImageFormat::Jpeg, image::ImageFormat::Jpeg),
+            (ImageFormat::Gif, image::ImageFormat::Gif),
+        ] {
+            let large = image::DynamicImage::from(grey(1000, 2000).to_rgb8());
+            let (_, small) = shown(own, encode(&large, f));
+            assert_eq!((small.width(), small.height()), (320, 640));
+        }
+        let icon = encode(&grey(640, 9), image::ImageFormat::Png);
+        assert_eq!(preview(ImageFormat::Png, icon.clone()).unwrap().bytes, icon);
+        // The panel keeps a picture's own size, to look at and to cut a part from.
+        let wide = encode(&grey(700, 9), image::ImageFormat::Png);
+        assert_eq!(whole(ImageFormat::Png, wide.clone()).unwrap().bytes, wide);
+    }
+
+    /// A phone stores a photo as its sensor sees it and notes how to turn it: it shows upright,
+    /// a small one too.
+    #[test]
+    fn a_photo_previews_the_way_up_it_was_taken() {
+        use image::ImageEncoder;
+        // A little-endian EXIF block with one entry: orientation 6, a quarter turn clockwise.
+        let exif = [
+            &b"II*\0\x08\0\0\0\x01\0"[..],
+            &[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0],
+            &[0; 4],
+        ]
+        .concat();
+        for (w, h, up) in [(1600, 800, (320, 640)), (80, 40, (40, 80))] {
+            let mut jpeg = Vec::new();
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut jpeg);
+            encoder.set_exif_metadata(exif.clone()).unwrap();
+            // Dark on the left, which is the top once turned.
+            let photo =
+                image::GrayImage::from_fn(w, h, |x, _| image::Luma([(x > w / 2) as u8 * 255]));
+            encoder.encode_image(&photo).unwrap();
+            let shown = preview(ImageFormat::Jpeg, jpeg).unwrap();
+            let shown = image::load_from_memory(&shown.bytes).unwrap().to_luma8();
+            assert_eq!(shown.dimensions(), up);
+            assert!(shown.get_pixel(up.0 / 2, 5).0[0] < 60);
+            assert!(shown.get_pixel(up.0 / 2, up.1 - 5).0[0] > 200);
+        }
     }
 
     #[test]

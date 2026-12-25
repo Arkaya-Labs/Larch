@@ -2173,8 +2173,9 @@ impl Ecl {
                 if let Some(no) = images::refusal(0, bytes.len(), true, None) {
                     return Err(no);
                 }
-                let image = images::preview(format, bytes.clone())?;
-                Ok((c.image_add(&bytes)?, image))
+                // The core first: it refuses a picture that is too large by its header, before
+                // the chip's copy decodes it.
+                Ok((c.image_add(&bytes)?, images::preview(format, bytes)))
             },
             move |s, (info, image), _| {
                 // Older unsent images this one pushed out of the core's memory for drafts go.
@@ -2203,6 +2204,10 @@ impl Ecl {
                     s.say(no);
                     return;
                 }
+                let image = match image {
+                    Ok(i) => i,
+                    Err(e) => return s.say(e),
+                };
                 s.chips.push(Chip {
                     reference: info.reference,
                     image,
