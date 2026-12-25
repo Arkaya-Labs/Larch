@@ -190,11 +190,13 @@ impl Prefs {
                 serde_json::from_slice(&b)
                     .map_err(|e| format!("Your window settings did not parse ({e}), so they"))
             }) {
-            Err(why) => (
-                Prefs::returning(),
-                why,
-                std::fs::rename(&p, &aside).map_err(|e| e.to_string()),
-            ),
+            Err(why) => {
+                let prefs = Prefs::returning();
+                // Saved at once, or the next start would find no file and greet a new user.
+                let kept = (std::fs::rename(&p, &aside).map_err(|e| e.to_string()))
+                    .and_then(|()| prefs.save(data));
+                (prefs, why, kept)
+            }
             Ok(saved) => {
                 let (prefs, unread) = Prefs::of(saved);
                 if unread.is_empty() {
@@ -207,7 +209,9 @@ impl Prefs {
                 // Copied, as the other settings are still in it, and saved without those at once:
                 // the next start has nothing to report or to keep.
                 let kept = (std::fs::copy(&p, &aside).map_err(|e| e.to_string()))
-                    .and_then(|_| prefs.save(data));
+                    .and_then(|_| prefs.save(data))
+                    // Nothing was lost then, and each start would leave one more copy.
+                    .inspect_err(|_| drop(std::fs::remove_file(&aside)));
                 (prefs, why, kept)
             }
         };
@@ -338,7 +342,10 @@ mod tests {
         let err = err.unwrap();
         assert!(err.contains("could not be read"), "{err}");
         assert!(d.join("desktop.json.bad").join("mark").exists());
-        p.save(&d).unwrap();
+        // The next start knows the user.
+        let (next, err) = Prefs::load(&d);
+        assert_eq!((next.welcomed, err), (p.welcomed, None));
+        assert!(path(&d).is_file());
         std::fs::write(path(&d), r#"{"name":"Sam"}"#).unwrap();
         // Neither read nor moved: a path through a file.
         #[cfg(unix)]

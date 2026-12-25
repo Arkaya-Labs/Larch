@@ -1245,23 +1245,24 @@ impl Ecl {
             _subs: subs,
         };
         s.tasks.reviewed = s.prefs.reviewed.clone();
-        if let Some(e) = prefs_err {
-            s.say(e);
-        }
+        // One toast shows at a time, so a start with several things to say says them in one.
+        let mut said: Vec<String> = prefs_err.into_iter().collect();
         if s.core.is_some()
             && let Some(why) = larch_app::unused_gpu()
         {
-            s.say(format!("Models run on the CPU, not your GPU: {why}."));
+            said.push(format!("Models run on the CPU, not your GPU: {why}."));
             // Kept for Settings › Advanced, which says it for as long as it holds.
             s.adv.unused_gpu = Some(why);
         }
-        // An edit the last quit could not ask about, said over the lines above: it is their work.
+        // An edit the last quit could not ask about.
         if !demo && let Some(kept) = crate::files::unsaved_edit(&s.data) {
             let at = crate::pages::home_short(&kept.display().to_string());
-            let text = format!(
+            said.push(format!(
                 "Larch closed before an edit was saved. Your text is in {at} until you move or delete it."
-            );
-            s.say_act(text, "Show in folder", Act::Reveal(kept));
+            ));
+            s.say_act(said.join(" "), "Show in folder", Act::Reveal(kept));
+        } else if !said.is_empty() {
+            s.say(said.join(" "));
         }
         // A new install is welcomed once the core runs, so its answer can be saved. `--demo` has
         // no core and saves nothing; Settings › General replays the tour there.
@@ -2808,7 +2809,9 @@ impl Ecl {
             self.drafts.insert(from, left);
         }
         // An image still being read was for the place just left.
-        self.reading.clear();
+        if !std::mem::take(&mut self.reading).is_empty() {
+            self.say("You left while a picture was being read, so it was not added.");
+        }
         if let Some(h) = self.drafts.remove(&self.open) {
             self.composer
                 .update(cx, |i, cx| i.set_text(&h.draft.typed, cx));

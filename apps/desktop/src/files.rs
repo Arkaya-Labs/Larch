@@ -1045,7 +1045,7 @@ impl Ecl {
                     cx.notify();
                 }
                 if ours && s.file.again {
-                    s.read_file(of, false, cx);
+                    s.read_file(of, true, cx);
                 }
             })
             .ok();

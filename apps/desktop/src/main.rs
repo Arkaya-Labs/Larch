@@ -204,9 +204,7 @@ fn locks(data: Option<&Path>) -> Result<Locks, String> {
         Some(Ok(lock)) => lock,
         Some(Err(e)) => return Err(format!("Larch could not start. Its install lock: {e}")),
         None => {
-            return Err(
-                "Larch is updating. It opens again by itself when the update is done.".into(),
-            );
+            return Err("Larch Setup is still working. Open Larch again when it is done.".into());
         }
     };
     let data = match data {
@@ -458,9 +456,12 @@ fn main() {
             // tasks), then the process exits and the engine's GPU memory goes with it. A window in
             // front has asked already what there is to ask (ui.rs); a minimised one asks here.
             cx.on_action(|_: &ui::Quit, cx| {
-                if !files::quit_asks(cx) {
-                    cx.quit()
-                }
+                // After this event: a window in the middle of one cannot be asked.
+                cx.defer(|cx| {
+                    if !files::quit_asks(cx) {
+                        cx.quit()
+                    }
+                });
             });
             cx.set_menus(vec![Menu {
                 name: "Larch".into(),
