@@ -921,6 +921,21 @@ fn qwen4_reads_images_with_its_own_projector() {
     }
 }
 
+/// Without its projector, Qwen 4 says how to get one, but on a Mac, which does not download it, that
+/// it would not help there.
+#[test]
+fn qwen4_without_its_projector_gives_advice_that_works_here() {
+    let (dir, app, model, _) = qwen4_beside(|d| tiny::Projector::qwen(d, 5).gguf());
+    fs::remove_file(dir.0.join("models/mmproj-F16.gguf")).unwrap();
+    app.load_model(model.to_str().unwrap()).unwrap();
+    assert!(!app.app_state().vision);
+    let why = match cfg!(target_os = "macos") {
+        true => "Tiny Qwen 4 doesn't support image uploads on Mac yet.",
+        false => larch_agent::NO_VISION,
+    };
+    assert_eq!(send_palette(&app).unwrap_err(), why);
+}
+
 /// Another model's projector left in the folder (Inkling 2's, of another width) does not pair with
 /// Qwen 4 by its generic name: the listing says the model reads no images, it loads for text, and
 /// an image is told the file beside it is another model's: not the engine's width error, nor the

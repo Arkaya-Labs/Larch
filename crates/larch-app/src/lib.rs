@@ -1312,7 +1312,8 @@ impl App {
         // leaves the model to load alone, as it did before projectors were looked for, and the app
         // says why (`AppState::vision_error`).
         let plain = opts.clone();
-        let beside = projector_beside(Path::new(path), model_width(Path::new(path)));
+        let config = model_config(Path::new(path));
+        let beside = projector_beside(Path::new(path), config.as_ref().map(|c| c.d_model));
         opts.mmproj = match &beside {
             Some(Ok((p, true))) => Some(p.clone()),
             _ => None,
@@ -1322,8 +1323,11 @@ impl App {
         let mut vision_error = match &beside {
             // A projector of the model's own that this platform does not run is a gap in larch,
             // not in the user's files, and the message says so.
-            Some(Ok(_)) if !with_mmproj => {
-                Some(format!("{name} doesn't support image uploads on Mac yet."))
+            Some(Ok(_)) if !with_mmproj => Some(no_images_on_mac(&name)),
+            // A Mac does not download it, so there is none beside a Qwen that reads images (its
+            // positions have sections), and putting one there would not help.
+            None if MAC && config.as_ref().is_some_and(|c| c.rope.sections.is_some()) => {
+                Some(no_images_on_mac(&name))
             }
             // Another model's left beside it: NO_VISION's advice to put one there would be wrong.
             Some(Err(other)) => {
@@ -3907,10 +3911,7 @@ fn mmproj_beside(model: &Path, width: Option<u32>) -> Option<PathBuf> {
 /// 2's). One whose rows are not the model's width (`width`, its `d_model`, which the caller has
 /// from the header it already read) is `Err`: the engine refuses it at load (`MISMATCH`), and it is
 /// another model's that a generic name paired. A model whose header does not read here (`width`
-/// None) keeps the projector, and its load says why. On a Mac only Inkling 2's runs, the
-/// one whose image gate has run on Metal (InternVL's and Qwen's encoders have not been checked there).
-// ponytail: Metal has every op InternVL's and Qwen's encoders use; widen this once their image gates
-// (vision.rs's and qwen_vision.rs's) pass on a Mac.
+/// None) keeps the projector, and its load says why.
 fn projector_beside(model: &Path, width: Option<u32>) -> Option<Result<(PathBuf, bool), PathBuf>> {
     let base = model.file_name()?.to_str()?;
     let (projectors, models) = ggufs_beside(model);
@@ -3929,16 +3930,32 @@ fn projector_beside(model: &Path, width: Option<u32>) -> Option<Result<(PathBuf,
     if width.is_some_and(|d| d != config.proj_dim()) {
         return Some(Err(path.clone()));
     }
-    let runs = !cfg!(target_os = "macos") || matches!(config, ProjectorConfig::Inkling(_));
-    Some(Ok((path.clone(), runs)))
+    Some(Ok((path.clone(), runs(&config, MAC))))
 }
 
-/// The width of the model at `model` (its `d_model`), from its header; None when that does not read.
-fn model_width(model: &Path) -> Option<u32> {
+/// Whether this build runs its projectors on Metal.
+const MAC: bool = cfg!(target_os = "macos");
+
+/// Whether a projector of `config`'s kind runs, on a Mac when `mac`: only Inkling 2's does there,
+/// the one whose image gate has run on Metal (InternVL's and Qwen's encoders have not been checked
+/// there).
+// ponytail: Metal has every op InternVL's and Qwen's encoders use; widen this once their image gates
+// (vision.rs's and qwen_vision.rs's) pass on a Mac.
+fn runs(config: &ProjectorConfig, mac: bool) -> bool {
+    !mac || matches!(config, ProjectorConfig::Inkling(_))
+}
+
+/// Why the model `name`, whose projector does not run on a Mac ([`runs`]), reads no images there.
+fn no_images_on_mac(name: &str) -> String {
+    format!("{name} doesn't support image uploads on Mac yet.")
+}
+
+/// The configuration of the model at `model`, from its header; None when that does not read.
+fn model_config(model: &Path) -> Option<ModelConfig> {
     // Every shard's header, as the listing and the engine read it: a split model's first shard alone
     // can hold fewer tensors than its layers, which ModelConfig refuses.
     let (_, g) = ModelFile::open(model).ok()?;
-    ModelConfig::from_gguf(&g).ok().map(|c| c.d_model)
+    ModelConfig::from_gguf(&g).ok()
 }
 
 /// The projectors that may go with the model at `model`: those in its folder, then, for a model in
@@ -4069,9 +4086,9 @@ fn vision_projector(path: &Path) -> Option<ProjectorConfig> {
 }
 
 /// Whether the GGUF header `g` is a vision projector larch loads (InternVL's, Qwen3-VL's, which
-/// Qwen 3.5's mmproj is, or Inkling 2's).
+/// Qwen 3.5's mmproj is, or Inkling 2's) and [`runs`] here: a download takes no other.
 pub(crate) fn reads_images(g: &Gguf) -> bool {
-    ProjectorConfig::from_gguf(g).is_ok()
+    ProjectorConfig::from_gguf(g).is_ok_and(|config| runs(&config, MAC))
 }
 
 /// The header parses as a model larch runs and the file holds its first layer: an MTP draft file
@@ -5188,15 +5205,20 @@ mod tests {
         assert!(pending.is_empty());
     }
 
-    /// Both projectors larch loads read images by their header, another kind does not; and Qwen
+    /// Both projectors larch loads read images by their header (on a Mac neither runs yet, so
+    /// neither is downloaded), another kind does not; and Qwen
     /// 3.5's repo layout (unsloth's `mmproj-F16.gguf`, a generic name beside the one model) pairs.
     #[test]
     fn either_projector_reads_images() {
         use larch_model::gguf::Value;
         use larch_model::tiny::Projector;
         let header = |b: Vec<u8>| Gguf::parse(&b).unwrap();
-        assert!(reads_images(&header(Projector::new(32, 1).gguf())));
-        assert!(reads_images(&header(Projector::qwen(32, 1).gguf())));
+        for projector in [Projector::new(32, 1), Projector::qwen(32, 1)] {
+            let g = header(projector.gguf());
+            assert_eq!(reads_images(&g), !MAC);
+            let config = ProjectorConfig::from_gguf(&g).unwrap();
+            assert!(runs(&config, false) && !runs(&config, true));
+        }
         let mut other = Projector::qwen(32, 1);
         other
             .kv
@@ -5222,9 +5244,9 @@ mod tests {
     #[test]
     fn inkling_projector_pairs_on_every_platform() {
         use larch_model::tiny::Projector;
-        assert!(reads_images(
-            &Gguf::parse(&Projector::inkling(32, 1).gguf()).unwrap()
-        ));
+        let g = Gguf::parse(&Projector::inkling(32, 1).gguf()).unwrap();
+        assert!(reads_images(&g));
+        assert!(runs(&ProjectorConfig::from_gguf(&g).unwrap(), true));
         let dir = std::env::temp_dir().join(format!("larch-inkling-pair-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let model = dir.join("Inkling-2-Mini-UD-Q4_K_M.gguf");
@@ -5250,7 +5272,7 @@ mod tests {
         fs::write(&model, tiny::gguf(larch_model::Arch::Llama, 3)).unwrap();
         let projector = dir.join("mmproj-F16.gguf");
         fs::write(&projector, Projector::inkling(32, 1).gguf()).unwrap();
-        let width = model_width(&model);
+        let width = model_config(&model).map(|c| c.d_model);
         let other = (
             projector_beside(&model, width),
             mmproj_beside(&model, width),

@@ -27,9 +27,11 @@ use sha2::{Digest, Sha256};
 const DEADLINE: Duration = Duration::from_secs(30);
 const AUTH: &str = "This model needs a Hugging Face account: accept its license on huggingface.co and add your token in Settings › Advanced.";
 static NEXT: AtomicU64 = AtomicU64::new(0);
-/// A projector beside a model turns its images on, except on macOS, where the app reads none
-/// (`mmproj_beside`).
-const READS_IMAGES: bool = !cfg!(target_os = "macos");
+/// The tiny models' vision projector: Inkling 2's, the one kind the app runs on every platform and
+/// so downloads on each (`runs`).
+fn projector() -> Vec<u8> {
+    tiny::Projector::inkling(tiny::D as u32, 9).gguf()
+}
 
 struct Temp(PathBuf);
 impl Temp {
@@ -298,7 +300,7 @@ fn files_are_paged_grouped_and_sorted() {
     let hub = Hub::start();
     let (app, _rx, dir) = app(&hub);
     let (a, b, c, d) = (bytes(300, 1), bytes(100, 2), bytes(120, 3), bytes(50, 4));
-    let pj = tiny::Projector::new(64, 9).gguf();
+    let pj = projector();
     let p = pj.len() as u64;
     hub.tree(
         "org/model",
@@ -586,7 +588,7 @@ fn a_vision_model_downloads_with_its_projector() {
     let hub = Hub::start();
     let (app, rx, dir) = app(&hub);
     let model = tiny::gguf(Arch::Llama, 3);
-    let projector = tiny::Projector::new(tiny::D as u32, 9).gguf();
+    let projector = projector();
     // ggml-org's naming: a projector whose name does not start as the model's; a bf16 one the loader
     // would refuse is passed over.
     hub.tree(
@@ -619,7 +621,7 @@ fn a_vision_model_downloads_with_its_projector() {
     assert!(app.hf_files("org/vl").unwrap()[0].downloaded);
     let models = app.list_models().unwrap();
     assert_eq!(models.len(), 1, "a projector is not a model");
-    assert_eq!(models[0].vision, READS_IMAGES);
+    assert!(models[0].vision);
 }
 
 /// A repo's projector of a kind the app does not load (its header is no InternVL projector's) is
@@ -645,6 +647,35 @@ fn a_projector_the_app_does_not_load_is_not_offered() {
     let files = app.hf_files("org/other").unwrap();
     assert_eq!(files[0].mmproj, None);
     assert_eq!(files[0].size_bytes, model.len() as u64);
+}
+
+/// InternVL's projector does not run on a Mac yet, so a Mac does not download it: the model came
+/// with a file of up to a gigabyte that nothing read.
+#[test]
+fn a_projector_that_does_not_run_on_a_mac_is_not_offered_there() {
+    let hub = Hub::start();
+    let (app, _rx, _dir) = app(&hub);
+    let model = tiny::gguf(Arch::Llama, 3);
+    let internvl = tiny::Projector::new(tiny::D as u32, 9).gguf();
+    hub.tree(
+        "org/vl",
+        json!([
+            entry("model-Q4_K_M.gguf", &model, Some(sha(&model))),
+            entry("mmproj-model-f16.gguf", &internvl, Some(sha(&internvl))),
+        ]),
+        json!([]),
+    );
+    hub.route(
+        "/org/vl/resolve/main/mmproj-model-f16.gguf",
+        file(internvl.clone()),
+    );
+    let files = app.hf_files("org/vl").unwrap();
+    let (mmproj, bytes) = match cfg!(target_os = "macos") {
+        true => (None, model.len()),
+        false => (Some("mmproj-model-f16.gguf"), model.len() + internvl.len()),
+    };
+    assert_eq!(files[0].mmproj.as_deref(), mmproj);
+    assert_eq!(files[0].size_bytes, bytes as u64);
 }
 
 #[test]
@@ -1221,7 +1252,7 @@ fn a_vision_model_in_the_cache_finds_its_projector() {
     let hub = Hub::start();
     let (app, rx, _dir, repo) = cache_app(&hub);
     let model = tiny::gguf(Arch::Llama, 3);
-    let projector = tiny::Projector::new(tiny::D as u32, 9).gguf();
+    let projector = projector();
     hub.tree(
         "org/model",
         json!([
@@ -1251,7 +1282,7 @@ fn a_vision_model_in_the_cache_finds_its_projector() {
     );
     let models = app.list_models().unwrap();
     assert_eq!(models.len(), 1, "a projector is not a model");
-    assert_eq!(models[0].vision, READS_IMAGES);
+    assert!(models[0].vision);
     // Deleting the model takes its projector, links and blobs.
     app.delete_model(&models[0].path).unwrap();
     assert_eq!(fs::read_dir(repo.join("blobs")).unwrap().count(), 0);
@@ -1265,7 +1296,7 @@ fn a_split_vision_model_in_a_snapshot_folder_finds_the_root_projector() {
     let hub = Hub::start();
     let (app, rx, _dir, repo) = cache_app(&hub);
     let (one, two) = (tiny::gguf(Arch::Llama, 3), bytes(1000, 4));
-    let projector = tiny::Projector::new(tiny::D as u32, 9).gguf();
+    let projector = projector();
     let first = "Q4_K_M/gemma-3-4b-it-Q4_K_M-00001-of-00002.gguf";
     let second = "Q4_K_M/gemma-3-4b-it-Q4_K_M-00002-of-00002.gguf";
     hub.tree(
@@ -1288,7 +1319,7 @@ fn a_split_vision_model_in_a_snapshot_folder_finds_the_root_projector() {
     done(&rx, &id);
     let models = app.list_models().unwrap();
     assert_eq!(models.len(), 1, "{models:?}");
-    assert_eq!(models[0].vision, READS_IMAGES);
+    assert!(models[0].vision);
     app.delete_model(&models[0].path).unwrap();
     assert_eq!(fs::read_dir(repo.join("blobs")).unwrap().count(), 0);
 }
