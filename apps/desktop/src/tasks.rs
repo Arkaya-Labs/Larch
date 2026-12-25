@@ -1998,6 +1998,17 @@ fn canvas(s: &Ecl, record: &Record, th: &Theme, cx: &mut Context<Ecl>) -> Div {
 const RESULT_ITEM: usize = usize::MAX;
 const STEP_ITEM: usize = usize::MAX - 1;
 
+/// What follows a step's output that fills the card's cut, so the first part of a report is not
+/// read as the whole. Only a task that has `ended` opens as a chat.
+fn cut_note(output: &str, ended: bool) -> Option<&'static str> {
+    let cut = output.chars().count() == larch_app::task::RESULT_PREVIEW;
+    cut.then_some(if ended {
+        "Cut here. Open as chat to read all of it."
+    } else {
+        "Cut here. When the task ends, open it as a chat to read all of it."
+    })
+}
+
 /// "Step 3", or "Step 3 · join" for a step that is not a plain one.
 fn step_name(n: usize, kind: &str) -> String {
     if kind == "step" {
@@ -2230,6 +2241,9 @@ fn step_detail(s: &Ecl, record: &Record, th: &Theme, cx: &mut Context<Ecl>) -> D
                     .border_color(th.line)
                     .child(crate::ui::markdown(th, &s.sel, STEP_ITEM, &body)),
             );
+            if let Some(note) = cut_note(&body, record.category == Category::History) {
+                out = out.child(div().text_size(u(13.)).text_color(th.ink2).child(note));
+            }
         }
     }
     let now = now_ms() / 1000;
@@ -3771,6 +3785,14 @@ mod tests {
         let day = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
         let start = day_start(&santiago, day).unwrap().with_timezone(&santiago);
         assert_eq!((start.date_naive(), start.time()), (day, NaiveTime::MIN));
+    }
+
+    #[test]
+    fn an_output_the_card_cut_says_so() {
+        let page = "é".repeat(larch_app::task::RESULT_PREVIEW);
+        assert!(cut_note(&page, true).is_some_and(|n| n.contains("Open as chat")));
+        assert!(cut_note(&page, false).is_some_and(|n| n.contains("When the task ends")));
+        assert_eq!(cut_note(&page[2..], true), None, "all of it");
     }
 
     /// The window's app, with nothing behind it.
