@@ -356,6 +356,17 @@ pub fn child_recovery_explanation(
 }
 
 impl Record {
+    /// When the run was made, in unix milliseconds: its occurrence for a schedule's, else the time
+    /// the app put in its id (`tasks::id`). 0 for a run made outside the app.
+    fn made_ms(&self) -> i64 {
+        match &self.origin {
+            Some((_, at)) => at.saturating_mul(1000),
+            None => (self.id.strip_prefix("desktop-"))
+                .and_then(|rest| rest.split('-').next()?.parse().ok())
+                .unwrap_or(0),
+        }
+    }
+
     pub fn recovery_explanation(&self) -> Option<String> {
         let recovery = self.recovery.as_ref()?;
         child_recovery_explanation(
@@ -856,7 +867,10 @@ impl Model {
             .collect()
     }
 
+    /// Show `records` instead. The run open in the center stays open while it exists, and its tab
+    /// goes with it: another run's Stop took the place of the one just pressed.
     pub fn replace(&mut self, records: Vec<Record>) {
+        let open = self.current().map(|r| r.id.clone());
         self.records = records;
         // A run gone from the service takes its history with it.
         let live: std::collections::BTreeSet<&str> =
@@ -875,6 +889,13 @@ impl Model {
                     .map(|r| r.id.clone())
                     .collect(),
             );
+        }
+        // A run just started is selected before the service lists it: that one is left alone.
+        if self.tab != Tab::Scheduled && (self.selected.is_none() || self.selected == open) {
+            let kept = open.and_then(|id| self.records.iter().find(|r| r.id == id));
+            let kept = kept.map(|r| (r.id.clone(), self.tab_of(r)));
+            self.tab = kept.as_ref().map_or(self.tab, |(_, tab)| *tab);
+            self.selected = kept.map(|(id, _)| id);
         }
         self.error = None;
         self.behind = false;
@@ -975,19 +996,29 @@ impl Model {
             .count()
     }
 
-    /// The runs a tab lists, in the service's order.
+    /// The list a run is in.
+    pub fn tab_of(&self, r: &Record) -> Tab {
+        if r.category == Category::History && !self.to_review(r) {
+            Tab::Done
+        } else {
+            Tab::Now
+        }
+    }
+
+    /// The runs a tab lists, newest first: today's result is on top, not under every older one.
+    /// On Now the runs that wait for the user come before those, or newer ones would bury them.
     pub fn in_tab(&self, tab: Tab) -> Vec<&Record> {
-        self.records
-            .iter()
-            .filter(|r| match tab {
-                Tab::Now => {
-                    matches!(r.category, Category::Running | Category::NeedsYou)
-                        || self.to_review(r)
-                }
-                Tab::Done => r.category == Category::History && !self.to_review(r),
-                Tab::Scheduled => false,
-            })
-            .collect()
+        let mut runs: Vec<&Record> = (self.records.iter())
+            .filter(|r| self.tab_of(r) == tab)
+            .collect();
+        // Done goes by when a run's last step ended; Now by when it was made, which holds still.
+        runs.sort_by_cached_key(|r| {
+            let steps = self.attempts.get(&r.id).filter(|_| tab == Tab::Done);
+            let ended = steps.and_then(|a| a.iter().map(|a| a.finished_ms).max());
+            let at = ended.unwrap_or_else(|| r.made_ms());
+            std::cmp::Reverse((r.category == Category::NeedsYou, at))
+        });
+        runs
     }
 
     /// A run that ended on its own and waits on Now until the user files it as done.
@@ -1005,8 +1036,16 @@ impl Model {
         }
     }
 
-    /// File a finished run under Done.
+    /// File a finished run under Done, where it stays open if it is.
     pub fn mark_done(&mut self, run_id: &str) {
+        let open = match &self.selected {
+            Some(id) => id == run_id,
+            None => self.current().is_some_and(|r| r.id == run_id),
+        };
+        if open && self.tab == Tab::Now {
+            self.selected = Some(run_id.to_owned());
+            self.tab = Tab::Done;
+        }
         self.reviewed
             .get_or_insert_with(Default::default)
             .insert(run_id.to_owned());

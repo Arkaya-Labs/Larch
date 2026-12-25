@@ -56,7 +56,8 @@ fn sections_and_workflow_card_keep_the_shared_definition() {
     let now = model.in_tab(Tab::Now);
     assert_eq!(
         now.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-        ["one", "two"]
+        ["two", "one"],
+        "the one that waits for the user is first"
     );
     assert_eq!(now[0].goal, "Find evidence");
     assert_eq!(
@@ -875,14 +876,14 @@ fn the_center_opens_the_selected_run_or_the_tabs_first_and_a_schedules_runs_newe
         from("d1", 100),
         from("d2", 200),
     ]);
-    assert_eq!(model.current().map(|r| r.id.as_str()), Some("a"));
-    model.selected = Some("b".into());
     assert_eq!(model.current().map(|r| r.id.as_str()), Some("b"));
+    model.selected = Some("a".into());
+    assert_eq!(model.current().map(|r| r.id.as_str()), Some("a"));
     model.tab = Tab::Done;
     assert_eq!(
         model.current().map(|r| r.id.as_str()),
-        Some("d1"),
-        "b is not on Done"
+        Some("d2"),
+        "a is not on Done"
     );
     let runs: Vec<_> = model
         .runs_of("digest")
@@ -891,6 +892,93 @@ fn the_center_opens_the_selected_run_or_the_tabs_first_and_a_schedules_runs_newe
         .collect();
     assert_eq!(runs, ["d2", "d1"]);
     assert!(model.runs_of("other").is_empty());
+}
+
+#[test]
+fn the_lists_show_the_newest_run_first_and_the_center_opens_it() {
+    let mut model = Model::default();
+    let ids = |m: &Model, tab| {
+        let ids: Vec<_> = m.in_tab(tab).iter().map(|r| r.id.clone()).collect();
+        ids
+    };
+    // The service lists runs by id, so by age among the app's own.
+    model.replace(vec![
+        record("desktop-1000-0", 9, "succeeded"),
+        record("desktop-2000-1", 9, "cancelled"),
+        record("desktop-9000-2", 9, "running"),
+        record("desktop-9500-3", 9, "waiting"),
+        record("desktop-9900-4", 9, "running"),
+        Record {
+            origin: Some(("digest".into(), 5)),
+            ..record("schedule:6:digest:x", 9, "succeeded")
+        },
+    ]);
+    assert_eq!(
+        ids(&model, Tab::Done),
+        ["schedule:6:digest:x", "desktop-2000-1", "desktop-1000-0"]
+    );
+    // The one that waits for the user, then the newest.
+    assert_eq!(
+        ids(&model, Tab::Now),
+        ["desktop-9500-3", "desktop-9900-4", "desktop-9000-2"]
+    );
+    // Saved first and run last: its result is the newest one.
+    let last = Attempt {
+        step: "collect".into(),
+        started_ms: 7_000,
+        finished_ms: 8_000,
+        tokens: None,
+    };
+    model.set_attempts("desktop-1000-0", vec![last]);
+    model.tab = Tab::Done;
+    assert_eq!(ids(&model, Tab::Done)[0], "desktop-1000-0");
+    assert_eq!(
+        model.current().map(|r| r.id.as_str()),
+        Some("desktop-1000-0")
+    );
+}
+
+/// Stop and Mark done take a run off Now. The page showed the next run there, with its own Stop
+/// under the user's second click.
+#[test]
+fn the_open_run_stays_open_when_it_leaves_its_list() {
+    let shown = |m: &Model| (m.tab, m.current().map(|r| r.id.clone()));
+    let at = |tab, id: &str| (tab, Some(id.to_owned()));
+    let mut model = Model::default();
+    let runs = |a, b, c| {
+        vec![
+            record("a", 1, a),
+            record("b", 1, b),
+            record("desktop-5-0", 1, c),
+        ]
+    };
+    model.replace(runs("running", "running", "running")[..2].to_vec());
+    assert_eq!(shown(&model), at(Tab::Now, "a"));
+    // A newer run arrives: the one shown was never clicked, and stays all the same.
+    model.replace(runs("running", "running", "running"));
+    assert_eq!(shown(&model), at(Tab::Now, "a"));
+    model.replace(runs("cancelled", "running", "running"));
+    assert_eq!(shown(&model), at(Tab::Done, "a"));
+    // Mark done, on a run opened by hand and on the list's first.
+    model.tab = Tab::Now;
+    model.selected = Some("b".into());
+    model.replace(runs("cancelled", "succeeded", "running"));
+    assert_eq!(shown(&model), at(Tab::Now, "b"), "it waits for review");
+    model.mark_done("b");
+    assert_eq!(shown(&model), at(Tab::Done, "b"));
+    // Run again files the old run and stays on the new one, listed only by the next snapshot.
+    model.tab = Tab::Now;
+    model.selected = Some("again".into());
+    model.mark_done("desktop-5-0");
+    model.replace(runs("cancelled", "succeeded", "succeeded"));
+    assert_eq!(model.selected.as_deref(), Some("again"));
+    let mut next = runs("cancelled", "succeeded", "succeeded");
+    next.push(record("again", 1, "running"));
+    model.replace(next);
+    assert_eq!(shown(&model), at(Tab::Now, "again"));
+    // A run gone from the service gives way to the list's first.
+    model.replace(runs("cancelled", "succeeded", "running"));
+    assert_eq!(shown(&model), at(Tab::Now, "desktop-5-0"));
 }
 
 #[test]

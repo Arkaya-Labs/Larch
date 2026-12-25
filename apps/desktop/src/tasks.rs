@@ -31,6 +31,7 @@ impl Host for Snapshot {
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+/// A new id. The lists read a run's age from its time.
 fn id() -> String {
     format!(
         "desktop-{}-{}",
@@ -3272,14 +3273,7 @@ fn schedule_detail(s: &Ecl, item: &ScheduledRecord, th: &Theme, cx: &mut Context
                 "succeeded" => th.ink.into(),
                 _ => th.ink2.into(),
             };
-            let (id, tab) = (
-                run.id.clone(),
-                if run.category == Category::History && !s.tasks.to_review(run) {
-                    Tab::Done
-                } else {
-                    Tab::Now
-                },
-            );
+            let (id, tab) = (run.id.clone(), s.tasks.tab_of(run));
             out = out.child(
                 div()
                     .id(eid(format_args!("sched-run-{}", run.id)))
