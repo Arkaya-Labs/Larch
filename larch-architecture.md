@@ -702,6 +702,7 @@ pub enum EngineEvent { Token { id: u32, logprob: f32, top: SmallVec<[(u32, f32);
 - **Output:** `FitPlan { weights_bytes, scratch_bytes, graph_bytes, kv_blocks, max_seqs_fit, headroom_bytes }`, or `LoadError::DoesNotFit { need, have }`.
 - Headroom is 512 MB on discrete GPUs (plus the display reserve on Windows) and 20 % of the working set on Apple.
 - The KV pool must hold at least one full `max_context` sequence or loading refuses cleanly. That's the 8 GB card path (4060, 3050) and the 16 GB M5 path.
+- **Before a load or a download:** `fit_estimate(header, len, one_file, options, machine)` gives what that load would get, from the GGUF header and a reading of the device alone: `FitEstimate` (weights, KV, layers whose experts run on the CPU, expert bytes left on the SSD), `DoesNotFit`, or another error where it cannot tell. It follows the loader's plan through the loader's own helpers (`estimate.rs`), and its tests hold the two together over real loads of tiny models. The app's Models and Discover pages show it.
 
 ### 9.11 Faults: one path (D2)
 

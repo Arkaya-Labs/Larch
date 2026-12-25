@@ -594,7 +594,7 @@ fn model_list_marks_unsupported_and_skips_other_files() {
     let size = fs::metadata(models.join("tiny.gguf")).unwrap().len();
     assert_eq!(tiny.size_bytes, size);
     assert_eq!(list[0].fit, Fit::Unknown);
-    // ponytail: BLOCKED on #123; the stand-in fit check answers Unknown. Assert `Fits` once it lands.
+    // The CPU reference's memory is a fixed figure, which no verdict is made from.
     assert_eq!(tiny.fit, Fit::Unknown);
     assert!(!tiny.quant.is_empty());
     // The replies other tests stopped are process-wide (`workers::wait_stopped`): one still ending

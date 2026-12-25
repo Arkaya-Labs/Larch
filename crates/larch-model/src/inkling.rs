@@ -232,7 +232,9 @@ impl InklingCfg {
             && c.loop_start.is_multiple_of(c.block)
             && c.loop_end.is_multiple_of(c.block)
             && c.visits_count().is_some_and(|v| v <= MAX_VISITS)
-            && heads.checked_mul(head_dim).is_some()
+            && (heads.checked_mul(head_dim))
+                .and_then(|q| q.checked_add(d_model)?.checked_mul(2))
+                .is_some()
             && d_model.checked_mul(4).is_some();
         if !ok {
             return Err(bad);
@@ -265,6 +267,48 @@ impl InklingCfg {
     /// States a depth mix can see: a block per `block` layers, plus the current one.
     fn states(&self) -> u32 {
         self.layers.div_ceil(self.block) + 1
+    }
+
+    /// One state slot's short-convolution history, every visit.
+    fn conv_bytes(&self) -> u64 {
+        u64::from(self.visits_count().expect("checked"))
+            * u64::from(self.conv - 1)
+            * u64::from(self.channels())
+            * 2
+    }
+
+    /// Blocks of a slot's ring: the window and a step's rows (at most the scratch's), plus the block
+    /// the window starts in.
+    fn ring_blocks(&self, rows: u32) -> u32 {
+        (self.window + rows).div_ceil(BLOCK) + 1
+    }
+
+    /// One slot's ring of one window visit, K or V.
+    fn ring_layer_bytes(&self, rows: u32) -> u64 {
+        u64::from(self.ring_blocks(rows) * BLOCK) * u64::from(self.kv_heads * self.head_dim) * 2
+    }
+
+    /// The window visits, which keep their K and V in the ring.
+    fn windows(&self) -> u32 {
+        let window = |v: &Visit| self.swa[v.layer as usize];
+        visits(self).iter().filter(|v| window(v)).count() as u32
+    }
+
+    /// One state slot of a load for steps of `rows` rows.
+    fn slot_bytes(&self, rows: u32) -> u64 {
+        self.conv_bytes() + 2 * u64::from(self.windows()) * self.ring_layer_bytes(rows)
+    }
+
+    /// The ring's addresses, where there is one: the rows' KV slots, then each state slot's block
+    /// table ([`Ring::addr`]).
+    fn ring_addr_bytes(&self, rows: u32) -> (u64, u64) {
+        match self.windows() {
+            0 => (0, 0),
+            _ => {
+                let table = (u64::from(rows) * 4).next_multiple_of(16);
+                (table, u64::from(self.ctx_train.div_ceil(BLOCK)) * 4)
+            }
+        }
     }
 
     /// The config the engine and the [`Model`] trait read: every visit a layer, and every full visit a
@@ -355,6 +399,34 @@ struct LoopW {
     down: [W; CTRLS],
     gain: [W; CTRLS],
     forget: [W; CTRLS],
+}
+
+/// A tensor of the file and its shape there, its kind, where it goes, and whether the load copies it.
+type Planned = (String, Vec<i64>, Kind, W, bool);
+
+/// A load's tensors, before it reads any ([`Inkling::tensors`]).
+struct Tensors {
+    plan: Vec<Planned>,
+    /// Where the copied tensors' offsets start, and their bytes.
+    base: u64,
+    copied: u64,
+    tok_embd: W,
+    tok_norm: W,
+    output: W,
+    output_norm: W,
+    output_query: W,
+    layers: Vec<Layer>,
+    loops: Vec<LoopW>,
+}
+
+/// What a load takes of a device ([`Inkling::load_bytes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InklingBytes {
+    pub weights: u64,
+    /// The activations and the ring's addresses, for the rows of a step.
+    pub scratch: u64,
+    /// Each state slot.
+    pub slot: u64,
 }
 
 /// One layer visit: its physical layer and pass; its KV and state layer is its index.
@@ -522,27 +594,9 @@ const F16_TYPE: u32 = 1;
 const BF16_TYPE: u32 = gguf::BF16;
 
 impl Inkling {
-    /// Loads an `inkling2_loop` GGUF onto `dev` with scratch for `max_rows` rows a step, checking
-    /// every hyperparameter, tensor name, shape, type and byte count against llama.cpp's loader.
-    /// A `.scale` this port does not read is `BadGguf(TENSOR)`. A type larch has no dtype for is
-    /// `UnsupportedQuant`; a device without this model's ops is `Backend(Unsupported)` before any upload,
-    /// not at the first request.
-    pub fn load(
-        path: &Path,
-        dev: &Device,
-        s: &Stream,
-        max_rows: u32,
-    ) -> Result<Inkling, LoadError> {
-        let (file, g) = gguf::ModelFile::open(path)?;
-        let len = file.len();
-        let ink = InklingCfg::from_gguf(&g)?.ok_or(LoadError::UnsupportedArch)?;
-        if max_rows == 0 {
-            return Err(LoadError::Backend(KError::InvalidArg.code()));
-        }
-        // A GPU backend has this model's ops or none of them (CUDA and HIP so far): one stands for all.
-        let probe = Buffer::alloc(dev, 4).map_err(backend)?;
-        let one = t32(&probe, &[1, 1]).map_err(backend)?;
-        ops::softcap(s, &one, 1.0, &one).map_err(backend)?;
+    /// Every tensor a load of `g` reads, with the shape and type each must have, where it goes on the
+    /// device: `wrapped` where the file's `len` bytes are the weights buffer.
+    fn tensors(g: &Gguf, ink: &InklingCfg, len: u64, wrapped: bool) -> Result<Tensors, LoadError> {
         let (d, hd) = (i64::from(ink.d_model), i64::from(ink.head_dim));
         let (qd, kvd) = (i64::from(ink.heads) * hd, i64::from(ink.kv_heads) * hd);
         let (h, kvh, rel) = (
@@ -557,33 +611,16 @@ impl Inkling {
         );
         let (vp, rank) = (i64::from(ink.vocab_padded), i64::from(ink.gate_rank));
 
-        // Metal wraps the file's pages as the weights, as the transformer does: clean pages the OS can
-        // drop and read again, and no copy at load. Past the buffer limit, two wraps meet at a tensor.
-        // Where there is no wrap (the CPU devices, a split model, whose parts are not one map, or a map
-        // that fails) the upload below copies.
-        let spans: Vec<(u64, u64)> = (g.tensors.iter())
-            .map(|t| (g.data_offset + t.offset, g.data_offset + t.offset + t.bytes))
-            .collect();
-        let end =
-            (spans.iter().map(|t| t.1.div_ceil(PAGE) * PAGE).max()).map_or(len, |e| e.min(len));
-        let wrap = match file.file().map(Mmap::map) {
-            Some(Ok(map)) if map.bytes() == len && g.data_offset.is_multiple_of(32) => {
-                // No gap: one wrap, or past the limit two that meet at a tensor.
-                let wraps = wrap_map(dev, &map, &spans, end, &[])?;
-                wraps.map(|(lo, hi)| (map, lo, hi.into_iter().next()))
-            }
-            _ => None,
-        };
         // Copied tensors' offsets: packed from 0 in the upload, past the file in the side buffer.
-        let base = match wrap {
-            Some(_) => len.next_multiple_of(256),
-            None => 0,
+        let base = match wrapped {
+            true => len.next_multiple_of(256),
+            false => 0,
         };
 
         // Every tensor this port reads, in file order, with the shape and kind it must have. A wrapped
         // tensor sits at its file offset; the others are copied, packed (256-byte aligned) in that
         // order, each `true` in the plan.
-        let mut plan: Vec<(String, Vec<i64>, Kind, W, bool)> = Vec::new();
+        let mut plan: Vec<Planned> = Vec::new();
         let mut at = 0u64;
         let mut add = |name: String, shape: Vec<i64>, kind: Kind| -> Result<W, LoadError> {
             let t = g
@@ -637,7 +674,7 @@ impl Inkling {
                     (t.ggml_type, dtype),
                     (F32_TYPE, DType::F32) | (F16_TYPE, DType::F16)
                 );
-            let copy = wrap.is_none() || !same || !file.is_multiple_of(32);
+            let copy = !wrapped || !same || !file.is_multiple_of(32);
             let off = match copy {
                 true => base + at,
                 false => file,
@@ -782,11 +819,75 @@ impl Inkling {
         if let Some(t) = g.tensors.iter().find(|t| unread(&t.name)) {
             return Err(LoadError::BadGguf(code::TENSOR, g.data_offset + t.offset));
         }
+        Ok(Tensors {
+            plan,
+            base,
+            copied: at,
+            tok_embd,
+            tok_norm,
+            output,
+            output_norm,
+            output_query,
+            layers,
+            loops,
+        })
+    }
+
+    /// Loads an `inkling2_loop` GGUF onto `dev` with scratch for `max_rows` rows a step, checking
+    /// every hyperparameter, tensor name, shape, type and byte count against llama.cpp's loader.
+    /// A `.scale` this port does not read is `BadGguf(TENSOR)`. A type larch has no dtype for is
+    /// `UnsupportedQuant`; a device without this model's ops is `Backend(Unsupported)` before any upload,
+    /// not at the first request.
+    pub fn load(
+        path: &Path,
+        dev: &Device,
+        s: &Stream,
+        max_rows: u32,
+    ) -> Result<Inkling, LoadError> {
+        let (file, g) = gguf::ModelFile::open(path)?;
+        let len = file.len();
+        let ink = InklingCfg::from_gguf(&g)?.ok_or(LoadError::UnsupportedArch)?;
+        if max_rows == 0 {
+            return Err(LoadError::Backend(KError::InvalidArg.code()));
+        }
+        // A GPU backend has this model's ops or none of them (CUDA and HIP so far): one stands for all.
+        let probe = Buffer::alloc(dev, 4).map_err(backend)?;
+        let one = t32(&probe, &[1, 1]).map_err(backend)?;
+        ops::softcap(s, &one, 1.0, &one).map_err(backend)?;
+        // Metal wraps the file's pages as the weights, as the transformer does: clean pages the OS can
+        // drop and read again, and no copy at load. Past the buffer limit, two wraps meet at a tensor.
+        // Where there is no wrap (the CPU devices, a split model, whose parts are not one map, or a map
+        // that fails) the upload below copies.
+        let spans: Vec<(u64, u64)> = (g.tensors.iter())
+            .map(|t| (g.data_offset + t.offset, g.data_offset + t.offset + t.bytes))
+            .collect();
+        let end =
+            (spans.iter().map(|t| t.1.div_ceil(PAGE) * PAGE).max()).map_or(len, |e| e.min(len));
+        let wrap = match file.file().map(Mmap::map) {
+            Some(Ok(map)) if map.bytes() == len && g.data_offset.is_multiple_of(32) => {
+                // No gap: one wrap, or past the limit two that meet at a tensor.
+                let wraps = wrap_map(dev, &map, &spans, end, &[])?;
+                wraps.map(|(lo, hi)| (map, lo, hi.into_iter().next()))
+            }
+            _ => None,
+        };
+        let Tensors {
+            plan,
+            base,
+            copied,
+            tok_embd,
+            tok_norm,
+            output,
+            output_norm,
+            output_query,
+            layers,
+            loops,
+        } = Self::tensors(&g, &ink, len, wrap.is_some())?;
 
         // The upload: each copied tensor read from the file, widened or narrowed to its device float
         // type, into the side buffer beside the wraps, or else into one buffer or, past the device's
         // limit, two that meet at a tensor (as the transformer's wraps).
-        let total = at.max(256);
+        let total = copied.max(256);
         let (w, hi, side, map) = match wrap {
             Some((map, lo, hi)) => {
                 let side = Buffer::alloc(dev, total).map_err(backend)?;
@@ -866,32 +967,45 @@ impl Inkling {
 
     /// Bytes one state slot takes: every visit's short-convolution history, and its window ring.
     pub fn slot_bytes(&self) -> u64 {
-        self.conv_bytes() + 2 * u64::from(self.windows) * self.ring_layer_bytes()
+        self.ink.slot_bytes(self.sc.rows as u32)
     }
 
-    /// One slot's short-convolution history, every visit.
-    fn conv_bytes(&self) -> u64 {
-        u64::from(self.cfg.n_layers)
-            * u64::from(self.ink.conv - 1)
-            * u64::from(self.ink.channels())
-            * 2
+    /// What a load of `g`, a file of `len` bytes, takes of a device for steps of `rows` rows, from
+    /// its header alone: `wrapped` where the file's pages are the weights, as on Metal.
+    pub fn load_bytes(
+        g: &Gguf,
+        len: u64,
+        wrapped: bool,
+        rows: u32,
+    ) -> Result<InklingBytes, LoadError> {
+        let ink = InklingCfg::from_gguf(g)?.ok_or(LoadError::UnsupportedArch)?;
+        let copied = Self::tensors(g, &ink, len, wrapped)?.copied.max(256);
+        let (table, per_slot) = ink.ring_addr_bytes(rows);
+        Ok(InklingBytes {
+            weights: copied + if wrapped { len } else { 0 },
+            scratch: Scratch::bytes(&ink, u64::from(rows)) + table,
+            slot: ink.slot_bytes(rows) + per_slot,
+        })
     }
 
-    /// Blocks of a slot's ring: the window and a step's rows (at most the scratch's), plus the block
-    /// the window starts in.
-    fn ring_blocks(&self) -> u32 {
-        (self.ink.window + self.sc.rows as u32).div_ceil(BLOCK) + 1
-    }
-
-    /// One slot's ring of one window visit, K or V.
-    fn ring_layer_bytes(&self) -> u64 {
-        u64::from(self.ring_blocks() * BLOCK * self.ink.kv_heads * self.ink.head_dim) * 2
+    /// What this load took, buffer by buffer: [`Inkling::load_bytes`], with every state slot.
+    pub fn device_bytes(&self) -> u64 {
+        let weights = [Some(&self.w), self.hi.as_ref().map(|h| &h.0)];
+        let side = self.side.as_ref().map(|s| &s.0);
+        let state = self.state.as_ref().map(|s| &s.0);
+        let ring = self.ring.iter().flat_map(|r| [&r.k, &r.v, &r.addr]);
+        (weights.into_iter().chain([side, state]).flatten())
+            .chain(ring)
+            .chain(self.sc.buffers())
+            .map(Buffer::bytes)
+            .sum()
     }
 
     /// Allocates `slots` zeroed slots of the short convolutions' state and the window visits' rings,
     /// replacing any.
     pub fn alloc_state(&mut self, s: &Stream, slots: u32) -> Result<(), LoadError> {
         let bad = LoadError::Backend(KError::InvalidArg.code());
+        let rows = self.sc.rows as u32;
         let zeroed = |bytes: u64| -> Result<Buffer, LoadError> {
             let buf = Buffer::alloc(s.device(), bytes).map_err(backend)?;
             // In pieces: a ring is hundreds of MB.
@@ -905,23 +1019,23 @@ impl Inkling {
         };
         (self.state, self.ring) = (None, None);
         let conv = self
+            .ink
             .conv_bytes()
             .checked_mul(u64::from(slots))
             .filter(|&b| b > 0);
         let conv = zeroed(conv.ok_or(bad)?)?;
         if self.windows > 0 {
             let n = u64::from(self.windows) * u64::from(slots);
-            let bytes = self.ring_layer_bytes().checked_mul(n).ok_or(bad)?;
-            let width = self.ink.ctx_train.div_ceil(BLOCK);
-            let table = (self.sc.rows as u64 * 4).next_multiple_of(16);
-            let addr = table + u64::from(slots) * u64::from(width) * 4;
+            let bytes = self.ink.ring_layer_bytes(rows).checked_mul(n).ok_or(bad)?;
+            let (table, per_slot) = self.ink.ring_addr_bytes(rows);
+            let addr = table + u64::from(slots) * per_slot;
             self.ring = Some(Ring {
                 k: zeroed(bytes)?,
                 v: zeroed(bytes)?,
-                blocks: self.ring_blocks(),
+                blocks: self.ink.ring_blocks(rows),
                 addr: zeroed(addr)?,
                 table,
-                width,
+                width: self.ink.ctx_train.div_ceil(BLOCK),
             });
         }
         self.state = Some((conv, slots));
@@ -964,12 +1078,12 @@ impl Inkling {
             return Err(KError::InvalidArg);
         }
         let at = |layer: u64, per: u64| (layer * u64::from(*slots) + u64::from(slot)) * per;
-        let per = self.conv_bytes() / u64::from(self.cfg.n_layers);
+        let per = self.ink.conv_bytes() / u64::from(self.cfg.n_layers);
         let mut out: Vec<_> = (0..u64::from(self.cfg.n_layers))
             .map(|v| (buf, at(v, per), per))
             .collect();
         if let Some(r) = &self.ring {
-            let per = self.ring_layer_bytes();
+            let per = self.ink.ring_layer_bytes(self.sc.rows as u32);
             for b in [&r.k, &r.v] {
                 out.extend((0..u64::from(self.windows)).map(|w| (b, at(w, per), per)));
             }
@@ -1526,6 +1640,66 @@ impl Inkling {
 }
 
 impl Scratch {
+    /// What [`Scratch::alloc`] takes for `rows` rows.
+    fn bytes(c: &InklingCfg, rows: u64) -> u64 {
+        let (d, hd) = (u64::from(c.d_model), u64::from(c.head_dim));
+        let (h, kvh) = (u64::from(c.heads), u64::from(c.kv_heads));
+        let (qd, kvd) = (h * hd, kvh * hd);
+        let (e, k, ffn) = (u64::from(c.experts), u64::from(c.used), u64::from(c.ffn));
+        let (states, ctrls) = (u64::from(c.states()), CTRLS as u64);
+        // Four bytes a value: the f32 buffers, then the row ids and the picked experts.
+        let four = (2 * states + 3 * ctrls + 7) * d + u64::from(c.gate_rank) + e + k + 2 * k * ffn;
+        let four = four + 2 * states + k;
+        // And two: the f16 ones.
+        let two = (6 * d + 3 * qd + 4 * kvd) + kvh * 2 * u64::from(c.conv);
+        let two = two + h * u64::from(c.rel) + h + k * ffn;
+        rows * (4 * four + 2 * two) + 4 * d.max(hd)
+    }
+
+    fn buffers(&self) -> [&Buffer; 33] {
+        let Scratch {
+            rows: _,
+            stack,
+            emb,
+            mix,
+            msg,
+            ctl,
+            cat,
+            low,
+            gain,
+            forget,
+            h,
+            h32,
+            q,
+            kraw,
+            vraw,
+            k,
+            v,
+            ktaps,
+            vtaps,
+            rel,
+            sink,
+            gate,
+            attn,
+            o,
+            logits,
+            ids,
+            weights,
+            gu,
+            act,
+            down,
+            head,
+            head16,
+            ones,
+            ids_iota,
+        } = self;
+        [
+            stack, emb, mix, msg, ctl, cat, low, gain, forget, h, h32, q, kraw, vraw, k, v, ktaps,
+            vtaps, rel, sink, gate, attn, o, logits, ids, weights, gu, act, down, head, head16,
+            ones, ids_iota,
+        ]
+    }
+
     fn alloc(dev: &Device, s: &Stream, c: &InklingCfg, rows: i64) -> Result<Scratch, KError> {
         let (d, hd) = (i64::from(c.d_model), i64::from(c.head_dim));
         let (h, kvh) = (i64::from(c.heads), i64::from(c.kv_heads));
@@ -1853,6 +2027,31 @@ mod tests {
         // The released model: 6 + 12 x 3 + 6 = 48 visits.
         (c.layers, c.loop_start, c.loop_end, c.passes) = (24, 6, 18, 3);
         assert_eq!(visits(&c).len(), 48);
+    }
+
+    /// The header alone gives what a load allocates.
+    #[test]
+    fn load_bytes_are_a_loads_buffers() {
+        let dev = Device::open(larch_kernels::CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        for file in [
+            crate::tiny::inkling_gguf(7),
+            crate::tiny::inkling_gguf_nvfp4(7),
+        ] {
+            let name = format!("larch-inkling-bytes-{}.gguf", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            std::fs::write(&path, &file).unwrap();
+            let (g, len) = (Gguf::parse(&file).unwrap(), file.len() as u64);
+            let mut m = Inkling::load(&path, &dev, &s, 40).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let b = Inkling::load_bytes(&g, len, m.map.is_some(), 40).unwrap();
+            m.alloc_state(&s, 3).unwrap();
+            assert_eq!(m.device_bytes(), b.weights + b.scratch + 3 * b.slot);
+            // Wrapped, the file itself is the weights, and only floats kept in another width are
+            // copied.
+            let w = Inkling::load_bytes(&g, len, true, 40).unwrap();
+            assert!(w.weights > len && w.weights < len + b.weights, "{w:?}");
+        }
     }
 
     #[test]

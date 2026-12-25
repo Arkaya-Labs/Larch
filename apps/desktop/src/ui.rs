@@ -924,8 +924,7 @@ impl Ecl {
             })
             .detach();
         }
-        let data =
-            larch_app::handoff::data_dir().unwrap_or_else(|_| std::env::temp_dir().join("larch"));
+        let data = larch_fetch::data_dir().unwrap_or_else(|_| std::env::temp_dir().join("larch"));
         let (prefs, prefs_err) = if demo {
             (Prefs::default(), None)
         } else {
@@ -2874,12 +2873,6 @@ impl Ecl {
             .download_to
             .clone()
             .filter(|l| self.st.libraries.contains(l));
-        let have = self.gpu_room();
-        let ctx = self
-            .knobs
-            .iter()
-            .find(|k| k.name == "max_context")
-            .map_or(8192., |k| k.value);
         self.call(
             cx,
             move |c| {
@@ -2891,14 +2884,9 @@ impl Ecl {
                         cannot_run(&info)
                     )));
                 }
-                let need = floor_bytes(&info, ctx);
-                if !anyway && have.is_some_and(|h| need > h) {
-                    return Ok(Err(format!(
-                        "{} needs about {} of GPU memory; this GPU has {} free.|{repo}|{file}",
-                        logic::base_name(&file),
-                        logic::gb(need),
-                        logic::gb(have.unwrap_or_default())
-                    )));
+                let why = logic::too_big(logic::base_name(&file), &info.fit);
+                if let Some(why) = why.filter(|_| !anyway) {
+                    return Ok(Err(format!("{why}|{repo}|{file}")));
                 }
                 c.download_model(&repo, &file, lib.as_deref())
                     .map(|_| Ok(()))
@@ -3656,25 +3644,6 @@ impl Draft {
     }
 }
 
-/// Bytes a model needs to run one chat, as the engine's fit counts them: its weights, a KV pool
-/// of which 85 % (the default kv_pool_fraction) holds `ctx` tokens, and its 512 MiB headroom.
-// ponytail: leaves out the engine's scratch and graph buffers (a few hundred MB); use the engine's
-// fit_estimate once #123 makes it public.
-pub fn need_bytes(info: &RemoteModel, ctx: f64) -> u64 {
-    let ctx = info.context_length.map_or(ctx, |c| ctx.min(c as f64));
-    info.weights_bytes
-        + (info.kv_bytes_per_token.unwrap_or(0) as f64 * ctx / 0.85) as u64
-        + (logic::GIB / 2.) as u64
-}
-
-/// The least of `need_bytes` the GPU must hold: an MoE's routed experts can stay in host memory
-/// (the engine's host expert layers), so only the rest has to fit.
-// ponytail: host RAM is not checked against the experts left there; check it when a machine
-// short of RAM shows "Fits" for a model it cannot load.
-pub fn floor_bytes(info: &RemoteModel, ctx: f64) -> u64 {
-    need_bytes(info, ctx).saturating_sub(info.expert_bytes)
-}
-
 /// Why the engine cannot run a file: the tensor types it cannot load, else its architecture.
 pub fn cannot_run(info: &RemoteModel) -> String {
     match (info.unloadable.is_empty(), info.arch.is_empty()) {
@@ -3730,14 +3699,16 @@ pub fn loads_download(health: Health, model: Option<&str>, loading: bool) -> boo
 
 /// The model a launch loads again (path, name, expected ms): the last one loaded, while it is still
 /// in a library and runs. With none loaded yet, the one model in Larch's own libraries that runs
-/// and is not too big: the installer's download, which nothing else would load. The expected time
+/// and is not too big: the installer's download, which nothing else would load. One that other
+/// programs leave no room for now is tried, and the refusal says to close them. The expected time
 /// is its last load's, else about 1 GB/s from disk plus the engine's start.
 pub fn relaunch(prefs: &Prefs, models: &[ModelEntry]) -> Option<(String, String, f64)> {
     let (last, m) = match &prefs.last_model {
         Some(last) => (last.clone(), listing(models, last).filter(|m| m.supported)?),
         None => {
             let mut own = models.iter().filter(|m| {
-                m.source == "Larch" && m.supported && !matches!(m.fit, Fit::TooBig { .. })
+                let big = matches!(m.fit, Fit::TooBig { short, .. } if short != Short::GpuNow);
+                m.source == "Larch" && m.supported && !big
             });
             let m = own.next().filter(|_| own.next().is_none())?;
             (m.path.clone(), m)
@@ -8394,14 +8365,18 @@ mod tests {
             relaunch(&p, &[own("i.gguf", true), own("j.gguf", true)]),
             None
         );
-        let big = ModelEntry {
+        let big = |short| ModelEntry {
             fit: Fit::TooBig {
                 need_bytes: 2,
                 have_bytes: 1,
+                short,
             },
             ..own("i.gguf", true)
         };
-        assert_eq!(relaunch(&p, &[big]), None);
+        assert_eq!(relaunch(&p, &[big(Short::Gpu)]), None);
+        assert_eq!(relaunch(&p, &[big(Short::Memory)]), None);
+        // One that fits once another program closes is tried: the refusal says so.
+        assert!(relaunch(&p, &[big(Short::GpuNow)]).is_some());
         p.last_model = Some("a.gguf".into());
         assert_eq!(
             relaunch(&p, &models),
@@ -8785,25 +8760,5 @@ mod tests {
             })
             .collect();
         assert_eq!((text.as_str(), refs), ("", vec![a.as_str(), b.as_str()]));
-    }
-
-    /// One chat needs 8 GB of weights, its KV cache at the context, and half a GB.
-    #[test]
-    fn need_bytes_counts_weights_cache_and_buffers() {
-        let i = RemoteModel {
-            arch: "qwen3".into(),
-            supported: true,
-            quant: "Q4_K_M".into(),
-            weights_bytes: 8 << 30,
-            params: 0,
-            kv_bytes_per_token: Some(1024),
-            context_length: Some(4096),
-            expert_bytes: 6 << 30,
-            unloadable: vec![],
-        };
-        let need = (8 << 30) + (4096. * 1024. / 0.85) as u64 + (1 << 29);
-        assert_eq!(need_bytes(&i, 8192.), need);
-        // The 6 GB of routed experts can stay in host memory.
-        assert_eq!(floor_bytes(&i, 8192.), need - (6 << 30));
     }
 }

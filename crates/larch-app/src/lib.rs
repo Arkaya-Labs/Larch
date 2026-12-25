@@ -8,7 +8,7 @@ mod disk;
 #[doc(hidden)]
 pub use dashboard::{CONNECTION_ITEMS, ConnectedServer, ConnectedServers};
 mod faster;
-pub mod handoff;
+mod fit;
 mod hf;
 pub use hf::is_moe;
 pub mod mcp;
@@ -36,6 +36,7 @@ use larch::{
     api::{Class, Grammar, invalid},
     chat::{Metrics, Terminal, Transcript, transcript_path},
 };
+use larch_engine::Machine;
 use larch_model::{
     ModelConfig,
     gguf::{self, Gguf, ModelFile, TensorInfo, Value},
@@ -58,8 +59,6 @@ use larch_agent::{
     router::{self, Intent},
     runtime::inference::{SeatAdmission, Seated},
 };
-
-use handoff::fit_estimate;
 
 /// What the core sends the UI; [`Event::name`] and [`Event::payload`] are what Tauri emits.
 #[derive(Clone, Debug, PartialEq)]
@@ -325,6 +324,10 @@ struct Inner {
     /// The GPU's name, total and free memory, read the first time the UI asks (before a model
     /// takes any); None on the CPU reference or when the device cannot be read.
     gpu: OnceLock<Option<(String, u64, u64)>>,
+    /// The GPU, opened at the first reading and kept: Metal builds every kernel at an open.
+    opened: OnceLock<Option<larch_kernels::Device>>,
+    /// The last reading [`Inner::machine`] gives.
+    machine: Mutex<Option<Machine>>,
     /// Larch's model libraries: `<data>/models` first, then the folders the user added
     /// (`<data>/settings.json`). Models download into one of them.
     libraries: Mutex<Vec<PathBuf>>,
@@ -835,6 +838,8 @@ impl App {
                 preparing: Mutex::default(),
                 others: Mutex::new(larch_fetch::other_model_dirs()),
                 gpu: OnceLock::new(),
+                opened: OnceLock::new(),
+                machine: Mutex::default(),
                 libraries: Mutex::new(libraries),
                 web: Arc::new(AtomicBool::new(tasks_web(&file))),
                 code_mode: settings["code_mode"].as_bool().unwrap_or_default(),
@@ -1034,11 +1039,12 @@ impl App {
             _ => (fs::canonicalize(p).unwrap_or_else(|_| p.clone()), 0),
         };
         let mut seen = HashSet::new();
+        let machine = self.inner.machine();
         Ok(found
             .into_iter()
             .filter(|(_, _, p)| seen.insert(key(p)))
             .filter_map(|(app, dir, p)| {
-                self.model_entry(p).map(|m| ModelEntry {
+                self.model_entry(p, machine.as_ref()).map(|m| ModelEntry {
                     source: app,
                     library: dir.display().to_string(),
                     ..m
@@ -1224,7 +1230,14 @@ impl App {
             .unwrap_or_else(PoisonError::into_inner) = dirs;
     }
 
-    fn model_entry(&self, path: PathBuf) -> Option<ModelEntry> {
+    /// The machine fits are checked on where the app runs on the CPU reference, which has no GPU to
+    /// read (tests describe one).
+    #[doc(hidden)]
+    pub fn set_machine(&self, machine: Machine) {
+        *lock(&self.inner.machine) = Some(machine);
+    }
+
+    fn model_entry(&self, path: PathBuf, machine: Option<&Machine>) -> Option<ModelEntry> {
         let (file, g) = ModelFile::open(&path).ok()?;
         let size_bytes = file.len();
         let arch = g
@@ -1232,18 +1245,12 @@ impl App {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let supported = runnable(&g);
-        let fit = match supported
-            .then(|| fit_estimate(&LoadOptions::new(path.clone(), self.inner.device)))
-        {
-            Some(Ok(e)) => Fit::Fits {
-                kv_bytes: e.kv_bytes,
-                max_seqs: e.max_seqs_fit,
-            },
-            Some(Err(larch::LoadError::DoesNotFit { need, have })) => Fit::TooBig {
-                need_bytes: need,
-                have_bytes: have,
-            },
-            _ => Fit::Unknown,
+        let fit = match machine.filter(|_| supported) {
+            Some(m) => {
+                let opts = self.inner.load_options(&path);
+                fit::check(&g, size_bytes, file.file().is_some(), &opts, m)
+            }
+            None => Fit::Unknown,
         };
         let quant = quant_label(&g, &g.tensors);
         Some(ModelEntry {
@@ -1301,20 +1308,17 @@ impl App {
         let emit = &self.inner.emit;
         emit(Event::Health(Health::Loading));
         let (arch, xml_body, name) = gguf_chat_info(Path::new(path));
-        let mut opts = LoadOptions::new(path.into(), self.inner.device);
-        // LoadOptions::new has read the variable already, and an unparsable one as 0.
-        if !std::env::var("LARCH_PREFIX_CACHE_BLOCKS").is_ok_and(|v| v.parse::<usize>().is_ok()) {
-            opts.prefix_cache_blocks = PREFIX_CACHE_BLOCKS;
+        // The old engine is gone, so this is what the load finds; the next fits go by it while the
+        // model holds the device.
+        if let Some(device) = self.inner.opened() {
+            *lock(&self.inner.machine) = Machine::read(device);
         }
+        let mut opts = self.inner.load_options(Path::new(path));
         // The engine gives a GGUF model's prefix cache these blocks.
         let prefix_cache = opts.prefix_cache_blocks > 0;
         // A chat the pool is short of (an idle one, or a helper that gives way) moves its KV to
         // disk instead of losing it, and its next turn goes on from there.
         larch::set_kv_spill(&mut opts, Some(self.inner.data.as_path()));
-        // On a Mac its pages are 8-bit, so the drafter seats more chats (`larch::set_kv_dtype`;
-        // LARCH_KV_DTYPE=f16 keeps 16-bit).
-        larch::set_kv_dtype(&mut opts);
-        window(&mut opts, self.inner.max_context, self.inner.coding_on());
         // On a Mac a drafter beside the model guesses for the chats memory allows; the load plans
         // it and goes without it where it would cost a chat (LARCH_DRAFTER_BESIDE: 0 none, 1 off
         // a Mac too).
@@ -2634,13 +2638,8 @@ impl Inner {
 
     /// The GPU's name, total and free memory, read once ([`Inner::gpu`]'s field).
     fn gpu(&self) -> &Option<(String, u64, u64)> {
-        let device = self.device;
         self.gpu.get_or_init(|| {
-            let p = (device != larch_kernels::CPU).then(|| {
-                larch_kernels::Device::open(device)
-                    .and_then(|d| d.props())
-                    .ok()
-            })??;
+            let p = self.opened()?.props().ok()?;
             Some((p.name, p.vram_total, p.vram_free))
         })
     }
@@ -2747,6 +2746,50 @@ impl Inner {
         while running() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// The GPU, for its memory readings; None on the CPU reference or where it does not open.
+    fn opened(&self) -> Option<&larch_kernels::Device> {
+        let device = self.device;
+        self.opened
+            .get_or_init(|| {
+                (device != larch_kernels::CPU)
+                    .then(|| larch_kernels::Device::open(device).ok())
+                    .flatten()
+            })
+            .as_ref()
+    }
+
+    /// The memory a model's fit is checked on: what a load would find now, or found while a model
+    /// is loaded or loading, whose memory the next load gets back.
+    fn machine(&self) -> Option<Machine> {
+        let idle = || {
+            let st = self.lock();
+            (st.model.is_none() && !st.loading).then_some(st.loads)
+        };
+        if let (Some(loads), Some(device)) = (idle(), self.opened()) {
+            let read = Machine::read(device);
+            // Not where a load that began meanwhile may be in it: that load reads its own.
+            if idle() == Some(loads) {
+                *lock(&self.machine) = read;
+            }
+        }
+        lock(&self.machine).clone()
+    }
+
+    /// What the app asks of a load of `path`, but for the files beside the model (a drafter, a
+    /// projector), which a load short of room goes without.
+    fn load_options(&self, path: &Path) -> LoadOptions {
+        let mut opts = LoadOptions::new(path.into(), self.device);
+        // LoadOptions::new has read the variable already, and an unparsable one as 0.
+        if !std::env::var("LARCH_PREFIX_CACHE_BLOCKS").is_ok_and(|v| v.parse::<usize>().is_ok()) {
+            opts.prefix_cache_blocks = PREFIX_CACHE_BLOCKS;
+        }
+        // On a Mac its pages are 8-bit, so the drafter seats more chats (`larch::set_kv_dtype`;
+        // LARCH_KV_DTYPE=f16 keeps 16-bit).
+        larch::set_kv_dtype(&mut opts);
+        window(&mut opts, self.max_context, self.coding_on());
+        opts
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

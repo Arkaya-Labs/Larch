@@ -144,7 +144,7 @@ pub(crate) struct FitPlan {
 
 /// Bytes of one 16-token block, K and V, every layer that keeps KV, in `kv` pages: F16, or Q8_0
 /// (34 bytes a 32 values; the engine picks it only for a head_dim that is a multiple of 32).
-fn kv_block_bytes(c: &ModelConfig, kv: DType) -> u64 {
+pub(crate) fn kv_block_bytes(c: &ModelConfig, kv: DType) -> u64 {
     let values = BLOCK_TOKENS as u64 * u64::from(c.n_kv_heads) * u64::from(c.head_dim);
     2 * u64::from(c.kv_layers) * kv.bytes(values)
 }
@@ -206,7 +206,7 @@ fn kv_block_charge_with(backend: Backend, c: &ModelConfig, kv: DType, in_place: 
 /// native). Raise it if a planes load shows memory pressure level 2 where the mapped one does not.
 /// On Metal, when other processes hold more of the GPU budget than a desktop does
 /// ([`DESKTOP_GPU`]), it is at least what they hold ([`other_gpu_bytes`]).
-fn headroom(before: &DeviceProps, c: &ModelConfig, mapped: bool) -> u64 {
+pub(crate) fn headroom(before: &DeviceProps, c: &ModelConfig, mapped: bool) -> u64 {
     let tuned = tuned_headroom(before, c, mapped);
     if before.backend != Backend::Metal {
         return tuned;
@@ -236,15 +236,48 @@ const DESKTOP_GPU: u64 = 1 << 30;
 // and an app that starts on the GPU after the load is not seen; restart serve, or reopen the app,
 // after starting one. Reading per load needs the reading carried with the load's `before`.
 fn other_gpu_bytes(before: &DeviceProps) -> u64 {
+    if let Some(others) = OTHERS.get() {
+        return others;
+    }
+    #[cfg(all(not(test), target_os = "macos"))]
+    return *READ.get_or_init(|| read_others(before));
+    #[cfg(any(test, not(target_os = "macos")))]
+    read_others(before)
+}
+
+/// The reading [`other_gpu_bytes`] keeps.
+#[cfg(all(not(test), target_os = "macos"))]
+static READ: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+thread_local! {
+    /// The reading an estimate brings instead ([`with_others`]).
+    static OTHERS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `plan`, an estimate and not a load, with `others` as what other processes hold of the GPU:
+/// it neither takes the reading the process's loads keep nor waits for one.
+pub(crate) fn with_others<T>(others: u64, plan: impl FnOnce() -> T) -> T {
+    let was = OTHERS.replace(Some(others));
+    let got = plan();
+    OTHERS.set(was);
+    got
+}
+
+/// What other processes hold of the GPU, as a load now would have it: the reading the process keeps
+/// once a load took one, else a fresh one that this does not keep.
+pub(crate) fn others_now(before: &DeviceProps) -> u64 {
+    #[cfg(all(not(test), target_os = "macos"))]
+    if let Some(&read) = READ.get() {
+        return read;
+    }
+    read_others(before)
+}
+
+fn read_others(before: &DeviceProps) -> u64 {
     #[cfg(test)]
     return others(tests::GPU_IN_USE.get(), before);
     #[cfg(all(not(test), target_os = "macos"))]
-    {
-        static READ: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        *READ.get_or_init(|| {
-            larch_sys::apple_gpu::gpu_memory_in_use().map_or(0, |used| others(used, before))
-        })
-    }
+    return larch_sys::apple_gpu::gpu_memory_in_use().map_or(0, |used| others(used, before));
     #[cfg(all(not(test), not(target_os = "macos")))]
     {
         let _ = before;
@@ -1864,6 +1897,10 @@ mod tests {
         let quiet = room();
         GPU_IN_USE.set(2 << 30);
         assert_eq!(quiet - room(), (2 << 30) - tuned);
+        // An estimate plans with the reading it brings, and leaves the loads' own as it was.
+        let brought = super::with_others(3 << 30, || super::headroom(&metal, &moe, true));
+        assert_eq!((brought, super::others_now(&metal)), (3 << 30, 2 << 30));
+        assert_eq!(super::headroom(&metal, &moe, true), 2 << 30);
         GPU_IN_USE.set(0);
     }
 

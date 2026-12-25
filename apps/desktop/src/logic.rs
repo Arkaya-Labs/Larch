@@ -11,7 +11,7 @@ use larch_agent::folio::{
     cite::{self, CiteResult},
     map,
 };
-use larch_app::contract::{DocState, Fact, Intent};
+use larch_app::contract::{DocState, Fact, Fit, Intent, Short};
 use regex::Regex;
 use serde_json::Value;
 
@@ -104,6 +104,63 @@ pub fn fmt_k(n: u64) -> String {
     } else {
         n.to_string()
     }
+}
+
+/// A fit's verdict and the line beside it. "Fits" says where the rest of a model too big for the
+/// GPU goes, since those run slower; nothing here is said of a model not checked.
+pub fn fit_words(fit: &Fit) -> (&'static str, String) {
+    match fit {
+        Fit::Fits {
+            max_seqs,
+            cpu_layers,
+            ssd_bytes,
+            ..
+        } => {
+            let s = if *max_seqs == 1 { "" } else { "s" };
+            let rest = match (ssd_bytes, cpu_layers) {
+                (0, 0) => String::new(),
+                (0, _) => " · part runs on the CPU".into(),
+                (b, _) => format!(" · {} read from the SSD", gb(*b)),
+            };
+            ("Fits", format!("room for {max_seqs} chat{s} at once{rest}"))
+        }
+        Fit::TooBig {
+            need_bytes,
+            have_bytes,
+            short,
+        } => {
+            let (need, have) = (gb(*need_bytes), gb(*have_bytes));
+            match short {
+                Short::Gpu => ("Too big", format!("needs {need}, the GPU has {have}")),
+                Short::GpuNow => ("No room now", format!("needs {need}, {have} is free")),
+                Short::Memory => (
+                    "Too big",
+                    format!("needs {need} of memory, this computer has {have}"),
+                ),
+            }
+        }
+        Fit::Unknown => ("Not checked", String::new()),
+    }
+}
+
+/// Why a download may be for nothing: `name` does not fit here, as its header says.
+pub fn too_big(name: &str, fit: &Fit) -> Option<String> {
+    let Fit::TooBig {
+        need_bytes,
+        have_bytes,
+        short,
+    } = fit
+    else {
+        return None;
+    };
+    let (need, have) = (gb(*need_bytes), gb(*have_bytes));
+    Some(match short {
+        Short::Gpu => format!("{name} needs {need} of GPU memory; this GPU has {have}."),
+        Short::GpuNow => format!(
+            "{name} needs {need} of GPU memory; {have} is free. Close what else uses the GPU."
+        ),
+        Short::Memory => format!("{name} needs {need} of memory; this computer has {have}."),
+    })
 }
 
 /// A knob's value: whole numbers plain, others to two places.
@@ -1727,6 +1784,63 @@ pub fn keys(k: &str, m: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use larch_app::contract::{Fit, Short};
+
+    /// The card says where a model that is more than the GPU goes, and what one that does not fit
+    /// is short of.
+    #[test]
+    fn a_fit_says_what_is_short() {
+        const GB: u64 = 1 << 30;
+        let fits = |max_seqs, cpu_layers, ssd_bytes| Fit::Fits {
+            need_bytes: 9 * GB,
+            kv_bytes: GB,
+            kv_tokens: 8192,
+            max_seqs,
+            cpu_layers,
+            ssd_bytes,
+        };
+        let words = |f: &Fit| {
+            let (a, b) = super::fit_words(f);
+            format!("{a}: {b}")
+        };
+        assert_eq!(words(&fits(1, 0, 0)), "Fits: room for 1 chat at once");
+        assert_eq!(
+            words(&fits(3, 4, 0)),
+            "Fits: room for 3 chats at once · part runs on the CPU"
+        );
+        assert_eq!(
+            words(&fits(5, 0, 3 * GB)),
+            "Fits: room for 5 chats at once · 3.0 GB read from the SSD"
+        );
+        assert_eq!(super::too_big("a.gguf", &fits(1, 0, 0)), None);
+        assert_eq!(super::too_big("a.gguf", &Fit::Unknown), None);
+        for (short, card, warning) in [
+            (
+                Short::Gpu,
+                "Too big: needs 20.0 GB, the GPU has 12.0 GB",
+                "a.gguf needs 20.0 GB of GPU memory; this GPU has 12.0 GB.",
+            ),
+            (
+                Short::GpuNow,
+                "No room now: needs 20.0 GB, 12.0 GB is free",
+                "a.gguf needs 20.0 GB of GPU memory; 12.0 GB is free. Close what else uses the GPU.",
+            ),
+            (
+                Short::Memory,
+                "Too big: needs 20.0 GB of memory, this computer has 12.0 GB",
+                "a.gguf needs 20.0 GB of memory; this computer has 12.0 GB.",
+            ),
+        ] {
+            let f = Fit::TooBig {
+                need_bytes: 20 * GB,
+                have_bytes: 12 * GB,
+                short,
+            };
+            assert_eq!(words(&f), card);
+            assert_eq!(super::too_big("a.gguf", &f).as_deref(), Some(warning));
+        }
+    }
+
     #[test]
     fn making_left_reads_as_the_download_rows_do() {
         assert_eq!(super::making_left(0., 0.), "0 %");
