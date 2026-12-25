@@ -410,13 +410,14 @@ impl Thread {
             .map_or(0, |at| at + 1)
     }
 
-    /// Marks the step of the call `name` that just returned `summary` done, failed or declined.
+    /// Marks the step of the call `name` that just returned `summary` done, failed or declined:
+    /// the first one open, as calls that run at once (a reply's searches) end in their order.
     fn tool_result(&mut self, name: String, summary: String) {
         // The step may sit before what its call showed since: its helpers, its readers' text.
         let reply = self.reply();
         let found = (self.items[reply..].iter_mut().rev()).find_map(|it| match it {
             Item::Steps(steps) => {
-                let i = steps.iter().rposition(|s| {
+                let i = steps.iter().position(|s| {
                     s.name == name
                         && matches!(s.st, StepState::Run | StepState::Wait | StepState::Stop)
                 })?;
@@ -8328,6 +8329,41 @@ mod tests {
         t.items = vec![asked(), Item::Steps(vec![step]), crew_of(&[StepState::Ok])];
         t.tool_result("read_papers".into(), "1 paper".into());
         assert_eq!(states(&t.items[1]), [StepState::Ok]);
+    }
+
+    /// A reply's searches run at once: their calls come together, then their results in the same
+    /// order. Each result lands on its own search.
+    #[test]
+    fn searches_of_one_reply_get_their_own_results() {
+        let step = |q: &str| Step {
+            name: "web_answer".into(),
+            args: serde_json::json!({ "question": q }),
+            now: format!("Searching {q}"),
+            done: format!("Searched {q}"),
+            sum: String::new(),
+            st: StepState::Run,
+            count: 1,
+        };
+        let mut t = Thread::new("Chat");
+        t.live = true;
+        t.items = vec![
+            asked(),
+            Item::Steps(vec![step("a"), step("b"), step("c")]),
+            crew_of(&[StepState::Ok]),
+        ];
+        for q in ["a", "b", "c"] {
+            t.tool_result("web_answer".into(), format!("failed: {q}"));
+        }
+        let Item::Steps(steps) = &t.items[1] else {
+            panic!("the searches are one group");
+        };
+        let shown: Vec<_> = (steps.iter())
+            .map(|s| (s.args["question"].as_str().unwrap_or_default(), &*s.sum))
+            .collect();
+        assert_eq!(
+            shown,
+            [("a", "failed: a"), ("b", "failed: b"), ("c", "failed: c")]
+        );
     }
 
     /// A turn that ends (or is cancelled) stops its helpers still waiting or working; one that
