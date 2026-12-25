@@ -89,9 +89,9 @@ document before it is kept:
 | The line | The line is not one the model was shown, or it is blank |
 | The payee | The entry names none, or the document never names it: no word of it (of three letters or more) is a word of the document |
 | The amount | It is not one sum of money, or the line does not show that sum, digit for digit in the same currency |
-| The sign | A refund (a negative amount) whose line shows no minus and no word such as refund or credit; or a positive charge, bill or renewal on a line that says refund or reversal |
+| The sign | A refund (a negative amount) whose line shows no money back; or a positive charge, bill or renewal on a line that says refund or reversal, or that shows money that came in. Whether a minus is money spent or money back is read from the statement's other rows |
 | Income | Its line has no word such as pay, payroll, salary, deposit, dividend, interest or credit, and the lines read are not a payment advice or remittance |
-| The date | It is not a real day, or the line carries a date and it is not that one (or, on a bill's line, the due date) |
+| The date | It is not a real day, or the line carries a date and it is not that one (or, on a bill's line, the due date). A row without a year takes the one the document's other dates give, and is dropped when they give none, or when its figures may be two days (`05/10`) and nothing says which |
 | The due date | It is not on the entry's line, nor on the nearest line that shows a date and says due, pay by, payable, next, renews, expires, before or until: another bill's due date, or the day a bill was issued, is dropped |
 | Repeats | The line already gave an entry: one line is one entry |
 
@@ -214,6 +214,7 @@ In the `dashboard` folder of the [data directory](configuration.md#where-data-is
 | `added.json` | The sources you added |
 | `entries.jsonl` | The entries kept, each with its file, line and quote |
 | `sources.json` | Each document read: its hash, and what was dropped or could not be read |
+| `resume.json` | Where the next refresh of a large folder starts |
 | `runs.jsonl` | One line per refresh: when, how many documents, sections and entries, and the model |
 | `text` | The text of the PDFs in each folder you added, deleted when you remove the folder |
 

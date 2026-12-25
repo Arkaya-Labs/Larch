@@ -53,7 +53,7 @@ files. `larch-setup uninstall --purge` deletes them, with your models and settin
 The Dashboard keeps what it read from your statements, bills and mail in the `dashboard` folder
 there: each amount with the line of your document it came from. `--purge` names each of its files in
 the plan and deletes them only if you answer yes; with `--yes`, and in Larch Setup's Uninstall, it
-keeps them. Delete the folder yourself to clear it at once.
+keeps them, but always deletes the text of the PDFs it read. Delete the folder yourself to clear it at once.
 
 ## The local server
 

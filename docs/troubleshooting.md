@@ -20,7 +20,7 @@ If it's the only line, or the GPU line shows an error instead:
   says your account can't use the card, add yourself to the `render` group (`sudo usermod -aG render $USER`), log out and in,
   and run it again. For other cards, build from source with `LARCH_BACKEND=HIP`.
 - **AMD on Windows:** the installer has only the CPU build. Build from source with `LARCH_BACKEND=HIP`.
-- **`backend error 1` from `larch serve`:** this is the `cpu` build, which has no GPU code. Add `--cpu` to run on the
+- **`larch serve` finds no GPU:** this is the `cpu` build, which has no GPU code. Add `--cpu` to run on the
   processor, which is slow, or install the build for your GPU.
 - **Older NVIDIA cards** (GTX 10 and 16, RTX 20 series) are not supported.
 

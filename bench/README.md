@@ -142,8 +142,8 @@ larch bench -m <dir>/<alias>.gguf --engine openai --url http://127.0.0.1:8000 --
   `--concurrency` values write `<stem>-c<N>.json` each; a live `--set k=v@S` is never undone, so it takes one
   concurrency per invocation and no fixed shape. Changes due at 0 s are in force before the first request (and in
   `params`); a change the engine does not apply, or the run ends before (`NotReached`), is `applied: false` in
-  `knob_timeline` and fails the invocation. Default prompts are the `bench/prompts` of the checkout the binary was built from; with
-  an installed Larch, pass `--prompts <file>`. Every argument and
+  `knob_timeline` and fails the invocation. Default prompts are `bench/prompts` as the binary was
+  built with them; `--prompts <file>` reads another. Every argument and
   the workload file are checked before the model loads.
 - **larch:** prompts are rendered and tokenised before the clock (the driver's benefit of the doubt, both sides);
   scripted turns are greedy engine requests with EOS ignored, parked per conversation (`keep_kv`) with reuse.

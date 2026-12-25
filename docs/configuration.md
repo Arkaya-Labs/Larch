@@ -23,7 +23,8 @@ Inside it:
 | `agent/web/`, `agent/search/` | Copies of the web pages the agent read, and a log of every web search |
 | `mcp.json`, `mcp-auth.json`, `mcp-logs/` | The MCP servers you added in the app, their sign-ins and their logs |
 | `spill/` | Chats' working memory, moved out of GPU memory while the app or a server runs |
-| `desktop.json` | The app's look, your name and window settings |
+| `desktop.json` | The app's look, your name and window settings. One that could not be read is kept as `desktop.json.bad` |
+| `unsaved/` | Edits to files beside a chat that a shutdown cut off |
 | `doc-cache/` | Documents Larch has read, kept for after a restart. **Settings > Advanced > Disk use** clears it |
 | `settings.json` | The app's model libraries, "Let tasks use the web", and the context window and Hugging Face address saved in **Settings > Advanced** |
 | `hf-token.json` | The Hugging Face token saved in **Settings > Advanced** and the Hub it was saved for, readable by you alone (on Linux and macOS). It is sent to that Hub alone, while it is the one in use |

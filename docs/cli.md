@@ -40,7 +40,7 @@ again. The conversation kept their attention state (the KV cache) from the previ
 | `--mmproj <file>` | Vision projector GGUF for the model, so images in a resumed chat are seen again |
 | `--drafter <file>` | Draft model GGUF for speculative decoding, or `mtp` to use the model's own MTP block. The load keeps it at the most guessing chats (up to eight) whose memory costs no chat, else at one, and loads without it where one would not fit on the GPU; `LARCH_GUESS_CHATS` sets the count by hand |
 | `--drafter-auto <file>` | A draft model that is used only if its memory costs no chat. `--drafter` wins over it |
-| `--cpu` | Run on the processor, slowly. With no usable GPU, `larch chat` does this by itself; `larch serve` needs the option and otherwise stops with `backend error 1` |
+| `--cpu` | Run on the processor, slowly. With no usable GPU, `larch chat` does this by itself; `larch serve` needs the option, and says so when it stops |
 | `--resume <id>` | Continue the transcript with this ID |
 | `--data-dir <dir>` | Base directory for transcripts |
 | `--fail-overflow` | Reject a prompt that is too long. The default drops the oldest exchanges |
@@ -173,9 +173,8 @@ w1-chat.jsonl c=1: 12 requests, 0 failed, 0 cancelled, 157.52 tok/s, TTFT p50 52
 
 TPOT is the time for each token after the first.
 
-The workloads read their prompts from this repository's `bench/prompts` folder, which the installer doesn't include. With an
-installed Larch, clone the repository and pass the file in the second column with `--prompts`, for example
-`--prompts Larch/bench/prompts/chat.jsonl`. `--mode batched` needs no file.
+Larch carries the prompts of each workload, the files in the second column of this repository's `bench/prompts` folder.
+`--prompts <file>` runs a file of your own. `--mode batched` needs none.
 
 | `--workload` | Prompt file | Content | Usual `--concurrency` |
 |---|---|---|---|

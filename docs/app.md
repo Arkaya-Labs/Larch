@@ -13,7 +13,7 @@ is a preview.
 |---|---|
 | **Home** | Start a chat, see what needs your approval, pick up the last chat, and check GPU memory |
 | **Dashboard** | A month of your money from the statements, bills, receipts and mail you add, each figure with the lines it came from. See [Dashboard](dashboard.md) |
-| **Chats** | Every saved chat. Search, rename, pin or archive them |
+| **Chats** | Every saved chat. Rename, pin or archive them |
 | **Tasks** | Jobs with a goal and steps that Larch works through, once or on chosen days and times while the app is open |
 | **Models** | The models you have, new ones to download, and what fits on this computer |
 | **Tools** | **MCP tools**: add MCP servers. **Connect apps**: commands that let other programs use the model |
@@ -75,7 +75,8 @@ the check and the save is not noticed, and its change is replaced.
 Changes that are not saved are never dropped without asking, and an edit stays with its chat:
 closing the panel, opening another file or chat, going to Home or another page, starting a new chat
 and deleting the chat all stop until you save or discard, and quitting and closing the window ask
-first. The Tab key does not type a tab.
+first. An edit that a shutdown cuts off is kept in the `unsaved` folder of the app's data folder. The Tab key
+does not type a tab.
 
 To ask about part of a file, select lines in the panel and click **Add to next message**. The
 lines show above the message box as a chip naming the file and the line numbers; its **×** takes
@@ -110,6 +111,10 @@ model uses it: weights, chats and free space.
 On a computer with no model yet, Home offers up to three that suit its GPU, each with a **Download**
 button, and **Add a folder** for GGUF files you already have. The first model you download loads by
 itself.
+
+When the app starts it loads the model you used last. If you have used none, it loads the one model Larch
+downloaded that fits; with several, you pick. A message you send while a model loads waits for it and goes out
+when the model is ready. If the load fails, the message is back in the box with the reason.
 
 Switching models unloads the current one first. Chats keep their history but start a fresh context.
 
@@ -171,8 +176,9 @@ On macOS use `Cmd` where this table says `Ctrl`.
 | `Ctrl 6` | Dashboard |
 | `Ctrl ,` | Settings |
 | `Ctrl S` | Save the file you are editing beside a chat |
+| `Ctrl Z` / `Ctrl Shift Z` | Undo / redo in a text field |
 | `Esc` | Close a popover or dialog |
-| `Ctrl Q` | Quit |
+| `Ctrl Q` | Quit. It asks first while a reply, a task or a download is running |
 
 **Settings** lists the same shortcuts.
 

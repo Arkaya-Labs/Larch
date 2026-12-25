@@ -72,14 +72,12 @@ If first-token latency matters more to you than throughput, `schedule_policy` an
 ## Measure it yourself
 
 `larch bench` runs the same workloads against Larch, llama.cpp's server, Ollama or any
-OpenAI-compatible server. The workloads read their prompts from this repository's `bench/prompts` folder, which the
-installer doesn't include, so clone the repository and pass the file with `--prompts`:
+OpenAI-compatible server. Larch carries the prompts of each workload, so an installed copy runs them:
 
 ```sh
-git clone https://github.com/Arkaya-Labs/Larch && cd Larch
-larch bench -m <dir>/m1.gguf --workload batch --prompts bench/prompts/chat.jsonl --concurrency 1,8,16 --set max_context=2560 --machine win5070 --json w4.json
-larch bench -m <dir>/m1.gguf --engine ollama --url http://127.0.0.1:11434 --workload batch --prompts bench/prompts/chat.jsonl --concurrency 8 --json w4-ollama-8.json
-larch bench -m <dir>/m1.gguf --engine openai --url http://127.0.0.1:8080 --workload batch --prompts bench/prompts/chat.jsonl --concurrency 16 --json w4-serve-16.json
+larch bench -m <dir>/m1.gguf --workload batch --concurrency 1,8,16 --set max_context=2560 --machine win5070 --json w4.json
+larch bench -m <dir>/m1.gguf --engine ollama --url http://127.0.0.1:11434 --workload batch --concurrency 8 --json w4-ollama-8.json
+larch bench -m <dir>/m1.gguf --engine openai --url http://127.0.0.1:8080 --workload batch --concurrency 16 --json w4-serve-16.json
 ```
 
 - The first line runs Larch inside the benchmark. Several `--concurrency` values write one file each: `w4-c1.json`,
