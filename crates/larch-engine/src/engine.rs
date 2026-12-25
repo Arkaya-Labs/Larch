@@ -8131,8 +8131,8 @@ impl Engine {
                             Some(_) => r.seq.n_kv + r.path.len() - 1,
                             None => l.pos,
                         };
-                        // A request queued while checks could be trees draws by keyed noise to
-                        // its end, whatever a later tree fallback does (`Req::keyed`).
+                        // One with a seed, or queued while checks could be trees, draws by keyed
+                        // noise to its end, whatever a later tree fallback does (`Req::keyed`).
                         let mut t = match r.keyed && r.sampling.temperature > 0.0 {
                             true => keyed(&row, &r.sampling, top_n, ban, r.noise_key, at as u64),
                             false => check(&row, &r.sampling, top_n, ban, guess, &mut r.rng),
@@ -17288,8 +17288,9 @@ mod tests {
 
         /// Sampled: the joint distribution of the two tokens after the first is the model's own
         /// when a check guesses the second, under a strong repeat penalty, so row 1's penalty
-        /// window must hold the guess. Exact seeds make it deterministic; 3000 draws a side put
-        /// the total variation's noise near 0.03.
+        /// window must hold the guess. No request names a seed (it would draw by keyed noise,
+        /// whatever was guessed); its id seeds it, which makes the test deterministic. 3000 draws a
+        /// side put the total variation's noise near 0.03.
         #[test]
         fn sampled_output_keeps_the_distribution() {
             let n = 3000u64;
@@ -17306,12 +17307,9 @@ mod tests {
                 for batch in (0..n).collect::<Vec<u64>>().chunks(8) {
                     let hs: Vec<_> = batch
                         .iter()
-                        .map(|&i| {
+                        .map(|_| {
                             let mut r = Request::new(vec![11, 12, 13], 3);
-                            r.sampling = SamplingParams {
-                                seed: Some(i),
-                                ..sampling
-                            };
+                            r.sampling = sampling;
                             h.submit(r).unwrap()
                         })
                         .collect();
@@ -17341,6 +17339,28 @@ mod tests {
                 assert!(tv < 0.07, "total variation {tv} for guess {guess}");
             }
         }
+
+        /// A seed repeats its text whatever was guessed: how many guesses a step checks follows
+        /// measured times and the other chats, so it differs from one run to the next.
+        #[test]
+        fn a_seed_repeats_its_text_whatever_is_guessed() {
+            let mut reqs = prompts(1);
+            for r in &mut reqs {
+                r.sampling = SamplingParams {
+                    temperature: 1.0,
+                    seed: Some(7),
+                    ..SamplingParams::GREEDY
+                };
+            }
+            let (plain, _) = run(Arch::Llama, false, 0, Box::new(PromptLookup), &reqs);
+            for wrong in 0..3 {
+                let oracle = Box::new(Oracle(refs(&reqs, &plain), wrong));
+                let (out, stats) = run(Arch::Llama, false, 8, oracle, &reqs);
+                assert!(stats.kept > 0, "{stats:?}");
+                same(&out, &plain);
+            }
+        }
+
         fn run_dflash(arch: Arch, cap: u32, reqs: &[Request]) -> (Vec<Out>, GuessStats) {
             run_draft(arch, Drafted::Dflash(cap), reqs)
         }

@@ -1025,10 +1025,11 @@ pub(crate) struct Req {
     /// [`Self::keyed`] request draws by: its seed's (else its id's), on a stream apart from `rng`'s
     /// draws.
     pub(crate) noise_key: u64,
-    /// Draws its sampled tokens by keyed noise, not `rng`: set when it is queued, from whether
-    /// checks may be trees then ([`Scheduler::trees`]), and kept, so a later fallback to chain
-    /// checks changes how its guesses are checked but never how it samples. Trees check only such
-    /// requests.
+    /// Draws its sampled tokens by keyed noise, not `rng`: set when it is queued, for a request
+    /// with a seed (`rng`'s draws depend on what was guessed, which step times and other requests
+    /// decide, so the seed would not repeat its text) and for every one while checks may be trees
+    /// ([`Scheduler::trees`]), and kept, so a later fallback to chain checks changes how its guesses
+    /// are checked but never how it samples. Trees check only such requests.
     pub(crate) keyed: bool,
     pub(crate) grammar: Option<Live>,
     cancel: Arc<AtomicBool>,
@@ -2868,8 +2869,9 @@ impl Scheduler {
     /// Queues a request. It holds no KV until it first runs (see [`Self::start`]).
     pub(crate) fn admit(&mut self, mut r: Req) {
         if self.state_slots == 0 || r.session == 0 || !r.keep_kv || r.history_end > r.prompt_len {
-            // One that parks nothing still saves its prompt's checkpoint by its history end.
-            if r.parks_as() == 0 && r.history_end <= r.prompt_len {
+            // One that parks nothing still saves its prompt's checkpoint by its history end. One
+            // queued again ([`Self::take_unstarted`]) has it moved already.
+            if r.parks_as() == 0 && (1..=r.prompt_len).contains(&r.history_end) {
                 r.save_end = r.history_end;
             }
             r.history_end = 0;
@@ -2880,7 +2882,7 @@ impl Scheduler {
             r.class == Class::Background && self.prefix.is_pin(r.namespace, &r.seq.tokens);
         r.completion.lock().unwrap_or_else(|e| e.into_inner()).arm = self.arm;
         r.hits = Hits::from_prior(self.accept.acceptance());
-        r.keyed = self.trees;
+        r.keyed = self.trees || r.sampling.seed.is_some();
         self.waiting.push_back(r.id);
         self.reqs.insert(r.id, r);
     }
@@ -4697,8 +4699,9 @@ impl Scheduler {
         let r = &self.reqs[&id];
         let ns = r.seq.namespace;
         let started = std::time::Instant::now();
-        // A seeded sampled request replays by seed: guesses decide how the RNG is drawn, so
-        // they must not come from other requests' outputs.
+        // A seeded sampled request replays by seed. Its draws do not depend on its guesses
+        // ([`Req::keyed`]), but a check's rows may round otherwise than a plain step's, so it takes
+        // none from other requests' outputs.
         // ponytail: it loses its own-text drafts too; split the drafter's own and global
         // lookups if seeded sampling with guesses shows up in a bench.
         let replayable = r.sampling.seed.is_some() && r.sampling.temperature > 0.0;
@@ -6827,6 +6830,25 @@ mod tests {
             );
             s.check();
         }
+    }
+
+    /// A seat or drafter switch queues the requests that wait again: one keeps the history end that
+    /// its checkpoint goes by.
+    #[test]
+    fn a_request_queued_again_keeps_its_history_end() {
+        let mut s = Scheduler::new(128);
+        s.set_state_slots(4);
+        let (tx, _rx) = channel();
+        let r = Request {
+            history_end: 62,
+            ..Request::new((0..65).collect(), 1)
+        };
+        s.admit(Req::new(1, r, tx, Arc::new(AtomicBool::new(false)), 1));
+        assert_eq!(s.reqs[&1].save_end, 62);
+        for r in s.take_unstarted() {
+            s.admit(r);
+        }
+        assert_eq!(s.reqs[&1].save_end, 62);
     }
 
     /// A kept hybrid turn short of a free slot for its snapshot cuts its chunk at the last block
