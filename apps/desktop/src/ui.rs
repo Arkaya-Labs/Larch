@@ -6123,7 +6123,7 @@ impl Ecl {
     }
 
     fn home(&self, th: &Theme, cx: &mut Context<Self>) -> Div {
-        let hour = chrono_hour();
+        let hour = chrono::Timelike::hour(&chrono::Local::now());
         // Behind the welcome, the name is still being asked.
         let name = match self.tour {
             Some(crate::tour::At::Welcome) => "",
@@ -6320,8 +6320,13 @@ impl Ecl {
         )
     }
 
+    /// The chat to continue: the newest one not archived.
+    fn last_chat(&self) -> Option<&ChatEntry> {
+        (self.chats.iter()).find(|c| !self.prefs.archived.contains(&c.id))
+    }
+
     fn continue_card(&self, th: &Theme, cx: &mut Context<Self>) -> Option<Div> {
-        let c = self.chats.first()?;
+        let c = self.last_chat()?;
         let id = c.id.clone();
         let last = self.threads.get(&c.id).and_then(|t| {
             t.items.iter().rev().find_map(|i| match i {
@@ -8141,27 +8146,6 @@ fn step_row(th: &Theme, sel: &Selection, (i, n): (usize, usize), s: &Step) -> Di
         )
 }
 
-/// The local hour, from the OS clock and zone.
-fn chrono_hour() -> u32 {
-    // The zone offset is the OS's; without a time crate, `date` reads it.
-    static HOUR: std::sync::OnceLock<(Instant, u32)> = std::sync::OnceLock::new();
-    let (at, h) = *HOUR.get_or_init(|| {
-        let out = if cfg!(windows) {
-            no_window(&mut std::process::Command::new("powershell"))
-                .args(["-NoProfile", "-Command", "(Get-Date).Hour"])
-                .output()
-        } else {
-            std::process::Command::new("date").arg("+%H").output()
-        };
-        let h = out
-            .ok()
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
-            .unwrap_or(((now_ms() / 3_600_000) % 24) as u32);
-        (Instant::now(), h)
-    });
-    (h + (at.elapsed().as_secs() / 3600) as u32) % 24
-}
-
 impl Focusable for Ecl {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -8879,6 +8863,22 @@ mod tests {
                 assert_eq!(typed(s, cx), "hello");
             });
         }
+    }
+
+    /// Home offers to continue the newest chat that is not put away in the archive.
+    #[gpui::test]
+    fn home_continues_no_archived_chat(cx: &mut gpui::TestAppContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        app.update_in(cx, |s, _, _| {
+            let ids: Vec<String> = s.chats.iter().map(|c| c.id.clone()).collect();
+            s.prefs.archived.clear();
+            assert_eq!(s.last_chat().map(|c| &c.id), ids.first());
+            s.prefs.archived = vec![ids[0].clone()];
+            assert_eq!(s.last_chat().map(|c| &c.id), Some(&ids[1]));
+            s.prefs.archived = ids;
+            assert!(s.last_chat().is_none());
+        });
     }
 
     /// Quit and the title bar's close say what they would stop, a download with nothing else going
