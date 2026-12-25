@@ -47,7 +47,10 @@ Do these once, before the first release. They are repository settings, so a PR c
 Use `X.Y.Z` for the version. Run the local steps from a checkout of the tagged commit that has the tag
 itself (`git fetch --tags`): `release-sign` ships the tag's install scripts.
 
-1. **Tag.** On the commit to ship (usually the tip of `dev`):
+1. **Tag.** On a commit of `dev` (usually its tip). `release.yml` refuses a tag that is not on `dev` in
+   its first job. Its last job refuses one whose push to `dev` did not pass `ci`, `macos` and
+   `backend-builds` (for a commit that changed only docs, the last commit before it that changed more).
+   You can tag right after a merge: the last job waits up to 3 hours for those runs.
 
    ```sh
    git tag -a vX.Y.Z -m vX.Y.Z && git push origin vX.Y.Z
@@ -56,7 +59,10 @@ itself (`git fetch --tags`): `release-sign` ships the tag's install scripts.
 2. **Approve and wait for the draft.** The tag starts `release.yml`. Approve it in the `release`
    environment. It builds every flavour, audits the archives and leaves a draft release on the release
    repository with an unsigned `manifest.json`. If a stage fails after a fix on `dev`, re-run from that
-   stage with the workflow's `from` input instead of re-tagging.
+   stage with the workflow's `from` input instead of re-tagging. If the last job refuses because of
+   `dev`'s CI, its error names the run. When that run is green, resume with
+   `gh workflow run release.yml -f tag=vX.Y.Z -f from=draft`; if it failed because of the commit, fix
+   `dev` and tag a new commit.
 3. **Sign the candidate.**
 
    ```sh

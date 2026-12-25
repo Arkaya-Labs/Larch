@@ -87,7 +87,8 @@ jobs:
         run: |
           rust=true tests=true kernels=true
           # In a release this job only lints and builds: the package job below runs the Rust tests on
-          # the tag, and the kernel tests ran on its commit's PR and dev push.
+          # the tag, and its commit passed the kernel tests on its push to dev, which release.yml's
+          # draft job checks.
           if [ "${{ inputs.release }}" = true ]; then
             tests=false kernels=false
           fi

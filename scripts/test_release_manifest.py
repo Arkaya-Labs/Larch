@@ -188,6 +188,73 @@ class VersionOrder(unittest.TestCase):
         self.assertEqual(sorted(reversed(order), key=rm.version_order), order)
 
 
+def run(number, sha="a" * 40, status="completed", conclusion="success"):
+    """One workflow run as the API lists it."""
+    return {"id": 100 + number, "run_number": number, "head_sha": sha, "status": status, "conclusion": conclusion,
+            "html_url": f"https://github.com/x/actions/runs/{number}"}
+
+
+class DevCi(unittest.TestCase):
+    """The gate on the tag's commit, against the API reads it makes."""
+    TAG, OLD = "a" * 40, "b" * 40
+
+    def setUp(self):
+        # Every workflow has one green run on the tag's commit, and dev moved on since.
+        self.status, self.runs, self.green, self.diff = "ahead", {w: [run(1)] for w in rm.DEV_CI}, {}, None
+        self.enterContext(mock.patch.object(rm, "api", self.api))
+        self.sleep = self.enterContext(mock.patch.object(rm.time, "sleep"))
+
+    def api(self, path, token):
+        if path == "commits/v" + V:
+            return {"sha": self.TAG}
+        if path == f"compare/{self.TAG}...dev":
+            return {"status": self.status}
+        if path == f"compare/{self.OLD}...{self.TAG}":
+            return self.diff
+        workflow, query = re.fullmatch(r"actions/workflows/([a-z.-]+)/runs\?branch=dev&event=push&(.*)", path).groups()
+        return {"workflow_runs": self.green.get(workflow, []) if "status=success" in query else self.runs.get(workflow, [])}
+
+    def test_a_commit_that_passed_on_dev_is_accepted(self):
+        for self.status in ("ahead", "identical"):
+            self.assertEqual(len(rm.wait_dev_ci(V, "t", 60)), len(rm.DEV_CI))
+
+    def test_a_commit_that_is_not_on_dev_is_refused_by_both_checks(self):
+        for self.status in ("diverged", "behind"):
+            for check in (rm.on_dev, rm.dev_ci):
+                with self.assertRaisesRegex(ValueError, "not on dev"):
+                    check(V, "t")
+
+    def test_the_newest_run_decides_and_a_failure_does_not_wait(self):
+        self.runs["macos.yml"] = [run(5, conclusion="failure"), run(6)]
+        rm.dev_ci(V, "t")
+        for conclusion in ("failure", "cancelled"):
+            self.runs["macos.yml"] = [run(6), run(7, conclusion=conclusion)]
+            with self.assertRaisesRegex(ValueError, f"macos.yml ended as {conclusion} .*gh run rerun 107 --failed.*from=draft"):
+                rm.wait_dev_ci(V, "t", 60)
+        self.sleep.assert_not_called()
+
+    def test_a_run_still_going_is_waited_for_until_the_time_is_up(self):
+        self.runs["backend-builds.yml"] = [run(2, status="in_progress", conclusion=None)]
+        with self.assertRaisesRegex(rm.Pending, "backend-builds.yml is still running .*from=draft"):
+            rm.wait_dev_ci(V, "t", 0)
+        self.sleep.side_effect = lambda seconds: self.runs.update({"backend-builds.yml": [run(2)]})
+        self.assertEqual(len(rm.wait_dev_ci(V, "t", 60)), len(rm.DEV_CI))
+        self.sleep.assert_called_once()
+
+    def test_a_docs_only_commit_counts_on_the_last_green_run_before_it(self):
+        self.runs = {"ci.yml": [run(1)]}
+        with self.assertRaisesRegex(ValueError, "macos.yml has no green run"):
+            rm.dev_ci(V, "t")
+        self.green = {w: [run(1, sha=self.OLD)] for w in ("macos.yml", "backend-builds.yml")}
+        self.diff = {"status": "ahead", "files": [{"filename": "README.md"}, {"filename": "docs/install.md"}]}
+        self.assertIn("only docs changed", rm.dev_ci(V, "t")[1])
+        for extra in ({"filename": "crates/larch/src/main.rs"}, {"filename": "crates/larch/README.md"},
+                      {"filename": "docs/build.rs", "previous_filename": "crates/larch/build.rs"}):
+            self.diff["files"][1:] = [extra]
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "no green run"):
+                rm.dev_ci(V, "t")
+
+
 class Draft(unittest.TestCase):
     """assemble() with fake archives: the checks between the audited packages and the upload."""
 
