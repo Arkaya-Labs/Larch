@@ -432,12 +432,6 @@ fn fetch(asked: &str, want: Want, data_dir: &Path) -> Result<Page, ToolError> {
             true => published("", url.as_str()),
             false => published(&String::from_utf8_lossy(&body), url.as_str()),
         };
-        let sha256 = larch::bench::hex(&larch::bench::sha256(&body));
-        // A link can change or vanish: a document's original stays for OCR and a reopen. One
-        // that cannot be kept fails no read; a follow-up that needs it says it is not kept.
-        if want.blobs && pdf {
-            let _ = source::keep(data_dir, &sha256, &body);
-        }
         let page = Page {
             url: asked.into(),
             final_url: url.into(),

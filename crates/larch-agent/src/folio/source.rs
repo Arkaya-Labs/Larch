@@ -39,15 +39,16 @@ pub fn doc(index: usize, name: &str, sha256: &str, rep: Rep, text: String) -> Do
     // Printed page numbers are a PDF's, not a web page's or a note's.
     let printed = matches!(rep, Rep::Pdf | Rep::Ocr);
     let mut all = String::with_capacity(text.len());
-    let pages = (text.split('\u{c}'))
-        .map(|page| {
+    let pages = (text.split('\u{c}').enumerate())
+        .map(|(i, page)| {
             let page = read_papers::tidy(page);
             let start = all.len();
             all.push_str(&page);
             Page {
                 start,
                 end: all.len(),
-                label: label(&page).filter(|_| printed),
+                // Our own last line would hide the page's.
+                label: label(page.trim_end().trim_end_matches(&ocr::unread(i))).filter(|_| printed),
             }
         })
         .collect();
@@ -152,7 +153,7 @@ pub struct Extract {
     pub sha256: String,
     /// Its size and change time when it was read.
     pub stamp: Stamp,
-    /// Some page's text was read from its pictures (`Rep::Ocr`).
+    /// Some page's pictures were read, or says they could not be (`with_pictures`; `Rep::Ocr`).
     pub ocr: bool,
 }
 
@@ -207,10 +208,12 @@ pub fn text(
 
 /// `text`, a PDF's with a form feed between pages, with the text OCR reads from the pictures of
 /// each page whose text layer is too thin (`ocr::needs_ocr`) after that layer, marked as read
-/// from a picture, so no page moves; and whether a page got some. The pictures are `file`'s, or
-/// only the OCR cache's when it is not there as it was read. `progress` hears each page as it is
-/// read. A page OCR fails on keeps its text layer; the failure is the file's only on `stop`, or
-/// when no page has text without it.
+/// from a picture, so no page moves; and whether a page got some, or such a line, so a reopened
+/// document gets it again. The pictures are `file`'s, or only the OCR cache's when it is not there
+/// as it was read. `progress` hears each page as it is read. A page OCR fails on keeps its text
+/// layer, with a line that says its picture was not read (`ocr::unread`): an answer from the pages
+/// left would else pass for one from them all. The failure is the file's only on `stop`, or when
+/// no page has text without it.
 // ponytail: one page at a time; OCR pages at once when the Mac's scanned contract shows a
 // summary waiting on it
 fn with_pictures(
@@ -225,7 +228,7 @@ fn with_pictures(
     let thin: Vec<usize> = (0..pages.len())
         .filter(|&i| ocr::needs_ocr(&pages[i]))
         .collect();
-    let (mut any, mut failed) = (false, None);
+    let (mut any, mut failed) = (false, Vec::new());
     for (n, &i) in thin.iter().enumerate() {
         if stop.load(Ordering::Relaxed) {
             return Err(larch::EngineError::Cancelled.to_string());
@@ -246,14 +249,21 @@ fn with_pictures(
                 any = true;
             }
             Err(e) if stop.load(Ordering::Relaxed) => return Err(e),
-            Err(e) => failed = failed.or(Some(e)),
+            Err(e) => failed.push((i, e)),
         }
     }
-    let text = pages.join("\u{c}");
-    match failed {
-        Some(e) if text.trim().is_empty() => Err(e),
-        _ => Ok((text, any)),
+    if pages.iter().all(|p| p.trim().is_empty())
+        && let Some((_, e)) = failed.first()
+    {
+        return Err(e.clone());
     }
+    any |= !failed.is_empty();
+    for (i, _) in failed {
+        pages[i] = format!("{}\n{}\n", pages[i].trim_end(), ocr::unread(i))
+            .trim_start()
+            .into();
+    }
+    Ok((pages.join("\u{c}"), any))
 }
 
 /// The text of `page`, a PDF link read with follow-ups on, with the text OCR reads from the
@@ -308,7 +318,7 @@ impl Entry {
     }
 
     /// The entry for the link the user named `name`, read as `page` by `fetch::fetch_documents`,
-    /// a PDF or a web page; with `pictures` when some page's text was read from its pictures
+    /// a PDF or a web page; with `pictures` when some page's were read, or says they could not be
     /// (`link_pictures`).
     pub fn link(name: &str, page: &fetch::Page, pictures: bool) -> Entry {
         let rep = match page.pdf {
@@ -883,6 +893,39 @@ pub(crate) mod tests {
         assert!(opened.doc.text.starts_with(&cached[..cached.len() - 1]));
         assert!(opened.note.unwrap().contains("no longer where it was read"));
         assert_eq!(original(&data, &entry), None);
+    }
+
+    /// Only pages OCR fails on are here, so every machine runs it: their engine has no file to
+    /// read, as after a scan's file moved.
+    #[test]
+    fn a_page_whose_picture_was_not_read_says_so_and_a_document_of_none_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gone = tmp.path().join("gone.pdf");
+        let read = |sha: &str, text: &str| {
+            with_pictures(tmp.path(), Some(&gone), sha, text, &no_stop(), &|_| {})
+        };
+        let full = "Rent is due on the first day of each month, and a late fee of forty dollars \
+                    applies after the fifth.\n"
+            .repeat(4);
+        let text = format!("{full}\u{c}Figure 3\n\u{c}");
+        let (said, any) = read(&"a1".repeat(32), &text).unwrap();
+        // Recorded as read with pictures, so a reopened document says it again.
+        assert!(any);
+        let pages: Vec<&str> = said.split('\u{c}').collect();
+        assert_eq!(
+            pages,
+            [
+                full.as_str(),
+                "Figure 3\n[any picture on page 2 could not be read]\n",
+                "[any picture on page 3 could not be read]\n",
+            ]
+        );
+        // A page number the page prints is still its label.
+        let (said, _) = read(&"a1".repeat(32), &format!("{full}\u{c}Exhibit B\n\n12\n")).unwrap();
+        let labels = doc(0, "a.pdf", "a1", Rep::Pdf, said).pages;
+        assert_eq!(labels[1].label.as_deref(), Some("12"));
+        // Nothing but failures is the file's failure, not a page of notes.
+        assert!(read(&"b2".repeat(32), "\u{c}").is_err());
     }
 
     #[test]
