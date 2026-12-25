@@ -11,7 +11,7 @@ use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveTime, TimeZone, Timelike
 use gpui::{
     AnyElement, AppContext, Context, Div, Entity, Focusable, FontWeight, Hsla, InteractiveElement,
     IntoElement, ParentElement, Pixels, Rgba, Stateful, StatefulInteractiveElement, Styled, div,
-    prelude::FluentBuilder,
+    prelude::FluentBuilder, relative,
 };
 use larch_app::task::{
     PlanningPolicy, ServiceCapabilities, TASK_API_VERSION, TaskCard, TaskCommand, TaskControl,
@@ -2725,6 +2725,7 @@ fn grid(
     cx: &mut Context<Ecl>,
 ) -> Div {
     const HOUR: f32 = 36.;
+    const BLOCK: f32 = 46.;
     let first = blocks
         .iter()
         .map(|b| b.minute / 60)
@@ -2834,10 +2835,17 @@ fn grid(
                     );
             }
         }
-        for (n, block) in blocks.iter().enumerate().filter(|(_, b)| b.day == day) {
+        let on_day: Vec<(usize, &Block)> = (blocks.iter().enumerate())
+            .filter(|(_, b)| b.day == day)
+            .collect();
+        let starts: Vec<u32> = on_day.iter().map(|(_, b)| b.minute).collect();
+        let tall = (BLOCK / HOUR * 60.).ceil() as u32;
+        let columns = crate::tasks_model::columns(&starts, tall);
+        for ((n, block), (column, of)) in on_day.into_iter().zip(columns) {
             let (bg, fg, edge, dashed) = block_look(th, block.state);
             let id = block.schedule.clone();
             let picked = open == Some(block.schedule.as_str());
+            let share = 1. / of as f32;
             let time = NaiveTime::from_hms_opt(block.minute / 60, block.minute % 60, 0)
                 .map_or_else(String::new, clock);
             // A week column fits about the goal's first word; the day view has room for all of it.
@@ -2851,46 +2859,50 @@ fn grid(
                     .unwrap_or_default()
                     .to_owned()
             };
+            let shown = div()
+                .id(eid(format_args!("block-{day}-{n}")))
+                .size_full()
+                .px(u(8.))
+                .py(u(5.))
+                .rounded(u(7.))
+                .bg(bg)
+                .text_color(fg)
+                .overflow_hidden()
+                .cursor_pointer()
+                .map(|d| {
+                    if dashed {
+                        d.border_1().border_dashed().border_color(edge)
+                    } else {
+                        d.border_l_4().border_color(edge)
+                    }
+                })
+                .when(picked, |d| d.shadow_sm())
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.tasks.selected = Some(id.clone());
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_size(u(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .child(label),
+                )
+                .child(div().text_size(u(11.5)).opacity(0.85).child(if days == 1 {
+                    format!("{time} · {}", block_word(block.state))
+                } else {
+                    time
+                }));
             col = col.child(
                 div()
-                    .id(eid(format_args!("block-{day}-{n}")))
                     .absolute()
                     .top(u((block.minute as f32 / 60. - first as f32) * HOUR + 2.))
-                    .left(u(5.))
-                    .right(u(5.))
-                    .h(u(46.))
-                    .px(u(8.))
-                    .py(u(5.))
-                    .rounded(u(7.))
-                    .bg(bg)
-                    .text_color(fg)
-                    .overflow_hidden()
-                    .cursor_pointer()
-                    .map(|d| {
-                        if dashed {
-                            d.border_1().border_dashed().border_color(edge)
-                        } else {
-                            d.border_l_4().border_color(edge)
-                        }
-                    })
-                    .when(picked, |d| d.shadow_sm())
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.tasks.selected = Some(id.clone());
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_size(u(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .child(label),
-                    )
-                    .child(div().text_size(u(11.5)).opacity(0.85).child(if days == 1 {
-                        format!("{time} · {}", block_word(block.state))
-                    } else {
-                        time
-                    })),
+                    .h(u(BLOCK))
+                    .left(relative(column as f32 * share))
+                    .w(relative(share))
+                    .px(u(if of == 1 { 5. } else { 2. }))
+                    .child(shown),
             );
         }
         grid = grid.child(col);

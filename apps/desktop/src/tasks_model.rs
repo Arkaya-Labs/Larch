@@ -120,6 +120,34 @@ pub fn block_state(
     }
 }
 
+/// Where a day's calendar blocks go side by side, each as its column and how many share the
+/// width, given the minutes they start at and the minutes `tall` a block draws. Blocks that would
+/// cover each other get columns of their own; the rest keep the day's whole width.
+pub fn columns(starts: &[u32], tall: u32) -> Vec<(usize, usize)> {
+    let mut order: Vec<usize> = (0..starts.len()).collect();
+    order.sort_by_key(|i| starts[*i]);
+    let mut out = vec![(0, 1); starts.len()];
+    // Where each column of the group ends, and the blocks in the group so far.
+    let (mut ends, mut group): (Vec<u32>, Vec<usize>) = Default::default();
+    for i in order {
+        let start = starts[i];
+        if ends.iter().all(|end| *end <= start) {
+            ends.clear();
+            group.clear();
+        }
+        let column = ends.iter().position(|end| *end <= start);
+        let column = column.unwrap_or(ends.len());
+        ends.resize(ends.len().max(column + 1), 0);
+        ends[column] = start + tall;
+        out[i].0 = column;
+        group.push(i);
+        for j in &group {
+            out[*j].1 = ends.len();
+        }
+    }
+    out
+}
+
 /// How the Scheduled tab lays out its occurrences.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CalView {

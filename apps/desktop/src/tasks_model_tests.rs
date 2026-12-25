@@ -908,6 +908,30 @@ fn a_calendar_block_shows_its_run_or_whether_it_is_still_to_come() {
     assert_eq!(late(false, 15), BlockState::Missed, "off starts nothing");
 }
 
+/// Two schedules at one time were drawn on top of each other, and only the last took a click.
+#[test]
+fn blocks_that_overlap_stand_side_by_side() {
+    use tasks_model::columns;
+    let at = |hours: &[f32]| -> Vec<(usize, usize)> {
+        let starts: Vec<u32> = hours.iter().map(|h| (h * 60.) as u32).collect();
+        let columns = columns(&starts, 77);
+        // Blocks that share a column never touch, and each fits in its share of the day.
+        for (i, a) in starts.iter().enumerate() {
+            assert!(columns[i].0 < columns[i].1);
+            for (j, b) in starts.iter().enumerate().filter(|(j, _)| *j != i) {
+                assert!(columns[i].0 != columns[j].0 || a.abs_diff(*b) >= 77);
+                assert!(a.abs_diff(*b) >= 77 || columns[i].1 == columns[j].1);
+            }
+        }
+        columns
+    };
+    assert!(at(&[]).is_empty());
+    assert_eq!(at(&[9., 9.]), [(0, 2), (1, 2)]);
+    assert_eq!(at(&[9., 12.]), [(0, 1), (0, 1)]);
+    // Listed by schedule, not by time; 11:00 fits under 9:00 but still shares 10:00's width.
+    assert_eq!(at(&[11., 9., 10., 18.]), [(0, 2), (0, 2), (1, 2), (0, 1)]);
+}
+
 #[test]
 fn activity_keeps_only_the_latest_committed_events() {
     let mut model = Model::default();
