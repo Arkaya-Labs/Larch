@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import tempfile
 import threading
 import unittest
@@ -216,6 +217,21 @@ class Draft(unittest.TestCase):
             with self.subTest(target=target), self.assertRaisesRegex(ValueError, "missing installer window"):
                 self.assemble()
             raw.write_bytes(whole)
+
+
+class Workflow(unittest.TestCase):
+    """release.yml read as text (the standard library has no YAML reader): what its stages wait for and build."""
+    TEXT = (HERE.parent / ".github/workflows/release.yml").read_text()
+    JOBS = dict(re.findall(r"(?m)^  (\w+):\n((?:(?:    .*|  #.*)?\n)+)", TEXT.split("\njobs:\n")[1]))
+
+    def test_no_stage_runs_after_a_cancelled_job_of_any_earlier_stage(self):
+        order = ["version", "cpu", "setup", "backends", "metal", "runtimes", "audit", "draft"]
+        self.assertEqual(sorted(self.JOBS), sorted(order))
+        for stage in ("runtimes", "audit", "draft"):
+            with self.subTest(stage=stage):
+                needs = re.search(r"(?m)^    needs: \[(.*)\]$", self.JOBS[stage])[1].split(", ")
+                self.assertEqual(sorted(needs), sorted(order[:order.index(stage)]))
+                self.assertIn("!contains(needs.*.result, 'cancelled')", re.search(r"(?m)^    if: (.*)$", self.JOBS[stage])[1])
 
 
 if __name__ == "__main__":
