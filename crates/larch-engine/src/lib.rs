@@ -1871,10 +1871,12 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                       mut slots: u32|
          -> Result<Transformer, Refusal> {
             let (last, t) = (count as usize == experts.len(), t.get());
-            // No layer is left to move: a context left to the load halves in the fit after it
-            // ([`EngineOptions::context_floor`]), which a refusal here would keep from running. A
-            // drafter's load still refuses, for the plain one to halve instead.
-            let planned = planned && !(last && floored && !drafting);
+            // No layer is left to move (a split one still holds experts that can): a context left
+            // to the load halves in the fit after it ([`EngineOptions::context_floor`]), which a
+            // refusal here would keep from running. A drafter's load still refuses, for the plain
+            // one to halve instead.
+            let split = ledger.lock().expect("load ledger").split;
+            let planned = planned && !(last && floored && !split && !drafting);
             // As the engine's fit after the load (`weights_mapped`): on Metal, a planned map that
             // fell back to an upload (the wraps failed) keeps the owned headroom, and the
             // shortfall moves host layers instead of refusing the load after it. A planes load

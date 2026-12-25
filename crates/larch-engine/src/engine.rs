@@ -834,6 +834,19 @@ struct Rev {
     previous: f64,
     trial_id: u64,
     cause: Cause,
+    before: Asked,
+}
+
+/// What a setting changes besides its value, as it stood before a revision: the revision's undo
+/// brings its knob's part back.
+#[derive(Clone, Copy)]
+struct Asked {
+    /// [`Partial::seats_asked`] and [`Engine::auto`].
+    seats: (bool, bool),
+    /// [`Partial::graphs_fit_gated`].
+    graphs: bool,
+    /// [`Engine::chunk_before`].
+    chunk: Option<(f64, usize)>,
 }
 
 /// A running A/B (9.9).
@@ -976,9 +989,6 @@ pub(crate) struct Engine {
     /// `max_batch_seqs` was set or undone by hand since the load: [`Engine::replan_seats`] once
     /// idle.
     replan: bool,
-    /// The revision that first set `max_batch_seqs` by hand, with [`Partial::seats_asked`] and
-    /// [`Self::auto`] as they stood before it: its undo brings them back.
-    seats_before: Option<(u64, bool, bool)>,
     /// `prefill_chunk_tokens` and the most a load may take, as they stood before a reload whose
     /// plan had room only for a smaller chunk: the next reload asks for them again.
     chunk_before: Option<(f64, usize)>,
@@ -1321,6 +1331,8 @@ struct DocsBefore {
     kv_pool_fraction: f32,
     /// `max_batch_seqs` as it stood, and whether a person had set it.
     seats: (f64, bool),
+    /// The loaded context, or the one asked for where the documents plan is the first load.
+    window: usize,
     drafter: (Option<std::path::PathBuf>, Option<std::path::PathBuf>),
     /// What the documents reloads set, which a field goes back from only while it still holds:
     /// a setting changed in between is the person's.
@@ -3739,6 +3751,7 @@ impl Engine {
                 max_context: opts.max_context,
                 kv_pool_fraction: opts.kv_pool_fraction,
                 seats: (cfg.values[seats_knob], seats_asked),
+                window: opts.max_context as usize,
                 drafter,
                 set: DocsSet {
                     max_context: Some(plan.max_context),
@@ -3865,7 +3878,6 @@ impl Engine {
                 seats_asked: seats_asked_at_all,
                 ..Partial::default()
             },
-            seats_before: None,
             chunk_before: None,
             reload: None,
             sched: Scheduler::new(deployment.kv_pool_blocks),
@@ -4555,8 +4567,9 @@ impl Engine {
             crate::device_props(self.s.device()).map_err(|e| EngineError::Internal(e.code()))?;
         let seqs = knob_spec(knob_id::MAX_BATCH_SEQS).expect("registered").max as u32;
         let max_seats = self.cfg.values[knob_id::MAX_BATCH_SEQS as usize] as u32;
-        let rows = seqs + l.info.caps.prefill_chunk_max;
-        let graphs = self.cfg.values[knob_id::DECODE_GRAPHS as usize] != 0.0;
+        // As the documents reload will ask for them.
+        let (_, chunk_cap, graphs) = self.next_asks();
+        let (rows, graphs) = (seqs + chunk_cap as u32, graphs != 0.0);
         // The reload starts on a new stream (`renew_stream`), which holds no capture arena yet.
         let state = (rows, graphs, false);
         // The plan loaded now, outside a documents plan: on a hybrid, the demand switch's fast or
@@ -4709,8 +4722,9 @@ impl Engine {
                 // A version number that comes back may bring other deltas: nothing computed
                 // before is reused then, a hybrid's checkpoints included. 0 is the base model.
                 if version != 0 && version <= self.top_version {
+                    let pinned = self.pinned_blocks();
                     self.sched.new_generation();
-                    self.pins_cold("other router deltas");
+                    self.pins_cold(pinned, "other router deltas");
                 }
                 self.top_version = self.top_version.max(version);
                 self.sched.version = version;
@@ -5619,6 +5633,20 @@ impl Engine {
         Ok(())
     }
 
+    /// What the next reload asks for past what is loaded: the prompt chunk with the most a load
+    /// may take, as they stood before a plan lowered them, and the graphs, which on by default ask
+    /// again, since the last plan may have had no room for them.
+    fn next_asks(&self) -> (f64, usize, f64) {
+        let cap = (self.sh.info.read().expect("model info").caps).prefill_chunk_max as usize;
+        let live = (self.value(knob_id::PREFILL_CHUNK_TOKENS), cap);
+        let (chunk, cap) = self.chunk_before.unwrap_or(live);
+        let graphs = match self.partial.graphs_fit_gated {
+            true => 1.0,
+            false => self.value(knob_id::DECODE_GRAPHS),
+        };
+        (chunk, cap, graphs)
+    }
+
     fn rebuild(&mut self) -> bool {
         let PendingReload {
             change,
@@ -5640,6 +5668,10 @@ impl Engine {
                     self.cfg.values[knob_id::MAX_BATCH_SEQS as usize],
                     self.partial.seats_asked,
                 ),
+                window: match self.loaded {
+                    Some(_) => self.window(),
+                    None => opts.max_context as usize,
+                },
                 drafter: (opts.drafter.clone(), opts.drafter_auto.clone()),
                 set: DocsSet::default(),
             };
@@ -5694,14 +5726,10 @@ impl Engine {
             }
             let old_caps = self.sh.info.read().expect("model info").caps;
             let mut cfg = self.cfg;
-            // Graphs on by default ask again: the last plan may have had no room for them.
-            if self.partial.graphs_fit_gated {
-                cfg.values[knob_id::DECODE_GRAPHS as usize] = 1.0;
-            }
             let chunk = knob_id::PREFILL_CHUNK_TOKENS as usize;
-            let (asked_chunk, chunk_cap) = (self.chunk_before)
-                .unwrap_or((cfg.values[chunk], old_caps.prefill_chunk_max as usize));
+            let (asked_chunk, chunk_cap, graphs) = self.next_asks();
             cfg.values[chunk] = asked_chunk;
+            cfg.values[knob_id::DECODE_GRAPHS as usize] = graphs;
             if let Some((seats, asked)) = seats_before_docs {
                 cfg.values[knob_id::MAX_BATCH_SEQS as usize] = seats;
                 self.partial.seats_asked = asked;
@@ -6242,9 +6270,17 @@ impl Engine {
 
     /// Goes back to the plan a documents reload replaced: each field the documents reloads set
     /// returns to what it was, if it still holds what they set (the rest is the person's now),
-    /// then an ordinary reload, which carries the parked sessions. None when nothing went back.
-    fn restore_plan(&mut self) -> Option<std::sync::mpsc::Receiver<Result<(), EngineError>>> {
-        let before = self.docs_before.take()?;
+    /// then an ordinary reload, which carries the parked sessions. Whether anything went back, and
+    /// that reload's reply where one was queued.
+    fn restore_plan(
+        &mut self,
+    ) -> (
+        bool,
+        Option<std::sync::mpsc::Receiver<Result<(), EngineError>>>,
+    ) {
+        let Some(before) = self.docs_before.take() else {
+            return (false, None);
+        };
         let seats = knob_id::MAX_BATCH_SEQS as usize;
         let mut asked = (self.cfg.values[seats], self.partial.seats_asked);
         let (back, seated) = before.put_back(&mut self.opts, &mut asked);
@@ -6252,7 +6288,7 @@ impl Engine {
         if seated {
             self.auto = before.auto(self.auto, asked.1);
         }
-        back.then(|| self.queue_replan()).flatten()
+        (back, back.then(|| self.queue_replan()).flatten())
     }
 
     /// No pin is held or being imported, so a documents plan has no one to serve. An open import
@@ -6316,16 +6352,25 @@ impl Engine {
         let drafter = (self.opts.drafter.clone(), self.opts.drafter_auto.clone());
         let plan = (self.cfg.values[seats], self.partial.seats_asked, self.auto);
         let queued = self.sched.take_unstarted();
+        // A prompt that only this plan's window holds was accepted for it: it is answered first.
+        let window = docs.as_ref().map_or(0, |d| d.window);
+        let held = queued.iter().all(|r| r.seq.tokens.len() < window);
         self.sh.switching.store(true, Ordering::Release);
         self.sh.watch.idle();
-        let reply = match self.sched.is_idle() {
+        let (back, reply) = match held && self.sched.is_idle() {
             true => self.restore_plan(),
-            false => None,
+            false => (false, None),
         };
         let resume = reply.is_none() || self.rebuild();
         self.restore_after = None;
-        if let Some(Ok(Err(e))) = reply.map(|rx| rx.try_recv()) {
-            eprintln!("larch_documents_restore_failed,{e:?}");
+        let failed = match reply.map(|rx| rx.try_recv()) {
+            Some(Ok(Err(e))) => Some(format!("{e:?}")),
+            // A caller's own reload came first, and may fail and leave this plan.
+            None if back => Some("not queued".into()),
+            _ => None,
+        };
+        if let Some(why) = failed {
+            eprintln!("larch_documents_restore_failed,{why}");
             (self.opts.max_context, self.opts.kv_pool_fraction) = (context, fraction);
             (self.opts.drafter, self.opts.drafter_auto) = drafter;
             (self.cfg.values[seats], self.partial.seats_asked, self.auto) = plan;
@@ -8562,31 +8607,19 @@ impl Engine {
         let reply = self.revise(knob, value, cause, trial_id, t);
         self.publish();
         let undo = matches!(cause, Cause::Inverse | Cause::Guardrail);
-        if knob == knob_id::DECODE_GRAPHS {
+        let before = self.asked();
+        match knob {
             // Set from here on, not the arch's default.
-            self.partial.graphs_fit_gated = false;
-        }
-        if knob == knob_id::PREFILL_CHUNK_TOKENS {
-            self.chunk_before = self.chunk_before.map(|(_, cap)| (value, cap));
-        }
-        if let KnobReply::Applied { rev, .. } = reply
-            && knob == knob_id::MAX_BATCH_SEQS
-        {
-            let now = (self.partial.seats_asked, self.auto);
-            // An undo ends the knob's latest revision.
-            let undone = (self.history.iter().rfind(|r| r.knob == knob)).map(|r| r.rev);
-            if cause == Cause::Human {
-                if !now.0 {
-                    self.seats_before = Some((rev, now.0, now.1));
-                }
-                // A person's seats, not a tuner's: only they are worth a reload, and they end the
-                // demand switch (one already waiting is cancelled).
-                (self.partial.seats_asked, self.replan, self.auto) = (true, true, false);
-            } else if undo
-                && let Some((_, asked, auto)) = self.seats_before.take_if(|b| Some(b.0) == undone)
-            {
-                (self.partial.seats_asked, self.replan, self.auto) = (asked, true, auto);
+            knob_id::DECODE_GRAPHS => self.partial.graphs_fit_gated = false,
+            knob_id::PREFILL_CHUNK_TOKENS => {
+                self.chunk_before = self.chunk_before.map(|(_, cap)| (value, cap));
             }
+            // A person's seats, not a tuner's: only they are worth a reload, and they end the
+            // demand switch (one already waiting is cancelled).
+            knob_id::MAX_BATCH_SEQS if cause == Cause::Human => {
+                (self.partial.seats_asked, self.replan, self.auto) = (true, true, false);
+            }
+            _ => {}
         }
         if let KnobReply::Applied { rev, previous, .. } = reply {
             self.guard.unwatch(knob);
@@ -8596,9 +8629,31 @@ impl Engine {
                 previous,
                 trial_id: if undo { 0 } else { trial_id },
                 cause,
+                before,
             });
         }
         reply
+    }
+
+    fn asked(&self) -> Asked {
+        Asked {
+            seats: (self.partial.seats_asked, self.auto),
+            graphs: self.partial.graphs_fit_gated,
+            chunk: self.chunk_before,
+        }
+    }
+
+    /// Puts back `knob`'s part of what stood `before` the revision an undo ended. The load may hold
+    /// the undone seats' slots, so a hybrid plans again ([`Self::replan_seats`]).
+    fn put_back_asked(&mut self, knob: u16, before: Asked) {
+        match knob {
+            knob_id::DECODE_GRAPHS => self.partial.graphs_fit_gated = before.graphs,
+            knob_id::PREFILL_CHUNK_TOKENS => self.chunk_before = before.chunk,
+            knob_id::MAX_BATCH_SEQS => {
+                ((self.partial.seats_asked, self.auto), self.replan) = (before.seats, true);
+            }
+            _ => {}
+        }
     }
 
     /// Records a new revision; it takes effect on the next step, whose EngineSample carries it. The
@@ -8616,18 +8671,20 @@ impl Engine {
                     | knob_id::SCHEDULE_POLICY
             )
         {
+            let pinned = self.pinned_blocks();
             self.sched.invalidate_prefix_cache();
-            self.pins_cold("a setting changed");
+            self.pins_cold(pinned, "a setting changed");
         }
         self.set_knob(knob, value, cause, trial_id, t)
     }
 
-    /// Marks every pin cold ([`EngineHandle::pin_live`]), as the cache that held them was emptied
-    /// for `why`: each stays registered, and its next question reads the document again, from its
-    /// file where the caller has one.
-    fn pins_cold(&self, why: &str) {
+    /// Marks the pins that held blocks (`pinned`, [`Self::pinned_blocks`]) cold
+    /// ([`EngineHandle::pin_live`]), as the cache that held them was emptied for `why`: each stays
+    /// registered, and its next question reads the document again, from its file where the caller
+    /// has one. One whose read is still to come lost nothing.
+    fn pins_cold(&self, pinned: HashMap<u64, usize>, why: &str) {
         let mut cold = self.sh.cold_pins.lock().unwrap_or_else(|e| e.into_inner());
-        for (id, ..) in self.sched.prefix.pins() {
+        for (id, _) in pinned.into_iter().filter(|&(_, blocks)| blocks > 0) {
             pin_cold(id, why);
             cold.insert(id);
         }
@@ -8657,6 +8714,7 @@ impl Engine {
                 previous,
                 trial_id: 0,
                 cause: Cause::Reload,
+                before: self.asked(),
             }),
         }
     }
@@ -8715,8 +8773,8 @@ impl Engine {
         t: u64,
     ) -> Result<KnobReply, KError> {
         let latest = |h: &[Rev], knob: u16| h.iter().rposition(|r| r.knob == knob);
-        // (knob, value to restore, trial, every undone revision was gait's)
-        let undo: Vec<(u16, f64, u64, bool)> = match target {
+        // (knob, value to restore, trial, every undone revision was gait's, what else to restore)
+        let undo: Vec<(u16, f64, u64, bool, Asked)> = match target {
             RevertTarget::Rev(rev) => {
                 let Some(i) = self.history.iter().position(|r| r.rev == rev) else {
                     return Ok(KnobReply::Rejected {
@@ -8737,7 +8795,8 @@ impl Engine {
                         },
                     });
                 }
-                vec![(r.knob, r.previous, r.trial_id, r.cause == Cause::Gait)]
+                let gait = r.cause == Cause::Gait;
+                vec![(r.knob, r.previous, r.trial_id, gait, r.before)]
             }
             RevertTarget::Trial(0) => Vec::new(),
             RevertTarget::Trial(trial) => {
@@ -8761,7 +8820,8 @@ impl Engine {
                             .count();
                         let first = ours.len() - run;
                         let gait = ours[first..].iter().all(|r| r.cause == Cause::Gait);
-                        (run > 0).then(|| (knob, ours[first].previous, trial, gait))
+                        (run > 0)
+                            .then(|| (knob, ours[first].previous, trial, gait, ours[first].before))
                     })
                     .collect()
             }
@@ -8793,7 +8853,11 @@ impl Engine {
         };
         Ok(undo
             .into_iter()
-            .map(|(knob, value, trial, _)| self.change(knob, value, Cause::Inverse, trial, t))
+            .map(|(knob, value, trial, _, before)| {
+                let reply = self.change(knob, value, Cause::Inverse, trial, t);
+                self.put_back_asked(knob, before);
+                reply
+            })
             .last()
             .or(ab)
             .unwrap_or(KnobReply::Rejected {
@@ -8940,13 +9004,14 @@ impl Engine {
             .iter()
             .rfind(|r| r.rev == rev)
             .expect("a watched change is in the history");
-        let (knob, previous, trial) = (r.knob, r.previous, r.trial_id);
+        let (knob, previous, trial, before) = (r.knob, r.previous, r.trial_id, r.before);
         if self.in_ab(knob) {
             let own = self.ab.as_ref().is_some_and(|ab| ab.trial == trial);
             self.end_ab(if own { AbEnd::Guardrail } else { AbEnd::Stop });
         }
         let now = self.sh.now();
         self.change(knob, previous, Cause::Guardrail, trial, now);
+        self.put_back_asked(knob, before);
     }
 }
 
@@ -13197,6 +13262,38 @@ mod tests {
         assert_eq!(plans, 1, "one plan, one load");
     }
 
+    /// A split load the check finds short is refused with a context left to the load too, though
+    /// every layer is split: each still holds experts to move, so it goes on to the loads a set
+    /// context takes, not to half the context.
+    #[test]
+    fn a_split_of_every_layer_is_refused_before_the_context_halves() {
+        let short = short_card(split_room());
+        let hist = larch_model::Histogram::path(&fake_cuda_path(short, None));
+        hot().write(&hist).unwrap();
+        crate::FAKE_CACHE.set(Some(None));
+        let load = |taken, floor| {
+            TAKEN.set(Some(taken));
+            crate::FAKE_FIRST_CHARGE.set(Some(0));
+            crate::SPLIT_PLANS.set(0);
+            let mut opts = EngineOptions::new(fake_cuda_path(short, None), CPU);
+            (opts.max_context, opts.context_floor) = (tiny::CTX, floor);
+            let file = tiny::gguf(Arch::Qwen35Moe, 3);
+            let (loaded, _, n, l) = fake_cuda_model(short, |_, _| 0, Some(4), file, opts);
+            let ctx = loaded.map(|l| l.info.deployment.ctx_max);
+            (ctx, n, l.split, crate::SPLIT_PLANS.get())
+        };
+        let all = tiny::LAYERS;
+        assert_eq!(load(0, Some(64)), (Ok(tiny::CTX), all, true, 1), "it fits");
+        let (free, need) = crate::LAST_CHECK.get();
+        let taken = free - need + split_room() / 2;
+        let (with, without) = (load(taken, Some(64)), load(taken, None));
+        TAKEN.set(None);
+        crate::FAKE_CACHE.set(None);
+        std::fs::remove_file(&hist).unwrap();
+        assert_eq!(without, (Ok(tiny::CTX), all, false, 1), "whole layers");
+        assert_eq!(with, without);
+    }
+
     /// The many-chats setting on a split load (decided 27 Nov: 4 seats by default, 8 when the
     /// person sets `max_batch_seqs=8`, at startup or live): 4 and 8 seats each plan their split in
     /// one per-expert plan, at 4 and 8 state slots (8 needs more room: the tiny fixture's state and
@@ -15536,6 +15633,51 @@ mod tests {
             remove_documents_files(&e);
         }
 
+        /// A queued prompt that only the documents plan's window holds keeps the plan: it was
+        /// accepted, so it is answered there, and the plan goes back after it.
+        #[test]
+        fn a_queued_prompt_past_the_plan_befores_window_is_answered_first() {
+            let (mut e, h, _) = on_documents_plan(Arch::Llama);
+            let before = e.docs_before.as_mut().unwrap();
+            (before.max_context, before.window) = (64, 64);
+            let seats = e.cfg.values[knob_id::MAX_BATCH_SEQS as usize] as u32;
+            let mut hs: Vec<_> = (0..seats)
+                .map(|i| h.submit(Request::new(vec![1, 2, 3 + i], 20)).unwrap())
+                .collect();
+            let long: Vec<u32> = (0..200).map(|i| i % 97 + 1).collect();
+            hs.push(h.submit(Request::new(long, 4)).unwrap());
+            let out = drive(&mut e, &hs);
+            assert_eq!(out[seats as usize].ids.len(), 4);
+            assert!(e.docs_before.is_some());
+            e.idle_since = std::time::Instant::now() - std::time::Duration::from_secs(61);
+            assert!(e.turn().unwrap());
+            assert!(e.docs_before.is_none());
+            assert_eq!(e.window(), 64);
+            remove_documents_files(&e);
+        }
+
+        /// A restore that a caller's own reload beats to the queue leaves the documents plan's
+        /// settings and way back as they were: that reload may fail.
+        #[test]
+        fn a_restore_a_callers_reload_beats_changes_nothing() {
+            let (mut e, h, _) = on_documents_plan(Arch::Llama);
+            let now = |e: &Engine| {
+                let seats = e.cfg.values[knob_id::MAX_BATCH_SEQS as usize];
+                let asked = (seats, e.partial.seats_asked, e.auto);
+                (e.opts.max_context, e.opts.kv_pool_fraction, asked)
+            };
+            let plan = now(&e);
+            // As `reload` leaves it between its message and the turn that reads it.
+            e.sh.health.lock().unwrap().state = HealthState::Draining;
+            assert!(e.restore_now());
+            assert_eq!(now(&e), plan);
+            assert!(e.docs_before.is_some() && e.opts.drafter.is_none());
+            e.sh.health.lock().unwrap().state = HealthState::Ready;
+            let out = drive(&mut e, &[h.submit(Request::new(vec![4, 5], 2)).unwrap()]);
+            assert_eq!(out[0].ids.len(), 2);
+            remove_documents_files(&e);
+        }
+
         /// An answer under way whose tokens fill a window that shrank under it ends there with
         /// Length, keeping what it gave; one with room left goes on to the window's last token.
         #[test]
@@ -15576,6 +15718,35 @@ mod tests {
             let out = drive(&mut e, &[h.submit(Request::new(prompt, 2)).unwrap()]);
             assert_eq!(out[0].ids.len(), 2);
             std::fs::remove_file(&e.opts.model).unwrap();
+        }
+
+        /// A setting tried and undone leaves what the next reload asks for as it was: the chunk a
+        /// small plan lowered, and the graphs that are on wherever they fit. The documents fit
+        /// prices the same.
+        #[test]
+        fn a_setting_undone_leaves_what_the_next_reload_asks_for() {
+            let (mut e, _h) = engine(Arch::Llama, 0, Box::<SuffixDrafter>::default(), 0, false);
+            e.sh.info.write().unwrap().caps.prefill_chunk_max = 64;
+            e.cfg.values[knob_id::PREFILL_CHUNK_TOKENS as usize] = 64.0;
+            e.cfg.values[knob_id::DECODE_GRAPHS as usize] = 0.0;
+            (e.chunk_before, e.partial.graphs_fit_gated) = (Some((256.0, 512)), true);
+            assert_eq!(e.next_asks(), (256.0, 512, 1.0));
+            for (knob, v, asks) in [
+                (knob_id::PREFILL_CHUNK_TOKENS, 32.0, (32.0, 512, 1.0)),
+                // By hand off, not off for want of room.
+                (knob_id::DECODE_GRAPHS, 0.0, (256.0, 512, 0.0)),
+            ] {
+                let was = e.value(knob);
+                let req = KnobRequest::new(knob, v, Authority::Human);
+                let Ok(KnobReply::Applied { rev, .. }) = e.apply_set(&req, 0) else {
+                    panic!("not applied")
+                };
+                assert_eq!(e.next_asks(), asks);
+                let r = e.apply_revert(RevertTarget::Rev(rev), Authority::Human, 0);
+                assert!(matches!(r, Ok(KnobReply::Applied { .. })), "{r:?}");
+                assert_eq!(e.value(knob), was);
+                assert_eq!(e.next_asks(), (256.0, 512, 1.0), "undone");
+            }
         }
 
         /// Seats set at the start stay asked through a reload, which plans the state slots the
@@ -15694,9 +15865,24 @@ mod tests {
             // Undone to another hand-set value, they stay the person's.
             set(&mut e, 8.0);
             let rev = set(&mut e, 4.0);
+            e.replan = false;
             undo(&mut e, rev);
             assert!(e.partial.seats_asked && !e.auto);
-            (e.auto, e.partial.seats_asked, e.seats_before) = (true, false, None);
+            assert!(e.replan, "the load holds the undone seats' slots");
+            (e.auto, e.partial.seats_asked) = (true, false);
+            // A trial that set them twice is undone whole.
+            for v in [4.0, 2.0] {
+                let mut req = KnobRequest::new(knob_id::MAX_BATCH_SEQS, v, Authority::Human);
+                req.trial_id = 5;
+                assert!(matches!(
+                    e.apply_set(&req, 0),
+                    Ok(KnobReply::Applied { .. })
+                ));
+            }
+            let r = e.apply_revert(RevertTarget::Trial(5), Authority::Human, 0);
+            assert!(matches!(r, Ok(KnobReply::Applied { .. })), "{r:?}");
+            assert_eq!(e.value(knob_id::MAX_BATCH_SEQS), 8.0);
+            assert!(!e.partial.seats_asked && e.auto);
             let rev = set(&mut e, 4.0);
             assert!(e.partial.seats_asked && !e.auto);
             undo(&mut e, rev);
@@ -15716,15 +15902,18 @@ mod tests {
                 id: 1,
                 tx: h.tx.clone(),
             };
-            let doc: Vec<u32> = (1..=48).collect();
-            pin(&mut e, 1, 0, doc.clone());
-            let read = [&doc[..], &[3, 4]].concat();
-            drive(&mut e, &[h.submit(Request::new(read, 1)).unwrap()]);
-            assert_eq!((e.sched.prefix.pinned(), h.pin_live(&hold)), (3, true));
             let set = |e: &mut Engine, knob, v| {
                 let r = e.apply_set(&KnobRequest::new(knob, v, Authority::Human), 0);
                 assert!(matches!(r, Ok(KnobReply::Applied { .. })), "{r:?}");
             };
+            let doc: Vec<u32> = (1..=48).collect();
+            pin(&mut e, 1, 0, doc.clone());
+            // Its read is still to come: there is nothing to lose.
+            set(&mut e, knob_id::MAX_BATCH_SEQS, 6.0);
+            assert!(h.pin_live(&hold));
+            let read = [&doc[..], &[3, 4]].concat();
+            drive(&mut e, &[h.submit(Request::new(read, 1)).unwrap()]);
+            assert_eq!((e.sched.prefix.pinned(), h.pin_live(&hold)), (3, true));
             // One that leaves the cache alone leaves the pin live.
             set(&mut e, knob_id::MAX_WAITING, 100.0);
             assert!(h.pin_live(&hold));
