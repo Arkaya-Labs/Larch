@@ -25,6 +25,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import socket
 import statistics
 import struct
@@ -729,6 +730,7 @@ def main():
         die("--models <dir> is required for this step")
     if a.step == "compare" and len(a.files) != 2:
         die("compare takes two result files")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # as Ctrl-C: by way of the finally that stops llama-server
     globals()["step_" + a.step.replace("-", "_")](a)
 
 

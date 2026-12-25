@@ -15,7 +15,9 @@ import math
 import os
 import pathlib
 import random
+import signal
 import statistics
+import subprocess
 import sys
 import tempfile
 import threading
@@ -564,6 +566,26 @@ class Runner(unittest.TestCase):
         fk = Fakes(self.tmp)
         self.assertEqual(fk.run("--hold-min", "0", pairs=2), 3)
         self.assertEqual(fk.calls(), [])
+
+    def test_sigterm_stops_larch_and_the_sampler(self):
+        fk = Fakes(self.tmp, mode={"256": "hang", "512": "hang"})
+        env = {**os.environ, "PATH": f"{fk.bin}:{os.environ['PATH']}", "FAKE_STATE": str(fk.state), "FAKE_ARGV": str(fk.argv)}
+        p = subprocess.Popen([sys.executable, str(HERE / "tuned_profiles_m0.py"), "run", "--bin", str(fk.bin / "larch"),
+                              "--model", str(self.tmp / "m3.gguf"), "--types", "conc", "--b", "c256", "--pairs", "1",
+                              "--out", str(fk.out), "--idle", "0"], env=env, stdout=subprocess.DEVNULL, start_new_session=True)
+        try:
+            for _ in range(300):
+                if fk.calls():  # larch runs, so the sampler does too
+                    break
+                time.sleep(0.1)
+            self.assertTrue(fk.calls())
+            p.terminate()
+            self.assertEqual(p.wait(20), 143)
+            with self.assertRaises(ProcessLookupError):  # nothing of the runner's process group is left
+                os.killpg(p.pid, signal.SIGKILL)
+        finally:
+            p.kill()
+            p.wait()
 
     def test_wait_retries_until_the_gpu_is_free(self):
         fk = Fakes(self.tmp, procs_for=2)  # busy for two checks, then free

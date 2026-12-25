@@ -28,6 +28,7 @@ import os
 import pathlib
 import random
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -334,15 +335,18 @@ def run_block(a, out, typ, arm, sets, tag):
                              "-lms", "500"], stdout=subprocess.PIPE, text=True) if nvidia() else None
     row["started"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     t1 = time.time()
-    with (out / f"{tag}.log").open("w") as log:
-        try:
+    try:
+        with (out / f"{tag}.log").open("w") as log:
             p = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, timeout=a.timeout)
-            row["exit"] = p.returncode
-        except subprocess.TimeoutExpired:
-            row["exit"], row["note"] = "timeout", f"killed after {a.timeout} s"
+        row["exit"] = p.returncode
+    except subprocess.TimeoutExpired:
+        row["exit"], row["note"] = "timeout", f"killed after {a.timeout} s"
+    finally:
+        if samp:
+            samp.terminate()
+            samp.wait()
     row["proc_s"] = round(time.time() - t1, 2)
     if samp:
-        samp.terminate()
         # The 0.5 s trace plus one reading at the end, so a block shorter than the sampler's first line has one too.
         trace = [ln.split(",") for ln in samp.communicate()[0].splitlines() if ln.count(",") == 1]
         trace.append(smi("temperature.gpu,clocks.sm"))
@@ -750,6 +754,7 @@ def main():
     z.add_argument("--single-look", action="append", default=[], metavar="COMP",
                    help=f"comparison analysed with one look at 9 pairs; repeatable (default: {CALIBRATED})")
     a = p.parse_args()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # as Ctrl-C: by way of what stops larch and the sampler
     sys.exit(run(a) if a.cmd == "run" else analyze(a))
 
 

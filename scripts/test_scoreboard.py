@@ -3,8 +3,13 @@
 import importlib.machinery
 import importlib.util
 import json
+import os
 import pathlib
+import signal
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -570,6 +575,36 @@ class ServerCheck(unittest.TestCase):
             with self.assertRaises(SystemExit):  # no flag search here: it dies before llama-server starts
                 sb.baseline.step_server(a)
             self.assertFalse(old.exists())
+
+    @unittest.skipUnless(os.name == "posix", "the fake tools are scripts, and Windows has no SIGTERM to catch")
+    def test_sigterm_stops_llama_server(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            (root / "bin").mkdir()
+            for name, src in (("llama-serve-bench", "import json, sys\nout = sys.argv[sys.argv.index('--json') + 1]\n"
+                               "json.dump({'requests': [], 'date_string': 'x', 'params': {}}, open(out, 'w'))\n"),
+                              ("llama-server", f"import os, time\nopen({str(root / 'tmp')!r}, 'w').write(str(os.getpid()))\n"
+                               f"os.rename({str(root / 'tmp')!r}, {str(root / 'pid')!r})\ntime.sleep(60)\n")):
+                (root / "bin" / name).write_text(f"#!{sys.executable}\n{src}")
+                (root / "bin" / name).chmod(0o755)
+            (root / "wsl5070-m1-llama-flags.json").write_text(json.dumps({"t": 8, "b": 1024, "ub": 256}))
+            # The model file is never read: only its size check is skipped.
+            code = "import baseline; baseline.gguf = lambda a, alias: 'm1.gguf'; baseline.main()"
+            p = subprocess.Popen([sys.executable, "-c", code, "--machine", "wsl5070", "--models", d, "--build", d, "--out", d,
+                                  "--alias", "m1", "server"], cwd=HERE, stdout=subprocess.DEVNULL)
+            try:
+                for _ in range(300):
+                    if (root / "pid").exists():
+                        break
+                    time.sleep(0.1)
+                server = int((root / "pid").read_text())
+                p.terminate()
+                self.assertEqual(p.wait(20), 143)
+                with self.assertRaises(ProcessLookupError):  # ended and reaped
+                    os.kill(server, signal.SIGKILL)
+            finally:
+                p.kill()
+                p.wait()
 
 
 
