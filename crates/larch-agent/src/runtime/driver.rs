@@ -80,6 +80,23 @@ fn verdict(text: &str) -> Result<String, String> {
 pub(super) fn dated(system: &str) -> String {
     format!("{system} Today is {}.", crate::run::today())
 }
+/// What the steps after a refused action, and the check, read as its result.
+const REFUSED: &str = "The user said no to this action, so it was not done.";
+/// A step's saved `result` as a later step reads it: `REFUSED` for the record the service keeps of
+/// a refused action (`Command::RespondDecision`), which is not an answer of the step's.
+fn as_read(result: &str) -> &str {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Record {
+        decision: String,
+        #[serde(rename = "request_id")]
+        _request: String,
+    }
+    match serde_json::from_str::<Record>(result) {
+        Ok(record) if record.decision == "rejected" => REFUSED,
+        _ => result,
+    }
+}
 /// What the judge reads of a settled run: the results of its steps in the graph's order, then the
 /// run's own (its last step's). A check such as "has three bullets" is about the summary a task
 /// wrote, not the reply of the tool that posted it.
@@ -92,7 +109,7 @@ fn judged(state: &larch_task::types::RunState) -> Vec<String> {
         .cloned()
         .collect();
     results.push(last);
-    results
+    (results.iter().map(|result| as_read(result).to_owned())).collect()
 }
 /// Why a helper's answer fails the grounded check: a cited result its own journal lacks.
 fn ungrounded(
@@ -653,7 +670,10 @@ impl ActivityRegistry {
                 let t = (tools().into_iter())
                     .find(|t| t.tool.spec().name == step.tool && scope.contains(&t.capability))
                     .ok_or_else(|| format!("{} is not a tool this run is granted", step.tool))?;
-                let args = filled(step.arguments, &mut |id| request.inputs.get(id).cloned());
+                let input = |id: &str| request.inputs.get(id);
+                let args = filled(step.arguments, &mut |id| {
+                    Some(as_read(input(id)?).to_owned())
+                });
                 let call = crate::parse::ToolCall {
                     name: step.tool,
                     args: args.clone(),
@@ -1083,6 +1103,7 @@ fn fitted<T>(
         // An input that is JSON (a helper's result) goes in as its value, escaped once; cut, it
         // no longer parses and goes in as text.
         let cut: std::collections::BTreeMap<&String, serde_json::Value> = (inputs.iter())
+            .map(|(k, v)| (k, as_read(v)))
             .map(|(k, v)| match v.len() <= cap {
                 true => (k, larch_task::reducer::as_json(v)),
                 false => {
@@ -2284,6 +2305,11 @@ mod tests {
 
     /// Approves the decision `run` waits on.
     fn approve(actor: &ActorHandle) {
+        respond(actor, true);
+    }
+
+    /// Answers the decision `run` waits on.
+    fn respond(actor: &ActorHandle, approve: bool) {
         let s = actor.get("run".into()).unwrap().unwrap();
         let request = s.waiting_decision.clone().unwrap();
         let respond = types::CommandEnvelope {
@@ -2292,7 +2318,7 @@ mod tests {
             command: types::Command::RespondDecision {
                 action_digest: s.decisions[&request].action_digest.clone(),
                 request_id: request,
-                approve: true,
+                approve,
                 now: execution::now_secs().unwrap(),
             },
         };
@@ -3322,6 +3348,32 @@ mod tests {
         assert_eq!(judged(&state), ["- a\n- b\n- c", "posted"]);
         let today = crate::run::today();
         assert!(dated(JUDGE_SYSTEM).ends_with(&format!(" Today is {today}.")));
+    }
+
+    /// The store keeps a refused action as a record for the app. The steps after it and the check
+    /// read in words that nothing was done; a tool's own JSON stays as it is.
+    #[test]
+    fn a_refused_action_reads_as_not_done() {
+        let call = serde_json::json!({"tool": "wiki__edit", "arguments": {"text": "hi"}});
+        let (actor, executor, calls) = tool_run(call);
+        executor.tick("run").unwrap();
+        executor.tick("run").unwrap();
+        respond(&actor, false);
+        executor.tick("run").unwrap();
+        let state = actor.get("run".into()).unwrap().unwrap();
+        assert_eq!(state.status, types::RunStatus::Succeeded);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(judged(&state), ["hello", REFUSED]);
+        let reply = r#"{"decision":"rejected","reason":"over budget"}"#;
+        let inputs = [
+            ("send".to_owned(), state.node_results["send"].clone()),
+            ("review".to_owned(), reply.to_owned()),
+        ]
+        .into();
+        let artifact = fitted(&serde_json::json!("go"), &inputs, |a| Ok(Some(a))).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&artifact).unwrap();
+        assert_eq!(value["inputs"]["send"], REFUSED);
+        assert_eq!(value["inputs"]["review"]["reason"], "over budget");
     }
 
     /// The panic of what `watched` runs must not leave its watcher reading the store for ever.
