@@ -64,9 +64,7 @@ pub fn inline(tex: &str, color: Hsla) -> Option<Formula> {
 pub fn lossy(tex: &str, unicode: &str) -> bool {
     unicode.contains("^(")
         || unicode.contains("_(")
-        || ["frac{", "binom{", "\\sqrt"]
-            .iter()
-            .any(|c| tex.contains(c))
+        || ["frac", "binom", "\\sqrt"].iter().any(|c| tex.contains(c))
 }
 
 fn cached(tex: &str, color: Hsla, size: f32, inline: bool) -> Option<Formula> {
@@ -195,14 +193,40 @@ impl Reader {
     /// Everything up to `end` (a closing brace) or the end of the source.
     fn until(&mut self, end: Option<char>) -> String {
         let mut out = String::new();
+        // Where the fraction just before this atom starts.
+        let mut frac = None;
         while let Some(c) = self.peek() {
             if Some(c) == end {
                 self.at += 1;
                 break;
             }
-            out.push_str(&self.atom());
+            let is_frac = self.at_frac();
+            let atom = self.atom();
+            if atom.is_empty() {
+                continue;
+            }
+            // `\frac12x` is (1/2)x, not 1/2x; `2\frac12` is 2 1/2, not 21/2.
+            if let Some(at) = frac
+                && atom.starts_with(char::is_alphanumeric)
+            {
+                out.insert(at, '(');
+                out.push(')');
+            }
+            if is_frac && out.ends_with(char::is_alphanumeric) {
+                out.push(' ');
+            }
+            frac = is_frac.then_some(out.len());
+            out.push_str(&atom);
         }
         out
+    }
+
+    /// Whether a fraction command comes next.
+    fn at_frac(&self) -> bool {
+        ["\\frac", "\\dfrac", "\\tfrac", "\\cfrac"].iter().any(|f| {
+            f.chars()
+                .eq(self.s[self.at..].iter().copied().take(f.len()))
+        })
     }
 
     /// One argument: a `{group}`, a command, or one character.
@@ -719,6 +743,23 @@ mod tests {
         assert_eq!(unicode(r"\$5"), "$5");
         // Something unknown keeps its source.
         assert_eq!(unicode(r"\foo x"), r"\foo x");
+    }
+
+    /// A mixed number stays one (`2\frac12` is not 21/2), a fraction before a factor keeps its
+    /// own denominator, and either spelling of a fraction is drawn.
+    #[test]
+    fn a_fraction_keeps_apart_from_its_neighbours() {
+        assert_eq!(unicode(r"2\frac12"), "2 1/2");
+        assert_eq!(unicode(r"3\tfrac14 + 1"), "3 1/4 + 1");
+        assert_eq!(unicode(r"2 \frac{1}{2}"), "2 1/2");
+        assert_eq!(unicode(r"\frac12x"), "(1/2)x");
+        assert_eq!(unicode(r"\frac{1}{2} \pi r^2"), "(1/2)πr²");
+        assert_eq!(unicode(r"2\frac12\frac13"), "2 (1/2)1/3");
+        assert_eq!(unicode(r"x^{\frac12} = \frac12"), "x^(1/2) = 1/2");
+        assert_eq!(unicode(r"\frac12 \cdot 3"), "1/2 · 3");
+        for tex in [r"2\frac12", r"3\tfrac14", r"\dfrac{1}{2}", r"\binom52"] {
+            assert!(lossy(tex, &unicode(tex)), "{tex}");
+        }
     }
 
     /// Inline math is drawn only where its Unicode form loses its shape, smaller than the
