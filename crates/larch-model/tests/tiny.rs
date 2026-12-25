@@ -825,7 +825,7 @@ fn argmax(row: &[f32]) -> usize {
 fn agree(name: &str, want: &[f32], got: &[f32]) {
     assert_eq!(want.len(), got.len(), "{name}");
     assert!(
-        got.iter().all(|x| x.is_finite()),
+        want.iter().chain(got).all(|x| x.is_finite()),
         "{name}: non-finite logits"
     );
     let scale = want.iter().fold(1f32, |m, x| m.max(x.abs()));
@@ -2838,15 +2838,8 @@ fn mixed_layers_run_on_the_host_and_refuse_a_bad_list() {
     };
     let want = run(0);
     assert!(want.iter().all(|x| x.is_finite()));
-    let max = want.iter().fold(0f32, |m, x| m.max(x.abs()));
     for layers in [1, tiny::LAYERS] {
-        for (i, (g, w)) in run(layers).iter().zip(&want).enumerate() {
-            let tol = 1e-3 * w.abs() + 1e-3 * max;
-            assert!(
-                (g - w).abs() <= tol,
-                "{layers} host layers: [{i}] {g} vs {w}"
-            );
-        }
+        close(&format!("{layers} host layers"), &want, &run(layers));
     }
 
     let key = larch_model::q2k::cold_key(0);

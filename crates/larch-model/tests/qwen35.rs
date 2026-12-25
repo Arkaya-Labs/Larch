@@ -1126,6 +1126,8 @@ fn mtp_matches(reference: &Path, top_k: u32) {
     assert_eq!(two[0], one[0]);
     for (name, got) in [("step1", step1), ("step2", step2)] {
         let want = floats(name);
+        assert_eq!(got.len(), want.len(), "{name}");
+        assert!(got.iter().chain(&want).all(|x| x.is_finite()), "{name}");
         let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
         let err = (got.iter().zip(&want)).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
         let what = format!("{}: {name}", reference.display());
@@ -3273,6 +3275,9 @@ fn split_layers_run_as_the_whole_load() {
                 .is_some_and(|(h, m)| h > 0 && m > 0)
         );
         assert_eq!(got.len(), want.len());
+        // `f32::max` drops a NaN, so the difference alone would pass one.
+        let mut all = got.iter().chain(&want).flatten();
+        assert!(all.all(|x| x.is_finite()), "{arch:?}: not finite");
         // The whole load sums a row's experts in f32 and rounds once; split, each side rounds its own.
         let off = got.iter().flatten().zip(want.iter().flatten());
         let worst = off.map(|(g, w)| (g - w).abs()).fold(0f32, f32::max);

@@ -796,10 +796,9 @@ mod tests {
             .zip(&lb)
             .fold(0f32, |m, (x, y)| m.max((x - y).abs()));
         assert!(err < 1e-3, "{arch:?}: {err}");
-        assert!(
-            la.iter().all(|x| x.is_finite()) && la.iter().any(|&x| x != 0.0),
-            "{arch:?}"
-        );
+        assert_eq!(la.len(), lb.len(), "{arch:?}");
+        assert!(la.iter().chain(&lb).all(|x| x.is_finite()), "{arch:?}");
+        assert!(la.iter().any(|&x| x != 0.0), "{arch:?}");
     }
 
     /// Qwen 4's drafter allocates what the fit reserves for it, and its guesses run: the block's
@@ -955,6 +954,8 @@ mod tests {
         let (device, first, host) = (logits(0), logits(1), logits(tiny::LAYERS));
         std::fs::remove_file(&path).unwrap();
         assert_eq!(first, host);
+        assert_eq!(device.len(), host.len());
+        assert!(device.iter().chain(&host).all(|x| x.is_finite()));
         let err = device
             .iter()
             .zip(&host)

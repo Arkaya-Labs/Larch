@@ -831,6 +831,9 @@ fn image_oracle() {
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .collect();
             assert_eq!(want.len(), got.len());
+            // `f64::min` and `max` drop a NaN, so the worst cos and difference alone would pass one.
+            let finite = got.iter().chain(&want).all(|x| x.is_finite());
+            assert!(finite, "prompt {pi}: {}: not finite", im.file);
             let per = per_file.entry(im.file.clone()).or_insert((1.0f64, 0.0f64));
             for (g, w) in got.chunks_exact(d).zip(want.chunks_exact(d)) {
                 let dot: f64 = g
