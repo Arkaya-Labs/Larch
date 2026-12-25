@@ -205,6 +205,8 @@ pub struct Chip {
     pub image: Arc<gpui::Image>,
     pub tokens: Option<u32>,
     pub sending: bool,
+    /// Its place among the pictures added: they join in this order, whichever is read first.
+    pub number: u64,
 }
 
 /// A piece of a chat.
@@ -763,9 +765,12 @@ pub struct Ecl {
     pub open: Option<String>,
     /// The next message's images, in the order they were added.
     pub chips: Vec<Chip>,
-    /// The composer's draft: New Chat starts another, so an image still being read for the one it
-    /// left does not join it.
-    pub draft: u64,
+    /// The images still being read for the next message, by `Chip::number`. Each has a place in
+    /// the composer, and the message waits for them. Leaving the chat lets go of them, so one
+    /// that ends late joins no other message.
+    pub reading: Vec<u64>,
+    /// Images added so far, the newest's `Chip::number`.
+    images_added: u64,
     /// What the composer held for each place it left (None is Home), back when that place opens.
     drafts: HashMap<Option<String>, Held>,
     /// Half a device pixel, which `mid` moves a glyph down by (see there).
@@ -1102,7 +1107,8 @@ impl Ecl {
             threads: HashMap::new(),
             open: None,
             chips: Vec::new(),
-            draft: 0,
+            reading: Vec::new(),
+            images_added: 0,
             drafts: HashMap::new(),
             half: px(0.),
             pics: HashMap::new(),
@@ -2117,19 +2123,49 @@ impl Ecl {
             self.add_image(move || Ok(bytes), cx);
         } else {
             let read = cx.background_spawn(async { images::os_clipboard_png() });
-            let draft = self.draft;
+            let number = self.read_begins();
             cx.spawn(async move |this, cx| {
-                if let Some(png) = read.await {
-                    this.update(cx, |s, cx| {
-                        if s.draft == draft {
-                            s.add_image(move || Ok(png), cx)
-                        }
-                    })
-                    .ok();
-                }
+                let png = read.await;
+                this.update(cx, |s, cx| {
+                    if let (true, Some(png)) = (s.read_ends(number), png) {
+                        s.add_image(move || Ok(png), cx)
+                    }
+                    cx.notify();
+                })
+                .ok();
             })
             .detach();
         }
+    }
+
+    /// An image starts to be read for the next message: its number (`Chip::number`).
+    fn read_begins(&mut self) -> u64 {
+        self.images_added += 1;
+        self.reading.push(self.images_added);
+        self.images_added
+    }
+
+    /// Image `number` was read or could not be. False when the message no longer waits for it:
+    /// the user took it off, or left the chat.
+    fn read_ends(&mut self, number: u64) -> bool {
+        let before = self.reading.len();
+        self.reading.retain(|n| *n != number);
+        self.reading.len() < before
+    }
+
+    /// Files dropped on the composer: images join the message; other files attach with + Attach,
+    /// which a toast says.
+    pub fn drop_files(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let (pictures, rest): (Vec<PathBuf>, Vec<PathBuf>) =
+            (paths.iter().cloned()).partition(|p| images::image_path(p));
+        if !rest.is_empty() {
+            self.say(match pictures.is_empty() {
+                true => "Only images can be dropped here. Attach other files with + Attach.",
+                false => "Only the images were added. Attach the other files with + Attach.",
+            });
+        }
+        self.add_image_files(pictures, cx);
+        cx.notify();
     }
 
     /// Image files dropped on the composer or picked with Attach join the next message.
@@ -2141,7 +2177,8 @@ impl Ecl {
 
     /// Adds the image `read` gives to the next message: checked here, converted when its format
     /// is one larch does not decode, then taken by the core (`App::image_add`), which encodes it
-    /// while the user types. A refusal is a toast; the chip shows once the core has it.
+    /// while the user types. A refusal is a toast; the chip shows once the core has it, and until
+    /// then a place for it, which the message waits for.
     pub fn add_image(
         &mut self,
         read: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
@@ -2150,23 +2187,23 @@ impl Ecl {
         self.add_image_then(read, |_| {}, cx);
     }
 
-    /// `add_image`, running `taken` once the image is a chip of the draft it was added to, and
-    /// not when it was refused or that draft has gone.
+    /// `add_image`, running `taken` once the image is a chip of the message it was added to, and
+    /// not when it was refused, taken off or left behind.
     pub fn add_image_then(
         &mut self,
         read: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
         taken: impl FnOnce(&mut Self) + 'static,
         cx: &mut Context<Self>,
     ) {
-        let waiting = self.chips.iter().filter(|c| !c.sending).count();
+        let waiting = self.chips.iter().filter(|c| !c.sending).count() + self.reading.len();
         let (vision, why) = (self.st.vision, self.st.vision_error.clone());
         if let Some(no) = images::refusal(waiting, 0, vision, why.as_deref()) {
             self.say(no);
             cx.notify();
             return;
         }
-        let draft = self.draft;
-        self.call(
+        let number = self.read_begins();
+        self.try_call(
             cx,
             move |c| {
                 let (bytes, format) = images::readable(read()?)?;
@@ -2188,8 +2225,7 @@ impl Ecl {
                         if gone == 1 { " was" } else { "s were" }
                     ));
                 }
-                // Read for a draft New Chat left: it does not join this one.
-                if s.draft != draft {
+                if !s.read_ends(number) {
                     return;
                 }
                 // The same picture again is with the message already.
@@ -2208,13 +2244,21 @@ impl Ecl {
                     Ok(i) => i,
                     Err(e) => return s.say(e),
                 };
-                s.chips.push(Chip {
+                let after = (s.chips.iter()).position(|c| !c.sending && c.number > number);
+                let chip = Chip {
                     reference: info.reference,
                     image,
                     tokens: info.tokens,
                     sending: false,
-                });
+                    number,
+                };
+                s.chips.insert(after.unwrap_or(s.chips.len()), chip);
                 taken(s);
+            },
+            move |s, e, _| {
+                if s.read_ends(number) {
+                    s.say(e)
+                }
             },
         );
     }
@@ -2236,7 +2280,7 @@ impl Ecl {
         self.page = Page::Home;
         self.chips.clear();
         self.quotes.clear();
-        self.draft += 1;
+        self.reading.clear();
         self.attach_later.clear();
         self.repo_later = None;
         self.chip = None;
@@ -2252,6 +2296,12 @@ impl Ecl {
             .and_then(|id| self.threads.get(id))
             .is_some_and(|t| t.live)
         {
+            return;
+        }
+        // Sent now, the message would go without a picture the user added to it.
+        if !self.reading.is_empty() {
+            self.say("Still reading the picture. Send once it shows here.");
+            cx.notify();
             return;
         }
         let typed = self.composer.read(cx).text.trim().to_owned();
@@ -2510,7 +2560,7 @@ impl Ecl {
             self.drafts.insert(from, left);
         }
         // An image still being read was for the place just left.
-        self.draft += 1;
+        self.reading.clear();
         if let Some(h) = self.drafts.remove(&self.open) {
             self.composer
                 .update(cx, |i, cx| i.set_text(&h.draft.typed, cx));
@@ -5495,17 +5545,9 @@ impl Ecl {
             .on_click(move |_, w, _| w.focus(&focus))
             // Image files dropped here join the message; other files attach with + Attach.
             .drag_over::<ExternalPaths>(move |st, _, _, _| st.border_color(accent))
-            .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
-                let (pictures, rest): (Vec<PathBuf>, Vec<PathBuf>) =
-                    (paths.paths().iter().cloned()).partition(|p| images::image_path(p));
-                if pictures.is_empty() && !rest.is_empty() {
-                    s.say("Only images can be dropped here. Attach other files with + Attach.");
-                }
-                s.add_image_files(pictures, cx);
-                cx.notify();
-            }))
+            .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| s.drop_files(paths.paths(), cx)))
             .children(self.quote_chips(th, cx))
-            .when(!waiting.is_empty(), |d| {
+            .when(!waiting.is_empty() || !self.reading.is_empty(), |d| {
                 d.child(
                     div()
                         .flex()
@@ -5532,27 +5574,13 @@ impl Ecl {
                                                 .size_full()
                                                 .object_fit(ObjectFit::Cover),
                                         )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!("img-rm-{gone}")))
-                                                .absolute()
-                                                .top(u(3.))
-                                                .right(u(3.))
-                                                .size(u(20.))
-                                                .rounded_full()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .bg(fade(th2.ink, 0.65))
-                                                .cursor_pointer()
-                                                .child(icon("x", 12., th2.app))
-                                                .on_click(cx.listener(move |s, _, _, cx| {
-                                                    (s.chips).retain(|c| {
-                                                        c.sending || c.reference != gone
-                                                    });
-                                                    cx.notify()
-                                                })),
-                                        ),
+                                        .child(img_off(&th2, format!("img-rm-{gone}")).on_click(
+                                            cx.listener(move |s, _, _, cx| {
+                                                (s.chips)
+                                                    .retain(|c| c.sending || c.reference != gone);
+                                                cx.notify()
+                                            }),
+                                        )),
                                 )
                                 .children(c.tokens.map(|n| {
                                     div()
@@ -5560,6 +5588,30 @@ impl Ecl {
                                         .text_color(th2.ink3)
                                         .child(format!("{n} tokens"))
                                 }))
+                        }))
+                        // One still being read holds its place; its × is the way on when a slow
+                        // drive never answers.
+                        .children(self.reading.iter().map(|n| {
+                            let n = *n;
+                            div()
+                                .relative()
+                                .size(u(64.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(u(10.))
+                                .border_1()
+                                .border_color(th2.line)
+                                .bg(th2.sunk)
+                                .text_size(u(11.))
+                                .text_color(th2.ink2)
+                                .child("Reading…")
+                                .child(img_off(&th2, format!("img-wait-{n}")).on_click(
+                                    cx.listener(move |s, _, _, cx| {
+                                        s.read_ends(n);
+                                        cx.notify()
+                                    }),
+                                ))
                         })),
                 )
             })
@@ -8022,6 +8074,23 @@ impl Render for Ecl {
             .children(self.toast_el(&th, cx))
             .when_some(failed, |d, f| d.child(self.failed_el(&th, &f, cx)))
     }
+}
+
+/// The × in the corner of an image in the composer, which takes it off the message.
+fn img_off(th: &Theme, id: String) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(id))
+        .absolute()
+        .top(u(3.))
+        .right(u(3.))
+        .size(u(20.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(fade(th.ink, 0.65))
+        .cursor_pointer()
+        .child(icon("x", 12., th.app))
 }
 
 /// Adds `id` to `v`, or takes it out if there.

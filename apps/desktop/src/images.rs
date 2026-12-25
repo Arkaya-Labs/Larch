@@ -242,6 +242,7 @@ pub fn os_clipboard_png() -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::Ecl;
 
     #[test]
     fn sniff_names_the_four_types_larch_decodes() {
@@ -458,5 +459,120 @@ mod tests {
             assert_eq!(readable(head).unwrap_err(), TYPES);
         }
         assert!(!image_path(Path::new("folder")));
+    }
+
+    /// The window over a real core with no model, as if it read images, and a folder of its own.
+    fn window<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        name: &str,
+    ) -> (
+        gpui::Entity<Ecl>,
+        std::path::PathBuf,
+        &'a mut gpui::VisualTestContext,
+    ) {
+        let dir = std::env::temp_dir().join(format!("larch-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let device = larch_app::default_device().unwrap();
+        let core = larch_app::App::new(dir.join("data"), device, |_| {}).unwrap();
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        app.update_in(cx, |s, w, cx| {
+            s.new_chat(w, cx);
+            (s.core, s.data) = (Some(Arc::new(core)), dir.join("data"));
+            s.st.vision = true;
+        });
+        (app, dir, cx)
+    }
+
+    fn png(w: u32, h: u32) -> Vec<u8> {
+        let mut png = Vec::new();
+        image::DynamicImage::from(image::GrayImage::new(w, h))
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        png
+    }
+
+    /// A message waits for a picture still being read for it; a read that fails, or a picture
+    /// taken off, lets it go.
+    #[gpui::test]
+    fn a_message_waits_for_its_picture(cx: &mut gpui::TestAppContext) {
+        let (app, dir, cx) = window(cx, "wait");
+        let photo = png(700, 9);
+        let bytes = photo.clone();
+        let typed = |s: &Ecl, cx: &gpui::App| s.composer.read(cx).text.clone();
+        app.update_in(cx, |s, w, cx| {
+            s.composer
+                .update(cx, |i, cx| i.set_text("what is this?", cx));
+            s.add_image(move || Ok(bytes), cx);
+            assert_eq!(s.reading.len(), 1);
+            s.toast = None;
+            s.send(w, cx);
+            // Held: nothing left the composer, and the user is told.
+            assert_eq!(typed(s, cx), "what is this?");
+            assert!((s.toast.as_ref()).is_some_and(|t| t.text.starts_with("Still reading")));
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, w, cx| {
+            assert!(s.reading.is_empty() && s.chips.len() == 1);
+            // The core has the file's own bytes; the chip shows a small copy of them.
+            assert_eq!(s.chips[0].reference, larch_fetch::sha256_bytes(&photo));
+            assert_ne!(s.chips[0].image.bytes, photo);
+            s.send(w, cx);
+            assert!(s.chips[0].sending);
+            assert_eq!(typed(s, cx), "");
+        });
+        cx.run_until_parked();
+
+        app.update_in(cx, |s, w, cx| {
+            s.new_chat(w, cx);
+            s.composer.update(cx, |i, cx| i.set_text("and this?", cx));
+            s.add_image(|| Err("Cannot read it".into()), cx);
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, w, cx| {
+            assert!(s.reading.is_empty() && s.chips.is_empty());
+            assert_eq!(s.toast.as_ref().map(|t| &*t.text), Some("Cannot read it"));
+            s.send(w, cx);
+            assert_eq!(typed(s, cx), "");
+        });
+        cx.run_until_parked();
+
+        // Left behind with its chat, a picture joins no other message.
+        app.update_in(cx, |s, w, cx| {
+            s.new_chat(w, cx);
+            s.chips.clear();
+            s.add_image(|| Ok(png(8, 8)), cx);
+            s.new_chat(w, cx);
+            assert!(s.reading.is_empty());
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, _| assert!(s.chips.is_empty()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Pictures dropped together join in the order they were dropped, whichever is read first,
+    /// and files that are no pictures are said to be left out.
+    #[gpui::test(iterations = 10)]
+    fn dropped_pictures_keep_their_order(cx: &mut gpui::TestAppContext) {
+        let (app, dir, cx) = window(cx, "drop");
+        let paths: Vec<_> = (1..=5).map(|n| dir.join(format!("{n}.png"))).collect();
+        for (n, p) in paths.iter().enumerate() {
+            std::fs::write(p, png(n as u32 + 1, 1)).unwrap();
+        }
+        let dropped = [paths.clone(), vec![dir.join("notes.txt")]].concat();
+        app.update_in(cx, |s, _, cx| {
+            s.drop_files(&dropped, cx);
+            let toast = s.toast.as_ref().map(|t| t.text.clone()).unwrap_or_default();
+            assert!(toast.starts_with("Only the images were added."), "{toast}");
+        });
+        cx.run_until_parked();
+        let want: Vec<String> = (1..=5)
+            .map(|n| larch_fetch::sha256_bytes(&png(n, 1)))
+            .collect();
+        app.update_in(cx, |s, _, _| {
+            let got: Vec<String> = s.chips.iter().map(|c| c.reference.clone()).collect();
+            assert_eq!(got, want);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

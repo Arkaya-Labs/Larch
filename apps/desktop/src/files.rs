@@ -2284,7 +2284,8 @@ mod tests {
         let (_events, rx) = futures::channel::mpsc::unbounded();
         let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
         app.update_in(cx, |s, _, cx| {
-            (s.core, s.open) = (Some(core), Some(chat));
+            (s.core, s.data) = (Some(core), dir.join("data"));
+            s.open = Some(chat);
             s.open_file(path, cx);
         });
         cx.run_until_parked();
