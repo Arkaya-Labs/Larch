@@ -104,7 +104,8 @@ pub fn check(answer: &str, docs: &[Doc], sections: &[(String, Range)]) -> Checke
         if wanted.is_empty() {
             continue;
         }
-        // The cite right after the quote (past bold or italic marks), else right before it.
+        // The cite right after the quote (past bold or italic marks), else the one it ends with, else
+        // the one right before it.
         let emphasis = ['*', '_'];
         let after = after.trim_start().trim_start_matches(emphasis).trim_start();
         let at = quote.as_ptr() as usize - answer.as_ptr() as usize;
@@ -114,10 +115,8 @@ pub fn check(answer: &str, docs: &[Doc], sections: &[(String, Range)]) -> Checke
             .trim_end();
         let cite = (CITE.captures(after))
             .filter(|c| c.get(0).is_some_and(|m| m.start() == 0))
-            .or_else(|| {
-                (CITE.captures_iter(before).last())
-                    .filter(|c| c.get(0).is_some_and(|m| m.end() == before.len()))
-            });
+            .or_else(|| ends_with_cite(quote.trim_end()))
+            .or_else(|| ends_with_cite(before));
         let mut verdict = Verdict {
             quote: quote.trim().to_owned(),
             doc: None,
@@ -839,6 +838,11 @@ fn spans(
     Ok((d, spans))
 }
 
+/// The citation that `text` ends with.
+fn ends_with_cite(text: &str) -> Option<Captures<'_>> {
+    (CITE.captures_iter(text).last()).filter(|c| c.get(0).is_some_and(|m| m.end() == text.len()))
+}
+
 /// The document (its position in `docs`) whose pages citation `c` counts past, when no page prints
 /// the number it gives either: a citation of a page that is not there. A part or a label that is
 /// not found is no such one, as `map::labels` may miss it.
@@ -1358,6 +1362,21 @@ mod tests {
         let a = [doc(0, &["Rates rose.\n\nThen they fell."])];
         let said = r#""Rates rose. [p. 1] Then they fell" [p. 1]"#;
         assert_eq!(check(said, &a, &[]).notes, [""; 0]);
+    }
+
+    /// A small model's rewrite put its page inside the quote marks (25 Dec), and the quote it had
+    /// made up passed as one with no page.
+    #[test]
+    fn a_page_at_a_quotes_end_is_its_page() {
+        let a = [doc(0, &["Rates rose.", "Then they fell."])];
+        let fix = |answer: &str| to_fix(answer, &a, "", &[]);
+        assert_eq!(fix(r#""Rates rose. [p. 1]""#), [""; 0]);
+        assert_eq!(
+            fix(r#""Rates rose by half. [p. 1]""#),
+            ["Quote \"Rates rose by half. [p. 1]\": not found"]
+        );
+        // The one after the quote is the answer's; one it ends with may be the page's own mark.
+        assert_eq!(fix(r#""Then they fell. [p. 1]" [p. 2]"#), [""; 0]);
     }
 
     /// A contract's pages print "Page 26 of 80", which a small model cited in place of the page
