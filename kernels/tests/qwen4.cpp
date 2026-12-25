@@ -405,53 +405,68 @@ static void sparse_attention_prefill() {
   OK(larch_qsa_attn(st, &qt, &iqt, &pool, &index, 0, &bt, &st_t, &ln_t, B, T, scale, &out));
   const std::vector<float> got = get(out, size_t(rows * row));
   outputs.push_back(got);
+  // The positions position p attends to when it keeps `top` blocks, the picked blocks' first.
+  const auto kept = [&](int64_t p, int64_t top) {
+    const int64_t nbp = (p + 1) / B;
+    std::vector<int64_t> keep;
+    if (nbp <= top) {
+      for (int64_t t = 0; t <= p; ++t) keep.push_back(t);
+      return keep;
+    }
+    std::vector<double> score(static_cast<size_t>(nbp), 0.0);
+    for (int64_t b = 0; b < nbp; ++b)
+      for (int64_t h = 0; h < I; ++h) {
+        double dot = 0;
+        for (int64_t c = 0; c < ID; ++c)
+          dot += double(iqp.v[size_t((p * I + h) * ID + c)]) * pooled_v[size_t((b * B + B - 1) * ID + c)];
+        score[size_t(b)] += std::max(0.0, dot);
+      }
+    std::vector<int64_t> order(static_cast<size_t>(nbp));
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(),
+                     [&](int64_t a, int64_t b) { return score[size_t(a)] > score[size_t(b)]; });
+    std::sort(order.begin(), order.begin() + top);
+    for (int64_t i = 0; i < top; ++i)
+      for (int64_t j = 0; j < B; ++j) keep.push_back(order[size_t(i)] * B + j);
+    for (int64_t t = nbp * B; t <= p; ++t) keep.push_back(t);
+    return keep;
+  };
+  // Head h of position p over those positions.
+  const auto attend = [&](int64_t p, int64_t h, const std::vector<int64_t>& keep) {
+    const int64_t kh = h / (Q / KV);
+    double mx = -1e300, sum = 0;
+    std::vector<double> sc;
+    for (int64_t t : keep) {
+      double dot = 0;
+      for (int64_t c = 0; c < D; ++c)
+        dot += double(qp.v[size_t((p * Q + h) * D + c)]) * k.v[size_t((t * KV + kh) * D + c)];
+      sc.push_back(dot * scale);
+      mx = std::max(mx, sc.back());
+    }
+    std::vector<double> acc(size_t(D), 0.0);
+    for (size_t i = 0; i < keep.size(); ++i) {
+      const double e = std::exp(sc[i] - mx);
+      sum += e;
+      for (int64_t c = 0; c < D; ++c) acc[size_t(c)] += e * v.v[size_t((keep[i] * KV + kh) * D + c)];
+    }
+    for (double& a : acc) a /= sum;
+    return acc;
+  };
   int sparse_rows = 0;
   std::vector<double> want(size_t(rows * row));
   std::vector<std::vector<int64_t>> top_of(static_cast<size_t>(rows));
   for (int64_t r = 0; r < rows; ++r) {
-    const int64_t p = at[size_t(r)], nbp = (p + 1) / B;
-    std::vector<int64_t> keep;
-    if (nbp <= T) {
-      for (int64_t t = 0; t <= p; ++t) keep.push_back(t);
-    } else {
+    const int64_t p = at[size_t(r)];
+    const std::vector<int64_t> keep = kept(p, T);
+    if ((p + 1) / B > T) {
       ++sparse_rows;
-      std::vector<double> score(static_cast<size_t>(nbp), 0.0);
-      for (int64_t b = 0; b < nbp; ++b)
-        for (int64_t h = 0; h < I; ++h) {
-          double dot = 0;
-          for (int64_t c = 0; c < ID; ++c)
-            dot += double(iqp.v[size_t((p * I + h) * ID + c)]) * pooled_v[size_t((b * B + B - 1) * ID + c)];
-          score[size_t(b)] += std::max(0.0, dot);
-        }
-      std::vector<int64_t> order(static_cast<size_t>(nbp));
-      std::iota(order.begin(), order.end(), 0);
-      std::stable_sort(order.begin(), order.end(),
-                       [&](int64_t a, int64_t b) { return score[size_t(a)] > score[size_t(b)]; });
-      std::sort(order.begin(), order.begin() + T);
-      top_of[size_t(r)].assign(order.begin(), order.begin() + T);
-      for (int64_t i = 0; i < T; ++i)
-        for (int64_t j = 0; j < B; ++j) keep.push_back(order[size_t(i)] * B + j);
-      for (int64_t t = nbp * B; t <= p; ++t) keep.push_back(t);
+      for (int64_t i = 0; i < T; ++i) top_of[size_t(r)].push_back(keep[size_t(i * B)] / B);
     }
     for (int64_t h = 0; h < Q; ++h) {
-      const int64_t kh = h / (Q / KV);
-      double mx = -1e300, sum = 0;
-      std::vector<double> sc;
-      for (int64_t t : keep) {
-        double dot = 0;
-        for (int64_t c = 0; c < D; ++c) dot += double(qp.v[size_t((p * Q + h) * D + c)]) * k.v[size_t((t * KV + kh) * D + c)];
-        sc.push_back(dot * scale);
-        mx = std::max(mx, sc.back());
-      }
-      std::vector<double> acc(size_t(D), 0.0);
-      for (size_t i = 0; i < keep.size(); ++i) {
-        const double e = std::exp(sc[i] - mx);
-        sum += e;
-        for (int64_t c = 0; c < D; ++c) acc[size_t(c)] += e * v.v[size_t((keep[i] * KV + kh) * D + c)];
-      }
+      const std::vector<double> y = attend(p, h, keep);
+      std::copy(y.begin(), y.end(), want.begin() + r * row + h * D);
       int bad = 0;
-      for (int64_t c = 0; c < D; ++c) want[size_t(r * row + h * D + c)] = acc[size_t(c)] / sum;
-      for (int64_t c = 0; c < D; ++c) bad += !near(got[size_t(r * row + h * D + c)], acc[size_t(c)] / sum, 2e-3);
+      for (int64_t c = 0; c < D; ++c) bad += !near(got[size_t(r * row + h * D + c)], y[size_t(c)], 2e-3);
       if (bad) std::fprintf(stderr, "qsa prefill: row %lld (position %lld) head %lld: %d off\n", (long long)r,
                             (long long)p, (long long)h, bad);
       CHECK(bad == 0);
@@ -524,6 +539,23 @@ static void sparse_attention_prefill() {
     if (bad) std::fprintf(stderr, "qsa decode: position %lld: %d off\n", (long long)p, bad);
     CHECK(bad == 0);
   }
+
+  // The same rows keeping 32 blocks, the last one sparse still: more than the 128 positions CUDA's qsa_attend_k takes
+  // in one split, so the splits' partial sums are combined (qsa_combine_k).
+  constexpr int64_t WIDE = 32;
+  OK(larch_qsa_attn(st, &dqt, &diqt, &pool, &index, 0, &dbtt, nullptr, &dlt, B, WIDE, scale, &dout));
+  const std::vector<float> wv = get(dout, size_t(n * row));
+  outputs.push_back(wv);
+  for (int64_t i = 0; i < n; ++i)
+    for (int64_t h = 0; h < Q; ++h) {
+      const int64_t p = dec[size_t(i)];
+      const std::vector<double> y = p < 0 ? std::vector<double>(size_t(D), 0.0) : attend(p, h, kept(p, WIDE));
+      int bad = 0;
+      for (int64_t c = 0; c < D; ++c) bad += !near(wv[size_t(i * row + h * D + c)], y[size_t(c)], 2e-3);
+      if (bad) std::fprintf(stderr, "qsa decode, %lld blocks: position %lld head %lld: %d off\n", (long long)WIDE,
+                            (long long)p, (long long)h, bad);
+      CHECK(bad == 0);
+    }
 }
 
 // larch_qsa_attn in two steps (select, then attention over located blocks), on sparse_attention's shapes: the picks
@@ -797,16 +829,18 @@ int main() {
   const std::vector<std::vector<float>> ref = outputs;
   int32_t gpus = 0;
   larch_device* gpu = nullptr;
-  if (larch_device_count(&gpus) == LARCH_OK && gpus > 0 && larch_device_open(0, &gpu) == LARCH_OK) {
+  OK(larch_device_count(&gpus));
+  if (gpus > 0) OK(larch_device_open(0, &gpu));
+  if (gpu) {
     larch_device_props props{};
     OK(larch_device_props_get(gpu, &props));
     larch_device* ref_dev = dev;
     larch_stream* ref_st = st;
     dev = gpu;
     OK(larch_stream_create(dev, &st));
-    // A backend without the ops answers UNSUPPORTED: probe with silu.
+    // HIP lacks the ops and answers UNSUPPORTED: probe with silu. From CUDA or Metal, which have them, it is a failure.
     const larch_tensor x = tensor(LARCH_F16, {1, 8}, nullptr, 16);
-    if (larch_silu(st, &x, &x) == LARCH_ERR_UNSUPPORTED) {
+    if (props.backend == LARCH_BACKEND_HIP && larch_silu(st, &x, &x) == LARCH_ERR_UNSUPPORTED) {
       std::printf("qwen4: GPU 0 (%s) lacks the Qwen 4 ops: NOT RUN there\n", props.name);
     } else {
       gpu_pass = true;
