@@ -60,11 +60,9 @@ pub fn inline(tex: &str, color: Hsla) -> Option<Formula> {
 }
 
 /// Whether inline `tex` loses its shape as `unicode` text: a script Unicode has no characters for
-/// (`e^(iπ)`), a fraction, a binomial or a root.
+/// (`e^(iπ)`, `2^N`), a fraction, a binomial or a root.
 pub fn lossy(tex: &str, unicode: &str) -> bool {
-    unicode.contains("^(")
-        || unicode.contains("_(")
-        || ["frac", "binom", "\\sqrt"].iter().any(|c| tex.contains(c))
+    unicode.contains(['^', '_']) || ["frac", "binom", "\\sqrt"].iter().any(|c| tex.contains(c))
 }
 
 fn cached(tex: &str, color: Hsla, size: f32, inline: bool) -> Option<Formula> {
@@ -450,7 +448,7 @@ fn script(s: &str, up: bool) -> String {
 
 /// Whether `c` is a superscript or subscript digit or letter, which ends an operand.
 fn superscript_of(c: char) -> bool {
-    "⁰¹²³⁴⁵⁶⁷⁸⁹ⁿⁱ₀₁₂₃₄₅₆₇₈₉ₙᵢⱼₖ′".contains(c)
+    "⁰¹²³⁴⁵⁶⁷⁸⁹ⁿⁱ₀₁₂₃₄₅₆₇₈₉ₙᵢⱼₖ′°".contains(c)
 }
 
 fn superscript(c: char) -> Option<char> {
@@ -497,6 +495,7 @@ fn superscript(c: char) -> Option<char> {
         'z' => 'ᶻ',
         'T' => 'ᵀ',
         '′' => '′',
+        '∘' => '°',
         _ => return None,
     })
 }
@@ -758,6 +757,18 @@ mod tests {
         assert_eq!(unicode(r"x^{\frac12} = \frac12"), "x^(1/2) = 1/2");
         assert_eq!(unicode(r"\frac12 \cdot 3"), "1/2 · 3");
         for tex in [r"2\frac12", r"3\tfrac14", r"\dfrac{1}{2}", r"\binom52"] {
+            assert!(lossy(tex, &unicode(tex)), "{tex}");
+        }
+    }
+
+    /// Degrees read as degrees, and a script Unicode has no character for is drawn.
+    #[test]
+    fn degrees_and_capital_exponents_keep_their_shape() {
+        assert_eq!(unicode(r"25^\circ\text{C}"), "25°C");
+        assert_eq!(unicode(r"90^{\circ} - x"), "90° − x");
+        assert_eq!(unicode(r"f \circ g"), "f∘g");
+        assert!(!lossy(r"25^\circ", &unicode(r"25^\circ")));
+        for tex in ["2^N", "x_A", "2^{AB}"] {
             assert!(lossy(tex, &unicode(tex)), "{tex}");
         }
     }
