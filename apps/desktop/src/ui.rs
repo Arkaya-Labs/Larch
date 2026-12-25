@@ -2593,8 +2593,13 @@ impl Ecl {
                     t.items.insert(0, user);
                     t.live = true;
                     s.threads.insert(id.clone(), t);
+                    // From Home, the chat opens under the message box as it is: a picture added
+                    // since the send, read or not yet, and new text are for its next message.
                     // Home has no file beside it to hold the page; were one there, the new
                     // chat would run in the list and the user stay with the edit.
+                    if s.open.is_none() {
+                        s.open = Some(id.clone());
+                    }
                     if s.set_open(Some(id.clone()), cx) {
                         s.sel.clear();
                         s.page = Page::Chat;
@@ -2733,17 +2738,33 @@ impl Ecl {
     fn first_send_failed(
         &mut self,
         id: String,
-        draft: Draft,
+        mut draft: Draft,
         refs: &[String],
         e: String,
         cx: &mut Context<Self>,
     ) {
         self.threads.remove(&id);
         if self.open.as_deref() == Some(id.as_str()) {
+            // The message box goes back to Home as it is, unless a draft waits there.
+            if !self.drafts.contains_key(&None) && !self.file_held(cx) {
+                self.open = None;
+                self.close_file(cx);
+            }
             self.go(Page::Home, cx);
         }
         self.images_unsent(refs);
         self.say(e);
+        // The chat that showed the message is gone: text typed since joins it, not replaces it.
+        let since = match (&self.open, self.drafts.get_mut(&None)) {
+            (None, _) => self.composer.update(cx, |i, cx| i.take(cx)),
+            (Some(_), Some(h)) => std::mem::take(&mut h.draft.typed),
+            (Some(_), None) => String::new(),
+        };
+        if !since.trim().is_empty() {
+            draft.typed = format!("{}\n\n{since}", draft.typed)
+                .trim_start()
+                .to_owned();
+        }
         // Home's composer, also when an unsaved edit beside the chat kept its page (`set_open`),
         // which has no composer now.
         self.redraft(None, draft, cx);
@@ -9247,6 +9268,36 @@ mod tests {
         });
         cx.run_until_parked();
         app.update_in(cx, |s, _, _| assert!(files(s).is_empty()));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// What is added to the message box while a first message is on its way stays in it: a picture
+    /// still being read too, as the chat opens, and as a refused message goes back to Home.
+    #[gpui::test]
+    fn what_is_added_after_a_first_send_stays_in_the_box(cx: &mut gpui::TestAppContext) {
+        let (app, dir, cx) = no_model(cx, "after-send", vec![]);
+        app.update_in(cx, |s, w, cx| {
+            (s.loads, s.st.vision) = (1, true);
+            write(s, "hello", w, cx);
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::from(image::GrayImage::new(8, 8))
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            s.add_image(move || Ok(png.into_inner()), cx);
+            s.composer.update(cx, |i, cx| i.set_text("and this?", cx));
+            assert_eq!((s.reading.len(), s.open.is_none()), (1, true));
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, cx| {
+            assert!(s.open.is_some() && s.reading.is_empty());
+            assert_eq!((s.chips.len(), &*typed(s, cx)), (1, "and this?"));
+            s.loads = 0;
+            s.go_on(Err("No room.".into()), cx);
+            assert!(s.open.is_none() && s.page == Page::Home);
+            assert_eq!((s.chips.len(), said(s)), (1, "No room."));
+            assert_eq!(typed(s, cx), "hello\n\nand this?");
+        });
+        cx.run_until_parked();
         std::fs::remove_dir_all(dir).ok();
     }
 
