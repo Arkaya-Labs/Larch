@@ -1265,8 +1265,9 @@ fn math_open(t: &str) -> Option<(String, bool)> {
 /// closing line, and the line after it. None when it never closes: while a reply streams the
 /// formula shows as its source until the close arrives (drawing each partial formula would keep
 /// an image per token), and in a finished reply a stray `$$` stays text rather than turning the
-/// rest of the reply into one formula.
-fn math_block(lines: &[&str], i: usize) -> Option<(String, String, usize)> {
+/// rest of the reply into one formula. `unclosed` is set once no `\]` is left below: a reply
+/// stuck on `\[` is then not read to its end again for each one (a `$$` closes the last).
+fn math_block(lines: &[&str], i: usize, unclosed: &mut bool) -> Option<(String, String, usize)> {
     let (first, closed) = math_open(lines[i])?;
     if closed {
         return Some((first.trim().to_owned(), String::new(), i + 1));
@@ -1276,6 +1277,9 @@ fn math_block(lines: &[&str], i: usize) -> Option<(String, String, usize)> {
     } else {
         r"\]"
     };
+    if close == r"\]" && *unclosed {
+        return None;
+    }
     // A legend's `$$ = moderate` opens nothing: a formula begun on the `$$` line has no blank line.
     let begun = close == "$$" && !first.trim().is_empty();
     let mut body = vec![first];
@@ -1294,6 +1298,7 @@ fn math_block(lines: &[&str], i: usize) -> Option<(String, String, usize)> {
         }
         body.push((*l).to_owned());
     }
+    *unclosed |= close == r"\]";
     None
 }
 
@@ -1369,6 +1374,7 @@ pub fn md_blocks(text: &str) -> Vec<Block> {
     let lines: Vec<&str> = text.split('\n').collect();
     let mut out = Vec::new();
     let mut i = 0;
+    let mut unclosed = false;
     while i < lines.len() {
         let t = lines[i];
         if t.trim().is_empty() {
@@ -1399,7 +1405,7 @@ pub fn md_blocks(text: &str) -> Vec<Block> {
             i = j + 1;
             continue;
         }
-        if let Some((tex, after, next)) = math_block(&lines, i) {
+        if let Some((tex, after, next)) = math_block(&lines, i, &mut unclosed) {
             out.push(Block::Math(tex));
             if !after.is_empty() {
                 out.push(Block::Para(vec![after]));
@@ -2569,6 +2575,30 @@ mod tests {
                 Block::Math("x^2".into()),
                 Block::Para(vec!["where x is real".into()]),
                 Block::Para(vec!["Next".into()])
+            ]
+        );
+    }
+
+    /// A reply stuck on `\[` is parsed once per frame: 40,000 formulas that never close each
+    /// looked through all the lines after them, minutes of work. The bound is far above the second
+    /// or so one pass takes, and far below that.
+    #[test]
+    fn formulas_that_never_close_are_looked_for_once() {
+        let start = std::time::Instant::now();
+        for open in [r"\[ x", "- a\n\\[ x", "$$ x\n"] {
+            assert!(md_blocks(&format!("{open}\n").repeat(40_000)).len() >= 40_000);
+        }
+        assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+        // One that closes after others that do too is still a formula.
+        let b = md_blocks("\\[\na\n\\]\n$$\nb\n$$\n\\[ c\n\n$$ d $$\n\\[ e \\]\n\\[ f");
+        let math = |s: &str| Block::Math(s.into());
+        assert_eq!(
+            b,
+            [
+                math("a"),
+                math("b"),
+                math("c\n\n$$ d $$\n\\[ e"),
+                Block::Para(vec!["\\[ f".into()])
             ]
         );
     }
