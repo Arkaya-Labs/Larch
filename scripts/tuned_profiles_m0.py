@@ -160,17 +160,17 @@ def gain_verdict(std, cand, looks=LOOKS):
 
 
 def no_harm(std, cand, direction, margin, alpha=0.05):
-    """One-sided 95 % bound on the paired log ratio cand/std, against the margin. Returns (ratio HL, bound, ok)."""
+    """One-sided 95 % bound on the paired log ratio cand/std, against the margin. Returns (ratio HL, bound, ok); ok is
+    None when the pairs are too few for any bound, which shows neither harm nor its absence."""
     x = [math.log(c / s) for s, c in zip(std, cand) if s > 0 and c > 0]
     if len(x) < 2:
         return None, None, None
     lo, hi = hl_bounds(x, alpha)
     est = math.exp(hl(x))
-    if direction > 0:
-        b = math.exp(hi) if hi != math.inf else math.inf
-        return est, b, b <= margin
-    b = math.exp(lo) if lo != -math.inf else 0.0
-    return est, b, b >= margin
+    if math.isinf(hi):  # both bounds are, together
+        return est, math.inf if direction > 0 else 0.0, None
+    b = math.exp(hi if direction > 0 else lo)
+    return est, b, b <= margin if direction > 0 else b >= margin
 
 
 # ------------------------------------------------------------------------------------------------------------ run

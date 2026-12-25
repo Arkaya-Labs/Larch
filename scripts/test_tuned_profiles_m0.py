@@ -206,9 +206,10 @@ class NoHarm(unittest.TestCase):
     def test_too_few_or_bad_values(self):
         self.assertEqual(tp.no_harm([1.0], [1.0], +1, 1.1), (None, None, None))
         self.assertEqual(tp.no_harm([0.0, -1.0], [1.0, 1.0], +1, 1.1), (None, None, None))
-        # 4 pairs cannot reach 5 %: the bound is infinite, so the metric fails rather than passes.
-        self.assertFalse(tp.no_harm([100.0] * 4, [100.0] * 4, +1, 1.10)[2])
-        self.assertFalse(tp.no_harm([100.0] * 4, [100.0] * 4, -1, 0.97)[2])
+        # 4 pairs cannot reach 5 %: the bound is infinite, which proves neither harm nor its absence.
+        self.assertEqual(tp.no_harm([100.0] * 4, [100.0] * 4, +1, 1.10), (1.0, math.inf, None))
+        self.assertEqual(tp.no_harm([100.0] * 4, [100.0] * 4, -1, 0.97), (1.0, 0.0, None))
+        self.assertTrue(tp.no_harm([100.0] * 5, [100.0] * 5, +1, 1.10)[2])
 
 
 # ------------------------------------------------------------------------------------------------ fakes
@@ -776,16 +777,17 @@ class Analysis(unittest.TestCase):
         return fk.out / "edited.csv"
 
     def test_too_few_pairs_for_no_harm_choose_no_winner(self):
-        # One usable short pair and one long: no bound, so neither type shows no harm, and nothing passes.
+        # One usable short pair and one long, or four (still no 95 % bound): neither type shows no harm, nothing passes.
         fk = Fakes(self.tmp)
         fk.run(types="short,long,conc,doc", pairs=9)
-        first = min(int(r["pair"]) for r in fk.rows())
-        text = analysis(self.edited(fk, lambda r: r.update(
-            void="test" if r["type"] in tp.SINGLE and int(r["pair"]) != first else r["void"])))
-        self.assertEqual(verdict_of(text, "std-vs-c256", "short"), "insufficient")
-        self.assertEqual(verdict_of(text, "std-vs-c256", "long"), "insufficient")
-        self.assertIn("no: too few pairs to show no harm on short,long", text)
-        self.assertIn("none: no candidate passes every test", text)
+        for usable in (1, 4):
+            with self.subTest(usable=usable):
+                text = analysis(self.edited(fk, lambda r: r.update(
+                    void="test" if r["type"] in tp.SINGLE and int(r["pair"]) >= usable else "")))
+                self.assertEqual(verdict_of(text, "std-vs-c256", "short"), "insufficient")
+                self.assertEqual(verdict_of(text, "std-vs-c256", "long"), "insufficient")
+                self.assertIn("no: too few pairs to show no harm on short,long", text)
+                self.assertIn("none: no candidate passes every test", text)
 
     def test_a_failed_aa_block_is_counted_not_a_crash(self):
         # The last A/A pair's second block timed out: no metrics, not voided.
