@@ -405,7 +405,7 @@ fn locks_refuse_without_writes_and_name_the_shared_holder() {
     }
 }
 /// The folders and files Larch writes in the data directory, which a purge deletes without naming.
-const LARCH_DIRS: [&str; 9] = [
+const LARCH_DIRS: [&str; 10] = [
     "faster",
     "chat",
     "agent",
@@ -415,8 +415,9 @@ const LARCH_DIRS: [&str; 9] = [
     "spill",
     "runtime-service",
     "mcp-logs",
+    "dashboard/text",
 ];
-const LARCH_FILES: [&str; 10] = [
+const LARCH_FILES: [&str; 12] = [
     "hf-token.json",
     "mcp.json.bad",
     "desktop.json.bad",
@@ -425,6 +426,8 @@ const LARCH_FILES: [&str; 10] = [
     "desktop.json",
     "mcp.json",
     "mcp-auth.json",
+    "mcp.lock",
+    "mcp-auth.lock",
     "models/m4.gguf.part",
     "models/m4.gguf.part.etag",
 ];

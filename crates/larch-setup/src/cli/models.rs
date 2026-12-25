@@ -271,8 +271,9 @@ fn unknown(dir: &Path, known: &BTreeSet<PathBuf>, out: &mut Vec<PathBuf>) -> Res
 /// What Larch writes in the data directory (the CLI, agent, app and task service), which a purge
 /// deletes whole without naming its files. Not `dashboard`: docs/dashboard.md promises its files are
 /// named in the plan and deleted only on a yes, so they are unrecognized here. Nor `unsaved`: the
-/// user's own edits, which are nowhere else.
-const TREES: [&str; 16] = [
+/// user's own edits, which are nowhere else. The full text of the statements the dashboard read is a
+/// cache, as `agent`'s is.
+const TREES: [&str; 19] = [
     // The Hugging Face sign-in token.
     "hf-token.json",
     "chat",
@@ -286,7 +287,10 @@ const TREES: [&str; 16] = [
     "desktop.json",
     "mcp.json",
     "mcp-auth.json",
+    "mcp.lock",
+    "mcp-auth.lock",
     "mcp-logs",
+    "dashboard/text",
     // Copies set aside when they could not be read (mcp.rs, prefs.rs), and "Faster on this
     // computer"'s model copies (faster.rs), as big as the models.
     "mcp.json.bad",

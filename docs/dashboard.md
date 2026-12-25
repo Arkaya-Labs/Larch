@@ -215,8 +215,9 @@ In the `dashboard` folder of the [data directory](configuration.md#where-data-is
 | `entries.jsonl` | The entries kept, each with its file, line and quote |
 | `sources.json` | Each document read: its hash, and what was dropped or could not be read |
 | `runs.jsonl` | One line per refresh: when, how many documents, sections and entries, and the model |
+| `text` | The text of the PDFs in each folder you added, deleted when you remove the folder |
 
 They hold what your documents say about your money. They aren't encrypted by Larch; they're protected
 by your user account. Close the app and delete the folder to clear the dashboard;
 `larch-setup uninstall --purge` names each of these files in its plan and deletes them only if you answer
-yes; with `--yes`, and in Larch Setup's Uninstall, it keeps them.
+yes; with `--yes`, and in Larch Setup's Uninstall, it keeps them, but always deletes `text`.

@@ -621,7 +621,7 @@ pub fn choose(
                 "add yourself to the render group, then log in again".into()
             } else {
                 format!(
-                    "{}: AMD target is unavailable, unsupported or hip has not passed its release gate",
+                    "{}: this version of Larch has no build that runs on this AMD card",
                     gpu.name
                 )
             };
