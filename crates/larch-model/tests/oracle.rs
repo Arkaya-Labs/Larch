@@ -851,14 +851,31 @@ fn top64(logits: &[f32]) -> Top {
 #[test]
 fn sha256_hashes_a_file() {
     let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-    let name = format!("larch-sha-{}", std::process::id());
-    // The second is relative to the package root, the test's working directory.
-    for p in [std::env::temp_dir().join(&name), format!("-{name}").into()] {
-        std::fs::write(&p, b"abc").unwrap();
-        let got = oracle::sha256(&p);
-        std::fs::remove_file(&p).unwrap();
-        assert_eq!(got.unwrap(), abc, "{}", p.display());
+    // Relative to the working directory, which is the whole process's: a child in the temporary
+    // folder, not this one in the repository, reads the file by its name alone.
+    const CHILD: &str = "LARCH_TEST_SHA256";
+    if let Ok(name) = std::env::var(CHILD) {
+        assert_eq!(oracle::sha256(Path::new(&name)).unwrap(), abc);
+        return;
     }
+    let name = format!("-larch-sha-{}", std::process::id());
+    let p = std::env::temp_dir().join(&name);
+    std::fs::write(&p, b"abc").unwrap();
+    let got = oracle::sha256(&p);
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "sha256_hashes_a_file"])
+        .env(CHILD, &name)
+        .current_dir(std::env::temp_dir())
+        .output();
+    std::fs::remove_file(&p).unwrap();
+    assert_eq!(got.unwrap(), abc);
+    let child = child.unwrap();
+    let out = String::from_utf8_lossy(&child.stdout);
+    // A name that matches no test exits 0 too.
+    assert!(
+        child.status.success() && out.contains("1 passed"),
+        "{name}: {out}"
+    );
     let e = oracle::sha256(Path::new("no-such-file")).unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
     assert!(
