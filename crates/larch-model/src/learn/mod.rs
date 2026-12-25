@@ -1511,6 +1511,7 @@ trait Net {
         let per = r * (d + self.moe().ffn as usize);
         let lr_b = job.lr * job.adapt.map_or(1.0, |a| a.ratio);
         let (mut loss_before, mut base_sel, mut steps) = (None, None, 0);
+        let mut moved = false;
         // A step is not started when the last one's measured time would pass the deadline.
         let mut last = std::time::Duration::ZERO;
         while steps < job.steps && job.deadline.is_none_or(|d| Instant::now() + last < d) {
@@ -1531,7 +1532,10 @@ trait Net {
             if !gn.is_finite() {
                 return Err(LearnError::NonFinite("gradient"));
             }
-            if gn == 0.0 {
+            // One batch may have none: a KL row's is zero at the base, as is that of tokens no
+            // adapted expert takes. Once no batch has had one, no later step will.
+            moved |= gn != 0.0;
+            if !moved && steps as usize + 1 >= schedule.len().min(job.steps as usize) {
                 return Err(LearnError::Invalid("zero router gradient"));
             }
             // torch's clip_grad_norm_.

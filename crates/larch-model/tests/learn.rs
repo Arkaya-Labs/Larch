@@ -394,6 +394,34 @@ fn a_cap_centre_of_another_shape_is_refused() {
     assert_eq!(suffix.train(&w, &j), refused);
 }
 
+/// A batch with no gradient is a step that moves nothing, wherever it stands in the schedule: a KL
+/// row's is exactly zero while the deltas are. A schedule of nothing else is refused.
+#[test]
+fn a_batch_without_a_gradient_does_not_stop_the_job() {
+    let path = fixture("no-grad");
+    let suffix = Suffix::load(&path, 1).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let res = residual(TOKENS.len() * tiny::D as usize);
+    let pos: Vec<i32> = (0..TOKENS.len() as i32).collect();
+    let mask = [true; TOKENS.len()];
+    let user = window(&res, &pos, &mask);
+    let kl = Window {
+        row: Row::Kl,
+        ..user
+    };
+    let run = |batches: &[&[Window]], steps| {
+        suffix.train_schedule(batches, &job(vec![1], Mode::Temporary, steps, 0.1, 0.25))
+    };
+    for batches in [[&[kl][..], &[user]], [&[user], &[kl]]] {
+        let out = run(&batches, 2).unwrap();
+        assert_eq!(out.stats.steps, 2);
+        assert!(norm(&out.deltas) > 0.0);
+    }
+    let none = Err(LearnError::Invalid("zero router gradient"));
+    assert_eq!(run(&[&[kl]], 5), none);
+    assert_eq!(run(&[&[kl], &[kl], &[user]], 2), none);
+}
+
 /// The device trainer (GPU 0 when the build has one with training ops, CUDA's, else the CPU
 /// reference device, which runs the training ops' CPU implementations; Metal and HIP have none, as
 /// the ops test's `train` cases say) against the CPU reference trainer: logits, loss and gradient
