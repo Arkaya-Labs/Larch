@@ -3348,14 +3348,17 @@ impl Transformer {
         Ok(t)
     }
 
-    /// A load whose device lacks a call its Q2_K or IQ weights need is refused here with UnsupportedQuant
+    /// A load whose device lacks a call its Q2_K, Q3_K, NVFP4 or IQ weights need is refused here with UnsupportedQuant
     /// (the dtype's GGML type), not at its first step: mmvq for such a matrix that `linear` runs (or, for an IQ
     /// quant, the device's embedding table, which a backend without IQ mmvq has no embed for either), mmvq_id for
     /// such experts (a host layer's may stream to the device) and the mixed call for a mixed layer (Q2_K: any,
     /// as a repacked layer's cold experts are Q2_K; an IQ quant: one whose experts are of it), each a one-row
     /// call on zeros in a buffer of its own (a zero-row call may return before a backend looks at the dtype).
-    /// Qwen 4's own calls first, refused with UnsupportedArch.
+    /// The hybrids' and Qwen 4's own calls first, refused with UnsupportedArch.
     fn refuse_unsupported(&self, dev: &Device, s: &Stream) -> Result<(), LoadError> {
+        if let Some(h) = &self.hybrid {
+            h.refuse_unsupported(self.cfg.rms_eps, dev, s)?;
+        }
         if let Some(q4) = &self.q4 {
             q4.refuse_unsupported(dev, s)?;
         }
@@ -3416,7 +3419,14 @@ impl Transformer {
                 Ffn::Dense { .. } => false,
             })
         };
-        for dt in [DType::Q2K, DType::IQ4NL, DType::IQ4XS, DType::IQ3S] {
+        for dt in [
+            DType::Q2K,
+            DType::Q3K,
+            DType::Nvfp4,
+            DType::IQ4NL,
+            DType::IQ4XS,
+            DType::IQ3S,
+        ] {
             let of = |w: &W| w.dtype == dt && !w.side;
             let dense = of(&self.output)
                 || (dt != DType::Q2K && self.tok_embd.as_ref().is_some_and(of))
