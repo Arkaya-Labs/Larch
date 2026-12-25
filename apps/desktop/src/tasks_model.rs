@@ -566,6 +566,35 @@ impl Draft {
     }
 }
 
+/// The most lines one paste turns into steps; a longer text is one step's material, not a list.
+pub const PASTED_STEPS: usize = 50;
+
+/// The step fields one edit of a field makes when it pastes a list, one a line, given the field's
+/// text before (`was`) and after (`now`): the text around the paste stays with the first and the
+/// last. None for any other edit, so a line broken by hand stays inside its step.
+pub fn pasted_steps(was: &str, now: &str) -> Option<Vec<String>> {
+    fn shared(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
+        a.zip(b)
+            .take_while(|(a, b)| a == b)
+            .map(|(a, _)| a.len_utf8())
+            .sum()
+    }
+    let start = shared(was.chars(), now.chars());
+    let end = shared(was[start..].chars().rev(), now[start..].chars().rev());
+    let pasted = &now[start..now.len() - end];
+    let lines = (pasted.lines()).filter(|l| !l.trim().is_empty()).count();
+    if !(2..=PASTED_STEPS).contains(&lines) {
+        return None;
+    }
+    let mut steps: Vec<String> = pasted.split('\n').map(str::to_owned).collect();
+    steps[0].insert_str(0, &now[..start]);
+    if let Some(last) = steps.last_mut() {
+        last.push_str(&now[now.len() - end..]);
+    }
+    steps.retain(|s| !s.trim().is_empty());
+    Some(steps)
+}
+
 /// A time of day as people type it ("7:45", "07:45", "7:45 pm", "6pm", "18:30"), as (hour, minute).
 pub fn parse_clock(text: &str) -> Result<(u32, u32), String> {
     // The field's "7:45 am" is a placeholder: left empty, it said `"" is not a time of day`.

@@ -510,15 +510,9 @@ pub(crate) fn watch(cx: &mut Context<Ecl>) {
 
 /// The composer's draft as its fields read now.
 fn composed(s: &Ecl, cx: &Context<Ecl>) -> Result<Draft, String> {
-    // A field holds one step; one pasted with line breaks holds one per line.
+    // A field is one step, line breaks and all: a pasted list became a field a line (`step_field`).
     let steps = (s.task_steps.iter())
-        .flat_map(|i| {
-            i.read(cx)
-                .text
-                .lines()
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
+        .map(|i| i.read(cx).text.clone())
         .collect();
     Draft::new(&s.task_goal.read(cx).text, steps, &s.task_planning)
         .map(|d| d.done_when(&s.task_done.read(cx).text))
@@ -771,7 +765,8 @@ fn save_schedule(s: &mut Ecl, draft: Draft, cx: &mut Context<Ecl>) {
 }
 
 /// A step's field in the builder, holding `text`.
-/// Enter in it adds the next step under it and moves there; Shift+Enter breaks the line.
+/// Enter in it adds the next step under it and moves there; Shift+Enter breaks the line. A list
+/// pasted into it becomes a step a line.
 fn step_field(th: Theme, text: &str, cx: &mut Context<Ecl>) -> Entity<TextInput> {
     let i = cx.new(|cx| TextInput::new(cx, "What should this step do?", true, 4, th));
     i.update(cx, |i, cx| i.set_text(text, cx));
@@ -783,6 +778,25 @@ fn step_field(th: Theme, text: &str, cx: &mut Context<Ecl>) -> Entity<TextInput>
         let next = step_field(s.theme(), "", cx);
         s.task_steps.insert(at, next.clone());
         s.focus_next = Some(next);
+        cx.notify();
+    })
+    .detach();
+    let mut was = text.to_owned();
+    cx.observe(&i, move |s, from, cx| {
+        let before = std::mem::replace(&mut was, from.read(cx).text.clone());
+        let Some(mut steps) = crate::tasks_model::pasted_steps(&before, &was) else {
+            return;
+        };
+        let Some(at) = s.task_steps.iter().position(|x| x == &from) else {
+            return;
+        };
+        was = steps.remove(0);
+        from.update(cx, |i, cx| i.set_text(&was, cx));
+        let rest: Vec<_> = (steps.iter())
+            .map(|t| step_field(s.theme(), t, cx))
+            .collect();
+        s.focus_next = rest.last().cloned();
+        s.task_steps.splice(at + 1..at + 1, rest);
         cx.notify();
     })
     .detach();
@@ -3662,6 +3676,49 @@ mod tests {
         let day = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
         let start = day_start(&santiago, day).unwrap().with_timezone(&santiago);
         assert_eq!((start.date_naive(), start.time()), (day, NaiveTime::MIN));
+    }
+
+    /// The window's app, with nothing behind it.
+    fn app(cx: &mut gpui::TestAppContext) -> (Entity<Ecl>, &mut gpui::VisualTestContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx))
+    }
+
+    /// The builder numbers a field as one step, so it saves as one, however many lines it holds;
+    /// a list pasted into it shows as the steps it makes.
+    #[gpui::test]
+    fn a_step_field_saves_as_one_step_and_a_pasted_list_as_several(cx: &mut gpui::TestAppContext) {
+        use gpui::EntityInputHandler;
+        let (app, cx) = app(cx);
+        let written = "Write a report with:\n- an intro\n- a price table";
+        let goal = "Compare two phones";
+        app.update_in(cx, |s, _, cx| {
+            edit(s, goal, &[written.into()], "initial", &[], None, cx)
+        });
+        cx.run_until_parked();
+        let steps = |cx: &mut gpui::VisualTestContext| {
+            app.update_in(cx, |s, _, cx| composed(s, cx).unwrap().steps)
+        };
+        assert_eq!(steps(cx), [written]);
+        let type_in = |cx: &mut gpui::VisualTestContext, text: &str| {
+            app.update_in(cx, |s, w, cx| {
+                let field = s.task_steps[0].clone();
+                field.update(cx, |i, cx| i.replace_text_in_range(None, text, w, cx));
+            });
+            cx.run_until_parked();
+        };
+        type_in(cx, "\n");
+        type_in(cx, "- a photo");
+        assert_eq!(steps(cx), [format!("{written}\n- a photo")]);
+        type_in(cx, " of each\nCheck the prices\nSend it");
+        assert_eq!(
+            steps(cx),
+            [
+                &format!("{written}\n- a photo of each"),
+                "Check the prices",
+                "Send it"
+            ]
+        );
     }
 
     /// A run whose steps and tool calls move its revision `moves` times, once after each read,

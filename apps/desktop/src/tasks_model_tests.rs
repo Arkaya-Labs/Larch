@@ -927,6 +927,35 @@ fn activity_keeps_only_the_latest_committed_events() {
     );
 }
 
+/// Several pasted lines are several steps; a line broken by hand, or a single pasted line, is not.
+#[test]
+fn a_pasted_list_is_one_step_a_line() {
+    use tasks_model::pasted_steps;
+    let steps = |was, now| pasted_steps(was, now).map(|s| s.join("|"));
+    assert_eq!(
+        steps("", "Find it\n\n  Read it\nSum up\n").as_deref(),
+        Some("Find it|  Read it|Sum up")
+    );
+    // In the middle of a text, over a selection, and after a break typed by hand.
+    assert_eq!(steps("ad", "ab\ncd").as_deref(), Some("ab|cd"));
+    assert_eq!(steps("a--d", "ab\nc\nd").as_deref(), Some("ab|c|d"));
+    assert_eq!(steps("a\nb", "a\nbc\nd").as_deref(), Some("a\nbc|d"));
+    assert_eq!(steps("né", "né é\né").as_deref(), Some("né é|é"));
+    for (was, now) in [
+        ("", "one line\n"),
+        ("Write:", "Write:\n"),
+        ("Write:\n", "Write:\n- a"),
+        ("a\nb\nc", "a"),
+        ("a\nb", "a\nb"),
+    ] {
+        assert_eq!(steps(was, now), None, "{was:?} to {now:?}");
+    }
+    let lines = |n| "a line\n".repeat(n);
+    let most = tasks_model::PASTED_STEPS;
+    assert_eq!(pasted_steps("", &lines(most)).map(|s| s.len()), Some(most));
+    assert_eq!(pasted_steps("", &lines(most + 1)), None, "a whole document");
+}
+
 #[test]
 fn a_typed_time_of_day_reads_in_either_clock() {
     use tasks_model::parse_clock;
