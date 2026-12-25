@@ -423,7 +423,7 @@ fn replayed(mode: Mode, graphs: bool, steps: &[EngineSample]) -> Result<usize> {
 /// fewer.
 fn in_flight(parallel: u32, steps: &[EngineSample]) -> Result<()> {
     let most = (steps.iter())
-        .map(|s| u32::from(s.n_decode_seqs) + u32::from(s.n_prefill_seqs))
+        .map(|s| s.n_decode_seqs + s.n_prefill_seqs)
         .max()
         .unwrap_or(0);
     ensure!(
