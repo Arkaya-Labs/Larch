@@ -4,17 +4,19 @@
 Each document is filler text of about --tokens tokens with three records whose IDs differ in one
 character, placed early (5%), in the middle (50%) and late (92%). Two questions per document ask for
 two of the records' IDs, the second on the same prefix (a prefix-cache hit). An answer passes when
-the expected ID is the only record ID it contains. Documents, IDs and questions come from --seed
-alone, so two servers (one per KV format) get the same requests.
+the expected ID is the only record ID it contains. A reply cut at --max-tokens, in its thinking or
+after it, is no answer: counted apart, neither right nor wrong. Documents, IDs and questions come
+from --seed alone, so two servers (one per KV format) get the same requests.
 
   python3 scripts/kv_exact_answer.py --url http://127.0.0.1:8080 --tokens 8000 --out f16-8k.json
 
 Start each arm's server with LARCH_KV_DTYPE set, f16 or q8_0: unset, `larch serve` on a Mac takes
 q8_0 pages, so an f16 arm needs LARCH_KV_DTYPE=f16. Prints a summary line and writes every question's
-result to --out.
+result to --out. A failed request is one question's result ("error") and makes the exit code 1.
 """
 
 import argparse
+import http.client
 import json
 import random
 import re
@@ -83,6 +85,15 @@ def ask(url: str, model: str, doc: str, name: str, max_tokens: int):
     return body, time.monotonic() - t0
 
 
+def answer(choice: dict) -> str | None:
+    """The reply after its thinking, or None when it was cut short. The chat template may have opened
+    the thinking, so a cut reply can be all thinking without a tag: finish_reason tells."""
+    text = choice["message"].get("content") or ""
+    if choice.get("finish_reason") == "length" or "<think>" in text and "</think>" not in text:
+        return None
+    return text.rpartition("</think>")[2]
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--url", default="http://127.0.0.1:8080")
@@ -94,31 +105,40 @@ def main() -> int:
     p.add_argument("--out", required=True)
     a = p.parse_args()
     rng = random.Random(a.seed * 1000003 + a.tokens)
-    results, passed = [], 0
+    results, passed, cut, failed = [], 0, 0, 0
     for d in range(a.docs):
         doc, records, ids = document(rng, a.tokens)
         for q in range(2):
             name, rid, at = records[(d + q) % 3]  # every position asked across the documents
-            body, secs = ask(a.url, a.model, doc, name, a.max_tokens)
-            text = body["choices"][0]["message"].get("content") or ""
-            text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
-            found = set(re.findall(r"KX-\d{7}-[AB]", text))
-            ok = found == {rid}
-            passed += ok
+            try:
+                body, secs = ask(a.url, a.model, doc, name, a.max_tokens)
+                text = answer(body["choices"][0])
+            except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError, TypeError) as e:
+                failed += 1
+                results.append({"doc": d, "question": q, "position": at, "expected": rid, "pass": None,
+                                "error": f"{type(e).__name__}: {e}"})
+                print(f"doc {d} q{q} at {at:.2f}: ERROR {results[-1]['error']}", file=sys.stderr)
+                continue
+            found = set(re.findall(r"KX-\d{7}-[AB]", text or ""))
+            ok = None if text is None else found == {rid}  # None: no answer
+            passed += ok is True
+            cut += ok is None
             usage = body.get("usage", {})
             results.append({
                 "doc": d, "question": q, "position": at, "expected": rid, "found": sorted(found),
-                "pass": ok, "answer": text.strip()[:200], "seconds": round(secs, 2),
+                "pass": ok, "answer": (text or "").strip()[:200], "seconds": round(secs, 2),
                 "prompt_tokens": usage.get("prompt_tokens"),
                 "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
             })
-            print(f"doc {d} q{q} at {at:.2f}: {'PASS' if ok else 'FAIL'} {sorted(found)} "
+            print(f"doc {d} q{q} at {at:.2f}: {'NO ANSWER' if ok is None else 'PASS' if ok else 'FAIL'} {sorted(found)} "
                   f"want {rid} ({secs:.1f} s)", file=sys.stderr)
     with open(a.out, "w") as f:
-        json.dump({"tokens": a.tokens, "docs": a.docs, "seed": a.seed, "passed": passed,
-                   "total": len(results), "results": results}, f, indent=1)
-    print(f"{passed}/{len(results)} exact answers at ~{a.tokens} tokens")
-    return 0
+        json.dump({"tokens": a.tokens, "docs": a.docs, "seed": a.seed, "passed": passed, "no_answer": cut,
+                   "errors": failed, "total": len(results), "results": results}, f, indent=1)
+    print(f"{passed}/{len(results)} exact answers at ~{a.tokens} tokens"
+          + (f"; {cut} without an answer (cut at --max-tokens {a.max_tokens})" if cut else "")
+          + (f"; {failed} requests failed" if failed else ""))
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
