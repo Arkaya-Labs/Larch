@@ -283,6 +283,27 @@ fn archive_path(p: &Paths, name: &str, c: &txn::Component) -> Result<PathBuf> {
     manifest::relative_path(&file)?;
     Ok(p.root.join(".staging").join(&p.txn).join(file))
 }
+/// Moves what earlier runs downloaded of this plan into its own staging folder, then deletes
+/// everything else they staged, before the free space is measured.
+fn reuse(t: &Transaction, p: &Paths, plan: &plan::Plan, roots: &Roots) -> Result<()> {
+    for (name, a) in &plan.downloads {
+        let archive = archive_path(p, name, &plan.to.components[name])?;
+        t.check_path(&archive)?;
+        txn::create_dir_all(archive.parent().unwrap())?;
+        files::resume(t, &archive, a)?;
+    }
+    files::clean_staging(t, roots, Some(&p.txn))
+}
+/// Free space at `at`, with the plan's archives already in staging counted as free: the plan's
+/// total still has them.
+fn free_space(at: &Path, p: &Paths, plan: &plan::Plan) -> Result<u64> {
+    let mut names = Vec::new();
+    for (name, a) in &plan.downloads {
+        let archive = archive_path(p, name, &plan.to.components[name])?;
+        names.push((archive.file_name().unwrap().into(), a.size));
+    }
+    Ok(detect::free_space(at)?.saturating_add(files::staged_bytes(&p.root, &names)?))
+}
 fn stage(
     t: &Transaction,
     p: &Paths,
@@ -297,7 +318,6 @@ fn stage(
         let archive = archive_path(p, name, c)?;
         t.check_path(&archive)?;
         txn::create_dir_all(archive.parent().unwrap())?;
-        files::resume(t, &archive, a)?;
         if !fs::metadata(&archive).is_ok_and(|m| m.len() == a.size)
             || !larch_fetch::sha256_file(&archive).is_ok_and(|h| h.eq_ignore_ascii_case(&a.sha256))
         {
@@ -323,6 +343,7 @@ fn cleanup_install(t: &Transaction, old: &Receipt, roots: &Roots) -> Result<()> 
     for c in old.components.values() {
         files::empty_dirs(&c.dest)?;
     }
+    files::clean_staging(t, roots, Some(""))?;
     for name in [".staging", ".previous", ".trash"] {
         files::empty_dirs(&t.root().join(name))?;
     }
@@ -356,20 +377,17 @@ fn cleanup_install(t: &Transaction, old: &Receipt, roots: &Roots) -> Result<()> 
     }
     Ok(())
 }
-/// Prints the plan `mutate` would run and, under --json, one line with its sizes, the hardware
-/// choice and the models that fit: the installer window's review screen.
-fn dry_run(
-    args: &Args,
+/// The review screen's line under --dry-run --json: the plan's sizes, the hardware choice and the
+/// models that fit.
+fn review(
     plan: &plan::Plan,
     choice: &detect::Choice,
     manifest: &Manifest,
-    memory: u64,
+    machine: &detect::Machine,
     roots: &Roots,
     root: &Path,
-) -> Result<()> {
-    for line in &plan.lines {
-        eprintln!("{}", crate::log::sentence(line));
-    }
+    paths: &Paths,
+) -> Result<serde_json::Value> {
     let components: serde_json::Map<_, _> = plan
         .downloads
         .iter()
@@ -381,24 +399,20 @@ fn dry_run(
             )
         })
         .collect();
-    emit(
-        args.json,
-        serde_json::json!({
-            "version": manifest.version,
-            "flavour": choice.flavour,
-            "gpu": choice.gpu,
-            "why": choice.why,
-            "components": components,
-            "download": plan.download_size,
-            "required": plan.required_space()?,
-            "free": detect::free_space(root)?,
-            "root": root,
-            "data": roots.data_dir(),
-            "data_size": models::data_size(roots)?,
-            "models": models::fitting(manifest, memory),
-        }),
-    );
-    Ok(())
+    Ok(serde_json::json!({
+        "version": manifest.version,
+        "flavour": choice.flavour,
+        "gpu": choice.gpu,
+        "why": choice.why,
+        "components": components,
+        "download": plan.download_size,
+        "required": plan.required_space()?,
+        "free": free_space(root, paths, plan)?,
+        "root": root,
+        "data": roots.data_dir(),
+        "data_size": models::data_size(roots)?,
+        "models": models::fitting(manifest, machine.memory),
+    }))
 }
 fn mutate(
     args: &Args,
@@ -433,6 +447,7 @@ fn mutate(
     }
     running::clean_old(&t)?;
     recover(&t, roots)?;
+    files::clean_staging(&t, roots, None)?;
     let old = t.receipt()?;
     let app = old.as_ref().and_then(|r| r.components.get("app")).cloned();
     let outcome = (|| -> Result<()> {
@@ -541,7 +556,13 @@ fn mutate(
             }
         );
         if args.dry_run {
-            dry_run(args, &plan, &choice, &manifest, machine.memory, roots, root)?;
+            for line in &plan.lines {
+                eprintln!("{}", crate::log::sentence(line));
+            }
+            emit(
+                args.json,
+                review(&plan, &choice, &manifest, &machine, roots, root, &paths)?,
+            );
             // The purge lines are the plan's too: text on stderr, so --json is unchanged.
             if purge {
                 models::plan_purge(roots, old.as_ref(), args.yes)?;
@@ -609,14 +630,15 @@ fn mutate(
         } else {
             None
         };
-        if plan.required_space()? > detect::free_space(t.root())? {
+        reuse(&t, &paths, &plan, roots)?;
+        if plan.required_space()? > free_space(t.root(), &paths, &plan)? {
             return Err(Error::Refused(
                 "not enough free space including the ten percent safety margin".into(),
             ));
         }
         if os == Os::Macos
             && plan.downloads.iter().any(|(n, _)| n == "app")
-            && plan.required_space()? > detect::free_space(&paths.dest("app", os))?
+            && plan.required_space()? > free_space(&paths.dest("app", os), &paths, &plan)?
         {
             return Err(Error::Refused(
                 "not enough free space on the Applications volume".into(),
@@ -625,7 +647,13 @@ fn mutate(
         if let Some(r) = &release {
             store_release(&paths, r, &mut plan)?;
         }
-        let archives = stage(&t, &paths, &plan, &mut client, os, args.json)?;
+        let archives = match stage(&t, &paths, &plan, &mut client, os, args.json) {
+            Ok(archives) => archives,
+            Err(e) => {
+                files::clean_staging(&t, roots, None)?;
+                return Err(e);
+            }
+        };
         emit(args.json, serde_json::json!({"event": "apply"}));
         let mut h = hooks(plan.to.clone(), old.clone(), txn.clone(), roots)?;
         let journal = Journal::new(
@@ -636,6 +664,7 @@ fn mutate(
         );
         let result = t.run(journal, &mut h);
         if let Err(error) = result {
+            files::clean_staging(&t, roots, None)?;
             if h.failed_gpu() {
                 emit(args.json, serde_json::json!({"event": "gpu_failed"}));
                 eprintln!(

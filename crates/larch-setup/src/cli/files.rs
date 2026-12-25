@@ -118,6 +118,78 @@ pub(crate) fn resume(t: &Transaction, dest: &Path, a: &manifest::Artifact) -> Re
     }
     Ok(())
 }
+/// Whether `name` is a transaction's (`id`): digits and dashes. Setup deletes no other folder whole.
+pub(super) fn is_txn(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_digit())
+        && name.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+}
+/// The staging folders transactions left under `base`: real folders, never links.
+fn transactions(base: &Path) -> Result<Vec<PathBuf>> {
+    if !fs::symlink_metadata(base).is_ok_and(|m| m.is_dir()) {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in fs::read_dir(base)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() && is_txn(&entry.file_name().to_string_lossy()) {
+            out.push(entry.path());
+        }
+    }
+    Ok(out)
+}
+/// Bytes of the plan's archives that are already in staging, whole or in part: the free space they
+/// need is spent, so a stopped install that is run again does not need it twice.
+pub(crate) fn staged_bytes(root: &Path, names: &[(PathBuf, u64)]) -> Result<u64> {
+    let folders = transactions(&root.join(".staging"))?;
+    Ok(names
+        .iter()
+        .map(|(name, size)| {
+            folders
+                .iter()
+                .flat_map(|d| [d.join(name), larch_fetch::part_path(&d.join(name))])
+                .filter_map(|p| fs::symlink_metadata(p).ok().filter(|m| m.is_file()))
+                .map(|m| m.len().min(*size))
+                .max()
+                .unwrap_or(0)
+        })
+        .sum())
+}
+/// Deletes what stopped or refused transactions unpacked, a whole copy of Larch each; the archives
+/// stay for `resume`. With `keep`, only that transaction's staging folder is left. Waits for an
+/// unfinished journal, which still moves these files. A failure is logged and the space is freed on
+/// a later run: it must not stop the change that was asked for.
+pub(crate) fn clean_staging(t: &Transaction, roots: &Roots, keep: Option<&str>) -> Result<()> {
+    if t.root().join("journal.json").exists() {
+        return Ok(());
+    }
+    let mut old = Vec::new();
+    for folder in transactions(&t.root().join(".staging"))? {
+        if keep.is_some() {
+            if folder.file_name() != keep.map(std::ffi::OsStr::new) {
+                old.push(folder);
+            }
+            continue;
+        }
+        for entry in fs::read_dir(&folder)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                old.push(entry.path());
+            }
+        }
+    }
+    if cfg!(target_os = "macos") {
+        old.extend(transactions(
+            &roots.home.join("Applications/.larch-staging"),
+        )?);
+    }
+    for path in old {
+        t.check_path(&path)?;
+        if let Err(e) = fs::remove_dir_all(&path) {
+            t.log(&format!("left {}: {e}", path.display()));
+        }
+    }
+    empty_dirs(&t.root().join(".staging"))
+}
 /// Removes empty directories only; foreign files and symlinks survive.
 pub(crate) fn empty_dirs(root: &Path) -> Result<()> {
     if !fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
@@ -185,4 +257,28 @@ pub(crate) fn clean_downloads(paths: &[PathBuf]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn staged_archives_count_once_and_only_from_transaction_folders() {
+        let root = env::temp_dir().join(format!("larch-staged-{}", std::process::id()));
+        for (path, size) in [
+            ("1-2/cli.tar.zst", 40),
+            ("1-2/app.tar.zst.part", 30),
+            ("3-4/app.tar.zst.part", 20),
+            ("mine/setup.tar.zst", 10),
+        ] {
+            let path = root.join(".staging").join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, vec![0; size]).unwrap();
+        }
+        let plan = ["cli", "app", "setup"].map(|n| (PathBuf::from(format!("{n}.tar.zst")), 35));
+        // The whole cli archive is longer than this release's, so only its own size counts.
+        assert_eq!(staged_bytes(&root, &plan).unwrap(), 35 + 30);
+        assert_eq!(staged_bytes(&root.join("absent"), &plan).unwrap(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
 }
