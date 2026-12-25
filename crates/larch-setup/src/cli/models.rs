@@ -270,7 +270,8 @@ fn unknown(dir: &Path, known: &BTreeSet<PathBuf>, out: &mut Vec<PathBuf>) -> Res
 }
 /// What Larch writes in the data directory (the CLI, agent, app and task service), which a purge
 /// deletes whole without naming its files. Not `dashboard`: docs/dashboard.md promises its files are
-/// named in the plan and deleted only on a yes, so they are unrecognized here.
+/// named in the plan and deleted only on a yes, so they are unrecognized here. Nor `unsaved`: the
+/// user's own edits, which are nowhere else.
 const TREES: [&str; 16] = [
     // The Hugging Face sign-in token.
     "hf-token.json",
@@ -304,12 +305,16 @@ fn recorded(roots: &Roots, receipt: Option<&Receipt>) -> Result<BTreeSet<PathBuf
     }
     Ok(files)
 }
-/// What a purge deletes without naming each file: the model index, the data trees, and a failed
-/// download's `.part` and `.part.etag` (larch_fetch::part_path) anywhere under `models`.
+/// What a purge deletes without naming each file: the model index, the data trees, later copies of
+/// the app's unreadable settings (`desktop.json.bad2` and so on), and a failed download's `.part` and
+/// `.part.etag` (larch_fetch::part_path) anywhere under `models`.
 fn known(data: &Path) -> Result<BTreeSet<PathBuf>> {
     let models = data.join("models");
     let mut known = BTreeSet::from([models.join("index.json"), models.join(".index.lock")]);
     known.extend(TREES.map(|name| data.join(name)));
+    // The app numbers them from 2, each time the first name that is free.
+    let copies = (2..).map(|n| data.join(format!("desktop.json.bad{n}")));
+    known.extend(copies.take_while(|p| p.exists()));
     let mut files = Vec::new();
     unknown(&models, &known, &mut files)?;
     known.extend(files.into_iter().filter(|p| {

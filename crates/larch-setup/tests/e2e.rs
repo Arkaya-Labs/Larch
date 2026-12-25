@@ -416,10 +416,11 @@ const LARCH_DIRS: [&str; 9] = [
     "runtime-service",
     "mcp-logs",
 ];
-const LARCH_FILES: [&str; 9] = [
+const LARCH_FILES: [&str; 10] = [
     "hf-token.json",
     "mcp.json.bad",
     "desktop.json.bad",
+    "desktop.json.bad2",
     "settings.json",
     "desktop.json",
     "mcp.json",
@@ -685,7 +686,11 @@ fn installed_setup(f: &Fixture) -> PathBuf {
     let exe = f.root.join("setup/larch-setup");
     // A new file, not one written over: macOS kills a program whose signed file changed in place.
     fs::remove_file(&exe).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_larch-setup"), &exe).unwrap();
+    // `cp` writes it, not this process: a child another test forks meanwhile would inherit the write
+    // handle, and Linux refuses to run a file open for writing (ETXTBSY).
+    let mut cp = Command::new("cp");
+    cp.args([env!("CARGO_BIN_EXE_larch-setup").as_ref(), exe.as_os_str()]);
+    assert!(cp.status().unwrap().success());
     exe
 }
 /// The installed setup deletes its own folder, so it finishes the uninstall from a copy. (On

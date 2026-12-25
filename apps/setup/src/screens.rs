@@ -1574,11 +1574,13 @@ impl Setup {
                             div()
                                 .text_size(u(13.))
                                 .text_color(th.ink2)
-                                // The window passes --yes, which keeps the Dashboard's files.
+                                // The window passes --yes, which keeps the Dashboard's files and
+                                // any other that setup does not recognize.
                                 .child(format!(
-                                    "{what} {}, except the Dashboard's files. To delete those too, \
-                                     uninstall with larch-setup uninstall --purge on the command \
-                                     line: it names each one and asks first.",
+                                    "{what} {}, except the Dashboard's files and your own. To \
+                                     delete those too, uninstall with larch-setup uninstall \
+                                     --purge on the command line: it names each one and asks \
+                                     first.",
                                     plan.data.display()
                                 )),
                         ),
