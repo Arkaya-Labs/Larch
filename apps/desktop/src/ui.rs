@@ -3,7 +3,7 @@
 //! pages.rs.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -321,6 +321,8 @@ pub struct Thread {
     pub title: String,
     pub items: Vec<Item>,
     pub live: bool,
+    /// Its message was sent with no model loaded and goes out once one is (`Ecl::with_model`).
+    waits: bool,
     pub ask: Option<Ask>,
     pub files: Vec<String>,
     pub repo: Option<PathBuf>,
@@ -343,6 +345,7 @@ impl Thread {
             title: title.to_owned(),
             items: Vec::new(),
             live: false,
+            waits: false,
             ask: None,
             files: Vec::new(),
             repo: None,
@@ -526,6 +529,9 @@ impl Thread {
         }
         if !self.live {
             return Mood::Ready;
+        }
+        if self.waits {
+            return Mood::Load;
         }
         if self.crew().is_some() {
             return Mood::Work;
@@ -780,6 +786,8 @@ pub struct Ecl {
     pub stab: STab,
     pub st: AppState,
     pub models: Vec<ModelEntry>,
+    /// Those of `models` that are Larch's own, the first to start with first (`own_models`).
+    own: Vec<String>,
     pub chats: Vec<ChatEntry>,
     pub threads: HashMap<String, Thread>,
     pub open: Option<String>,
@@ -850,6 +858,10 @@ pub struct Ecl {
     tok_s_dirty: bool,
     /// The model being loaded and since when, to time it.
     pub loading: Option<(String, Instant)>,
+    /// Loads asked of the core that have not ended.
+    loads: usize,
+    /// Messages sent with no model loaded, each with its chat: they go on as the loads end.
+    after_load: Vec<(String, AfterLoad)>,
     /// The launch screen while the last model loads again: its name and the expected load in ms.
     pub boot: Option<(String, f64)>,
     /// The launch has yet to load the last model (once, after the first model list).
@@ -893,6 +905,9 @@ pub struct Ecl {
 }
 
 type Res<T> = Result<T, String>;
+
+/// What a message waiting for a model does once one is loaded, or with why none is.
+type AfterLoad = Box<dyn FnOnce(&mut Ecl, Res<()>, &mut Context<Ecl>)>;
 
 /// What Settings and the sidebar say after Larch Setup undid an update that did not install.
 pub const FAILED_UPDATE: &str = "The last update did not install and was undone. This version still \
@@ -1139,6 +1154,7 @@ impl Ecl {
                 search_key: None,
             },
             models: Vec::new(),
+            own: Vec::new(),
             chats: Vec::new(),
             threads: HashMap::new(),
             open: None,
@@ -1188,6 +1204,8 @@ impl Ecl {
             originals: BTreeSet::new(),
             toast: None,
             loading: None,
+            loads: 0,
+            after_load: Vec::new(),
             boot: None,
             autoload: !demo,
             failed: startup_err.map(|e| format!("{NO_START}: {e}")),
@@ -1620,17 +1638,27 @@ impl Ecl {
     /// Reads the app state and the model list again.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let rev = self.chats_rev;
-        self.call(
+        self.try_call(
             cx,
-            |c| Ok((c.app_state(), c.list_models()?, c.list_chats()?)),
-            move |s, (st, models, chats), cx| {
+            |c| {
+                let (st, models) = (c.app_state(), c.list_models()?);
+                let index = larch_fetch::index_read(Path::new(&st.data_dir)).unwrap_or_else(|e| {
+                    eprintln!("cannot read which models Larch downloaded: {e}");
+                    Vec::new()
+                });
+                let index: Vec<String> = index.into_iter().map(|e| e.file).collect();
+                let modified = |p: &str| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+                let own = own_models(&models, &index, modified);
+                Ok((st, models, own, c.list_chats()?))
+            },
+            move |s, (st, models, own, chats), cx| {
                 let loaded = st.model.is_some() && st.model != s.st.model;
                 if st.health == Health::Failed {
                     s.failed
                         .get_or_insert_with(|| "The GPU stopped responding.".into());
                 }
                 s.st = st;
-                s.models = models;
+                (s.models, s.own) = (models, own);
                 s.take_chats(chats, rev, cx);
                 if loaded {
                     // Whatever loaded it, the next launch loads it again.
@@ -1643,6 +1671,11 @@ impl Ecl {
                 if std::mem::take(&mut s.autoload) {
                     s.load_last(cx);
                 }
+            },
+            // A message sent before the first list waits for it.
+            |s, e, cx| {
+                s.say(e.clone());
+                s.go_on(Err(e), cx)
             },
         );
     }
@@ -2358,6 +2391,12 @@ impl Ecl {
         if typed.is_empty() && refs.is_empty() && self.quotes.is_empty() {
             return;
         }
+        // Nothing to answer it, and nothing to load unasked: it stays in the message box.
+        let first = || relaunch(&self.prefs, &self.models, &self.own);
+        if self.empty() && self.loads == 0 && !self.autoload && first().is_none() {
+            self.pick_model(String::new(), cx);
+            return;
+        }
         let chip = self.chip.take();
         // Everything the send consumes, put back whole if the core refuses it.
         let draft = Draft {
@@ -2414,7 +2453,13 @@ impl Ecl {
             files: Vec::new(),
             images: pics,
         };
-        let attach = draft.attach.clone();
+        let message = Outgoing {
+            text,
+            attach: draft.attach.clone(),
+            repo: repo.clone(),
+            intent,
+            refs: refs.clone(),
+        };
         for c in &mut self.chips {
             if refs.contains(&c.reference) {
                 c.sending = true;
@@ -2430,26 +2475,11 @@ impl Ecl {
             t.live = true;
             t.task = task.or(t.task);
             t.scroll.scroll_to_bottom();
-            let (failed, shown) = (id.clone(), id.clone());
-            let (sent, unsent) = (refs.clone(), refs.clone());
-            self.try_call(
-                cx,
-                move |c| {
-                    let mut files = None;
-                    for p in &attach {
-                        files = Some(c.attach(&id, p)?.attached);
-                    }
-                    c.agent_send(&id, &text, repo.as_deref(), intent, &refs)?;
-                    Ok(files)
-                },
-                move |s, files, cx| {
-                    if let (Some(t), Some(files)) = (s.threads.get_mut(&shown), files) {
-                        t.files = files;
-                    }
-                    s.sent(&sent, cx)
-                },
-                move |s, e, cx| s.send_failed(&failed, draft, &unsent, e, cx),
-            );
+            let failed = id.clone();
+            let refused = move |s: &mut Self, e: String, cx: &mut Context<Self>| {
+                s.send_failed(&failed, draft, &refs, e, cx)
+            };
+            self.deliver(id, message, refused, cx);
         } else {
             if self.core.is_none() {
                 self.images_unsent(&refs);
@@ -2467,8 +2497,7 @@ impl Ecl {
                 40,
             );
             self.repo_later = None;
-            let retry = draft.clone();
-            let chat_refs = refs.clone();
+            let (retry, unsent) = (draft.clone(), refs.clone());
             self.try_call(
                 cx,
                 |c| c.new_chat(None),
@@ -2476,7 +2505,7 @@ impl Ecl {
                     let mut t = s.threads.remove(&id).unwrap_or_else(|| Thread::new(&title));
                     t.title = title;
                     t.loaded = true;
-                    t.repo = repo.clone();
+                    t.repo = repo;
                     t.task = task;
                     t.items.insert(0, user);
                     t.live = true;
@@ -2487,37 +2516,99 @@ impl Ecl {
                         s.sel.clear();
                         s.page = Page::Chat;
                     }
-                    let (failed, shown) = (id.clone(), id.clone());
-                    let (sent, unsent) = (refs.clone(), refs.clone());
-                    s.try_call(
-                        cx,
-                        move |c| {
-                            let mut files = None;
-                            for p in &attach {
-                                files = Some(c.attach(&id, p)?.attached);
-                            }
-                            c.agent_send(&id, &text, repo.as_deref(), intent, &refs)?;
-                            Ok(files)
-                        },
-                        // The chat lists what this send attached, as an attach in it does.
-                        move |s, files, cx| {
-                            if let (Some(t), Some(files)) = (s.threads.get_mut(&shown), files) {
-                                t.files = files;
-                            }
-                            s.sent(&sent, cx)
-                        },
-                        move |s, e, cx| s.first_send_failed(failed, retry, &unsent, e, cx),
-                    );
+                    let failed = id.clone();
+                    let refused = move |s: &mut Self, e: String, cx: &mut Context<Self>| {
+                        s.first_send_failed(failed, retry, &refs, e, cx)
+                    };
+                    s.deliver(id, message, refused, cx);
                 },
                 move |s, e, cx| {
                     s.say(e);
-                    s.images_unsent(&chat_refs);
+                    s.images_unsent(&unsent);
                     s.redraft(None, draft, cx);
                 },
             );
         }
         window.focus(&self.composer.focus_handle(cx));
         cx.notify();
+    }
+
+    /// Sends `m` in chat `id` once a model is loaded, its files attached first; `refused` gets why
+    /// it did not go.
+    fn deliver(
+        &mut self,
+        id: String,
+        m: Outgoing,
+        refused: impl FnOnce(&mut Self, String, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let (chat, sent) = (id.clone(), m.refs.clone());
+        let go = move |s: &mut Self, ready: Res<()>, cx: &mut Context<Self>| {
+            if let Err(e) = ready {
+                return refused(s, e, cx);
+            }
+            let to = id.clone();
+            s.try_call(
+                cx,
+                move |c| {
+                    let mut files = None;
+                    for p in &m.attach {
+                        files = Some(c.attach(&to, p)?.attached);
+                    }
+                    c.agent_send(&to, &m.text, m.repo.as_deref(), m.intent, &m.refs)?;
+                    Ok(files)
+                },
+                // The chat lists what this send attached, as an attach in it does.
+                move |s, files, cx| {
+                    if let (Some(t), Some(files)) = (s.threads.get_mut(&id), files) {
+                        t.files = files;
+                    }
+                    s.sent(&sent, cx)
+                },
+                refused,
+            );
+        };
+        self.with_model(chat, Box::new(go), cx);
+    }
+
+    /// The engine is known to hold no model: nothing loads one unless it is asked to.
+    fn empty(&self) -> bool {
+        self.core.is_some() && self.st.model.is_none() && self.st.health == Health::Empty
+    }
+
+    /// Runs `then`, a message to chat `id`, once a model is loaded: now when one is, else as the
+    /// load under way ends or the one this starts. A GPU that stopped is the core's to say.
+    fn with_model(&mut self, id: String, then: AfterLoad, cx: &mut Context<Self>) {
+        if self.loads == 0 && !self.empty() {
+            return then(self, Ok(()), cx);
+        }
+        if let Some(t) = self.threads.get_mut(&id) {
+            t.waits = true;
+        }
+        self.after_load.push((id, then));
+        match (self.loads, self.autoload) {
+            // The first list of models starts the load.
+            (0, true) => self.refresh(cx),
+            (0, false) => self.load_last(cx),
+            _ => {}
+        }
+    }
+
+    /// The messages waiting for a model go on once no load is under way: out, or with `Err` back
+    /// to the message box.
+    fn go_on(&mut self, r: Res<()>, cx: &mut Context<Self>) {
+        if self.loads == 0 {
+            for w in std::mem::take(&mut self.after_load) {
+                self.resume(w, r.clone(), cx);
+            }
+        }
+    }
+
+    fn resume(&mut self, (id, then): (String, AfterLoad), r: Res<()>, cx: &mut Context<Self>) {
+        if let Some(t) = self.threads.get_mut(&id) {
+            t.waits = false;
+        }
+        then(self, r, cx)
     }
 
     /// The core took the message carrying `refs`: their chips go (one added meanwhile stays), and
@@ -2656,6 +2747,11 @@ impl Ecl {
             .clone()
             .filter(|id| self.threads.get(id).is_some_and(|t| t.live))
         {
+            // One waiting for a model comes back to the message box: the core knows nothing of it.
+            if let Some(i) = self.after_load.iter().position(|w| w.0 == id) {
+                let w = self.after_load.remove(i);
+                return self.resume(w, Err("Stopped before it was sent.".into()), cx);
+            }
             self.call(cx, move |c| c.cancel(&id), |_, _, _| {});
         }
     }
@@ -2843,21 +2939,54 @@ impl Ecl {
         .detach();
     }
 
-    /// At launch, loads the model loaded last time behind the launch screen, when it is still in a
-    /// library, runs, and nothing is loaded yet.
+    /// Loads the model to start with (`relaunch`), at launch or for a message sent with none
+    /// loaded: behind the launch screen, unless a message waits, which shows in its chat. With
+    /// nothing to load unasked, opens the model picker.
     fn load_last(&mut self, cx: &mut Context<Self>) {
         if self.st.model.is_some() || self.st.health == Health::Loading {
-            return;
+            return self.go_on(Ok(()), cx);
         }
-        if let Some((path, name, expect)) = relaunch(&self.prefs, &self.models) {
-            self.boot = Some((name, expect));
+        let last = self.prefs.last_model.clone();
+        // Why the last model is not the one that loads, when it is not.
+        let gone = |l: &String| match listing(&self.models, l) {
+            None => format!("{} is no longer in a library", logic::base_name(l)),
+            Some(m) => format!("This version of Larch does not run {}", m.name),
+        };
+        if let Some((path, name, expect)) = relaunch(&self.prefs, &self.models, &self.own) {
+            let instead = (last.as_ref().filter(|l| **l != path))
+                .map(|l| format!("{}, so {name} loads instead.", gone(l)));
+            if self.after_load.is_empty() {
+                self.boot = Some((name, expect));
+            }
             self.load_model(path, cx);
-        } else if let Some(last) = &self.prefs.last_model {
-            self.say(format!(
-                "{} is no longer in a library, so nothing was loaded.",
-                logic::base_name(last)
-            ));
+            if let Some(text) = instead {
+                self.say(text);
+            }
+        } else {
+            let why = last.map(|l| format!("{}. ", gone(&l))).unwrap_or_default();
+            // On a first launch Home already offers a first model to download.
+            if why.is_empty() && self.models.is_empty() && self.after_load.is_empty() {
+                return;
+            }
+            self.go_on(Err("Pick a model to start.".into()), cx);
+            self.pick_model(why, cx);
         }
+    }
+
+    /// Opens Models > Library to pick a model in, said after `why`; Home, which offers a first one
+    /// to download, when there is none. The tour keeps the page it is on.
+    fn pick_model(&mut self, why: String, cx: &mut Context<Self>) {
+        let (page, line) = match self.models.is_empty() {
+            true => (Page::Home, "Download a model to start."),
+            false => (Page::Models, "Pick a model to start."),
+        };
+        // Said first: an unsaved edit that keeps the page says so over it.
+        self.say(format!("{why}{line}"));
+        if !matches!(self.tour, Some(crate::tour::At::Stop(_))) {
+            self.mtab = MTab::Library;
+            self.go(page, cx);
+        }
+        cx.notify();
     }
 
     /// A listed model's name (its faster version's too), else its file's.
@@ -2899,6 +3028,7 @@ impl Ecl {
         let was = self.st.health;
         self.loading = Some((target, Instant::now()));
         self.st.health = Health::Loading;
+        self.loads += 1;
         self.try_call(
             cx,
             {
@@ -2912,7 +3042,9 @@ impl Ecl {
                         true => s.originals.remove(&path),
                         false => s.originals.insert(path),
                     };
-                    s.refresh(cx)
+                    s.refresh(cx);
+                    s.loads -= 1;
+                    s.go_on(Ok(()), cx)
                 }
             },
             move |s, e, cx| {
@@ -2927,6 +3059,9 @@ impl Ecl {
                 s.loading = None;
                 s.st.health = was;
                 s.refresh(cx);
+                // With the original, most likely; if it does not run either, the core says so.
+                s.loads -= 1;
+                s.go_on(Ok(()), cx)
             },
         );
     }
@@ -2944,19 +3079,26 @@ impl Ecl {
         let was = self.st.health;
         self.loading = Some((path.clone(), Instant::now()));
         self.st.health = Health::Loading;
+        self.loads += 1;
         // The ledger starts afresh at `Health::Loading`, once the old engine is gone: a refused
         // load leaves it running, with its changes and their Undo.
         self.try_call(
             cx,
             move |c| c.load_model(&path),
-            |s, _, cx| s.refresh(cx),
+            |s, _, cx| {
+                s.refresh(cx);
+                s.loads -= 1;
+                s.go_on(Ok(()), cx)
+            },
             // A refusal (a reply being written) comes before any health event: without this the
             // window says "Loading a model" until the next load.
             move |s, e, cx| {
-                s.say(e);
+                s.say(e.clone());
                 s.loading = None;
                 s.st.health = was;
                 s.refresh(cx);
+                s.loads -= 1;
+                s.go_on(Err(e), cx)
             },
         );
     }
@@ -3739,6 +3881,15 @@ struct Held {
     images: Vec<Chip>,
 }
 
+/// A message on its way to the core (`App::agent_send`), with the files to attach before it.
+struct Outgoing {
+    text: String,
+    attach: Vec<String>,
+    repo: Option<PathBuf>,
+    intent: Option<Intent>,
+    refs: Vec<String>,
+}
+
 /// What one send took from the composer.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Draft {
@@ -3846,26 +3997,43 @@ pub fn loads_download(health: Health, model: Option<&str>, loading: bool) -> boo
     health == Health::Empty && model.is_none() && !loading
 }
 
-/// The model a launch loads again (path, name, expected ms): the last one loaded, while it is still
-/// in a library and runs. With none loaded yet, the one model in Larch's own libraries that runs
-/// and is not too big: the installer's download, which nothing else would load. The expected time
-/// is its last load's, else about 1 GB/s from disk plus the engine's start.
-pub fn relaunch(prefs: &Prefs, models: &[ModelEntry]) -> Option<(String, String, f64)> {
-    let (last, m) = match &prefs.last_model {
-        Some(last) => (last.clone(), listing(models, last).filter(|m| m.supported)?),
-        None => {
-            let mut own = models.iter().filter(|m| {
-                m.source == "Larch" && m.supported && !matches!(m.fit, Fit::TooBig { .. })
-            });
-            let m = own.next().filter(|_| own.next().is_none())?;
-            (m.path.clone(), m)
-        }
-    };
+/// Larch's own models in the order to start with one: what Larch downloaded, the newest first (the
+/// end of `downloads`, the files of its index), then the libraries' other files, the newest first.
+pub fn own_models(
+    models: &[ModelEntry],
+    downloads: &[String],
+    modified: impl Fn(&str) -> Option<SystemTime>,
+) -> Vec<String> {
+    let mut own: Vec<&ModelEntry> = models.iter().filter(|m| m.source == "Larch").collect();
+    own.sort_by_cached_key(|m| {
+        let place = (downloads.iter()).rposition(|d| Path::new(d) == Path::new(&m.path));
+        std::cmp::Reverse((place, modified(&m.path)))
+    });
+    own.into_iter().map(|m| m.path.clone()).collect()
+}
+
+/// The model Larch loads without being asked which (path, name, expected ms): the last one loaded,
+/// while it is still in a library and runs, else the first of its `own` that runs and is not too
+/// big. Never one another app keeps: that is the user's pick. The expected time is its last load's,
+/// else about 1 GB/s from disk plus the engine's start.
+pub fn relaunch(
+    prefs: &Prefs,
+    models: &[ModelEntry],
+    own: &[String],
+) -> Option<(String, String, f64)> {
+    let last = (prefs.last_model.as_ref())
+        .and_then(|l| Some((l, listing(models, l).filter(|m| m.supported)?)));
+    let (path, m) = last.or_else(|| {
+        own.iter().find_map(|p| {
+            let m = models.iter().find(|m| m.path == *p)?;
+            (m.supported && !matches!(m.fit, Fit::TooBig { .. })).then_some((p, m))
+        })
+    })?;
     let expect = prefs
         .load_ms
-        .get(&last)
+        .get(path)
         .map_or(m.size_bytes as f64 / 1e6 + 3000., |&ms| ms as f64);
-    Some((last, m.name.clone(), expect))
+    Some((path.clone(), m.name.clone(), expect))
 }
 
 /// The file a repo's row offers: the best-liked quant that fits in `have` bytes, single files
@@ -6501,6 +6669,7 @@ impl Ecl {
             move |c| c.delete_chat(&id).map(|()| id),
             |s, id, cx| {
                 s.threads.remove(&id);
+                s.after_load.retain(|w| w.0 != id);
                 s.chats.retain(|c| c.id != id);
                 // An unsaved edit beside the chat keeps its page, which shows the file alone
                 // (`chat_page`) until the edit is saved or discarded.
@@ -8533,78 +8702,221 @@ mod tests {
         assert!(!loads_download(Health::Failed, None, false));
     }
 
-    /// A launch loads the last model again only while it is listed and runs, timed by its last load.
-    #[test]
-    fn a_launch_reloads_the_last_model_that_still_runs() {
-        let entry = |path: &str, supported| ModelEntry {
+    fn entry(path: &str, source: &str) -> ModelEntry {
+        ModelEntry {
             name: path.into(),
             arch: "llama".into(),
             path: path.into(),
             quant: "Q4_K_M".into(),
             size_bytes: 5_000_000_000,
-            supported,
+            supported: true,
             fit: Fit::Unknown,
-            source: String::new(),
+            source: source.into(),
             library: String::new(),
             vision: false,
             faster: None,
-        };
+        }
+    }
+
+    /// The settings of someone who used the model at `path` last.
+    fn last(path: &str) -> Prefs {
         let mut p = Prefs::default();
-        let models = [entry("a.gguf", true), entry("b.gguf", false)];
-        assert_eq!(relaunch(&p, &models), None);
-        // Never loaded one: the one runnable model in Larch's own library (the installer's) loads.
-        let own = |path: &str, supported| ModelEntry {
-            source: "Larch".into(),
-            ..entry(path, supported)
-        };
-        let fresh = [
-            own("i.gguf", true),
-            own("x.gguf", false),
-            entry("hf.gguf", true),
-        ];
+        p.last_model = Some(path.into());
+        p
+    }
+
+    const TOO_BIG: Fit = Fit::TooBig {
+        need_bytes: 2,
+        have_bytes: 1,
+    };
+
+    /// A launch loads the last model again only while it is listed and runs, timed by its last
+    /// load; a model too big now still loads, as it did last time.
+    #[test]
+    fn a_launch_reloads_the_last_model_that_still_runs() {
+        let mut b = entry("b.gguf", "");
+        b.supported = false;
+        let models = [entry("a.gguf", ""), b];
+        let mut p = last("a.gguf");
         assert_eq!(
-            relaunch(&p, &fresh),
-            Some(("i.gguf".into(), "i.gguf".into(), 8000.))
-        );
-        // Two of its own, or one too big for this computer: which to load is the user's pick.
-        assert_eq!(
-            relaunch(&p, &[own("i.gguf", true), own("j.gguf", true)]),
-            None
-        );
-        let big = ModelEntry {
-            fit: Fit::TooBig {
-                need_bytes: 2,
-                have_bytes: 1,
-            },
-            ..own("i.gguf", true)
-        };
-        assert_eq!(relaunch(&p, &[big]), None);
-        p.last_model = Some("a.gguf".into());
-        assert_eq!(
-            relaunch(&p, &models),
+            relaunch(&p, &models, &[]),
             Some(("a.gguf".into(), "a.gguf".into(), 8000.))
         );
         p.load_ms.insert("a.gguf".into(), 4200);
-        assert_eq!(relaunch(&p, &models).unwrap().2, 4200.);
-        p.last_model = Some("b.gguf".into());
-        assert_eq!(relaunch(&p, &models), None);
-        p.last_model = Some("gone.gguf".into());
-        assert_eq!(relaunch(&p, &models), None);
+        assert_eq!(relaunch(&p, &models, &[]).unwrap().2, 4200.);
+        assert_eq!(relaunch(&last("b.gguf"), &models, &[]), None);
+        assert_eq!(relaunch(&last("gone.gguf"), &models, &[]), None);
+        let mut a = entry("a.gguf", "");
+        a.fit = TOO_BIG;
+        assert!(relaunch(&last("a.gguf"), &[a], &[]).is_some());
         // A faster version, which is not listed, loads again through its original's entry.
-        let mut a = entry("a.gguf", true);
+        let mut a = entry("a.gguf", "");
         a.faster = Some(Faster {
             copy: Some("a.faster.gguf".into()),
             building: false,
         });
-        p.last_model = Some("a.faster.gguf".into());
         assert_eq!(
             listing(std::slice::from_ref(&a), "a.faster.gguf").map(|m| &m.path),
             Some(&a.path)
         );
         assert_eq!(
-            relaunch(&p, &[a]),
+            relaunch(&last("a.faster.gguf"), &[a], &[]),
             Some(("a.faster.gguf".into(), "a.gguf".into(), 8000.))
         );
+    }
+
+    /// With no last model to load, or one that is gone, Larch starts with the newest one it
+    /// downloaded that runs and fits, else the newest other file in its library, and never with
+    /// another app's.
+    #[test]
+    fn a_first_launch_picks_among_larchs_own_models() {
+        let picked = |p: &Prefs, models: &[ModelEntry], downloads: &[&str]| {
+            let downloads: Vec<String> = downloads.iter().map(|d| (*d).into()).collect();
+            // The files by age: a later letter is a newer file.
+            let modified = |p: &str| {
+                let letter = p.rsplit('/').next()?.bytes().next()?;
+                Some(UNIX_EPOCH + Duration::from_secs(letter.into()))
+            };
+            let own = own_models(models, &downloads, modified);
+            relaunch(p, models, &own).map(|m| m.0)
+        };
+        let new = Prefs::default();
+        let own = |path: &str| entry(path, "Larch");
+        let mut models = vec![own("m/a"), own("m/b"), own("m/c"), entry("o/z", "Ollama")];
+        // The last download, whatever the files' own dates; a part no list shows is passed over.
+        let index = ["m/c", "m/a", "m/a-00002-of-00002"];
+        assert_eq!(picked(&new, &models, &index).as_deref(), Some("m/a"));
+        assert_eq!(picked(&new, &models, &["m//b"]).as_deref(), Some("m/b"));
+        // One that does not run, then one too big, give way to the download before.
+        models[0].supported = false;
+        assert_eq!(picked(&new, &models, &index).as_deref(), Some("m/c"));
+        models[2].fit = TOO_BIG;
+        assert_eq!(picked(&new, &models, &index).as_deref(), Some("m/b"));
+        // Nothing downloaded: the newest file that runs and fits.
+        assert_eq!(picked(&new, &models, &[]).as_deref(), Some("m/b"));
+        models[2].fit = Fit::Unknown;
+        assert_eq!(picked(&new, &models, &[]).as_deref(), Some("m/c"));
+        // The last model used comes first, another app's too, and gives way once it is gone.
+        assert_eq!(picked(&last("o/z"), &models, &[]).as_deref(), Some("o/z"));
+        assert_eq!(picked(&last("m/x"), &models, &[]).as_deref(), Some("m/c"));
+        // Only another app's models: the user picks.
+        assert_eq!(picked(&new, &models[3..], &["o/z"]), None);
+    }
+
+    /// The window over a real core with no model loaded and `models` listed.
+    fn no_model<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        name: &str,
+        models: Vec<ModelEntry>,
+    ) -> (Entity<Ecl>, PathBuf, &'a mut gpui::VisualTestContext) {
+        let dir = std::env::temp_dir().join(format!("larch-{name}-{}", std::process::id()));
+        let device = larch_app::default_device().unwrap();
+        let core = larch_app::App::new(dir.clone(), device, |_| {}).unwrap();
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        app.update_in(cx, |s, w, cx| {
+            s.new_chat(w, cx);
+            s.st = core.app_state();
+            (s.core, s.data) = (Some(Arc::new(core)), dir.clone());
+            (s.chats, s.toast) = (Vec::new(), None);
+            s.own = own_models(&models, &[], |_| None);
+            s.models = models;
+        });
+        (app, dir, cx)
+    }
+
+    fn write(s: &mut Ecl, text: &str, w: &mut Window, cx: &mut Context<Ecl>) {
+        s.composer.update(cx, |i, cx| i.set_text(text, cx));
+        s.send(w, cx);
+    }
+
+    fn typed(s: &Ecl, cx: &App) -> String {
+        s.composer.read(cx).text.clone()
+    }
+
+    fn said(s: &Ecl) -> &str {
+        s.toast.as_ref().map_or("", |t| &t.text)
+    }
+
+    /// A message sent with no model loaded waits in its chat for the load it starts, and goes to
+    /// the core once a model is there. Stopped meanwhile, it is back in the message box.
+    #[gpui::test]
+    fn a_message_sent_with_no_model_waits_for_one(cx: &mut gpui::TestAppContext) {
+        let (app, dir, cx) = no_model(cx, "waits", vec![]);
+        // A load is under way, as after a click in Models.
+        app.update_in(cx, |s, w, cx| {
+            s.loads = 1;
+            write(s, "hello", w, cx);
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, cx| {
+            let t = &s.threads[s.open.as_ref().expect("its chat is open")];
+            assert!(t.live && t.mood() == Mood::Load);
+            assert!(matches!(&t.items[..], [Item::User { text, .. }] if text == "hello"));
+            assert_eq!(typed(s, cx), "");
+            s.stop_reply(cx);
+            assert_eq!(typed(s, cx), "hello");
+            assert_eq!(said(s), "Stopped before it was sent.");
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, w, cx| write(s, "hello again", w, cx));
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, cx| {
+            assert_eq!((typed(s, cx).as_str(), s.after_load.len()), ("", 1));
+            s.loads = 0;
+            s.go_on(Ok(()), cx);
+        });
+        cx.run_until_parked();
+        // It reached the core, which has no model in this test.
+        app.update_in(cx, |s, _, cx| {
+            assert_eq!(said(s), "Load a model first.");
+            assert_eq!(typed(s, cx), "hello again");
+        });
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The load a message starts can fail: the text is back in the message box and the reason is
+    /// said. With no model of Larch's own, the message stays there and the user picks one.
+    #[gpui::test]
+    fn a_message_whose_model_does_not_load_comes_back(cx: &mut gpui::TestAppContext) {
+        let broken = std::env::temp_dir().join("larch-no-such-model.gguf");
+        let broken = broken.display().to_string();
+        let (app, dir, cx) = no_model(cx, "comes-back", vec![entry(&broken, "Larch")]);
+        app.update_in(cx, |s, w, cx| {
+            write(s, "hello", w, cx);
+            assert_eq!(typed(s, cx), "");
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, w, cx| {
+            assert_eq!(typed(s, cx), "hello");
+            assert!(said(s).starts_with("Cannot load"), "{}", said(s));
+            assert!(s.boot.is_none() && s.after_load.is_empty() && s.loads == 0);
+            s.st.health = Health::Empty;
+            s.models = vec![entry("z.gguf", "Ollama")];
+            s.own = own_models(&s.models, &[], |_| None);
+            s.send(w, cx);
+            assert_eq!(typed(s, cx), "hello");
+            assert_eq!(said(s), "Pick a model to start.");
+            assert!(s.page == Page::Models && s.mtab == MTab::Library);
+        });
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// At launch a last model that is gone gives way to one of Larch's own, which is said.
+    #[gpui::test]
+    fn a_launch_says_which_model_it_loads_instead(cx: &mut gpui::TestAppContext) {
+        let (app, dir, cx) = no_model(cx, "instead", vec![entry("a.gguf", "Larch")]);
+        app.update_in(cx, |s, _, cx| {
+            s.prefs.last_model = Some("/m/gone.gguf".into());
+            s.load_last(cx);
+            assert_eq!(
+                said(s),
+                "gone.gguf is no longer in a library, so a.gguf loads instead."
+            );
+            assert!(s.boot.as_ref().is_some_and(|b| b.0 == "a.gguf"));
+        });
+        cx.run_until_parked();
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// The row offers the best-liked quant that fits, single files first, else the smallest; never a
