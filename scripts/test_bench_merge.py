@@ -251,5 +251,40 @@ class Tree(unittest.TestCase):
             (root / "bench" / "results" / "history.csv").unlink()
             self.assertTrue(bm.dirty(root))
 
+    def test_its_own_results_do_not_block_the_next_model(self):
+        # With history.csv and the merge-* results tracked, one model's run changes all three.
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+            git = lambda *a: subprocess.run(["git", "-C", d, *a], check=True, capture_output=True, env=env, text=True).stdout  # noqa: E731
+            git("init", "-q")
+            res = root / "bench" / "results"
+            res.mkdir(parents=True)
+            (root / "a.rs").write_text("a")
+            bm.append(res / "history.csv", BASE)
+            for name in (bm.SERVED, bm.FIXED, "larch-w4-8"):
+                (res / f"win5070-m1-{name}.json").write_text("old")
+            git("add", ".")
+            git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a")
+            committed = (res / "history.csv").read_text()
+            for name in (bm.SERVED, bm.FIXED):
+                (res / f"win5070-m1-{name}.json").write_text("new")
+            self.assertFalse(bm.dirty(root))  # refused for a loss: a rerun may go ahead
+            bm.append(res / "history.csv", with_(commit=git("rev-parse", "HEAD").strip()))
+            self.assertFalse(bm.dirty(root))
+            own = (res / "history.csv").read_text()
+            for what, path, text in (("another commit's line", res / "history.csv", own + own.splitlines()[1] + "\n"),
+                                     ("an edited line", res / "history.csv", own.replace("400.0", "390.0", 1)),
+                                     ("a lost line", res / "history.csv", committed.splitlines()[0] + "\n"),
+                                     ("a published row", res / "win5070-m1-larch-w4-8.json", "new"),
+                                     ("source", root / "a.rs", "b")):
+                with self.subTest(what):
+                    before = path.read_text()
+                    path.write_text(text)
+                    self.assertTrue(bm.dirty(root))
+                    path.write_text(before)
+                    self.assertFalse(bm.dirty(root))
+
+
 if __name__ == "__main__":
     unittest.main()

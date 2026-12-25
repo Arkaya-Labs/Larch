@@ -3,7 +3,7 @@
 
     python3 scripts/bench-merge --machine <name> --models <dir> --alias <alias> --ref <oracle dump> [--correctness-fix]
 
-Refuses on a dirty tree, a model without a bench/oracle-bounds.json entry, a --ref other than its calibrated reference
+Refuses on a dirty tree (its own results at this commit aside, so the next model can run), a model without a bench/oracle-bounds.json entry, a --ref other than its calibrated reference
 dump, a failed parity gate, a failed run, a fixed row with any decode step run eager on a refused graph capture (invalid) or
 an unfair comparison with llama.cpp's W4 row; else appends one line to
 <out>/history.csv, one per commit, machine and model. A loss over 3 % against the machine's last line for the model exits 1
@@ -132,11 +132,26 @@ def git(*args, cwd=baseline.ROOT):
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
 
 
+def own_output(line, root):
+    """Whether a `git status` line is only what this script wrote at this commit: a merge-* result it replaced, or a
+    history.csv whose committed lines are untouched and whose added ones are all HEAD's."""
+    status, path = line[:2], pathlib.PurePosixPath(line[3:])
+    if set(status) - {" ", "M"} or str(path.parent) != "bench/results":
+        return False
+    if path.name != "history.csv":
+        return path.name.endswith((f"-{SERVED}.json", f"-{FIXED}.json"))
+    head, old = git("rev-parse", "HEAD", cwd=root).stdout.strip(), git("show", f"HEAD:{path}", cwd=root).stdout
+    new = (root / path).read_text()
+    return bool(head) and old.endswith("\n") and new.startswith(old) and all(
+        x.startswith(f"{head},") for x in new[len(old):].splitlines())
+
+
 def dirty(root=baseline.ROOT):
-    """Changes or untracked files besides new results and Python bytecode: the numbers must belong to a commit, and
-    committed results (history, baseline rows) are never edited."""
+    """Changes or untracked files besides new results, this script's own at this commit and Python bytecode: the numbers
+    must belong to a commit, and committed results (history, baseline rows) are never edited."""
     r = git("status", "--porcelain", "--untracked-files=all", "--", ".", ":(exclude,glob)**/__pycache__/**", cwd=root)
-    return bool(r.returncode) or any(not line.startswith("?? bench/results/") for line in r.stdout.splitlines())
+    return bool(r.returncode) or any(not (line.startswith("?? bench/results/") or own_output(line, root))
+                                     for line in r.stdout.splitlines())
 
 
 def main():
