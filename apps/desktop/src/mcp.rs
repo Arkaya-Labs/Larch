@@ -33,6 +33,40 @@ pub struct Input {
     pub secret: bool,
     /// Its default.
     pub value: String,
+    /// What a header holds before and after the answer (`Bearer {key}`); empty for an answer sent
+    /// as it is.
+    pub around: (String, String),
+}
+
+impl Input {
+    /// What is sent for `answer`: the answer in its place in the header's template, once when the
+    /// user typed the words before it too. Empty when no answer is left to send.
+    fn fill(&self, answer: &str) -> String {
+        let (before, after) = &self.around;
+        let word = before.trim();
+        let mut answer = answer.trim();
+        if !word.is_empty()
+            && let Some((head, rest)) = answer.split_at_checked(word.len())
+            && head.eq_ignore_ascii_case(word)
+            // A key may start with the same letters ("bearer1"): the word ends where it does.
+            && (rest.is_empty() || !before.ends_with(' ') || rest.starts_with(char::is_whitespace))
+        {
+            answer = rest.trim();
+        }
+        if answer.is_empty() {
+            return String::new();
+        }
+        format!("{before}{answer}{after}")
+    }
+}
+
+/// What a templated value holds around the part to fill in: `Bearer {key}` is ("Bearer ", "").
+fn around(template: &str) -> Option<(String, String)> {
+    let (before, rest) = template.split_once('{')?;
+    let after = rest.rsplit_once('}').map_or("", |(_, after)| after);
+    // A few write the part as a shell would: `Bearer ${KEY}`.
+    let before = before.strip_suffix('$').unwrap_or(before);
+    Some((before.to_owned(), after.to_owned()))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -171,21 +205,32 @@ fn options(server: &Value) -> Vec<InstallOption> {
                 name: s(&h["name"]),
                 description: s(&h["description"]),
                 required: h["isRequired"] == true,
-                secret: h["isSecret"] == true,
+                // An entry may mark only the part to fill in.
+                secret: h["isSecret"] == true
+                    || (h["variables"].as_object().into_iter().flatten())
+                        .any(|(_, v)| v["isSecret"] == true),
                 value: String::new(),
+                around: h["value"].as_str().and_then(around).unwrap_or_default(),
             })
             .collect();
+        let url = s(&r["url"]);
+        // An address with a part to fill in (`https://{tenant}.example/mcp`) never answers as it
+        // stands.
+        let part = url
+            .split_once('{')
+            .and_then(|(_, rest)| rest.split_once('}'))
+            .map(|(name, _)| name);
+        let why = match part {
+            _ if !http => format!("Uses {}, which this app does not speak yet.", s(&r["type"])),
+            Some(name) => format!(
+                "Its address has a part to fill in, {{{name}}}: use Add your own with the full address."
+            ),
+            None => String::new(),
+        };
         out.push(InstallOption {
-            kind: OptionKind::Remote {
-                url: s(&r["url"]),
-                fixed,
-            },
-            supported: http,
-            why: if http {
-                String::new()
-            } else {
-                format!("Uses {}, which this app does not speak yet.", s(&r["type"]))
-            },
+            supported: why.is_empty(),
+            why,
+            kind: OptionKind::Remote { url, fixed },
             inputs,
         });
     }
@@ -220,6 +265,7 @@ fn options(server: &Value) -> Vec<InstallOption> {
                     Value::String(d) => d.clone(),
                     d => d.to_string(),
                 },
+                around: Default::default(),
             })
             .collect();
         inputs.extend(
@@ -238,6 +284,7 @@ fn options(server: &Value) -> Vec<InstallOption> {
                     required: true,
                     secret: a["isSecret"] == true,
                     value: String::new(),
+                    around: Default::default(),
                 }),
         );
         out.push(InstallOption {
@@ -413,14 +460,7 @@ pub fn plan(
     if !option.supported {
         return Err(vec![option.why.clone()]);
     }
-    let value = |i: &Input| {
-        answers
-            .get(&i.name)
-            .cloned()
-            .unwrap_or_else(|| i.value.clone())
-            .trim()
-            .to_owned()
-    };
+    let value = |i: &Input| i.fill(answers.get(&i.name).unwrap_or(&i.value));
     let missing: Vec<String> = (option.inputs.iter())
         .filter(|i| i.required && value(i).is_empty())
         .map(|i| format!("{} is required.", i.name))
@@ -883,6 +923,53 @@ mod tests {
         assert_eq!(
             plan(&c, &c.options[0], &no_answers(), &[]).unwrap_err(),
             vec![c.options[0].why.clone()]
+        );
+    }
+
+    /// A header the registry gives as a template (`Bearer {key}`) is sent whole: the key goes in
+    /// its place, a prefix typed along with the key is not sent twice, and the preview shows none
+    /// of it.
+    #[test]
+    fn a_header_template_is_sent_with_its_prefix() {
+        let entry = json!({"server": {"name": "com.acme/notes", "remotes": [{
+            "type": "streamable-http", "url": "https://acme.example/mcp",
+            "headers": [{"name": "Authorization", "value": "Bearer {key}", "isRequired": true,
+                "variables": {"key": {"isSecret": true}}}]}]}});
+        let c = card(&entry);
+        let o = c.option().unwrap();
+        // The registry may mark only the variable as secret.
+        assert!(o.inputs[0].secret);
+        assert_eq!(
+            plan(&c, o, &no_answers(), &[]).unwrap_err(),
+            vec!["Authorization is required."]
+        );
+        for typed in ["KEY123", " KEY123 ", "Bearer KEY123", "bearer  KEY123"] {
+            let answers = BTreeMap::from([("Authorization".into(), typed.into())]);
+            let s = plan(&c, o, &answers, &[]).unwrap();
+            let McpTransport::Http { headers, .. } = &s.transport else {
+                panic!("http");
+            };
+            assert_eq!(headers["Authorization"], "Bearer KEY123", "typed {typed:?}");
+            assert!(!describe(&s.transport, &[]).contains("KEY123"));
+        }
+        // The prefix alone is no key, and a key may start with the same letters.
+        assert_eq!(o.inputs[0].fill("Bearer "), "");
+        assert_eq!(o.inputs[0].fill("bearer7"), "Bearer bearer7");
+        assert_eq!(around("Bearer ${KEY}"), around("Bearer {key}"));
+    }
+
+    /// An endpoint with a part left to fill in (`https://{tenant}.example/mcp`) is not installed
+    /// as it stands: that address never answers.
+    #[test]
+    fn a_remote_with_a_part_to_fill_in_is_not_installable() {
+        let c = card(&json!({"server": {"name": "com.acme/tenant", "remotes": [{
+            "type": "streamable-http", "url": "https://{tenant}.acme.example/mcp",
+            "variables": {"tenant": {"isRequired": true}}}]}}));
+        assert!(!c.installable);
+        assert!(
+            c.options[0].why.contains("{tenant}"),
+            "{}",
+            c.options[0].why
         );
     }
 
