@@ -650,7 +650,11 @@ impl Toast {
 pub struct Mcp {
     pub servers: Vec<McpServerStatus>,
     pub found: Vec<crate::mcp::Card>,
+    /// Where the registry goes on for the search that gave `found`, and that search's words.
     pub cursor: Option<String>,
+    query: String,
+    /// Bumped by each search, as `Hf::searches`: an older one that answers last is dropped.
+    searches: u64,
     pub loading: bool,
     pub searched: bool,
     pub err: Option<String>,
@@ -669,6 +673,19 @@ pub struct Mcp {
     pub trusting: Option<String>,
     /// "Connect an app" presets being looked up and installed, by registry name.
     pub connecting: HashSet<&'static str>,
+}
+
+impl Mcp {
+    /// A new search's number, words and cursor: `typed` from the start, or `more` of the list
+    /// shown, by the words that gave it, as the box may have been edited since.
+    fn ask(&mut self, more: bool, typed: &str) -> (u64, String, Option<String>) {
+        self.searches += 1;
+        let (q, cursor) = match more {
+            true => (self.query.clone(), self.cursor.clone()),
+            false => (typed.to_owned(), None),
+        };
+        (self.searches, q, cursor)
+    }
 }
 
 /// Hugging Face search and what is known of each repo.
@@ -3019,8 +3036,13 @@ impl Ecl {
 
     /// Searches the MCP Registry; an empty search starts with the servers that need no sign-in.
     pub fn mcp_search(&mut self, more: bool, cx: &mut Context<Self>) {
-        let q = self.mcpq_in.read(cx).text.trim().to_owned();
-        let cursor = if more { self.mcp.cursor.clone() } else { None };
+        // The list is about to be replaced, or has this page on its way.
+        if more && self.mcp.loading {
+            return;
+        }
+        let typed = self.mcpq_in.read(cx).text.trim().to_owned();
+        let (search, q, cursor) = self.mcp.ask(more, &typed);
+        let query = q.clone();
         self.mcp.loading = true;
         self.mcp.searched = true;
         if self.mcp.servers.is_empty() {
@@ -3030,24 +3052,13 @@ impl Ecl {
             cx,
             move |c| c.mcp_search(&q, cursor.as_deref()),
             move |s, r, cx| {
-                s.mcp.loading = false;
-                s.mcp.err = None;
-                let cards: Vec<crate::mcp::Card> = r.servers.iter().map(crate::mcp::card).collect();
-                let empty = s.mcpq_in.read(cx).text.trim().is_empty();
-                if more {
-                    s.mcp.found.extend(cards);
-                } else {
-                    s.mcp.found = if empty {
-                        crate::mcp::suggested().into_iter().chain(cards).collect()
-                    } else {
-                        cards
-                    };
-                    s.mcp_close();
-                }
-                s.mcp.cursor = r.next_cursor;
+                s.mcp_found(search, more, query, r);
                 cx.notify();
             },
-            |s, e, cx| {
+            move |s, e, cx| {
+                if s.mcp.searches != search {
+                    return;
+                }
                 s.mcp.loading = false;
                 s.mcp.err = Some(e);
                 if s.mcp.found.is_empty() {
@@ -3057,6 +3068,29 @@ impl Ecl {
             },
         );
         cx.notify();
+    }
+
+    /// Takes the answer to search number `search` for `query`; none but the latest search's, which
+    /// would replace a newer list and close the install form open in it.
+    fn mcp_found(&mut self, search: u64, more: bool, query: String, r: McpSearch) {
+        if self.mcp.searches != search {
+            return;
+        }
+        self.mcp.loading = false;
+        self.mcp.err = None;
+        let cards: Vec<crate::mcp::Card> = r.servers.iter().map(crate::mcp::card).collect();
+        if more {
+            self.mcp.found.extend(cards);
+        } else {
+            self.mcp.found = if query.is_empty() {
+                crate::mcp::suggested().into_iter().chain(cards).collect()
+            } else {
+                cards
+            };
+            self.mcp_close();
+        }
+        self.mcp.cursor = r.next_cursor;
+        self.mcp.query = query;
     }
 
     /// Opens a result's install form: one field per value it asks for, secrets masked.
@@ -8687,6 +8721,36 @@ mod tests {
             s.open_chat("report".into(), cx);
             assert_eq!(s.composer.read(cx).text, "for report");
             assert_eq!(s.quotes, [quote(3)]);
+        });
+    }
+
+    /// An MCP search that answers after a newer one changes nothing: not the list, nor the install
+    /// form open in it. "Show more" goes on with the search that gave the list, whatever the box
+    /// says by then.
+    #[gpui::test]
+    fn an_mcp_search_that_answers_late_is_dropped(cx: &mut gpui::TestAppContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        let page = |name: &str| McpSearch {
+            servers: vec![serde_json::json!({"server": {"name": name}})],
+            next_cursor: Some(format!("after {name}")),
+        };
+        app.update_in(cx, |s, _, cx| {
+            let (git, q, _) = s.mcp.ask(false, "git");
+            let (notion, q2, cursor) = s.mcp.ask(false, "notion");
+            assert_eq!((q2.as_str(), cursor), ("notion", None));
+            s.mcp_found(notion, false, q2, page("com.acme/notion"));
+            s.mcp_open(0, cx);
+            s.mcp_found(git, false, q, page("com.acme/git"));
+            assert_eq!(s.mcp.found[0].id, "com.acme/notion");
+            assert_eq!(s.mcp.open, Some(0));
+            // The box edited, more of the list shown is still more of "notion".
+            let (more, q, cursor) = s.mcp.ask(true, "mail");
+            assert_eq!(q, "notion");
+            assert_eq!(cursor.as_deref(), Some("after com.acme/notion"));
+            s.mcp_found(more, true, q, page("com.acme/notion-2"));
+            assert_eq!(s.mcp.found.len(), 2);
+            assert_eq!(s.mcp.open, Some(0));
         });
     }
 
