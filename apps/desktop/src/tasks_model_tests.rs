@@ -359,12 +359,16 @@ fn start_offers_nothing_without_controls_or_once_started() {
 }
 
 #[test]
-fn a_start_the_workflow_overtook_says_it_refreshed() {
-    for stale in ["stale or inactive start request", "revision conflict"] {
-        assert_eq!(tasks_model::start_error(stale.into()), tasks_model::CHANGED);
+fn a_click_the_task_overtook_says_it_refreshed() {
+    for stale in [
+        "stale or inactive start request",
+        "revision conflict",
+        "unknown schedule or stale revision",
+    ] {
+        assert_eq!(tasks_model::refusal(stale.into()), tasks_model::CHANGED);
     }
     let other = "activity execution is not configured";
-    assert_eq!(tasks_model::start_error(other.into()), other);
+    assert_eq!(tasks_model::refusal(other.into()), other);
 }
 
 #[path = "tasks_pending_tests.rs"]

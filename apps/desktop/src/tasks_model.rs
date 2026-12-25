@@ -34,13 +34,16 @@ pub const TOO_OLD: &str = "This task service is too old to start tasks.";
 pub const NO_MODEL: &str = "Load a model to start this task.";
 /// See [`TOO_OLD`].
 pub const REPEATING: &str = "The app cannot start a task with a repeating step.";
-/// A start the workflow's revision overtook; the page refreshes after it.
+/// A click on a task that moved on since it was shown; the page refreshes after it.
 pub const CHANGED: &str = "This task changed; refreshed.";
 
-/// The service's refusal of a start, with a stale one said as the refresh that follows it.
-pub fn start_error(error: String) -> String {
+/// The service's refusal as the page says it: one for a revision the task has left behind is
+/// said as the refresh that follows every command.
+pub fn refusal(error: String) -> String {
     match error.as_str() {
-        "stale or inactive start request" | "revision conflict" => CHANGED.into(),
+        "stale or inactive start request"
+        | "revision conflict"
+        | "unknown schedule or stale revision" => CHANGED.into(),
         _ => error,
     }
 }

@@ -19,7 +19,7 @@ use larch_app::task::{
 };
 use larch_task::graph::NodeKind;
 use larch_task::schedule::{CatchUp, Overlap, Schedule};
-use larch_task::types::RunStatus;
+use larch_task::types::{RunState, RunStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 struct Snapshot(Result<Vec<Record>, String>);
@@ -468,7 +468,7 @@ fn send_then(
         },
         move |s, error, cx| {
             s.task_busy.answered(&failed, s.task_request);
-            s.say(error);
+            s.say(crate::tasks_model::refusal(error));
             refresh(s, cx);
         },
     );
@@ -963,8 +963,7 @@ fn start_new(
             service.start_steps(&run_id, &begin, reply.revision)
         } else {
             service.start_goal(&run_id, &begin, reply.revision)
-        }
-        .map_err(crate::tasks_model::start_error)?;
+        }?;
         Ok(())
     };
     send_then(s, key, cx, call, then);
@@ -988,8 +987,7 @@ fn start(s: &mut Ecl, record: Record, cx: &mut Context<Ecl>) {
         match kind {
             Start::Steps => service.start_steps(&record.id, &command_id, record.revision),
             Start::Goal => service.start_goal(&record.id, &command_id, record.revision),
-        }
-        .map_err(crate::tasks_model::start_error)?;
+        }?;
         Ok(())
     });
 }
@@ -1070,9 +1068,42 @@ fn control(s: &mut Ecl, record: Record, action: Control, cx: &mut Context<Ecl>) 
         control,
     };
     send(s, request.run_id, cx, move |app| {
-        app.task_service()?.control(command)?;
-        Ok(())
+        let service = app.task_service()?;
+        let send = |command| service.control(command).map(drop);
+        if command.control == TaskControl::Cancel {
+            stop(command, send, |id| service.run(id))
+        } else {
+            send(command)
+        }
     });
+}
+
+/// How often a Stop the run moved past is sent again.
+const STOP_TRIES: usize = 3;
+
+/// Stop a run that goes on while the user presses Stop: every step start, step end and tool call
+/// moves its revision, and the service refuses a command for any but the current one. So read the
+/// run again and resend, unless it has ended by itself.
+fn stop(
+    mut command: TaskCommand,
+    send: impl Fn(TaskCommand) -> Result<(), String>,
+    read: impl Fn(&str) -> Result<Option<RunState>, String>,
+) -> Result<(), String> {
+    for _ in 0..STOP_TRIES {
+        match send(command.clone()) {
+            Err(e) if e == "revision conflict" => {}
+            answered => return answered,
+        }
+        let run = read(&command.run_id)?.ok_or("This task is gone.")?;
+        if run.status.terminal() {
+            return Ok(());
+        }
+        command.expected_revision = run.revision;
+    }
+    send(command).map_err(|e| match e.as_str() {
+        "revision conflict" => "This task is still going. Press Stop again.".into(),
+        _ => e,
+    })
 }
 
 /// A committed event in words; events carry no step, so these stay general.
@@ -3631,6 +3662,65 @@ mod tests {
         let day = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
         let start = day_start(&santiago, day).unwrap().with_timezone(&santiago);
         assert_eq!((start.date_naive(), start.time()), (day, NaiveTime::MIN));
+    }
+
+    /// A run whose steps and tool calls move its revision `moves` times, once after each read,
+    /// answers Stop as the service does; says how often it was sent and whether it stopped.
+    fn stop_a_moving_run(moves: u32, ends: bool) -> (Result<(), String>, u32, bool) {
+        use larch_task::types::{Command, CommandEnvelope, WorkflowDefinition};
+        let definition: WorkflowDefinition = serde_json::from_value(serde_json::json!({
+            "version": 1, "goal": "Find evidence", "planning_policy": "initial",
+            "grants": ["mcp.web"],
+        }))
+        .unwrap();
+        let run = std::cell::RefCell::new(RunState::new("run".into(), definition).unwrap());
+        // The page saw revision 0; a tool call has moved the run since.
+        run.borrow_mut().revision = 1;
+        let (sent, moved) = (std::cell::Cell::new(0), std::cell::Cell::new(1));
+        let command = TaskCommand {
+            version: TASK_API_VERSION,
+            run_id: "run".into(),
+            command_id: "stop".into(),
+            expected_revision: 0,
+            control: TaskControl::Cancel,
+        };
+        let send = |c: TaskCommand| {
+            sent.set(sent.get() + 1);
+            let envelope = CommandEnvelope {
+                id: c.command_id,
+                expected_revision: c.expected_revision,
+                command: Command::Cancel,
+            };
+            let (next, _, _) = larch_task::reducer::apply(&run.borrow(), &envelope)?;
+            *run.borrow_mut() = next;
+            Ok(())
+        };
+        let read = |_: &str| {
+            if ends {
+                run.borrow_mut().status = RunStatus::Succeeded;
+            }
+            let shown = run.borrow().clone();
+            if moved.get() < moves {
+                moved.set(moved.get() + 1);
+                run.borrow_mut().revision += 1;
+            }
+            Ok(Some(shown))
+        };
+        let answer = stop(command, send, read);
+        let stopped = run.borrow().status == RunStatus::Cancelled;
+        (answer, sent.get(), stopped)
+    }
+
+    #[test]
+    fn stop_follows_a_run_that_moves_on() {
+        assert_eq!(stop_a_moving_run(1, false), (Ok(()), 2, true));
+        assert_eq!(stop_a_moving_run(3, false), (Ok(()), 4, true));
+        // Past its tries it says the task goes on, rather than that it was stopped.
+        let (answer, sent, stopped) = stop_a_moving_run(9, false);
+        assert!(answer.unwrap_err().contains("still going"));
+        assert_eq!((sent, stopped), (4, false));
+        // A run that ended by itself needs no Stop.
+        assert_eq!(stop_a_moving_run(1, true), (Ok(()), 1, false));
     }
 
     #[test]
