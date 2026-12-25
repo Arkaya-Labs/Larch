@@ -99,13 +99,22 @@ pub enum BlockState {
     Missed,
 }
 
-/// An occurrence at `at` with the run it started, if any (both in unix seconds).
-pub fn block_state(enabled: bool, at: i64, now: i64, run_status: Option<&str>) -> BlockState {
+/// An occurrence at `at` with the run it started, if any (all in unix seconds). `owed` is the
+/// first past one the service still owes a run: its worker makes runs only between steps, so one
+/// that comes due under a long step is still to come.
+pub fn block_state(
+    enabled: bool,
+    at: i64,
+    now: i64,
+    owed: Option<i64>,
+    run_status: Option<&str>,
+) -> BlockState {
+    let past = at <= now && !(enabled && owed.is_some_and(|first| at >= first));
     match run_status {
         Some("succeeded") => BlockState::Ran,
         Some("failed" | "cancelled") => BlockState::Stopped,
         Some(_) => BlockState::Running,
-        None if at <= now => BlockState::Missed,
+        None if past => BlockState::Missed,
         None if enabled => BlockState::Upcoming,
         None => BlockState::Paused,
     }

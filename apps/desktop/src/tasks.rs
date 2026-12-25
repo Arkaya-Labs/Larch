@@ -18,7 +18,7 @@ use larch_app::task::{
     TaskSection,
 };
 use larch_task::graph::NodeKind;
-use larch_task::schedule::{CatchUp, Overlap, Schedule};
+use larch_task::schedule::{CatchUp, Overlap, Policy, Schedule};
 use larch_task::types::{RunState, RunStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -268,17 +268,20 @@ fn until(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     }
 }
 
+/// When the schedule is next due: past while its run waits for the service's worker.
+fn next_due(item: &ScheduledRecord) -> Option<DateTime<Utc>> {
+    let due = DateTime::parse_from_rfc3339(item.next_due.as_deref()?).ok()?;
+    Some(due.with_timezone(&Utc))
+}
+
 /// When the schedule next runs, or that it is off.
 fn next_label(item: &ScheduledRecord) -> String {
     if !item.enabled {
         return "off".into();
     }
-    item.next_due
-        .as_deref()
-        .and_then(|d| DateTime::parse_from_rfc3339(d).ok())
-        .map_or("nothing due".into(), |d| {
-            format!("next {}", until(d.with_timezone(&Utc), Utc::now()))
-        })
+    next_due(item).map_or("nothing due".into(), |at| {
+        format!("next {}", until(at, Utc::now()))
+    })
 }
 
 pub fn refresh(s: &mut Ecl, cx: &mut Context<Ecl>) {
@@ -413,7 +416,7 @@ fn scheduled(item: larch_app::task::ScheduledCard) -> ScheduledRecord {
 }
 
 /// What a missed occurrence and an overlapping one do, in words: one exhaustive match each.
-pub(crate) fn policy_labels(policy: &larch_task::schedule::Policy) -> (String, String) {
+pub(crate) fn policy_labels(policy: &Policy) -> (String, String) {
     let catch_up = match policy.catch_up {
         CatchUp::Latest => "Run the latest one".into(),
         CatchUp::All { max } => format!("Run each one, up to {max}"),
@@ -1275,14 +1278,7 @@ pub fn chips(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Vec<AnyElement> {
         let next = schedules
             .iter()
             .filter(|x| x.enabled)
-            .filter_map(|x| {
-                Some((
-                    DateTime::parse_from_rfc3339(x.next_due.as_deref()?)
-                        .ok()?
-                        .with_timezone(&Utc),
-                    x,
-                ))
-            })
+            .filter_map(|x| Some((next_due(x)?, x)))
             .min_by_key(|(at, _)| *at);
         if let Some((at, x)) = next {
             out.push(pill(format!(
@@ -2443,12 +2439,13 @@ fn blocks(s: &Ecl, first: NaiveDate, days: i64) -> Vec<Block> {
     ) else {
         return Vec::new();
     };
-    let now = Utc::now().timestamp();
+    let now = Utc::now();
     let mut blocks = Vec::new();
     for item in s.tasks.schedules() {
-        let Some((rule, _)) = s.task_rules.get(&item.id) else {
+        let Some((rule, policy)) = s.task_rules.get(&item.id) else {
             continue;
         };
+        let owed = owed(rule, policy, next_due(item), now);
         let runs = s.tasks.runs_of(&item.id);
         let ran: Vec<i64> = runs
             .iter()
@@ -2470,7 +2467,8 @@ fn blocks(s: &Ecl, first: NaiveDate, days: i64) -> Vec<Block> {
                 state: crate::tasks_model::block_state(
                     item.enabled,
                     at,
-                    now,
+                    now.timestamp(),
+                    owed,
                     run.map(|r| r.status.as_str()),
                 ),
             });
@@ -2512,6 +2510,24 @@ fn occurrences(rule: &Schedule, ran: &[i64], from: DateTime<Utc>, to: DateTime<U
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// The first past occurrence (in unix seconds) the service will still make a run for, given when
+/// the rule is `next_due`: none too old for the policy, and only the newest unless it queues or
+/// runs each one.
+fn owed(
+    rule: &Schedule,
+    policy: &Policy,
+    next_due: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<i64> {
+    let fresh = now - chrono::Duration::seconds(policy.freshness_seconds.into());
+    let first = next_due?.max(fresh);
+    let first = match (policy.overlap, policy.catch_up) {
+        (Overlap::Queue { .. } | Overlap::Parallel { .. }, CatchUp::All { .. }) => first,
+        _ => rule.latest_at_or_before(now).ok()??.max(first),
+    };
+    Some(first.timestamp())
 }
 
 /// A block's wash, text, edge and whether its edge is dashed (still to come).
@@ -3859,5 +3875,40 @@ mod tests {
             occurrences(&rule, &[], at(13, 0), at(15, 0)),
             [at(14, 7).timestamp()]
         );
+    }
+
+    /// A run that is late because the one worker is busy is still to come. After days with no
+    /// model loaded only the newest one is, and none older than the policy starts.
+    #[test]
+    fn a_late_run_is_owed_until_the_service_has_dealt_with_it() {
+        let at = |d, h| {
+            let day = NaiveDate::from_ymd_opt(2026, 11, d).unwrap();
+            day.and_hms_opt(h, 0, 0).unwrap().and_utc()
+        };
+        let rule = calendar_rule(
+            None,
+            Some(chrono_tz::UTC),
+            at(9, 0),
+            NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+            larch_task::schedule::EVERY_DAY,
+        )
+        .unwrap();
+        let latest = Policy::default();
+        let owes = |policy: &Policy, due, now| owed(&rule, policy, Some(due), now);
+        let nine = |d| Some(at(d, 9).timestamp());
+        assert_eq!(owes(&latest, at(13, 9), at(13, 10)), nine(13));
+        assert_eq!(owes(&latest, at(10, 9), at(13, 10)), nine(13));
+        assert!(owes(&latest, at(14, 9), at(13, 10)) > nine(13), "it ran");
+        let each = Policy {
+            overlap: Overlap::Queue { max_queued: 5 },
+            catch_up: CatchUp::All { max: 5 },
+            freshness_seconds: 3 * 86_400,
+        };
+        assert_eq!(owes(&each, at(11, 9), at(13, 10)), nine(11));
+        assert_eq!(
+            owes(&each, at(9, 9), at(13, 10)),
+            Some(at(10, 10).timestamp())
+        );
+        assert_eq!(owed(&rule, &latest, None, at(13, 10)), None);
     }
 }

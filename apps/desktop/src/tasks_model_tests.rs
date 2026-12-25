@@ -893,25 +893,19 @@ fn the_center_opens_the_selected_run_or_the_tabs_first_and_a_schedules_runs_newe
 #[test]
 fn a_calendar_block_shows_its_run_or_whether_it_is_still_to_come() {
     use tasks_model::block_state;
-    assert_eq!(
-        block_state(true, 10, 20, Some("succeeded")),
-        BlockState::Ran
-    );
-    assert_eq!(
-        block_state(true, 10, 20, Some("failed")),
-        BlockState::Stopped
-    );
-    assert_eq!(
-        block_state(false, 10, 20, Some("cancelled")),
-        BlockState::Stopped
-    );
-    assert_eq!(
-        block_state(true, 10, 20, Some("waiting")),
-        BlockState::Running
-    );
-    assert_eq!(block_state(true, 10, 20, None), BlockState::Missed);
-    assert_eq!(block_state(true, 30, 20, None), BlockState::Upcoming);
-    assert_eq!(block_state(false, 30, 20, None), BlockState::Paused);
+    let state = |enabled, at, run| block_state(enabled, at, 20, None, run);
+    assert_eq!(state(true, 10, Some("succeeded")), BlockState::Ran);
+    assert_eq!(state(true, 10, Some("failed")), BlockState::Stopped);
+    assert_eq!(state(false, 10, Some("cancelled")), BlockState::Stopped);
+    assert_eq!(state(true, 10, Some("waiting")), BlockState::Running);
+    assert_eq!(state(true, 10, None), BlockState::Missed);
+    assert_eq!(state(true, 30, None), BlockState::Upcoming);
+    assert_eq!(state(false, 30, None), BlockState::Paused);
+    // Due at 15 and behind a step still running at 20: late, not missed.
+    let late = |enabled, at| block_state(enabled, at, 20, Some(15), None);
+    assert_eq!(late(true, 15), BlockState::Upcoming);
+    assert_eq!(late(true, 14), BlockState::Missed);
+    assert_eq!(late(false, 15), BlockState::Missed, "off starts nothing");
 }
 
 #[test]
