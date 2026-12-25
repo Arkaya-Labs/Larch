@@ -145,8 +145,7 @@ fn unsupported(what: impl fmt::Display) -> GrammarError {
     GrammarError::Unsupported(what.to_string())
 }
 
-/// A schema and the ones it is an alternative or the `$ref` target of, itself first: all of them
-/// hold for the value.
+/// A schema and the ones it is an alternative of, itself first: all of them hold for the value.
 type Layers<'a> = [&'a Map<String, Value>];
 
 /// The first layer's `key`.
@@ -177,7 +176,9 @@ fn value(
             .and_then(|p| root.pointer(p).or_else(|| root.pointer(&unescape(p)?)))
             .ok_or_else(|| unsupported(format!("$ref {r}")))?;
         refs.push(r.into());
-        let out = value(target, &layers, root, refs);
+        // Not what stands beside the `$ref`: an XML tool call's grammar points one at each argument
+        // from inside the tool's whole schema, whose `properties` and `required` are not the argument's.
+        let out = value(target, beside, root, refs);
         refs.pop();
         return out;
     }
@@ -252,7 +253,11 @@ fn typed(
             let has = |k: &str| {
                 (o.iter()).any(|o| o.get("properties").is_some_and(|p| p.get(k).is_some()))
             };
-            if let Some(k) = required.iter().filter(|_| listed).find(|k| !has(k)) {
+            // A name that only an alternative without properties asks for just narrows the value.
+            let asked = (o.iter().filter(|o| o.get("properties").is_some()))
+                .filter_map(|o| o.get("required")?.as_array())
+                .flatten();
+            if let Some(k) = asked.filter_map(Value::as_str).find(|k| !has(k)) {
                 return Err(unsupported(format!("required {k} has no property")));
             }
             if props.is_empty() {
@@ -919,11 +924,19 @@ mod tests {
             &[r#""a""#],
             &["null"],
         );
+        // A name no schema lists narrows nothing, and is no reason to refuse the schema.
         schema_ok(
-            json!({"$defs": {"o": {"type": "object", "properties": props}},
-                   "$ref": "#/$defs/o", "required": ["y"]}),
-            &[r#"{"y":1}"#],
-            &["{}"],
+            json!({"properties": {"x": {"type": "string"}},
+                   "anyOf": [{"required": ["x"]}, {"required": ["elsewhere"]}]}),
+            &[r#"{"x":"a"}"#, "{}"],
+            &["3"],
+        );
+        // What stands beside a `$ref` is not its target's.
+        schema_ok(
+            json!({"$defs": {"o": {"type": "object"}}, "$ref": "#/$defs/o",
+                   "properties": props, "required": ["y"]}),
+            &["{}", r#"{"z":1}"#],
+            &["3"],
         );
     }
 
