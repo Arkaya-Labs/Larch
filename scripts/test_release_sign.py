@@ -1,6 +1,7 @@
 """Tests for scripts/release-sign: python3 -m unittest scripts/test_release_sign.py -v"""
 
 import argparse
+import base64
 import contextlib
 import hashlib
 import importlib.machinery
@@ -91,6 +92,11 @@ class FakeGitHub:
         if path == "releases/7" and method == "PATCH":
             self.release.update(body)
             return self.release
+        if path.startswith("contents/") and path.endswith(".json?ref=channels"):
+            name = path.removeprefix("contents/").removesuffix("?ref=channels")
+            if name not in self.channels:
+                raise urllib.error.HTTPError(path, 404, "Not Found", {}, None)
+            return {"content": base64.encodebytes(self.channels[name].encode()).decode()}
         if path == "git/ref/heads/channels":
             if not self.ref:
                 raise urllib.error.HTTPError(path, 404, "Not Found", {}, None)
@@ -137,7 +143,7 @@ class MacOnly(unittest.TestCase):
             temp = pathlib.Path(temp)
             key = temp / "primary.key"
             key.write_text("secret")
-            args = argparse.Namespace(version=V, channel="stable", gate_record=None, secret_key=key)
+            args = argparse.Namespace(version=V, channel="stable", replace=False, allow_older=False, gate_record=None, secret_key=key)
             rs.candidate(args)
             pointer = json.loads(gh.channels["candidate.json"])
             self.assertEqual(list(pointer["setup"]), ["aarch64-apple-darwin"])
@@ -168,7 +174,7 @@ class MacOnly(unittest.TestCase):
         base = {"cpu-m8", "clean-windows", "gpu-update-open-app"}
         with tempfile.TemporaryDirectory() as temp:
             temp = pathlib.Path(temp)
-            args = argparse.Namespace(version=V, channel="stable", gate_record=gate_record(temp / "a.md", base | {"cuda-5070ti"}))
+            args = argparse.Namespace(version=V, channel="stable", replace=False, allow_older=False, gate_record=gate_record(temp / "a.md", base | {"cuda-5070ti"}))
             self.assertEqual(rs.gates(args, targets)[1], ["cpu", "cuda"])
             args.gate_record = gate_record(temp / "b.md", base | {"cuda-4060", "cuda-3050"})
             self.assertEqual(rs.gates(args, targets)[1], ["cpu"])
@@ -179,7 +185,7 @@ class MacOnly(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, signing(gh):
             key = pathlib.Path(temp) / "primary.key"
             key.write_text("secret")
-            args = argparse.Namespace(version=V, channel="stable", gate_record=None, secret_key=key)
+            args = argparse.Namespace(version=V, channel="stable", replace=False, allow_older=False, gate_record=None, secret_key=key)
             with self.assertRaisesRegex(ValueError, "disk image differs"):
                 rs.candidate(args)
             self.assertNotIn("candidate.json", gh.channels)
@@ -193,7 +199,7 @@ class Shipped(unittest.TestCase):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as temp, signing(gh):
                 key = pathlib.Path(temp) / "primary.key"
                 key.write_text("secret")
-                args = argparse.Namespace(version=V, channel="stable", gate_record=None, secret_key=key)
+                args = argparse.Namespace(version=V, channel="stable", replace=False, allow_older=False, gate_record=None, secret_key=key)
                 with self.assertRaisesRegex(ValueError, "installer window differs"):
                     rs.candidate(args)
                 self.assertNotIn("candidate.json", gh.channels)
@@ -274,7 +280,7 @@ class CandidateThenPublish(unittest.TestCase):
             temp = pathlib.Path(temp)
             key = temp / "primary.key"
             key.write_text("secret")
-            args = argparse.Namespace(version=V, channel="stable", gate_record=None, secret_key=key)
+            args = argparse.Namespace(version=V, channel="stable", replace=False, allow_older=False, gate_record=None, secret_key=key)
 
             rs.candidate(args)
             self.assertEqual((gh.release["draft"], gh.release["prerelease"]), (False, True))
@@ -323,7 +329,7 @@ class CutOff(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.temp = pathlib.Path(temp.name)
         (self.temp / "primary.key").write_text("secret")
-        self.args = argparse.Namespace(version=V, channel="stable", secret_key=self.temp / "primary.key",
+        self.args = argparse.Namespace(version=V, channel="stable", replace=False, allow_older=False, secret_key=self.temp / "primary.key",
                                        gate_record=gate_record(self.temp / "gates.md", {"cpu-m8", "clean-windows", "clean-linux", "clean-macos"}))
         self.gh = FakeGitHub()
         self.enterContext(signing(self.gh))
@@ -346,6 +352,38 @@ class CutOff(unittest.TestCase):
         final = json.loads(self.gh.asset("manifest.json"))
         self.assertEqual((final["channel"], final["gated"]), ("stable", ["cpu"]))
         self.assertFalse(self.gh.release["prerelease"])
+
+    def test_a_version_is_signed_again_with_other_files_only_on_request(self):
+        rs.candidate(self.args)
+        rs.candidate(self.args)  # the same files: a re-run
+        first = self.gh.channels["candidate.json"]
+        # The version is built again from another commit: a new draft of the same tag.
+        self.gh.release.update(draft=True, prerelease=False)
+        manifest = json.loads(self.gh.asset("manifest.json"))
+        name = f"cli-x86_64-unknown-linux-gnu-cpu-{V}.tar.zst"
+        manifest["components"]["cli"]["x86_64-unknown-linux-gnu-cpu"] = self.gh.archive(name, b"another build", [])
+        self.gh.add("manifest.json", json.dumps(manifest).encode())
+        with self.assertRaisesRegex(ValueError, "already serves 1.2.3 with a different manifest.*--replace"):
+            rs.candidate(self.args)
+        self.assertEqual((self.gh.channels["candidate.json"], self.gh.release["draft"]), (first, True))
+        self.args.replace = True
+        rs.candidate(self.args)
+        self.assertNotEqual(self.gh.channels["candidate.json"], first)
+
+    def test_a_channel_moves_back_to_an_older_version_only_on_request(self):
+        newer = json.dumps({"schema": 1, "version": "1.10.0", "manifest_sha256": "0" * 64})
+        self.gh.channels.update({"candidate.json": newer, "stable.json": newer})
+        assets = list(self.gh.release["assets"])
+        for command, channel in ((rs.candidate, "candidate.json"), (rs.publish, "stable.json")):
+            self.args.allow_older = False
+            with self.subTest(channel=channel):
+                with self.assertRaisesRegex(ValueError, "already serves 1.10.0; --allow-older"):
+                    command(self.args)
+                self.assertEqual((self.gh.channels[channel], self.gh.release["assets"]), (newer, assets))
+                self.args.allow_older = True
+                command(self.args)
+                self.assertEqual(json.loads(self.gh.channels[channel])["version"], V)
+                assets = list(self.gh.release["assets"])
 
     def test_a_half_uploaded_manifest_counts_as_missing(self):
         rs.candidate(self.args)

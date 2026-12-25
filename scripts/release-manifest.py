@@ -42,6 +42,12 @@ def valid_version(value):
     return all(int(v) <= 2**64 - 1 for v in core.split(".")) and not any(p.isdigit() and len(p) > 1 and p.startswith("0") for p in pre.split("."))
 
 
+def version_order(value):
+    """Sort key of a valid_version() string in semver order: a prerelease comes before its release."""
+    core, _, pre = value.partition("-")
+    return [int(v) for v in core.split(".")], not pre, [(not p.isdigit(), int(p) if p.isdigit() else p) for p in pre.split(".")]
+
+
 def run(*args, **kwargs):
     """Treat a native tool failure as a release failure."""
     return subprocess.run([str(a) for a in args], check=True, **kwargs)
