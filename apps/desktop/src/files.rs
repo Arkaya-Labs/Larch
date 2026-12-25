@@ -1,8 +1,9 @@
 //! The files of a chat, shown beside it: which ones it has (what the agent wrote and what the user
 //! attached) and one of them, read for the panel. A file is read only when it is opened, off the
 //! UI thread, and one is held at a time; its lines are drawn as they scroll into view. A small text file can be
-//! edited in place and saved; nothing else here writes. Lines selected in a file, or a box drawn
-//! on a picture, can be added to the next message.
+//! edited in place and saved, and an edit the app quits under is kept in the data folder; nothing
+//! else here writes. Lines selected in a file, or a box drawn on a picture, can be added to the
+//! next message.
 // ponytail: no syntax colours and no file watcher. An open file is read again when a write_file
 // ends or the window comes forward; colours need a highlighter, which the app does not carry yet.
 
@@ -1009,7 +1010,8 @@ impl Ecl {
                 && let Some(d) = document(&docs, &attached, &path)
             {
                 let (lines, widest) = lines_of(&d.text);
-                shown.extracted = true;
+                // The document's whole text, however little of the file itself was read.
+                (shown.extracted, shown.cut) = (true, false);
                 shown.body = Body::Text {
                     lines: Arc::new(lines),
                     widest,
@@ -2337,7 +2339,8 @@ mod tests {
     }
 
     /// A PDF attached to a chat opens in the panel as the text the core read from it, not as its
-    /// bytes, though its first 8 KB hold no zero byte.
+    /// bytes, though its first 8 KB hold no zero byte; and as the whole of it, though the file is
+    /// larger than the panel reads.
     #[gpui::test]
     fn an_attached_pdf_shows_its_text(cx: &mut gpui::TestAppContext) {
         let dir = std::env::temp_dir().join(format!("larch-file-pdf-{}", std::process::id()));
@@ -2360,13 +2363,15 @@ mod tests {
         cx.run_until_parked();
         app.update_in(cx, |s, _, _| {
             let shown = s.file.shown.as_ref().expect("the file was read");
-            assert!(shown.extracted);
+            assert!(shown.extracted && !shown.cut);
+            assert!(shown.bytes > MAX_TEXT as u64);
             assert_eq!(shown.text().unwrap().trim(), "Rent is five dollars");
         });
-        std::fs::remove_dir_all(&dir).unwrap();
+        // The core may still hold a file of its own open, which Windows does not delete.
+        std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A PDF of one page with `line` on it.
+    /// A PDF of one page with `line` on it, larger than `MAX_TEXT`.
     fn one_page_pdf(line: &str) -> Vec<u8> {
         let stream = format!("BT /F1 12 Tf 72 720 Td ({line}) Tj ET");
         let objects = [
@@ -2387,6 +2392,7 @@ mod tests {
             table += &format!("{:010} 00000 n \n", out.len());
             out += &format!("{} 0 obj\n{o}\nendobj\n", i + 1);
         }
+        out += &format!("%{}\n", "x".repeat(MAX_TEXT));
         let xref = out.len();
         out += &format!(
             "xref\n0 6\n{table}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
@@ -2878,7 +2884,7 @@ mod tests {
         keep_unsaved(&data, &format!("/w/{}.txt", "é".repeat(120)), "x").unwrap();
         let long = unsaved_edit(&data).unwrap();
         assert_eq!(long.extension().and_then(|e| e.to_str()), Some("txt"));
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Reload asks before it replaces what was typed, and a file that can no longer be read

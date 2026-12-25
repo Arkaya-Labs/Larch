@@ -547,7 +547,7 @@ mod tests {
         });
         cx.run_until_parked();
         app.update_in(cx, |s, _, _| assert!(s.chips.is_empty()));
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// Pictures dropped together join in the order they were dropped, whichever is read first,
@@ -573,7 +573,7 @@ mod tests {
             let got: Vec<String> = s.chips.iter().map(|c| c.reference.clone()).collect();
             assert_eq!(got, want);
         });
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// One file that cannot be attached does not hide those that were: the chat's agent may read
@@ -609,6 +609,6 @@ mod tests {
                     .is_some_and(|t| t.text.contains("gone.txt"))
             );
         });
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
 }
