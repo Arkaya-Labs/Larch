@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
+use larch_setup::command::stop;
 use serde_json::Value;
 
 /// Set on the child: there this program is larch-setup itself, with no window.
@@ -13,32 +14,48 @@ pub const ENGINE: &str = "LARCH_SETUP_ENGINE";
 
 /// What a running command sends the window.
 pub enum Msg {
-    /// One progress line: `download`, `unpack`, `apply` or `gpu_failed`.
+    /// One progress line: `download`, `unpack`, `apply`, `gpu_failed` or `warning`.
     Event(Value),
     /// The command's result, or why it failed.
     Done(Result<Value, Failure>),
 }
 
 /// A failed command, as the window shows it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Failure {
     /// larch-setup's own message, or what the child left on stderr.
     pub message: String,
-    /// Larch is running, so setup could not change it.
+    /// The installation is in use, so setup could not change it.
     pub busy: bool,
+    /// With `busy`: by another larch-setup, not by Larch.
+    pub setup: bool,
+    /// Larch was removed all the same; the message names the data that could not be deleted.
+    pub removed: bool,
 }
 
 impl Failure {
-    fn new(message: impl ToString) -> Failure {
+    /// A failure with nothing more to say than its message.
+    pub fn new(message: impl ToString) -> Failure {
         Failure {
             message: message.to_string(),
-            busy: false,
+            ..Default::default()
         }
+    }
+
+    /// The failure larch-setup's `error` line describes; None for any other line.
+    fn read(line: &Value) -> Option<Failure> {
+        let flag = |key: &str| line[key].as_bool().unwrap_or(false);
+        (line["event"] == "error").then(|| Failure {
+            message: line["message"].as_str().unwrap_or_default().to_owned(),
+            busy: flag("busy"),
+            setup: flag("setup"),
+            removed: flag("removed"),
+        })
     }
 }
 
-/// The commands running now, so quitting the window stops them: larch-setup's recovery undoes a
-/// transaction cut short the next time it runs.
+/// The commands running now, so quitting the window stops them: larch-setup's recovery finishes or
+/// undoes a transaction cut short the next time it runs.
 static RUNNING: Mutex<Vec<Arc<Mutex<Child>>>> = Mutex::new(Vec::new());
 
 /// Whether a command is running now.
@@ -50,8 +67,7 @@ pub fn busy() -> bool {
 pub fn stop_all() {
     let running = std::mem::take(&mut *RUNNING.lock().unwrap_or_else(|e| e.into_inner()));
     for child in running {
-        // Best effort: a child that already exited has nothing to stop.
-        let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+        stop(&mut child.lock().unwrap_or_else(|e| e.into_inner()));
     }
 }
 
@@ -104,7 +120,7 @@ fn run_inner(args: Vec<String>, send: &impl Fn(Msg) -> bool) -> Result<Value, Fa
     let lock = || child.lock().unwrap_or_else(|e| e.into_inner());
     if read.is_err() {
         // setup must not go on installing behind a window that stopped listening.
-        let _ = lock().kill();
+        stop(&mut lock());
     }
     let status = lock().wait().map_err(Failure::new);
     RUNNING
@@ -117,17 +133,31 @@ fn run_inner(args: Vec<String>, send: &impl Fn(Msg) -> bool) -> Result<Value, Fa
         .join()
         .map_err(|_| Failure::new("the setup log reader stopped"))?
         .map_err(Failure::new)?;
-    if status.success() {
+    if let Some(failure) = Failure::read(&last) {
+        Err(failure)
+    } else if status.success() {
         Ok(last)
-    } else if last["event"] == "error" {
-        Err(Failure {
-            message: last["message"].as_str().unwrap_or_default().to_owned(),
-            busy: last["busy"].as_bool().unwrap_or(false),
-        })
     } else {
         let line = log.lines().last().map(String::from);
         Err(Failure::new(
             line.unwrap_or_else(|| format!("setup exited with {status}")),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `error` line of larch-setup's `main`, field by field; no other line is a failure.
+    #[test]
+    fn an_error_line_reads_as_a_failure() {
+        let line = serde_json::json!({"event": "error", "message": "m", "busy": true, "setup": true,
+            "removed": false});
+        let failure = Failure::read(&line).unwrap();
+        assert!(failure.busy && failure.setup && !failure.removed);
+        assert_eq!(failure.message, "m");
+        assert_eq!(Failure::read(&serde_json::json!({"event": "apply"})), None);
+        assert_eq!(Failure::read(&Value::Null), None);
     }
 }

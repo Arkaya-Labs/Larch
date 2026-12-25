@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use futures::StreamExt;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, PromptLevel, Render, SharedString, StatefulInteractiveElement, Styled, Window,
-    WindowAppearance, div, prelude::FluentBuilder,
+    ParentElement, PromptLevel, Render, Rgba, SharedString, StatefulInteractiveElement, Styled,
+    Window, WindowAppearance, div, prelude::FluentBuilder,
 };
 use larch_setup::UpdateCheck;
 use larch_setup::detect::Gpu;
@@ -33,8 +33,17 @@ pub struct Plan {
     version: String,
     flavour: String,
     gpu: Option<Gpu>,
+    /// Why setup chose this build.
+    #[serde(default)]
+    why: String,
+    /// The memory models get on the graphics it runs on, in bytes; 0 on the processor.
+    #[serde(default)]
+    gpu_memory: u64,
     #[serde(default)]
     components: BTreeMap<String, Sizes>,
+    /// The components in the order they download in.
+    #[serde(default)]
+    order: Vec<String>,
     download: u64,
     required: u64,
     free: u64,
@@ -43,6 +52,9 @@ pub struct Plan {
     data_size: u64,
     #[serde(default)]
     models: Vec<CatalogModel>,
+    /// The file of the model to offer first; None when none of them suits these graphics.
+    #[serde(default)]
+    first_model: Option<String>,
 }
 
 /// One component's compressed download and unpacked size, in bytes.
@@ -116,9 +128,53 @@ struct Run {
     at: usize,
     /// The GPU check failed: setup put everything back, and the processor build is offered.
     gpu_failed: bool,
+    /// What setup said about a change that went through, for the last screen.
+    warnings: Vec<String>,
 }
 
 impl Run {
+    /// The rows of `args`, in the order setup works through them: a download for each component of
+    /// `plan`, the transaction, then the first model.
+    fn new(args: &[String], plan: Option<&Plan>, model: Option<&CatalogModel>) -> Run {
+        let mut names: Vec<&String> = Vec::new();
+        if let Some(p) = plan {
+            names.extend(p.order.iter().filter(|c| p.components.contains_key(*c)));
+            names.extend(p.components.keys().filter(|c| !p.order.contains(c)));
+        }
+        let mut tasks: Vec<Task> = (names.into_iter())
+            .map(|c| Task {
+                id: c.clone(),
+                label: format!("Download {}", part_name(c)),
+                total: plan.map_or(0, |p| p.components[c].download) as f64,
+                done: 0.,
+            })
+            .collect();
+        tasks.push(Task {
+            id: "apply".into(),
+            label: if args[0] == "uninstall" {
+                "Remove Larch"
+            } else {
+                "Install and check"
+            }
+            .into(),
+            // The transaction is weighed as a small share of the download.
+            total: (plan.map_or(0, |p| p.download) as f64 * 0.08).max(1.),
+            done: 0.,
+        });
+        if let Some(m) = model {
+            tasks.push(Task {
+                id: "model".into(),
+                label: format!("Download {}", m.display),
+                total: m.size as f64,
+                done: 0.,
+            });
+        }
+        Run {
+            tasks,
+            ..Default::default()
+        }
+    }
+
     /// Marks `id` as `done` of `total` (0 keeps its total), and every row before it finished.
     fn step(&mut self, id: &str, done: f64, total: f64) {
         let Some(k) = self.tasks.iter().position(|t| t.id == id) else {
@@ -147,7 +203,7 @@ impl Run {
 #[derive(Clone, Debug)]
 enum Retry {
     Boot,
-    Apply(Vec<String>, Box<Plan>, Option<CatalogModel>),
+    Apply(Vec<String>, Box<Plan>, Option<Box<CatalogModel>>),
     /// The processor build, after the GPU check failed: its plan, then the review.
     Cpu(Vec<String>),
     Uninstall,
@@ -204,6 +260,8 @@ pub struct Setup {
     /// A dry run is in flight: the button that started it says Checking.
     checking: bool,
     uninstalling: bool,
+    /// Setup is settling a change that was stopped, before anything else.
+    recovering: bool,
     dark: bool,
     /// The licenses page is open over the current screen.
     licenses: bool,
@@ -232,7 +290,10 @@ impl Setup {
             let answer = window.prompt(
                 PromptLevel::Warning,
                 "Larch Setup is still working.",
-                Some("Closing stops it now. Setup undoes an unfinished install the next time it runs."),
+                Some(
+                    "Closing stops it now. The next time setup runs, it finishes or undoes what was \
+                     started.",
+                ),
                 &["Stop and close", "Keep going"],
                 cx,
             );
@@ -261,6 +322,7 @@ impl Setup {
             run: Run::default(),
             checking: false,
             uninstalling,
+            recovering: false,
             dark: dark(window.appearance()),
             licenses: false,
         };
@@ -320,10 +382,8 @@ impl Setup {
         let args = args.iter().map(|a| a.to_string()).collect();
         self.call(args, cx, move |s, r, cx| {
             let r = r.and_then(|v| {
-                serde_json::from_value(v).map_err(|e| Failure {
-                    message: format!("setup's answer did not read: {e}"),
-                    busy: false,
-                })
+                serde_json::from_value(v)
+                    .map_err(|e| Failure::new(format!("setup's answer did not read: {e}")))
             });
             then(s, r, cx)
         });
@@ -337,6 +397,10 @@ impl Setup {
             Some("unpack") => self.run.step(component, f64::INFINITY, 0.),
             Some("apply") => self.run.step("apply", 0., 0.),
             Some("gpu_failed") => self.run.gpu_failed = true,
+            Some("warning") => {
+                let message = e["message"].as_str().unwrap_or_default();
+                self.run.warnings.push(message.to_owned());
+            }
             _ => {}
         }
     }
@@ -351,30 +415,42 @@ impl Setup {
 
     // ---------- the flows ----------
 
+    /// Reads what is installed, once a change an earlier run was stopped in is finished or undone:
+    /// until then the installed copy is neither the one from before nor the one from after it.
     fn boot(&mut self, cx: &mut Context<Self>) {
         self.screen = Screen::Loading;
-        self.call_as::<Option<Receipt>>(&["status"], cx, |s, r, cx| match r {
-            Ok(Some(receipt)) => {
-                s.receipt = Some(receipt);
-                if s.uninstalling {
-                    s.uninstalling = false;
-                    s.uninstall(cx);
-                } else {
-                    s.manage(cx);
-                }
-            }
-            Ok(None) => s.call_as::<Plan>(
-                &["install", "--cli", "--app", "--dry-run"],
-                cx,
-                |s, r, _| match r {
-                    Ok(plan) => {
-                        s.plan = Some(plan);
-                        s.screen = Screen::Choose;
+        self.recovering = larch_setup::cli::unfinished();
+        let command = if self.recovering { "recover" } else { "status" };
+        self.call_as::<Option<Receipt>>(&[command], cx, |s, r, cx| {
+            s.recovering &= r.is_err();
+            match r {
+                Ok(Some(receipt)) => {
+                    s.receipt = Some(receipt);
+                    if s.uninstalling {
+                        s.uninstalling = false;
+                        s.uninstall(cx);
+                    } else {
+                        s.manage(cx);
                     }
-                    Err(e) => s.failed(e, Some(Retry::Boot)),
-                },
-            ),
-            Err(e) => s.failed(e, Some(Retry::Boot)),
+                }
+                // The system's Uninstall entry, after an uninstall that was stopped.
+                Ok(None) if s.uninstalling => {
+                    s.uninstalling = false;
+                    s.finish(vec!["uninstall".into()], false, None, cx);
+                }
+                Ok(None) => s.call_as::<Plan>(
+                    &["install", "--cli", "--app", "--dry-run"],
+                    cx,
+                    |s, r, _| match r {
+                        Ok(plan) => {
+                            s.plan = Some(plan);
+                            s.screen = Screen::Choose;
+                        }
+                        Err(e) => s.failed(e, Some(Retry::Boot)),
+                    },
+                ),
+                Err(e) => s.failed(e, Some(Retry::Boot)),
+            }
         });
     }
 
@@ -382,6 +458,10 @@ impl Setup {
     fn manage(&mut self, cx: &mut Context<Self>) {
         self.screen = Screen::Manage;
         self.check = None;
+        if self.receipt.as_ref().is_some_and(|r| r.pinned.is_some()) {
+            // Setup refuses to update a pinned copy, so none is offered.
+            return;
+        }
         self.call_as::<UpdateCheck>(&["update", "--check"], cx, |s, r, _| {
             s.check = Some(r.ok());
         });
@@ -438,10 +518,8 @@ impl Setup {
         dry.push("--dry-run".into());
         self.call(dry, cx, move |s, r, _| {
             match r.and_then(|v| {
-                serde_json::from_value::<Plan>(v).map_err(|e| Failure {
-                    message: format!("setup's plan did not read: {e}"),
-                    busy: false,
-                })
+                serde_json::from_value::<Plan>(v)
+                    .map_err(|e| Failure::new(format!("setup's plan did not read: {e}")))
             }) {
                 Ok(plan) => {
                     s.screen = Screen::Review {
@@ -471,35 +549,8 @@ impl Setup {
         cx: &mut Context<Self>,
     ) {
         let fresh = self.receipt.is_none();
-        let mut tasks: Vec<Task> = (plan.map(|p| p.components.iter()).into_iter().flatten())
-            .map(|(c, s)| Task {
-                id: c.clone(),
-                label: format!("Download {}", part_name(c)),
-                total: s.download as f64,
-                done: 0.,
-            })
-            .collect();
         let uninstall = args[0] == "uninstall";
-        tasks.push(Task {
-            id: "apply".into(),
-            label: if uninstall {
-                "Remove Larch"
-            } else {
-                "Install and check"
-            }
-            .into(),
-            // The transaction is weighed as a small share of the download.
-            total: (plan.map_or(0, |p| p.download) as f64 * 0.08).max(1.),
-            done: 0.,
-        });
-        if let Some(m) = &model {
-            tasks.push(Task {
-                id: "model".into(),
-                label: format!("Download {}", m.display),
-                total: m.size as f64,
-                done: 0.,
-            });
-        }
+        self.run = Run::new(&args, plan, model.as_ref());
         let title = match args[0].as_str() {
             "install" => "Installing Larch",
             "uninstall" => "Removing Larch",
@@ -508,15 +559,13 @@ impl Setup {
             _ => "Changing Larch",
         };
         self.screen = Screen::Progress { title };
-        self.run = Run {
-            tasks,
-            ..Default::default()
-        };
         let plan = plan.cloned();
         let again = args.clone();
         self.call(args.clone(), cx, move |s, r, cx| {
             if let Err(e) = r {
-                if s.run.gpu_failed {
+                if e.removed {
+                    s.finish(args, fresh, Some(e.message), cx);
+                } else if s.run.gpu_failed {
                     let cpu = s.cpu_install(&again);
                     s.screen = Screen::Failed {
                         failure: e,
@@ -524,7 +573,7 @@ impl Setup {
                         retry: Some(Retry::Cpu(cpu)),
                     };
                 } else {
-                    let retry = plan.map(|p| Retry::Apply(again, Box::new(p), model));
+                    let retry = plan.map(|p| Retry::Apply(again, Box::new(p), model.map(Box::new)));
                     s.failed(e, retry);
                 }
                 return;
@@ -636,7 +685,7 @@ impl Setup {
     fn retry(&mut self, r: Retry, cx: &mut Context<Self>) {
         match r {
             Retry::Boot => self.boot(cx),
-            Retry::Apply(args, plan, model) => self.apply(args, Some(&plan), model, cx),
+            Retry::Apply(args, plan, model) => self.apply(args, Some(&plan), model.map(|m| *m), cx),
             Retry::Cpu(args) => self.dry_run(args, Retry::Choose, cx),
             Retry::Uninstall => self.uninstall(cx),
             Retry::Straight(cmd) => self.straight(cmd, cx),
@@ -647,13 +696,7 @@ impl Setup {
     fn open_app(&mut self, cx: &mut Context<Self>) {
         match larch_setup::cli::open_app() {
             Ok(()) => cx.quit(),
-            Err(e) => self.failed(
-                Failure {
-                    message: e.to_string(),
-                    busy: false,
-                },
-                None,
-            ),
+            Err(e) => self.failed(Failure::new(e), None),
         }
     }
 }
@@ -782,11 +825,18 @@ impl Setup {
     }
 
     fn loading(&self, th: &Theme) -> Page {
-        let body = screen(
-            th,
-            "Reading this computer",
-            "Setup is checking your graphics, memory and any copy of Larch already here.",
-        );
+        let (title, text) = if self.recovering {
+            (
+                "Finishing an earlier change",
+                "Setup was stopped before it was done. It is finishing or undoing that change first.",
+            )
+        } else {
+            (
+                "Reading this computer",
+                "Setup is checking your graphics, memory and any copy of Larch already here.",
+            )
+        };
+        let body = screen(th, title, text);
         (body, None)
     }
 
@@ -848,6 +898,7 @@ impl Setup {
                 th,
                 &p.flavour,
                 p.gpu.as_ref(),
+                &p.why,
             ));
         }
         d = d.child(eyebrow(th, "What to install")).child(parts);
@@ -910,12 +961,10 @@ impl Setup {
         let picked = if self.model_picked {
             self.model.clone()
         } else {
-            // The largest model this computer fits, as the app's own first-model card leads with.
-            models
-                .iter()
-                .max_by_key(|m| m.min_mem_gb)
-                .map(|m| m.file.clone())
+            // Setup's pick: the largest these graphics hold, as the app's own card leads with.
+            self.plan.as_ref().and_then(|p| p.first_model.clone())
         };
+        let graphics = self.plan.as_ref().map_or(0, |p| p.gpu_memory);
         let mut list = div().flex().flex_col().gap(u(10.));
         for (i, m) in models.iter().enumerate() {
             let file = m.file.clone();
@@ -925,7 +974,7 @@ impl Setup {
                 true,
                 picked.as_ref() == Some(&m.file),
                 &m.display,
-                &format!("For computers with {} GB of memory or more", m.min_mem_gb),
+                &model_line(m, graphics),
                 size(m.size),
                 on(cx, move |s, _| {
                     s.model = Some(file.clone());
@@ -1155,8 +1204,8 @@ impl Setup {
         let body = screen(
             th,
             title,
-            "Keep this window open until it finishes. Closing it stops setup, and setup puts \
-             everything back.",
+            "Keep this window open until it finishes. If you close it, setup finishes or undoes the \
+             change the next time it runs.",
         )
         .child(bar(th, &[(share, th.sun.into())], 6.))
         .child(
@@ -1181,17 +1230,15 @@ impl Setup {
         cx: &mut Context<Self>,
     ) -> Page {
         if uninstall {
-            let text = if self.purge {
-                // The window passes --yes, which keeps the Dashboard's files (docs/dashboard.md).
-                "Your models, chats and memory were deleted too. The Dashboard's files, if any, are \
-                 still in its dashboard folder."
-            } else {
-                "Your models, chats and memory are still on this computer, for next time."
-            };
-            return (
-                screen(th, "Larch was removed", text),
-                Some(footer(th, "", vec![close(th, Btn::Primary, cx)])),
-            );
+            let text = removed_text(self.purge, note.is_some());
+            let mut d = screen(th, "Larch was removed", text);
+            if let Some(left) = note {
+                d = d.child(notes(th, th.lose, vec![left]));
+            }
+            if !self.run.warnings.is_empty() {
+                d = d.child(notes(th, th.sun, self.run.warnings.clone()));
+            }
+            return (d, Some(footer(th, "", vec![close(th, Btn::Primary, cx)])));
         }
         let app = self
             .receipt
@@ -1209,11 +1256,14 @@ impl Setup {
             text += &format!("Find Larch in {place} any time.");
         }
         // The only note a finished install carries is a failed model download: said in the title
-        // and a marked box, not a grey line under "ready" that reads as success.
-        let title = match (fresh, note.is_some()) {
-            (_, true) => "Larch is installed, but the model didn't download",
-            (true, false) => "Larch is ready",
-            (false, false) => "All done",
+        // and a marked box, not a grey line under "ready" that reads as success. So are setup's
+        // warnings, such as a graphics check that did not finish.
+        let warnings = self.run.warnings.clone();
+        let title = match (fresh, note.is_some(), warnings.is_empty()) {
+            (_, true, _) => "Larch is installed, but the model didn't download",
+            (_, false, false) => "Larch is installed, with a warning",
+            (true, false, true) => "Larch is ready",
+            (false, false, true) => "All done",
         };
         let mut d = screen(th, title, &text);
         if cli_tip {
@@ -1227,28 +1277,21 @@ impl Setup {
                     .child(mono("larch chat").text_size(u(13.)).text_color(th.ink)),
             );
         }
+        if !warnings.is_empty() {
+            d = d.child(notes(th, th.sun, warnings));
+        }
         // The note is the failed download's cause; the box lists it, then what still works and what to do.
         if let Some(cause) = note {
-            let item = |text: String| {
-                div()
-                    .flex()
-                    .gap(u(8.))
-                    .child("•")
-                    // min_w_0 lets the line wrap inside the box instead of running past it.
-                    .child(div().flex_1().min_w_0().child(text))
-            };
-            d = d.child(
-                card(th)
-                    .border_color(th.lose)
-                    .bg(fade(th.lose, 0.08))
-                    .text_color(th.ink)
-                    .child(item(format!("What went wrong: {cause}.")))
-                    .child(item("Larch itself is installed and works.".into()))
-                    .child(item(
-                        "To get a model, open Larch, go to Models, then Discover, and download one there."
-                            .into(),
-                    )),
-            );
+            d = d.child(notes(
+                th,
+                th.lose,
+                vec![
+                    format!("What went wrong: {cause}."),
+                    "Larch itself is installed and works.".into(),
+                    "To get a model, open Larch, go to Models, then Discover, and download one there."
+                        .into(),
+                ],
+            ));
         }
         let mut actions = vec![close(th, if app { Btn::Ghost } else { Btn::Primary }, cx)];
         if app {
@@ -1277,10 +1320,23 @@ impl Setup {
                 "Setup put everything back as it was. Larch can run on the processor instead: \
                  slower, but it works.",
             )
+        } else if failure.setup {
+            (
+                "Setup is already at work",
+                "Another Larch Setup, or an update, is changing this copy of Larch. Wait until it \
+                 is done, then try again.",
+            )
         } else if failure.busy {
             (
                 "Close Larch first",
-                "Larch is open, so setup can't change it yet. Close it, then try again.",
+                "Larch is open or running in a terminal, so setup can't change it yet. Close it, \
+                 then try again.",
+            )
+        } else if self.recovering {
+            (
+                "Setup couldn't settle an earlier change",
+                "It was stopped before it was done, and Larch may not work until it is finished or \
+                 undone. Try again. If a file is in use, restarting the computer helps.",
             )
         } else {
             (
@@ -1289,7 +1345,7 @@ impl Setup {
             )
         };
         let mut d = screen(th, title, text);
-        if !failure.busy {
+        if !failure.setup {
             // larch-setup's own message, without its internal state suffix.
             let message = failure.message.split("; state:").next().unwrap_or_default();
             d = d.child(
@@ -1445,13 +1501,25 @@ impl Setup {
                 Box::new(|s, cx| s.uninstall(cx)),
                 false,
             ));
-        let line_ = match &self.check {
-            None => "Checking for updates…",
-            Some(None) => "Couldn't check for updates.",
-            Some(Some(u_)) if u_.version.is_none() => "You have the latest version.",
-            Some(Some(_)) => "",
+        let line_ = match (&r.pinned, &self.check) {
+            (Some(v), _) => format!(
+                "Updates are off: this copy is pinned to version {v}. To get updates again, run \
+                 larch-setup unpin."
+            ),
+            (_, None) => "Checking for updates…".into(),
+            (_, Some(None)) => "Couldn't check for updates.".into(),
+            (_, Some(Some(u_))) if u_.version.is_none() => "You have the latest version.".into(),
+            (_, Some(Some(_))) => String::new(),
         };
-        (d.child(acts).child(small(th, line_)), None)
+        let why = Some(&r.detect)
+            .filter(|d| d.flavour == "cpu")
+            .and_then(|d| processor_reason(&d.why));
+        (
+            d.child(acts)
+                .child(small(th, line_))
+                .children(why.map(|w| small(th, w))),
+            None,
+        )
     }
 
     fn uninstall_screen(&self, th: &Theme, plan: Plan, cx: &mut Context<Self>) -> Page {
@@ -1644,6 +1712,36 @@ fn screen(th: &Theme, title: &str, text: &str) -> Div {
         })
 }
 
+/// A box in `color` with one line for each of `items`.
+fn notes(th: &Theme, color: Rgba, items: Vec<String>) -> Div {
+    card(th)
+        .border_color(color)
+        .bg(fade(color, 0.08))
+        .text_color(th.ink)
+        .children(items.into_iter().map(|text| {
+            div()
+                .flex()
+                .gap(u(8.))
+                .child("•")
+                // min_w_0 lets the line wrap inside the box instead of running past it.
+                .child(div().flex_1().min_w_0().child(text))
+        }))
+}
+
+/// What an uninstall did with the data: `left` when some of it could not be deleted.
+fn removed_text(purge: bool, left: bool) -> &'static str {
+    match (purge, left) {
+        (true, true) => "Your data was deleted too, except for the files named here.",
+        // The window passes --yes, which keeps the Dashboard's files (docs/dashboard.md); a model
+        // Larch only listed, in another app's folder, stays too and has a line of its own.
+        (true, false) => {
+            "Your chats, memory and the models in Larch's folder were deleted too. The Dashboard's \
+             files, if any, are still in its dashboard folder."
+        }
+        (false, _) => "Your models, chats and memory are still on this computer, for next time.",
+    }
+}
+
 /// A quiet line under the content.
 fn small(th: &Theme, text: impl Into<SharedString>) -> Div {
     div()
@@ -1690,14 +1788,18 @@ fn close(th: &Theme, kind: Btn, cx: &mut Context<Setup>) -> gpui::Stateful<Div> 
 }
 
 /// What Larch will run on: the graphics card, Apple silicon, or the processor.
-fn machine(th: &Theme, flavour: &str, gpu: Option<&Gpu>) -> Div {
+fn machine(th: &Theme, flavour: &str, gpu: Option<&Gpu>, why: &str) -> Div {
     let (ic, name, detail, build) = match (flavour, gpu) {
-        ("cpu", _) => (
-            "gpu-chip",
-            "No supported graphics card".to_owned(),
-            "Larch will run on the processor. It works, just slower.".to_owned(),
-            "Processor build",
-        ),
+        ("cpu", _) => {
+            let (name, detail) = match processor_reason(why) {
+                Some(reason) => ("Larch will run on the processor".to_owned(), reason),
+                None => (
+                    "No supported graphics card".to_owned(),
+                    "Larch will run on the processor. It works, just slower.".to_owned(),
+                ),
+            };
+            ("gpu-chip", name, detail, "Processor build")
+        }
         ("metal", g) => (
             "gpu-chip",
             g.map_or("This Mac".to_owned(), |g| g.name.clone()),
@@ -1763,6 +1865,23 @@ fn machine(th: &Theme, flavour: &str, gpu: Option<&Gpu>) -> Div {
                 .text_size(u(13.))
                 .child(build),
         )
+}
+
+/// What keeps Larch off a graphics card this computer has, such as an old driver, from setup's
+/// reason for the processor build. None when there is no card, or the user asked for the processor.
+fn processor_reason(why: &str) -> Option<String> {
+    let reason = why.strip_suffix("; CPU mode is slow")?;
+    (reason != "no supported GPU found").then(|| format!("{}.", cap(reason)))
+}
+
+/// The line under a model: what it takes, or that it will be slow here.
+fn model_line(m: &CatalogModel, gpu_memory: u64) -> String {
+    match m.gpu_gb {
+        Some(gb) if gb > gpu_memory as f64 / 1e9 => {
+            format!("Made for {gb} GB of graphics memory, so it will be slow on this computer")
+        }
+        _ => format!("For computers with {} GB of memory or more", m.min_mem_gb),
+    }
 }
 
 /// A choice row: a check box (or a radio when `radio`), a title and line, and a size.
@@ -1987,6 +2106,88 @@ mod tests {
         assert_eq!(r.at, 3);
     }
 
+    fn plan(more: serde_json::Value) -> Plan {
+        let mut v = serde_json::json!({
+            "version": "0.1.0", "flavour": "cuda", "gpu": null, "download": 6, "required": 7,
+            "free": 9, "root": "/r", "data": "/d", "data_size": 0,
+            "components": {"app": {"download": 1, "unpack": 2}, "cuda": {"download": 5, "unpack": 9}},
+        });
+        for (k, field) in more.as_object().unwrap() {
+            v[k] = field.clone();
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// The rows follow setup's own download order: in another one, a later row's first progress
+    /// would mark the rows above it done, and the bar would jump ahead and back.
+    #[test]
+    fn the_progress_rows_are_in_the_order_setup_downloads() {
+        let ids = |r: &Run| r.tasks.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+        let args = ["install".to_owned()];
+        let p = plan(serde_json::json!({"order": ["cuda", "app"]}));
+        let mut r = Run::new(&args, Some(&p), None);
+        assert_eq!(ids(&r), ["cuda", "app", "apply"]);
+        let mut last = 0.;
+        for (id, done) in [("cuda", 1.), ("cuda", 5.), ("app", 1.), ("apply", 0.)] {
+            r.step(id, done, 0.);
+            assert!(r.share() >= last, "{id} went back");
+            last = r.share();
+        }
+        // A part the order leaves out still has its row.
+        let p = plan(serde_json::json!({"order": ["cuda"]}));
+        assert_eq!(
+            ids(&Run::new(&args, Some(&p), None)),
+            ["cuda", "app", "apply"]
+        );
+        assert_eq!(ids(&Run::new(&["uninstall".into()], None, None)), ["apply"]);
+    }
+
+    /// A card with an old driver, or without access to it, is something the user can fix.
+    #[test]
+    fn the_processor_build_says_what_keeps_the_graphics_card_out() {
+        assert_eq!(
+            processor_reason("GPU: driver 572.83 is too old; update it; CPU mode is slow").unwrap(),
+            "GPU: driver 572.83 is too old; update it."
+        );
+        assert_eq!(
+            processor_reason("add yourself to the render group; CPU mode is slow").unwrap(),
+            "Add yourself to the render group."
+        );
+        for none in [
+            "no supported GPU found; CPU mode is slow",
+            "explicit CPU mode is slow",
+            "",
+        ] {
+            assert_eq!(processor_reason(none), None);
+        }
+    }
+
+    /// A model for more graphics memory than this computer has says so under its name.
+    #[test]
+    fn a_model_too_large_for_the_graphics_says_so() {
+        let model = |gpu_gb: serde_json::Value| -> CatalogModel {
+            serde_json::from_value(
+                serde_json::json!({"display": "M", "repo": "o/r", "file": "m",
+                "revision": "a", "sha256": "b", "size": 4, "min_mem_gb": 8, "gpu_gb": gpu_gb,
+                "license_url": "l"}),
+            )
+            .unwrap()
+        };
+        let four = 4 << 30;
+        assert!(model_line(&model(18.into()), four).contains("18 GB of graphics memory"));
+        for fits in [0.into(), 4.into(), Value::Null] {
+            assert!(model_line(&model(fits), four).contains("8 GB of memory or more"));
+        }
+    }
+
+    /// Nothing that stayed is called deleted.
+    #[test]
+    fn the_last_screen_of_an_uninstall_says_what_stayed() {
+        assert!(removed_text(false, false).contains("still on this computer"));
+        assert!(removed_text(true, false).contains("models in Larch's folder"));
+        assert!(removed_text(true, true).contains("except for the files named here"));
+    }
+
     #[test]
     fn sizes_read_as_people_say_them() {
         assert_eq!(size(17_117_951_808), "17.1 GB");
@@ -2004,10 +2205,12 @@ mod tests {
                     "cc": "12.0", "gfx": null, "pnp": null, "verified": true},
             "components": {"app": {"download": 1, "unpack": 2}},
             "download": 1, "required": 3, "free": 9, "root": "/r", "data": "/d", "data_size": 0,
+            "order": ["app"], "gpu_memory": 17179869184u64, "first_model": "m.gguf",
             "models": [{"display": "M", "repo": "o/r", "file": "m.gguf", "revision": "a",
                         "sha256": "b", "size": 4, "min_mem_gb": 8, "license_url": "https://l"}]
         }))
         .unwrap();
+        assert_eq!(plan.first_model.as_deref(), Some("m.gguf"));
         assert_eq!(plan.models[0].display, "M");
         assert_eq!(plan.components["app"].unpack, 2);
     }

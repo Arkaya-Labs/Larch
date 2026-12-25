@@ -14,6 +14,11 @@ pub(crate) fn receipt(root: &Path) -> Result<Option<Receipt>> {
         Err(e) => Err(e.into()),
     }
 }
+/// Whether a transaction was stopped at `root`, or an uninstall before it deleted its own records.
+pub(super) fn unfinished(root: &Path) -> bool {
+    root.join("journal.json").exists()
+        || receipt(root).is_ok_and(|r| r.is_some_and(|r| r.components.is_empty()))
+}
 /// Captures existing paths without following directory symlinks.
 pub(crate) fn snapshot(
     root: &Path,
@@ -266,6 +271,33 @@ pub(crate) fn clean_downloads(paths: &[PathBuf]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A finished install and an empty folder need no recovery; a journal or an empty record does.
+    #[test]
+    fn a_stopped_change_is_unfinished() {
+        let root = env::temp_dir().join(format!("larch-unfinished-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let mut receipt = Receipt::empty(root.clone(), "stable".into());
+        let write = |r: &Receipt| {
+            fs::write(root.join("receipt.json"), serde_json::to_vec(r).unwrap()).unwrap()
+        };
+        assert!(!unfinished(&root));
+        let cli = crate::txn::Component {
+            version: "0.1.0".into(),
+            flavour: "cpu".into(),
+            dest: root.join("cli"),
+            files: Vec::new(),
+        };
+        receipt.components.insert("cli".into(), cli);
+        write(&receipt);
+        assert!(!unfinished(&root));
+        fs::write(root.join("journal.json"), "{}").unwrap();
+        assert!(unfinished(&root));
+        fs::remove_file(root.join("journal.json")).unwrap();
+        receipt.components.clear();
+        write(&receipt);
+        assert!(unfinished(&root));
+        fs::remove_dir_all(&root).unwrap();
+    }
     #[test]
     fn staged_archives_count_once_and_only_from_transaction_folders() {
         let root = env::temp_dir().join(format!("larch-staged-{}", std::process::id()));
