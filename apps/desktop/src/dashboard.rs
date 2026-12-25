@@ -12,9 +12,9 @@ use std::path::Path;
 
 use chrono::{Datelike, Local, Months, NaiveDate};
 use gpui::{
-    AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, KeyBinding,
-    ParentElement, PathPromptOptions, Stateful, StatefulInteractiveElement, Styled, actions, div,
-    prelude::FluentBuilder, px,
+    AnyElement, Bounds, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
+    KeyBinding, ParentElement, PathPromptOptions, Pixels, Stateful, StatefulInteractiveElement,
+    Styled, actions, canvas, div, point, prelude::FluentBuilder, px,
 };
 use larch_app::contract::Health;
 
@@ -42,41 +42,19 @@ const PANEL_ROOM: f32 = 980.;
 /// The source panel's width, in `u`.
 const PANEL_W: f32 = 360.;
 
-/// The page's sections, the scrolled column's children in order, so the keyboard's stop can be
-/// scrolled to (`section`).
-mod at {
-    pub const HEADER: usize = 0;
-    pub const TILES: usize = 1;
-    pub const NEEDS: usize = 2;
-    pub const SUBSCRIPTIONS: usize = 3;
-    pub const RENEWALS: usize = 4;
-    pub const CATEGORIES: usize = 5;
-    pub const SOURCES: usize = 6;
-    /// An empty month's sources, under its message.
-    pub const EMPTY_SOURCES: usize = 2;
-}
-
-/// The section `stop` is drawn in.
-fn section(s: &Ecl, stop: Stop) -> usize {
-    let empty = matches!(s.dashboard.state(), State::Empty(_));
-    match stop {
-        Stop::Earlier | Stop::Later => at::HEADER,
-        Stop::Figure(Figure::Coverage) if empty => at::EMPTY_SOURCES,
-        Stop::Figure(f) => match f {
-            Figure::Tile(_) => at::TILES,
-            Figure::PriceChange(_) | Figure::Bill(_) => at::NEEDS,
-            Figure::Subscription(_) => at::SUBSCRIPTIONS,
-            Figure::Renewal(_) => at::RENEWALS,
-            Figure::Category(_) => at::CATEGORIES,
-            Figure::Coverage => at::SOURCES,
-        },
-    }
-}
-
-/// Brings the keyboard's stop into view.
+/// Brings the keyboard's stop into view as it is next drawn (`ring`).
 fn reveal(s: &Ecl) {
-    if let Some(stop) = s.dashboard.cursor() {
-        s.dash_scroll.scroll_to_item(section(s, stop));
+    s.dashboard.reveal.set(s.dashboard.cursor().is_some());
+}
+
+/// How far to scroll `view` to bring `row` into it, with a little room around it: nothing when it is
+/// there already, and to its top when it is taller than the view.
+fn into_view(view: Bounds<Pixels>, row: Bounds<Pixels>) -> Pixels {
+    let (top, bottom) = (view.top() + px(12.), view.bottom() - px(12.));
+    if row.top() < top || row.size.height > bottom - top {
+        top - row.top()
+    } else {
+        (bottom - row.bottom()).min(px(0.))
     }
 }
 
@@ -138,8 +116,7 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
             );
         }
     }
-    // The sources and connected apps, under the month: after its sections, so their places (`at`)
-    // stay as they are.
+    // The sources and connected apps, under the month.
     if s.dashboard.has_sources() && !matches!(state, State::FirstRun) {
         sections.push(added(s, th, cx).into_any_element());
     }
@@ -157,11 +134,12 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
         .flex_col()
         .items_center()
         .gap(u(26.))
-        .children(
-            sections
-                .into_iter()
-                .map(|el| div().w_full().max_w(u(980.)).child(el)),
-        );
+        // At most 980 wide by shrinking from a 980 basis, as the chat's column is and for its
+        // reason: under `w_full().max_w(..)` a wide window measured each section too short.
+        .children(sections.into_iter().map(|el| {
+            (div().w_full().flex().justify_center())
+                .child(div().flex_basis(u(980.)).min_w_0().child(el))
+        }));
     let beside = s.room >= PANEL_ROOM;
     let panel = s.dashboard.panel().map(|p| panel(&p, th, beside, cx));
     div()
@@ -241,7 +219,7 @@ fn title(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
             }),
         )
         .relative()
-        .when(on, |d| d.child(ring(th, 9.)))
+        .when(on, |d| d.child(ring(s, th, 9.)))
         .into_any_element()
     };
     div()
@@ -269,10 +247,25 @@ fn title(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
 }
 
 /// The keyboard's ring around the stop it is on, for an element of corner `radius` that is
-/// `relative`: a border laid over it, just outside, so nothing under it moves or is filled.
-fn ring(th: &Theme, radius: f32) -> Div {
+/// `relative`: a border laid over it, just outside, so nothing under it moves or is filled. Laid out
+/// for the first time after the keyboard moved to it, it scrolls the page to itself; its section may
+/// be taller than the window, so scrolling to that did not show it.
+fn ring(s: &Ecl, th: &Theme, radius: f32) -> Div {
     let out = px(-4.);
+    let (reveal, scroll) = (s.dashboard.reveal.clone(), s.dash_scroll.clone());
+    let follow = canvas(
+        move |at, window, _| {
+            let by = into_view(scroll.bounds(), at);
+            if reveal.take() && by != px(0.) {
+                let was = scroll.offset();
+                scroll.set_offset(point(was.x, was.y + by));
+                window.request_animation_frame();
+            }
+        },
+        |_, _, _, _| {},
+    );
     div()
+        .debug_selector(|| "dash-ring".into())
         .absolute()
         .top(out)
         .left(out)
@@ -281,6 +274,7 @@ fn ring(th: &Theme, radius: f32) -> Div {
         .rounded(u(radius + 3.))
         .border_2()
         .border_color(th.accent)
+        .child(follow.size_full())
 }
 
 /// `el`, of corner `radius`, as figure `f`: a click opens its sources and gives the page the keys;
@@ -301,7 +295,7 @@ fn figure(
         .when(open, |d| d.bg(fade(th.accent, 0.1)))
         .when(!open, |d| d.hover(move |st| st.bg(hover)))
         .relative()
-        .when(on, |d| d.child(ring(th, radius)))
+        .when(on, |d| d.child(ring(s, th, radius)))
         .on_click(cx.listener(move |s, _, w, cx| {
             w.focus(&s.dash_focus);
             s.dashboard.select(f);
@@ -1061,5 +1055,132 @@ fn open_file(s: &mut Ecl, path: &Path, cx: &mut Context<Ecl>) {
         s.say(format!("{} is no longer there.", path.display()));
     } else {
         cx.open_with_system(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use gpui::{Entity, TestAppContext, VisualTestContext, size};
+    use larch_app::contract::{
+        LedgerCoverage, LedgerDropped, LedgerMoney, LedgerOrigin, LedgerSubscription,
+        LedgerSummary, LedgerTotal,
+    };
+
+    use super::*;
+
+    /// The Dashboard in a window of `w` by `h`, on a month of 30 subscriptions and three dropped
+    /// numbers whose lines are wider than a section.
+    fn open(cx: &mut TestAppContext, w: f32, h: f32) -> (Entity<Ecl>, &mut VisualTestContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        let d = |m, day| NaiveDate::from_ymd_opt(2026, m, day).unwrap();
+        let origin = LedgerOrigin::File {
+            path: "/home/sam/Statements/a.pdf".into(),
+        };
+        let summary = LedgerSummary {
+            month: d(11, 1),
+            as_of: d(11, 28),
+            spent: BTreeMap::new(),
+            income: LedgerTotal::default(),
+            subscriptions: (0..30)
+                .map(|i| LedgerSubscription {
+                    payee: format!("Tuneline {i}"),
+                    amount: LedgerMoney::parse("$9.99").unwrap(),
+                    cadence: None,
+                    last_seen: d(11, 3),
+                    entries: vec![],
+                })
+                .collect(),
+            bills: vec![],
+            price_changes: vec![],
+            renewals: vec![],
+            coverage: LedgerCoverage {
+                read: 1,
+                dropped: vec![
+                    LedgerDropped {
+                        origin,
+                        line: Some(7),
+                        reason: "the line does not show this sum in words long enough to wrap "
+                            .repeat(3),
+                    };
+                    3
+                ],
+                ..LedgerCoverage::default()
+            },
+        };
+        cx.simulate_resize(size(px(w), px(h)));
+        app.update_in(cx, |s, _, cx| {
+            s.tour = None;
+            s.go(Page::Dashboard, cx);
+            s.dashboard
+                .set(d(11, 1), Month::Ready(Box::new(View::of(&summary, &[]))));
+            s.dashboard.show(d(11, 1));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (app, cx)
+    }
+
+    /// Draws the frame that follows one that asked for it.
+    fn next_frame(app: &Entity<Ecl>, cx: &mut VisualTestContext) {
+        app.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+    }
+
+    /// Every section is as tall as its text on a window wider than the page's text: it was measured
+    /// at the window's width, where a line that wraps on the page does not, and the next card lay
+    /// over its end.
+    #[gpui::test]
+    fn a_wide_window_leaves_each_section_its_height(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx, 1400., 900.);
+        let sections = |cx: &mut VisualTestContext| {
+            app.read_with(cx, |s, _| {
+                (0..7)
+                    .map_while(|i| s.dash_scroll.bounds_for_item(i))
+                    .map(|b| b.size.height)
+                    .collect::<Vec<Pixels>>()
+            })
+        };
+        let narrow = sections(cx);
+        assert_eq!(narrow.len(), 7);
+        cx.simulate_resize(size(px(1920.), px(900.)));
+        next_frame(&app, cx);
+        // Half a pixel of rounding aside.
+        for (i, (wide, narrow)) in sections(cx).into_iter().zip(narrow).enumerate() {
+            assert!((wide - narrow).abs() < px(1.), "{i}: {wide} for {narrow}");
+        }
+    }
+
+    /// Tab keeps the ringed row in sight through a list taller than the window, and moves the page
+    /// no further than that takes.
+    #[gpui::test]
+    fn tab_through_a_long_list_keeps_the_ring_in_sight(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx, 1400., 700.);
+        let stops = app.read_with(cx, |s, _| s.dashboard.stops().len());
+        assert!(stops > 30);
+        let mut last: Option<Bounds<Pixels>> = None;
+        for _ in 0..stops {
+            app.update_in(cx, |s, _, cx| {
+                s.dashboard.next();
+                reveal(s);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            next_frame(&app, cx);
+            let ring = cx.debug_bounds("dash-ring").expect("a ring is drawn");
+            let view = app.read_with(cx, |s, _| s.dash_scroll.bounds());
+            let stop = app.read_with(cx, |s, _| s.dashboard.cursor());
+            assert!(
+                ring.top() >= view.top() && ring.bottom() <= view.bottom(),
+                "{stop:?}: {ring:?} in {view:?}"
+            );
+            // Row after row, the ring goes down the page or stays: the page never jumps back.
+            if let (Some(last), Some(Stop::Figure(Figure::Subscription(1..)))) = (last, stop) {
+                assert!(ring.top() + px(1.) >= last.top(), "{stop:?}");
+            }
+            last = Some(ring);
+        }
     }
 }

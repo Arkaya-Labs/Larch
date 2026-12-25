@@ -12,8 +12,10 @@
 //! (`clean`, `line`) before the page draws any of it, so a line cannot break the layout or reorder
 //! what sits beside it.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use chrono::{Datelike, NaiveDate};
 use larch_agent::ledger::DUE_WITHIN_DAYS;
@@ -722,6 +724,8 @@ pub struct Model {
     /// Reads of the months asked of the core (`reading`): the answer to an older one is dropped,
     /// so a read that began before a source was removed cannot put its figures back.
     reads: u64,
+    /// The keyboard has just moved, so the page scrolls to its stop once that is laid out.
+    pub reveal: Rc<Cell<bool>>,
 }
 
 impl Model {
