@@ -2,6 +2,7 @@
 // at the call, so a stream is only a handle, sync is a no-op and an event is the time it was recorded,
 // done once recorded. No graphs.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <thread>
@@ -96,8 +97,14 @@ static larch_status device_count(int32_t* out) {
 }
 
 struct device : larch_device {
-  uint32_t threads = 0;  // larch_device_set_threads'; 0 = one per logical CPU
+  // larch_device_set_threads'; 0 = one per logical CPU. Atomic: it may be set while another thread's op reads it.
+  std::atomic<uint32_t> threads{0};
 };
+
+static uint32_t device_threads(const device* d) {
+  const uint32_t t = d->threads.load(std::memory_order_relaxed);
+  return t ? t : std::max(1u, std::thread::hardware_concurrency());
+}
 
 // dispatch.cpp opens -1 through vv_cpu_ops() and -2 through vv_cpu_device_ops().
 static larch_status device_open(int32_t ordinal, larch_device** out) {
@@ -117,7 +124,7 @@ static larch_status device_props_get(const larch_device* vd, larch_device_props*
   std::memcpy(out->name, name, std::strlen(name) + 1);
   out->backend = LARCH_BACKEND_CPU;
   out->warp_size = out->max_threads_per_group = 1;
-  out->compute_units = reference ? 1 : d->threads ? d->threads : std::max(1u, std::thread::hardware_concurrency());
+  out->compute_units = reference ? 1 : device_threads(d);
   out->vram_total = out->vram_free = out->recommended_working_set = 2ull << 30;
   return LARCH_OK;
 }
@@ -125,7 +132,7 @@ static larch_status device_props_get(const larch_device* vd, larch_device_props*
 static void device_close(larch_device* d) { delete static_cast<device*>(d); }
 
 static larch_status device_set_threads(larch_device* d, uint32_t threads) {
-  static_cast<device*>(d)->threads = threads;
+  static_cast<device*>(d)->threads.store(threads, std::memory_order_relaxed);
   return LARCH_OK;
 }
 
@@ -195,8 +202,7 @@ static larch_status stream_create(larch_device* d, larch_stream** out) {
 }
 
 uint32_t stream_threads(const larch_stream* s) {
-  const uint32_t t = static_cast<const stream*>(s)->dev->threads;
-  return t ? t : std::max(1u, std::thread::hardware_concurrency());
+  return device_threads(static_cast<const stream*>(s)->dev);
 }
 
 static larch_status stream_sync(larch_stream*) { return LARCH_OK; }
