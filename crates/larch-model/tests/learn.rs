@@ -448,6 +448,9 @@ fn device_trainer_matches_the_reference() {
     mask[..4].fill(false);
     let w = window(&res, &pos, &mask);
     let close = |a: &[f32], b: &[f32], what: &str| {
+        // The folds below skip a NaN and what the longer side has more.
+        assert_eq!(a.len(), b.len(), "{what}: lengths");
+        assert!(a.iter().chain(b).all(|x| x.is_finite()), "{what}: finite");
         let scale = a.iter().fold(0f32, |m, x| m.max(x.abs()));
         let worst = a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
         eprintln!("{what}: max |diff| {worst:e}, max |ref| {scale:e}");
