@@ -6991,6 +6991,9 @@ impl Engine {
         let ratio = self.value(knob_id::GUARDRAIL_RATIO);
         // A check step's cost is its rows', not a decode row's: it stays out of the history.
         let n_decode = if plan.guessed > 0 {
+            if !captured && !arm_b {
+                self.guard.age();
+            }
             0
         } else {
             plan.decode.len() as u32

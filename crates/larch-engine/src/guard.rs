@@ -1,9 +1,10 @@
-//! The guardrail's statistics (architecture 9.9): per-token decode time (`dur_ns / n_decode_seqs`) of
-//! decode-dominant steps excluding graph capture warm-ups, bucketed by batch size. A watch snapshots
-//! the p90 of the last 200 such steps per bucket, then compares a rolling p90 over 32 steps of the
-//! same bucket against `guardrail_ratio` × that baseline. An A/B re-snapshots from arm A's latest
-//! steps at each flip to arm B, so traffic drift moves both sides (#213). The engine acts on a trip;
-//! this module only measures.
+//! The guardrail's statistics (architecture 9.9): decode time, per token (`dur_ns / n_decode_seqs`)
+//! and per step, of decode-dominant steps excluding graph capture warm-ups, bucketed by batch size. A
+//! watch snapshots the p90 of both over the last 200 such steps per bucket. It then takes each step of
+//! the bucket as a slowdown against that baseline, the smaller of the two, and compares a rolling p90
+//! over 32 of them with `guardrail_ratio`. An A/B re-snapshots from arm A's latest steps at each flip
+//! to arm B, so traffic drift moves both sides (#213). The engine acts on a trip; this module only
+//! measures.
 
 use std::collections::VecDeque;
 
@@ -29,37 +30,64 @@ pub(crate) enum Target {
     Ab,
 }
 
+/// A bucket's normal decode time.
+#[derive(Clone, Copy)]
+struct Base {
+    token_ns: u64,
+    step_ns: u64,
+}
+
+impl Base {
+    /// How a step of `n` sequences compares, in parts per million of the baseline: by its time per
+    /// token or by its time per step, whichever slowed less. A bucket spans batch sizes, and most of
+    /// a step's time is there for any of them, so when 8 chats become 5 each token takes 1.6x with
+    /// nothing slower; when 5 become 8 the step may take longer with no token slower.
+    fn slowdown(&self, n: u32, dur_ns: u64) -> u64 {
+        let ppm = |ns: u64, base: u64| u128::from(ns) * 1_000_000 / u128::from(base.max(1));
+        let token = ppm(dur_ns / u64::from(n), self.token_ns);
+        token.min(ppm(dur_ns, self.step_ns)) as u64
+    }
+}
+
 struct Watch {
     target: Target,
-    baseline: [Option<u64>; BUCKETS],
+    baseline: [Option<Base>; BUCKETS],
+    /// [`Base::slowdown`] of each bucket's latest steps, each against the baseline in force at its
+    /// step: an A/B takes a new one at each flip, and arm B's steps from before it ran beside the old.
     window: [VecDeque<u64>; BUCKETS],
     /// Decode steps left; None for an A/B (watched while it runs).
     left: Option<u64>,
 }
 
 impl Watch {
-    /// Adds a sample of bucket `b`. True when that bucket's window is full and its p90 exceeds
-    /// `ratio` × the bucket's baseline; a bucket with too few baseline samples is not guarded.
-    fn trips(&mut self, b: usize, ns: u64, ratio: f64) -> bool {
+    /// Adds a step of `n` sequences. True when its bucket's window is full and the window's p90
+    /// slowdown exceeds `ratio`; a bucket with too few baseline samples is not guarded.
+    fn trips(&mut self, n: u32, dur_ns: u64, ratio: f64) -> bool {
+        self.age();
+        let b = bucket(n);
+        let Some(base) = &self.baseline[b] else {
+            return false;
+        };
         let win = &mut self.window[b];
         if win.len() == WINDOW {
             win.pop_front();
         }
-        win.push_back(ns);
+        win.push_back(base.slowdown(n, dur_ns));
+        win.len() == WINDOW && nearest_rank(win.iter().copied(), PERCENTILE) as f64 > ratio * 1e6
+    }
+
+    /// One decode step of the watch's lifetime went by.
+    fn age(&mut self) {
         if let Some(left) = &mut self.left {
             *left -= 1;
         }
-        win.len() == WINDOW
-            && self.baseline[b].is_some_and(|base| {
-                nearest_rank(win.iter().copied(), PERCENTILE) as f64 > ratio * base as f64
-            })
     }
 }
 
 #[derive(Default)]
 pub(crate) struct Guard {
-    /// (bucket, ns per token) of the last decode-dominant steps.
-    history: VecDeque<(usize, u64)>,
+    /// (sequences, ns) of the last decode-dominant steps.
+    history: VecDeque<(u32, u64)>,
     /// Watched changes, oldest first.
     changes: Vec<Watch>,
     ab: Option<Watch>,
@@ -84,17 +112,27 @@ fn nearest_rank(v: impl Iterator<Item = u64>, p: usize) -> u64 {
 }
 
 impl Guard {
-    /// Each bucket's p90 over `history`; None for a bucket with fewer than a window of samples.
-    fn baseline(&self) -> [Option<u64>; BUCKETS] {
+    /// Each bucket's p90s over `history`; None for a bucket with fewer than a window of samples.
+    fn baseline(&self) -> [Option<Base>; BUCKETS] {
         std::array::from_fn(|b| {
-            let n = self.history.iter().filter(|h| h.0 == b).count();
-            (n >= WINDOW).then(|| {
-                nearest_rank(
-                    self.history.iter().filter(|h| h.0 == b).map(|h| h.1),
-                    PERCENTILE,
-                )
+            let steps = || self.history.iter().filter(|h| bucket(h.0) == b);
+            (steps().count() >= WINDOW).then(|| Base {
+                token_ns: nearest_rank(steps().map(|h| h.1 / u64::from(h.0)), PERCENTILE),
+                step_ns: nearest_rank(steps().map(|h| h.1), PERCENTILE),
             })
         })
+    }
+
+    /// Drops the steps in a tripped change's windows from the history: they ran under the change
+    /// that is being undone, and a baseline with them in it would let the same change through.
+    fn forget(&mut self, w: &Watch) {
+        for (b, win) in w.window.iter().enumerate() {
+            for _ in 0..win.len() {
+                if let Some(i) = self.history.iter().rposition(|h| bucket(h.0) == b) {
+                    self.history.remove(i);
+                }
+            }
+        }
     }
 
     /// Snapshots the baseline and starts watching `target`: one more change, or the A/B.
@@ -126,6 +164,16 @@ impl Guard {
         self.ab = None;
     }
 
+    /// A decode step whose time says nothing of a decode row's, such as a check of guesses: it counts
+    /// toward the changes' lifetimes and enters no window. Without it a load that guesses would watch
+    /// a change for as long as it guesses, and a watch holds back the drafter and seat switches.
+    pub(crate) fn age(&mut self) {
+        self.changes.retain_mut(|w| {
+            w.age();
+            w.left != Some(0)
+        });
+    }
+
     /// Records one step and returns every watch that tripped, oldest first; those stop. An arm-B
     /// step counts for the A/B only; every other step counts for each watched change and the
     /// baseline history, so arm B's cost is never blamed on a change or taken as normal. Capture
@@ -142,7 +190,6 @@ impl Guard {
         if capture_warmup || n_decode == 0 || n_prefill_tokens > n_decode {
             return Vec::new();
         }
-        let (b, ns) = (bucket(n_decode), dur_ns / u64::from(n_decode));
         if arm_b {
             // During an A/B every non-B step is arm A's: re-snapshot once per flip, not per step.
             if self.stale {
@@ -152,7 +199,10 @@ impl Guard {
                 }
                 self.stale = false;
             }
-            let tripped = self.ab.as_mut().is_some_and(|w| w.trips(b, ns, ratio));
+            let tripped = self
+                .ab
+                .as_mut()
+                .is_some_and(|w| w.trips(n_decode, dur_ns, ratio));
             return if tripped {
                 self.ab.take().map(|w| w.target).into_iter().collect()
             } else {
@@ -163,17 +213,24 @@ impl Guard {
         if self.history.len() == HISTORY {
             self.history.pop_front();
         }
-        self.history.push_back((b, ns));
+        self.history.push_back((n_decode, dur_ns));
         self.stale = true;
-        let mut trips = Vec::new();
-        self.changes.retain_mut(|w| {
-            if w.trips(b, ns, ratio) {
-                trips.push(w.target);
-                return false;
+        let (mut tripped, mut kept) = (Vec::new(), Vec::new());
+        for mut w in std::mem::take(&mut self.changes) {
+            if w.trips(n_decode, dur_ns, ratio) {
+                tripped.push(w);
+            } else if w.left != Some(0) {
+                kept.push(w);
             }
-            w.left != Some(0)
-        });
-        trips
+        }
+        self.changes = kept;
+        // Changes that trip together were watched over the same steps: the longest window covers them.
+        if let Some(w) =
+            (tripped.iter()).max_by_key(|w| w.window.iter().map(|v| v.len()).sum::<usize>())
+        {
+            self.forget(w);
+        }
+        tripped.into_iter().map(|w| w.target).collect()
     }
 }
 
@@ -380,5 +437,72 @@ mod tests {
             [rev(3)],
             "arm A's baseline, not arm B's"
         );
+    }
+
+    /// The trips of 64 steps of `n` sequences at `dur_ns` a step under `rev(1)`, after 200 of 8 at
+    /// 16,000 ns.
+    fn change_beside(n: u32, dur_ns: u64) -> Vec<Target> {
+        let mut g = Guard::default();
+        for _ in 0..200 {
+            g.step(8, 0, 16_000, false, false, 1.5);
+        }
+        g.watch(rev(1));
+        (0..64)
+            .flat_map(|_| g.step(n, 0, dur_ns, false, false, 1.5))
+            .collect()
+    }
+
+    /// A bucket spans batch sizes (5-8), and a step's time barely follows them.
+    #[test]
+    fn chats_that_come_or_go_within_a_bucket_are_no_slowdown() {
+        assert_eq!(change_beside(5, 16_000), [], "3 chats ended: 1.6x a token");
+        assert_eq!(change_beside(5, 25_600), [rev(1)], "and every step 1.6x");
+        let mut g = Guard::default();
+        for _ in 0..200 {
+            g.step(5, 0, 10_000, false, false, 1.5);
+        }
+        g.watch(rev(1));
+        for _ in 0..64 {
+            let trips = g.step(8, 0, 16_000, false, false, 1.5);
+            assert_eq!(trips, [], "3 chats joined: 1.6x a step, none a token");
+        }
+    }
+
+    /// The other direction of #213: both arms got faster, so arm B's steps from before that are slow
+    /// only beside a baseline they never ran next to.
+    #[test]
+    fn an_ab_whose_traffic_gets_faster_does_not_trip() {
+        let mut g = Guard::default();
+        run(&mut g, 200, 2000, false);
+        g.watch(Target::Ab);
+        assert_eq!(run(&mut g, 200, 2000, true), []);
+        assert_eq!(run(&mut g, 200, 1000, false), [], "arm A gets faster");
+        assert_eq!(run(&mut g, 200, 1000, true), [], "and arm B with it");
+        assert_eq!(run(&mut g, 200, 1000, false), []);
+        assert_eq!(run(&mut g, 32, 1600, true), [Target::Ab], "1.6x arm A");
+    }
+
+    #[test]
+    fn a_reverted_change_does_not_raise_the_next_baseline() {
+        let mut g = Guard::default();
+        run(&mut g, 200, 1000, false);
+        g.watch(rev(1));
+        assert_eq!(run(&mut g, 32, 1600, false), [rev(1)]);
+        run(&mut g, 100, 1000, false);
+        g.watch(rev(2));
+        assert_eq!(run(&mut g, 32, 1600, false), [rev(2)], "the same change");
+    }
+
+    #[test]
+    fn steps_that_check_guesses_end_a_watch_and_are_not_judged() {
+        let mut g = Guard::default();
+        run(&mut g, 200, 1000, false);
+        g.watch(rev(1));
+        for _ in 0..399 {
+            g.age();
+        }
+        assert!(g.watching());
+        g.age();
+        assert!(!g.watching());
     }
 }
