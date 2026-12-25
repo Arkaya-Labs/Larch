@@ -897,21 +897,31 @@ type Res<T> = Result<T, String>;
 pub const FAILED_UPDATE: &str = "The last update did not install and was undone. This version still \
                                  runs, and your chats are kept.";
 
-/// What a restart would stop, as "a reply and 2 task runs"; None when nothing is going.
-fn going(replies: usize, runs: usize) -> Option<String> {
+/// What a restart would stop, as "a reply, 2 task runs and a download"; None when nothing is going.
+fn going(replies: usize, runs: usize, downloads: usize, copies: usize) -> Option<String> {
     let count = |n: usize, one: &str, many: &str| match n {
         0 => None,
         1 => Some(one.to_owned()),
         n => Some(format!("{n} {many}")),
     };
-    let parts: Vec<String> = [
+    let mut parts: Vec<String> = [
         count(replies, "a reply", "replies"),
         count(runs, "a task run", "task runs"),
+        count(downloads, "a model download", "model downloads"),
+        count(
+            copies,
+            "a faster version being made",
+            "faster versions being made",
+        ),
     ]
     .into_iter()
     .flatten()
     .collect();
-    (!parts.is_empty()).then(|| parts.join(" and "))
+    let last = parts.pop()?;
+    Some(match parts.is_empty() {
+        true => last,
+        false => format!("{} and {last}", parts.join(", ")),
+    })
 }
 
 impl Ecl {
@@ -1499,14 +1509,15 @@ impl Ecl {
     }
 
     /// Hands over to Larch Setup, which installs once this app has quit and then opens it again.
-    /// Quitting stops replies and task runs, so it asks first while any is going.
+    /// Quitting stops replies, task runs, downloads and faster versions being made, and none goes
+    /// on by itself after the restart, so it asks first while any is going.
     pub fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.file_unsaved(cx) {
             return;
         }
         let replies = self.threads.values().filter(|t| t.live).count();
         let runs = self.tasks.running();
-        let Some(going) = going(replies, runs) else {
+        let Some(going) = going(replies, runs, self.dls.len(), self.fasters.len()) else {
             return self.update_now(cx);
         };
         let answer = window.prompt(
@@ -8410,10 +8421,37 @@ mod tests {
     /// A restart to update asks only while something is going, and names what it would stop.
     #[test]
     fn a_restart_to_update_names_what_it_would_stop() {
-        assert_eq!(going(0, 0), None);
-        assert_eq!(going(1, 0).as_deref(), Some("a reply"));
-        assert_eq!(going(0, 3).as_deref(), Some("3 task runs"));
-        assert_eq!(going(2, 1).as_deref(), Some("2 replies and a task run"));
+        let going = |r, t, d, c| going(r, t, d, c).unwrap_or_default();
+        assert_eq!(going(0, 0, 0, 0), "");
+        assert_eq!(going(1, 0, 0, 0), "a reply");
+        assert_eq!(going(0, 3, 0, 0), "3 task runs");
+        assert_eq!(going(2, 1, 0, 0), "2 replies and a task run");
+        assert_eq!(going(0, 0, 1, 0), "a model download");
+        assert_eq!(
+            going(1, 0, 2, 1),
+            "a reply, 2 model downloads and a faster version being made"
+        );
+    }
+
+    /// A restart asks for a running download too: it does not go on by itself afterwards.
+    #[gpui::test]
+    fn a_restart_asks_while_a_model_downloads(cx: &mut gpui::TestAppContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        app.update_in(cx, |s, w, cx| {
+            s.dls.clear();
+            let d = Dl {
+                repo: "acme/m".into(),
+                file: "m.gguf".into(),
+                got: 1,
+                total: 2,
+                bps: 0.,
+            };
+            s.dls.insert("1".into(), d);
+            s.restart_to_update(w, cx);
+        });
+        let (_, stops) = cx.pending_prompt().expect("it asks");
+        assert!(stops.contains("a model download"), "{stops}");
     }
 
     /// An MCP tool's confirm names its server and tool; a built-in's keeps its own question.
