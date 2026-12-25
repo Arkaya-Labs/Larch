@@ -55,6 +55,8 @@ These commands work inside a conversation:
 - `/reset` starts the conversation again and releases its KV cache.
 - `/quit` exits.
 
+Ctrl-C exits at once: an answer it interrupts, and its question, are not saved.
+
 Larch writes the transcript after every turn to `chat/<id>.jsonl` in the data directory. The data directory
 is `~/Library/Application Support/larch` on macOS, `%LOCALAPPDATA%\larch` on Windows and
 `$XDG_DATA_HOME/larch` on Linux, or `~/.local/share/larch` when `XDG_DATA_HOME` is not set.
@@ -101,7 +103,7 @@ turn, and leaves the server running. The server's log goes to `logs/serve-<port>
 folder, so it does not draw over the agent's screen.
 
 Run it again in another terminal and the second agent uses the same server, with requests queued
-or batched according to its seats. A server that `larch launch` started still stops when the agent
+or batched according to its seats. A server that is still loading its model is waited for. A server that `larch launch` started still stops when the agent
 it started for exits. For a server that agents come and go on, run `larch serve -m <model>` in a
 terminal of its own and launch agents without `-m`. Newly started servers use serve's usual seat
 policy: an explicit context above 32,768 defaults to one seat unless overridden. Use `--seats 4`
@@ -112,9 +114,14 @@ and tells the agent the window that actually loaded.
 
 | Agent | What it gets |
 |---|---|
-| `claude` (Claude Code) | `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` and the three `ANTHROPIC_DEFAULT_*_MODEL` variables, set to the served model, `CLAUDE_CODE_MAX_CONTEXT_TOKENS` set to the server's context, and `CLAUDE_CODE_MAX_OUTPUT_TOKENS` set to a quarter of it, from 8,192 to 32,000, unless you set it |
+| `claude` (Claude Code) | `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN`; `ANTHROPIC_MODEL` and the four `ANTHROPIC_DEFAULT_*_MODEL` variables, set to the served model; `CLAUDE_CODE_DISABLE_1M_CONTEXT`, `CLAUDE_CODE_MAX_CONTEXT_TOKENS` set to the server's context, and `CLAUDE_CODE_MAX_OUTPUT_TOKENS` set to a quarter of it, from 8,192 to 32,000, unless you set it. The same settings also go in a temporary `--settings` file, which wins over `~/.claude/settings.json` |
 | `codex` (Codex CLI) | A `larch` model provider through `-c` overrides, on `/v1/responses` (`wire_api = "responses"`), with `model_context_window` set to the server's context and `model_auto_compact_token_limit` to four fifths of it |
-| `opencode` | A `larch` provider through `OPENCODE_CONFIG_CONTENT`, with the model's `limit` set to the server's context and a quarter of it for output |
+| `opencode` | A `larch` provider through `OPENCODE_CONFIG_CONTENT`, with the model's `limit` set to the server's context and a quarter of it for output, and the `build` and `plan` agents and the session titles set to that model |
+
+The model's requests stay on this computer. For the launched agent only, `larch launch` turns off
+`ANTHROPIC_API_KEY`, your own gateway and the Bedrock, Vertex and Foundry switches of Claude Code, and
+every provider but `larch` in OpenCode, and it adds `127.0.0.1,localhost` to `NO_PROXY`. Settings you
+pass yourself after `--` still win, and so do your organization's managed settings.
 
 Each agent is told the server's context so that it compacts its conversation before the server
 refuses it; on its own, Claude Code assumes 1M tokens for a model name it does not know and

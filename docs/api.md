@@ -106,11 +106,12 @@ error that says why, so you never get an answer that silently ignored your setti
 
 | Field | Support |
 |---|---|
-| `messages` | Yes. Text, and `image_url` parts in user messages when a projector is loaded (see [Images](#images)) |
+| `messages` | Yes. Text, and `image_url` parts in user messages and tool results when a projector is loaded (see [Images](#images)). An assistant message's `reasoning_content` goes back to a model that thinks |
 | `stream`, `stream_options.include_usage` | Yes |
 | `max_tokens`, `max_completion_tokens` | Yes. A value larger than the context allows is treated as no limit |
 | `temperature`, `top_p`, `seed`, `stop` | Yes |
 | `tools`, `tool_choice` | Yes, when the model has a tool-call format. `tool_choice` may be `auto`, `none`, `required` or a named function |
+| `parallel_tool_calls` | `false` allows one tool call for each answer |
 | `response_format` | `text`, `json_object` and `json_schema` |
 | `n` | Only `1` |
 | `logprobs` | Refused: not supported yet |
@@ -127,10 +128,11 @@ The same model, tools and thinking as `/v1/chat/completions`, in the Responses A
 
 | Field | Support |
 |---|---|
-| `input` | A string, or a list of items: `message` (text, and `input_image` in user messages), `function_call`, `function_call_output` (text, and `input_image` parts a function returns). On a model that thinks, a `reasoning` item's text (its `reasoning_text` content, else its summary) goes back as the next assistant message's reasoning, which the chat template shows for the turns since the last user message; elsewhere it is left out |
+| `input` | A string, or a list of items: `message` (text, and `input_image` in user messages), `function_call`, `function_call_output` (text, and `input_image` parts a function returns; see [Images](#images)). On a model that thinks, a `reasoning` item's text (its `reasoning_text` content, else its summary) goes back as the next assistant message's reasoning, which the chat template shows for the turns since the last user message; elsewhere it is left out |
 | `instructions` | Yes, as the system prompt |
-| `tools` | `function` tools (`name`, `description`, `parameters`). Other tool types (`web_search`, `local_shell`, `custom`) are left out, with a line in serve's log, so the model never sees them |
+| `tools` | `function` tools (`name`, `description`, `parameters`), also inside a `namespace` tool, which is how Codex sends the tools of an MCP server. A call to one names its `namespace`. Other tool types (`web_search`, `local_shell`, `custom`) are left out, with a line in serve's log, so the model never sees them |
 | `tool_choice` | `auto`, `none`, `required` or `{"type": "function", "name": ...}` |
+| `parallel_tool_calls` | As for chat |
 | `max_output_tokens`, `temperature`, `top_p`, `stream` | Yes |
 | `reasoning.effort` | `"none"` turns thinking off; any other effort turns it on |
 | `text.format` | `text`, `json_object` and `json_schema` |
@@ -167,13 +169,18 @@ wire_api = "responses"
 
 `messages` (text, and `image` blocks with a `base64` source in user messages), `system`,
 `max_tokens` (required), `stream`, `temperature`, `top_p`, `top_k`, `stop_sequences`, `tools`,
-`tool_choice`, `output_config.format` (or the older `output_format`) for JSON output, and
-`ignore_eos`.
+`tool_choice` (with `disable_parallel_tool_use`), `output_config.format` (or the older
+`output_format`) for JSON output, and `ignore_eos`.
+
+A `tool_result` may hold text, `image` blocks (see [Images](#images)) and `tool_reference` blocks. A
+tool with `"defer_loading": true` stays out of the prompt until a `tool_reference` names it, so a
+client's tool search works and the prompt before it stays cached.
 
 `thinking` works as in Anthropic's API: with no `thinking` field the model does not think, and
 `{"type": "enabled"}` or `{"type": "adaptive"}` turns it on. The reasoning comes back as a
 `thinking` block before the answer, with an empty `signature`, unless the request sets
-`"display": "omitted"`. `budget_tokens` is accepted and ignored.
+`"display": "omitted"`. `budget_tokens` is accepted and ignored. A `thinking` block sent back in an
+assistant message goes to the model again.
 
 `larch serve --thinking on` or `--thinking off` sets the default for requests to either API that
 do not choose.
@@ -186,16 +193,23 @@ Start the server with the model's vision projector to send images:
 larch serve -m model.gguf --mmproj mmproj.gguf
 ```
 
-Images go in user messages, inline as base64: a `data:` URL in OpenAI's `image_url` part or the
+Images go in user messages and tool results, inline as base64: a `data:` URL in OpenAI's `image_url` part or the
 Responses API's `input_image`, or a `base64` source in an Anthropic `image` block. Larch fetches no
-URLs, so a link to an image is refused, and without a projector any image is refused with a `400`
-that says so. On a Mac, `--mmproj` is refused for now, as the app keeps vision off there until it
+URLs, so a link to an image is refused, and without a projector an image in a user message is
+refused with a `400` that says so. In a tool result, an image or a document that the model can't be
+shown becomes a short note in its place, so an agent that takes a screenshot or opens a PDF keeps
+its session. A request may be up to 32 MiB. On a Mac, `--mmproj` is refused for now, as the app keeps vision off there until it
 is checked against llama.cpp. A request with images runs outside the conversations Larch keeps between requests,
 so on a hybrid model (one with recurrent state) it reads its whole prompt again.
 
 ## Status
 
-`GET /api/status` reports the deployment, health, traffic and knobs. Its `load` object also counts
+`GET /api/status` reports the deployment, health, traffic and knobs. In `model`,
+`full_context_chats` is how many chats of the full context fit in memory at once. `max_seqs` is the
+same number under its older name: it is not how many chats are answered at once, which is the
+`max_batch_seqs` knob. In `traffic`, `agg_tok_s` counts every token generated, those of cancelled
+answers too. The `load` object is there from the start, with `kv_util` null until the first
+request, and counts running and waiting requests. It also counts
 the parked KV blocks the engine has taken back for other requests since start
 (`parked_reclaimed`, a lower bound: it sums the samples the status reader saw), the requests that started a new conversation (`new_conversations`), the
 running requests that gave way to others (`preemptions`) and the tokens computed again because of
@@ -214,7 +228,8 @@ Set `LARCH_API_KEY` to require a key:
 LARCH_API_KEY=choose-a-long-random-string larch serve -m model.gguf
 ```
 
-Clients send it as `Authorization: Bearer <key>` or `x-api-key: <key>`. `/health` stays open.
+Clients send it as `Authorization: Bearer <key>` or `x-api-key: <key>`. When a client sends both,
+one of them has to hold the key. `/health` stays open.
 
 ## Remote access
 

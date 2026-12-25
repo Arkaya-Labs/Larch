@@ -13,6 +13,7 @@
 //! ```text
 //! export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
 //! export ANTHROPIC_AUTH_TOKEN=dummy   # or LARCH_API_KEY's value, when the server has one
+//! export ANTHROPIC_MODEL=larch CLAUDE_CODE_DISABLE_1M_CONTEXT=1   # else it assumes a 1M window
 //! export ANTHROPIC_DEFAULT_OPUS_MODEL=larch ANTHROPIC_DEFAULT_SONNET_MODEL=larch \
 //!        ANTHROPIC_DEFAULT_HAIKU_MODEL=larch   # any name: the server runs the model it loaded
 //! export CLAUDE_CODE_ATTRIBUTION_HEADER=0   # keeps the attribution block out of the prompt
