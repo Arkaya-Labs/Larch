@@ -624,7 +624,8 @@ def calibration(info):
             print(f"\nGate: needs both {ALWAYS} and {CALIBRATED} for this model.")
             continue
         al, ca = arm_summary(info, model, ALWAYS), arm_summary(info, model, CALIBRATED)
-        more = [t for t in CONCURRENT if t in al["cuts"] and t in ca["cuts"] and al["cuts"][t][0] > 0
+        # Any real cut beats an always-256 that cuts nothing or makes the stall longer.
+        more = [t for t in CONCURRENT if t in al["cuts"] and t in ca["cuts"] and ca["cuts"][t][0] > 0
                 and ca["cuts"][t][0] >= 1.10 * al["cuts"][t][0]]
         avoids = bool(al["harm"]) and not ca["harm"]
         counts = ca["passes"] and not ca["harm"] and (bool(more) or avoids)

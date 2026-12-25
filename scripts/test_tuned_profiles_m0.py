@@ -701,6 +701,13 @@ class Gate(unittest.TestCase):
         self.assertIn("calibrated cut ≥ 1.10 × always-256's on: conc", text)
         self.assertIn("**build calibration**", text)
 
+    def test_a_cut_beats_an_always_256_that_cuts_nothing(self):
+        cal = arm("m1", "std-vs-cal", {"conc": "confirmed"}, (), {"conc": (400, 1000), "doc": (-10, 1400)})
+        text = self.summary({**arm("m1", "std-vs-c256", {}, (), {"conc": (-50, 1000), "doc": (-20, 1400)}), **cal})
+        self.assertIn("calibrated cut ≥ 1.10 × always-256's on: conc;", text)  # not doc: less bad is no cut
+        self.assertIn("counts toward **build calibration**; fallback for this pair: **ship always-256**", text)
+        self.assertIn("on: conc;", self.summary({**arm("m1", "std-vs-c256", {}, (), {"conc": (0, 1000)}), **cal}))
+
     def test_harmful_calibrated_never_counts(self):
         info = {**arm("m5", "std-vs-c256", {"conc": "rejected"}, ("conc",), {"conc": (200, 1000)}),
                 **arm("m5", "std-vs-cal", {"conc": "confirmed"}, ("short",), {"conc": (400, 1000)})}
