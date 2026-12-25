@@ -36,7 +36,19 @@ actions!(
         Submit,
         WordLeft,
         WordRight,
-        DeleteWord
+        DeleteWord,
+        TextStart,
+        TextEnd,
+        SelectUp,
+        SelectDown,
+        SelectHome,
+        SelectEnd,
+        SelectWordLeft,
+        SelectWordRight,
+        SelectTextStart,
+        SelectTextEnd,
+        DeleteNextWord,
+        DeleteToLineStart
     ]
 );
 
@@ -213,6 +225,16 @@ impl TextInput {
                 .unwrap_or(rest.len() - skip)
     }
 
+    /// Where the line the cursor is in starts and ends, a wrapped one as a whole.
+    fn line_start(&self) -> usize {
+        self.text[..self.cursor()].rfind('\n').map_or(0, |i| i + 1)
+    }
+
+    fn line_end(&self) -> usize {
+        let c = self.cursor();
+        self.text[c..].find('\n').map_or(self.text.len(), |i| c + i)
+    }
+
     fn position(&self, o: usize) -> Option<Point<Pixels>> {
         let (start, line, top) = self.lines.iter().rev().find(|(s, _, _)| *s <= o)?;
         let p = line.position_for_index(o - start, self.line_height)?;
@@ -243,20 +265,19 @@ impl TextInput {
         floor_char(&self.text, start + i.min(line.len()))
     }
 
-    /// The row above or below the cursor; past the first row the text's start, past the last its
-    /// end.
-    fn vertical(&mut self, down: bool, cx: &mut Context<Self>) {
-        let Some(p) = self.position(self.cursor()) else {
-            return;
+    /// The place a row above or below the cursor; past the first row the text's start, past the
+    /// last its end.
+    fn vertical(&self, down: bool) -> usize {
+        let (Some(p), Some(b)) = (self.position(self.cursor()), self.bounds) else {
+            return self.cursor();
         };
-        let Some(b) = self.bounds else { return };
         let y = p.y
             + if down {
                 self.line_height * 1.5
             } else {
                 -self.line_height * 0.5
             };
-        let o = if y < px(0.) {
+        if y < px(0.) {
             0
         } else if y > height(&self.lines, self.line_height) {
             self.text.len()
@@ -265,8 +286,7 @@ impl TextInput {
                 b.left() + p.x - self.scroll_x,
                 b.top() + y - self.scroll,
             ))
-        };
-        self.move_to(o, cx);
+        }
     }
 
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
@@ -292,10 +312,10 @@ impl TextInput {
         self.move_to(self.word_next(self.cursor()), cx)
     }
     fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
-        self.vertical(false, cx)
+        self.move_to(self.vertical(false), cx)
     }
     fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
-        self.vertical(true, cx)
+        self.move_to(self.vertical(true), cx)
     }
     fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
         self.select_to(self.prev(self.cursor()), cx)
@@ -308,33 +328,72 @@ impl TextInput {
         self.select_to(self.text.len(), cx)
     }
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
-        let c = self.cursor();
-        self.move_to(self.text[..c].rfind('\n').map_or(0, |i| i + 1), cx)
+        self.move_to(self.line_start(), cx)
     }
     fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
-        let c = self.cursor();
-        self.move_to(
-            self.text[c..].find('\n').map_or(self.text.len(), |i| c + i),
-            cx,
-        )
+        self.move_to(self.line_end(), cx)
+    }
+    fn text_start(&mut self, _: &TextStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(0, cx)
+    }
+    fn text_end(&mut self, _: &TextEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(self.text.len(), cx)
+    }
+    fn select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.vertical(false), cx)
+    }
+    fn select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.vertical(true), cx)
+    }
+    fn select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.line_start(), cx)
+    }
+    fn select_end(&mut self, _: &SelectEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.line_end(), cx)
+    }
+    fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.word_prev(self.cursor()), cx)
+    }
+    fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.word_next(self.cursor()), cx)
+    }
+    fn select_text_start(&mut self, _: &SelectTextStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(0, cx)
+    }
+    fn select_text_end(&mut self, _: &SelectTextEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.text.len(), cx)
+    }
+    /// Deletes the selection, or with none what lies between the cursor and where `to` puts it.
+    fn erase(&mut self, to: fn(&Self, usize) -> usize, w: &mut Window, cx: &mut Context<Self>) {
+        if self.sel.is_empty() {
+            self.select_to(to(self, self.cursor()), cx)
+        }
+        self.replace_text_in_range(None, "", w, cx)
     }
     fn backspace(&mut self, _: &Backspace, w: &mut Window, cx: &mut Context<Self>) {
-        if self.sel.is_empty() {
-            self.select_to(self.prev(self.cursor()), cx)
-        }
-        self.replace_text_in_range(None, "", w, cx)
+        self.erase(Self::prev, w, cx)
     }
     fn delete(&mut self, _: &Delete, w: &mut Window, cx: &mut Context<Self>) {
-        if self.sel.is_empty() {
-            self.select_to(self.next(self.cursor()), cx)
-        }
-        self.replace_text_in_range(None, "", w, cx)
+        self.erase(Self::next, w, cx)
     }
     fn delete_word(&mut self, _: &DeleteWord, w: &mut Window, cx: &mut Context<Self>) {
-        if self.sel.is_empty() {
-            self.select_to(self.word_prev(self.cursor()), cx)
-        }
-        self.replace_text_in_range(None, "", w, cx)
+        self.erase(Self::word_prev, w, cx)
+    }
+    fn delete_next_word(&mut self, _: &DeleteNextWord, w: &mut Window, cx: &mut Context<Self>) {
+        self.erase(Self::word_next, w, cx)
+    }
+    /// At a line's start it takes the line break before it, so held it clears line by line.
+    fn delete_to_line_start(
+        &mut self,
+        _: &DeleteToLineStart,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let to = |s: &Self, c| match s.line_start() {
+            start if start == c => s.prev(c),
+            start => start,
+        };
+        self.erase(to, w, cx)
     }
     fn newline(&mut self, _: &Newline, w: &mut Window, cx: &mut Context<Self>) {
         if self.multiline {
@@ -957,6 +1016,18 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::text_start))
+            .on_action(cx.listener(Self::text_end))
+            .on_action(cx.listener(Self::select_up))
+            .on_action(cx.listener(Self::select_down))
+            .on_action(cx.listener(Self::select_home))
+            .on_action(cx.listener(Self::select_end))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
+            .on_action(cx.listener(Self::select_text_start))
+            .on_action(cx.listener(Self::select_text_end))
+            .on_action(cx.listener(Self::delete_next_word))
+            .on_action(cx.listener(Self::delete_to_line_start))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
@@ -984,21 +1055,24 @@ impl Focusable for TextInput {
 
 /// The field key bindings; `cmd` is ctrl on Linux and Windows.
 pub fn bindings() -> Vec<gpui::KeyBinding> {
+    keys(cfg!(target_os = "macos"))
+}
+
+fn keys(mac: bool) -> Vec<gpui::KeyBinding> {
     use gpui::KeyBinding as K;
-    let m = if cfg!(target_os = "macos") {
-        "cmd"
+    // The command key and the one that moves by words.
+    let (m, w) = if mac {
+        ("cmd", "alt")
     } else {
-        "ctrl"
+        ("ctrl", "ctrl")
     };
-    let w = if cfg!(target_os = "macos") {
-        "alt"
-    } else {
-        "ctrl"
-    };
-    vec![
+    let mut keys = vec![
         K::new("backspace", Backspace, None),
+        // Shift still held from the capital typed before.
+        K::new("shift-backspace", Backspace, None),
         K::new(&format!("{w}-backspace"), DeleteWord, None),
         K::new("delete", Delete, None),
+        K::new(&format!("{w}-delete"), DeleteNextWord, None),
         K::new("left", Left, None),
         K::new("right", Right, None),
         K::new(&format!("{w}-left"), WordLeft, None),
@@ -1007,6 +1081,12 @@ pub fn bindings() -> Vec<gpui::KeyBinding> {
         K::new("down", Down, Some("Composer")),
         K::new("shift-left", SelectLeft, None),
         K::new("shift-right", SelectRight, None),
+        K::new(&format!("{w}-shift-left"), SelectWordLeft, None),
+        K::new(&format!("{w}-shift-right"), SelectWordRight, None),
+        K::new("shift-up", SelectUp, Some("Composer")),
+        K::new("shift-down", SelectDown, Some("Composer")),
+        K::new("shift-home", SelectHome, None),
+        K::new("shift-end", SelectEnd, None),
         K::new(&format!("{m}-a"), SelectAll, None),
         K::new(&format!("{m}-v"), Paste, None),
         K::new(&format!("{m}-c"), Copy, None),
@@ -1015,7 +1095,28 @@ pub fn bindings() -> Vec<gpui::KeyBinding> {
         K::new("end", End, None),
         K::new("enter", Submit, None),
         K::new("shift-enter", Newline, Some("Composer")),
-    ]
+    ];
+    keys.extend(if mac {
+        vec![
+            K::new("cmd-left", Home, None),
+            K::new("cmd-right", End, None),
+            K::new("cmd-shift-left", SelectHome, None),
+            K::new("cmd-shift-right", SelectEnd, None),
+            K::new("cmd-up", TextStart, None),
+            K::new("cmd-down", TextEnd, None),
+            K::new("cmd-shift-up", SelectTextStart, None),
+            K::new("cmd-shift-down", SelectTextEnd, None),
+            K::new("cmd-backspace", DeleteToLineStart, None),
+        ]
+    } else {
+        vec![
+            K::new("ctrl-home", TextStart, None),
+            K::new("ctrl-end", TextEnd, None),
+            K::new("ctrl-shift-home", SelectTextStart, None),
+            K::new("ctrl-shift-end", SelectTextEnd, None),
+        ]
+    });
+    keys
 }
 
 #[cfg(test)]
@@ -1151,6 +1252,67 @@ mod tests {
         at.x += px(90.);
         cx.simulate_click(at, Default::default());
         assert_eq!(state(&field, cx), "one\ntwo words|");
+    }
+
+    /// The keys people edit with, on each system: Shift selects with every one that moves the
+    /// caret, and the word and line keys delete too.
+    #[gpui::test]
+    fn the_usual_keys_select_and_delete(cx: &mut gpui::TestAppContext) {
+        let (_page, field, cx) = shown(cx, true, None, "");
+        let text = "one two\nthree four five";
+        let all = [
+            // Backspace with Shift still held from the capital before it.
+            ("shift-backspace", "one two\nthree four fiv|"),
+            ("shift-up", "one two|\nthree four five["),
+            ("shift-up shift-up", "|one two\nthree four five["),
+            ("up shift-down", "one two[\nthree f|our five"),
+            ("up shift-down shift-down", "one two[\nthree four five|"),
+            ("shift-home", "one two\n|three four five["),
+            ("up left shift-end", "one tw[o|\nthree four five"),
+            ("shift-home shift-end", "one two\nthree four five|"),
+        ];
+        let other = [
+            ("ctrl-shift-left", "one two\nthree four |five["),
+            (
+                "ctrl-shift-left ctrl-shift-left",
+                "one two\nthree |four five[",
+            ),
+            ("up home ctrl-shift-right", "[one| two\nthree four five"),
+            ("up home ctrl-delete", "| two\nthree four five"),
+            ("ctrl-backspace", "one two\nthree four |"),
+            ("ctrl-home", "|one two\nthree four five"),
+            ("ctrl-home ctrl-end", "one two\nthree four five|"),
+            ("ctrl-shift-home", "|one two\nthree four five["),
+            ("ctrl-home ctrl-shift-end", "[one two\nthree four five|"),
+        ];
+        let mac = [
+            ("alt-shift-left", "one two\nthree four |five["),
+            ("up home alt-shift-right", "[one| two\nthree four five"),
+            ("up home alt-delete", "| two\nthree four five"),
+            ("cmd-left", "one two\n|three four five"),
+            ("cmd-left cmd-right", "one two\nthree four five|"),
+            ("cmd-shift-left", "one two\n|three four five["),
+            ("cmd-left cmd-shift-right", "one two\n[three four five|"),
+            ("cmd-up", "|one two\nthree four five"),
+            ("cmd-up cmd-down", "one two\nthree four five|"),
+            ("cmd-shift-up", "|one two\nthree four five["),
+            ("cmd-up cmd-shift-down", "[one two\nthree four five|"),
+            ("cmd-backspace", "one two\n|"),
+            // At a line's start it takes the line break.
+            ("cmd-backspace cmd-backspace", "one two|"),
+        ];
+        for (on_mac, own) in [(false, &other[..]), (true, &mac[..])] {
+            cx.update(|_, cx| {
+                cx.clear_key_bindings();
+                cx.bind_keys(keys(on_mac));
+            });
+            for (keys, want) in all.iter().chain(own) {
+                field.update(cx, |i, cx| i.set_text(text, cx));
+                cx.run_until_parked();
+                cx.simulate_keystrokes(keys);
+                assert_eq!(state(&field, cx), *want, "{keys}, on a Mac: {on_mac}");
+            }
+        }
     }
 
     /// A one-line field follows its cursor sideways, by no more than it must, and not at all while
