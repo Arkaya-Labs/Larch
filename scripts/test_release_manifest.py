@@ -89,6 +89,37 @@ class Download(unittest.TestCase):
         self.assertEqual(self.requests, 4)
 
 
+class Redist(unittest.TestCase):
+    def fetch(self, bodies):
+        """Unpack a component whose n-th download answers `bodies(n, whole)`; returns the file inside."""
+        with tempfile.TemporaryDirectory() as temp:
+            temp = pathlib.Path(temp)
+            (temp / "lib.txt").write_bytes(b"library")
+            with rm.tarfile.open(temp / "a.tar.gz", "w:gz") as archive:
+                archive.add(temp / "lib.txt", arcname="lib.txt")
+            whole = (temp / "a.tar.gz").read_bytes()
+            index = {"libx": {"linux-x86_64": {"relative_path": "libx/a.tar.gz", "sha256": hashlib.sha256(whole).hexdigest()}}}
+            tries = {"index": 0, "file": 0}
+
+            def handle(handler, _, body):
+                kind = "index" if handler.path.endswith(".json") else "file"
+                tries[kind] += 1
+                if kind == "file":
+                    return answer(handler, 200, bodies(tries[kind], whole), len(whole))
+                answer(handler, *(502, b"") if tries[kind] == 1 else (200, json.dumps(index).encode()))
+
+            with server(handle):
+                rm.redist(("libx",), "x86_64-unknown-linux-gnu", temp / "prefix")
+            return (temp / "prefix/lib.txt").read_bytes()
+
+    def test_nvidias_index_and_archives_survive_an_error_and_a_cut_connection(self):
+        self.assertEqual(self.fetch(lambda n, whole: whole if n > 1 else whole[:20]), b"library")
+
+    def test_an_archive_with_other_bytes_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            self.fetch(lambda n, whole: bytes(len(whole)))
+
+
 class Upload(unittest.TestCase):
     """upload() against a release API that keeps its assets as GitHub does."""
 
