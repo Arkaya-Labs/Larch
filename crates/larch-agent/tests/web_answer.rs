@@ -3250,3 +3250,19 @@ fn memory_off_keeps_no_daily_note_of_a_web_answer() {
     );
     assert_eq!(fs::read_dir(&daily).unwrap().count(), 1);
 }
+
+/// W2: a task step's web_answer runs on the step's engine, as a chat's does: with no engine it
+/// would refuse every call as one that runs only in a chat. It is a read, and the step's cap
+/// fits its result, as fetch_page's.
+#[test]
+fn a_task_steps_web_answer_has_the_engine() {
+    let fake = Fake::new(8192);
+    let tool = larch_agent::runtime::effects::web_answer_tool(&fake.larch, &fake.data());
+    let spec = tool.spec();
+    assert_eq!(spec.name, web_answer::TOOL);
+    assert_eq!(spec.permission, Permission::Read);
+    assert_eq!(spec.max_result_tokens, u32::MAX);
+    let err = tool.call(&json!({}), &ctx(&fake.data())).unwrap_err();
+    assert_eq!(err.to_string(), "missing required argument 'question'");
+    assert_eq!(fake.unsaid(), 0);
+}

@@ -2344,6 +2344,18 @@ impl AskDocs {
         )
     }
 
+    /// The skill with config.toml's settings, on a model whose tool calls are `family`'s: what a
+    /// chat runs (`Agent`), and a task step's web_answer (`runtime::effects::web_answer_tool`).
+    pub fn configured(family: Option<Family>, config: &crate::config::Config) -> AskDocs {
+        AskDocs {
+            family,
+            thinking: config.thinking,
+            docs_workers: config.docs_workers,
+            docs_window: config.docs_window,
+            facts_grammar: config.tool_grammar,
+        }
+    }
+
     /// `run`, which `stop` ends with `EngineError::Cancelled`: no worker group starts once it is
     /// set, and every stream of the workers and of the answer is dropped before its next token.
     /// `docs`, the chat's documents when it reads them by parts, give the answer the chat's page

@@ -9,7 +9,7 @@ use anyhow::Context;
 use larch_task::types::{PlanningPolicy, RunState, RunStatus, SCHEMA_VERSION, WorkflowDefinition};
 use serde::{Deserialize, Serialize};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -25,7 +25,9 @@ const STALLED: Duration = Duration::from_secs(30);
 pub struct Workflow {
     pub id: String,
     pub goal: String,
-    /// The fixture's servers whose tools the run is granted (`mcp.<server>`).
+    /// The fixture's servers whose tools the run is granted (`mcp.<server>`), and `web` for the
+    /// live web_search and fetch_page, granted as the app's "Let tasks use the web" grants them.
+    /// web_search reads its keys from the run's own data folder (`<scratch>/<id>-<n>`).
     pub servers: Vec<String>,
     /// The run's "done when" criteria.
     #[serde(default)]
@@ -75,7 +77,22 @@ pub struct WorkflowSummary {
     pub pass_pow_k: f64,
 }
 
-/// Read `workflows.jsonl`; every server a row names is one of the fixture's.
+/// The server name that grants a row the live web, not one of the fixture's.
+const WEB: &str = "web";
+/// The capabilities `WEB` grants: the app's (`larch_app`'s `WEB_GRANTS`).
+const WEB_GRANTS: [&str; 2] = ["network.web_search", "network.fetch_page"];
+
+/// A run's grants for `servers`: `mcp.<server>`, and the web's for `WEB`.
+fn grants(servers: &[String]) -> Vec<String> {
+    (servers.iter())
+        .flat_map(|s| match s.as_str() {
+            WEB => WEB_GRANTS.map(String::from).to_vec(),
+            s => vec![format!("mcp.{s}")],
+        })
+        .collect()
+}
+
+/// Read `workflows.jsonl`; every server a row names is one of the fixture's, or `WEB`.
 pub fn load(path: &Path, fixture: &McpFixture) -> anyhow::Result<Vec<Workflow>> {
     let text = std::fs::read_to_string(path).with_context(|| format!("{}", path.display()))?;
     let rows: Vec<Workflow> = (text.lines().filter(|l| !l.trim().is_empty()))
@@ -85,7 +102,7 @@ pub fn load(path: &Path, fixture: &McpFixture) -> anyhow::Result<Vec<Workflow>> 
         if let Some(s) = row
             .servers
             .iter()
-            .find(|s| !fixture.servers.contains_key(*s))
+            .find(|s| *s != WEB && !fixture.servers.contains_key(*s))
         {
             anyhow::bail!("{}: server {s} is not in the fixture", row.id);
         }
@@ -128,7 +145,12 @@ fn once(
     dir: &Path,
 ) -> anyhow::Result<WorkflowRun> {
     let called = Arc::new(Mutex::new(Vec::new()));
-    let tools = step_tools(fixture, &row.servers, called.clone());
+    let tools = step_tools(
+        fixture,
+        &row.servers,
+        called.clone(),
+        Some((larch.clone(), dir.to_owned())),
+    );
     // The app's step parameters (`larch_app::task::step_params`), sampled so k runs differ.
     let params = larch::GenParams {
         max_tokens: report.context_tokens as u32 / 2,
@@ -210,7 +232,7 @@ fn drive(
         goal: row.goal.clone(),
         initial_graph: None,
         planning_policy: PlanningPolicy::Initial,
-        grants: row.servers.iter().map(|s| format!("mcp.{s}")).collect(),
+        grants: grants(&row.servers),
         budgets: Default::default(),
         acceptance: row.acceptance.clone(),
     };
@@ -301,11 +323,13 @@ fn verdict(row: &Workflow, state: &RunState, calls: &[String]) -> Option<String>
 }
 
 /// The fixture's tools of `servers` as step tools under `mcp.<server>`, each answered call
-/// noted in `called`.
+/// noted in `called`, and the live web's for a row with the `web` server: web_answer too with
+/// `model`, the engine and the run's data folder, as the app's.
 fn step_tools(
     fixture: &McpFixture,
     servers: &[String],
     called: Arc<Mutex<Vec<String>>>,
+    model: Option<(larch::Larch, PathBuf)>,
 ) -> StepToolSource {
     let tools: Vec<StepTool> = (servers.iter())
         .flat_map(|s| (fixture.servers.get(s).into_iter().flatten()).map(move |spec| (s, spec)))
@@ -320,7 +344,29 @@ fn step_tools(
             capability: format!("mcp.{server}"),
         })
         .collect();
-    Arc::new(move || tools.clone())
+    let web = servers.iter().any(|s| s == WEB);
+    Arc::new(move || {
+        let mut tools = tools.clone();
+        if web {
+            use crate::runtime::effects;
+            let [search, fetch] = WEB_GRANTS.map(String::from);
+            tools.push(StepTool {
+                tool: effects::web_search_tool(),
+                capability: search,
+            });
+            tools.push(StepTool {
+                tool: effects::fetch_page_tool(),
+                capability: fetch.clone(),
+            });
+            if let Some((larch, dir)) = &model {
+                tools.push(StepTool {
+                    tool: effects::web_answer_tool(larch, dir),
+                    capability: fetch,
+                });
+            }
+        }
+        tools
+    })
 }
 
 /// A scripted tool that notes each call it answers.
@@ -420,6 +466,26 @@ mod tests {
     }
 
     #[test]
+    fn a_web_row_is_granted_and_offered_the_live_web_tools() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/agent/workflows");
+        let fixture = McpFixture::load(&dir.join("fixture")).unwrap();
+        let rows = tempfile::NamedTempFile::new().unwrap();
+        let row = r#"{"id":"w","goal":"g","servers":["web","notes"],"calls":[]}"#;
+        std::fs::write(rows.path(), row).unwrap();
+        let loaded = load(rows.path(), &fixture).unwrap();
+        assert_eq!(
+            grants(&loaded[0].servers),
+            ["network.web_search", "network.fetch_page", "mcp.notes"]
+        );
+        let tools = step_tools(&fixture, &loaded[0].servers, Default::default(), None)();
+        let names: Vec<String> = tools.iter().map(|t| t.tool.spec().name).collect();
+        assert!(names.ends_with(&["web_search".into(), "fetch_page".into()]));
+        // A server that is neither the fixture's nor the web is still refused.
+        std::fs::write(rows.path(), row.replace("web", "nope")).unwrap();
+        assert!(load(rows.path(), &fixture).is_err());
+    }
+
+    #[test]
     fn a_write_rows_answer_is_in_what_its_last_call_wrote() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/agent/workflows");
         let fixture = McpFixture::load(&dir.join("fixture")).unwrap();
@@ -441,7 +507,7 @@ mod tests {
         };
         let mut writes = 0;
         for r in &rows {
-            let tools = step_tools(&fixture, &r.servers, Default::default())();
+            let tools = step_tools(&fixture, &r.servers, Default::default(), None)();
             let last = r.calls.last().unwrap();
             let tool = &tools
                 .iter()

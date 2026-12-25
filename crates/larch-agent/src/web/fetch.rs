@@ -558,6 +558,18 @@ impl Seen {
         self.urls.extend(urls_in(text).filter_map(|u| normal(&u)));
     }
 
+    /// The URLs written in `text` that are not seen, each once, in the order written.
+    pub fn unseen(&self, text: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for url in urls_in(text) {
+            let known = normal(&url).is_some_and(|u| self.urls.contains(&u));
+            if !known && !out.contains(&url) {
+                out.push(url);
+            }
+        }
+        out
+    }
+
     /// Whether no URL is seen yet.
     pub fn is_empty(&self) -> bool {
         self.urls.is_empty()
@@ -591,7 +603,7 @@ fn normal(url: &str) -> Option<String> {
 /// The longest URL taken from page text, as browsers and servers commonly cap them.
 const MAX_URL: usize = 2048;
 
-fn urls_in(text: &str) -> impl Iterator<Item = String> {
+pub(crate) fn urls_in(text: &str) -> impl Iterator<Item = String> {
     let starts = text.match_indices("http").chain(text.match_indices("www."));
     starts.filter_map(|(at, _)| {
         // Read to `MAX_URL` at most: a page of `http://http://…` read each one to its end, a
