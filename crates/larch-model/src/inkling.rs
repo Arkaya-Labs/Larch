@@ -22,8 +22,6 @@
 //! `mmvq` in slices of 16 rows (quant weights) or `gemm` (f16 copies of float weights).
 
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use larch_kernels::{Buffer, ConvState, DType, Device, KError, KvPool, Mmap, Stream, Tensor, ops};
@@ -535,10 +533,8 @@ impl Inkling {
         s: &Stream,
         max_rows: u32,
     ) -> Result<Inkling, LoadError> {
-        let file = File::open(path).map_err(|_| LoadError::Io)?;
-        let len = file.metadata().map_err(|_| LoadError::Io)?.len();
-        let mut f = BufReader::new(file);
-        let g = Gguf::read(&mut f, len)?;
+        let (file, g) = gguf::ModelFile::open(path)?;
+        let len = file.len();
         let ink = InklingCfg::from_gguf(&g)?.ok_or(LoadError::UnsupportedArch)?;
         if max_rows == 0 {
             return Err(LoadError::Backend(KError::InvalidArg.code()));
@@ -559,14 +555,15 @@ impl Inkling {
 
         // Metal wraps the file's pages as the weights, as the transformer does: clean pages the OS can
         // drop and read again, and no copy at load. Past the buffer limit, two wraps meet at a tensor.
-        // Where there is no wrap (the CPU devices, or a map that fails) the upload below copies.
+        // Where there is no wrap (the CPU devices, a split model, whose parts are not one map, or a map
+        // that fails) the upload below copies.
         let spans: Vec<(u64, u64)> = (g.tensors.iter())
             .map(|t| (g.data_offset + t.offset, g.data_offset + t.offset + t.bytes))
             .collect();
         let end =
             (spans.iter().map(|t| t.1.div_ceil(PAGE) * PAGE).max()).map_or(len, |e| e.min(len));
-        let wrap = match Mmap::map(f.get_ref()) {
-            Ok(map) if map.bytes() == len && g.data_offset.is_multiple_of(32) => {
+        let wrap = match file.file().map(Mmap::map) {
+            Some(Ok(map)) if map.bytes() == len && g.data_offset.is_multiple_of(32) => {
                 // No gap: one wrap, or past the limit two that meet at a tensor.
                 let wraps = wrap_map(dev, &map, &spans, end, &[])?;
                 wraps.map(|(lo, hi)| (map, lo, hi.into_iter().next()))
@@ -810,8 +807,7 @@ impl Inkling {
                 .filter(|&o| o.checked_add(t.bytes).is_some_and(|end| end <= len))
                 .ok_or(LoadError::BadGguf(code::TENSOR, g.data_offset + t.offset))?;
             let mut raw = vec![0u8; t.bytes as usize];
-            f.seek(SeekFrom::Start(start)).map_err(|_| LoadError::Io)?;
-            f.read_exact(&mut raw).map_err(|_| LoadError::Io)?;
+            file.read_exact_at(start, &mut raw)?;
             let bytes = convert(&raw, t.ggml_type, dst.dtype);
             let (b, off) = locate(&w, &hi, &side, dst.off);
             s.upload(b, off, &bytes).map_err(backend)?;
