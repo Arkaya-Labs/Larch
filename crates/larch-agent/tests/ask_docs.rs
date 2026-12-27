@@ -134,6 +134,31 @@ fn a_pdf_is_read_with_its_lines_and_a_scan_is_named_as_without_text() {
     );
 }
 
+/// A part of a PDF names its file alone. Its headings are found only here and there, and each part
+/// after the last one found was read as that section's: page 47 of a paper as "Acknowledgments".
+#[test]
+fn a_pdfs_part_claims_no_section() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = ctx(tmp.path(), Path::new(DOCS_PDF));
+    gather(&ctx, DOCS_PDF).unwrap();
+    let cached = fs::read_dir(tmp.path().join("data/agent/extract")).unwrap();
+    let words = |w: &str| format!("{w} ").repeat(300);
+    let text = format!(
+        "Introduction\n\n{}\n\u{c}\nAcknowledgments\n\n{}\n\u{c}\nA.2 Context\nThe window is 4096 tokens. {}\n",
+        words("early"),
+        words("thanks"),
+        words("late"),
+    );
+    for file in cached {
+        fs::write(file.unwrap().path(), &text).unwrap();
+    }
+    let g = gather(&ctx, DOCS_PDF).unwrap();
+    assert!(g.chunks.iter().any(|c| c.text.contains("4096 tokens")));
+    for c in &g.chunks {
+        assert_eq!(c.header(), format!("# {}", c.file.display()));
+    }
+}
+
 #[test]
 fn a_changed_pdf_misses_the_cache() {
     let tmp = tempfile::tempdir().unwrap();

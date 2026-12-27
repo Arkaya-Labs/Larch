@@ -709,10 +709,12 @@ pub struct Chunk {
     /// The line of the file the chunk starts on, counted from 1.
     pub line: u32,
     /// The titles of the `#` headings the chunk's first line is under, outermost first; a
-    /// heading the chunk starts with is one of them. A PDF's chunk has the one section heading
-    /// it is under (`under_headings`). A chunk that starts inside a Markdown table ends the list
-    /// with the table's header row (`table_head`, P9), so its rows keep their column names. Each
-    /// is at most `HEADING_BYTES`, and the chunks under the same headings share one list.
+    /// heading the chunk starts with is one of them. A PDF's chunk has none: its text does not say
+    /// which lines are headings, and a rule that finds a few puts every later page under the last
+    /// (a 77-page paper's appendix under "Acknowledgments"). A chunk that starts inside a Markdown
+    /// table ends the list with the table's header row (`table_head`, P9), so its rows keep their
+    /// column names. Each is at most `HEADING_BYTES`, and the chunks under the same headings share
+    /// one list.
     pub heading: Arc<[String]>,
     /// The byte of the file the chunk starts at.
     pub start: usize,
@@ -1016,11 +1018,7 @@ fn gather_until(
             }
             false => text,
         };
-        let mut chunks = split(&rel, &text);
-        if gathered.pages.contains_key(&rel) {
-            under_headings(&mut chunks, &text);
-        }
-        gathered.chunks.extend(chunks);
+        gathered.chunks.extend(split(&rel, &text));
         // ponytail: a second copy of each file beside its chunks, up to MAX_FILES MB, which the
         // windows read; hold ranges into it instead when a folder that size runs short of memory
         gathered.texts.insert(rel, text);
@@ -1416,43 +1414,6 @@ fn table_head(text: &str, start: usize) -> Option<String> {
         .last()?
         .trim();
     Some(head[..head.floor_char_boundary(HEADING_BYTES)].to_owned())
-}
-
-/// Gives each of a PDF's `chunks` (`split` of `text`) the section heading it is under, as a
-/// Markdown file's chunks have theirs from `#` lines: the last line before the chunk's end of
-/// its first line that heads a section (`read_papers::heading`: "3.2 Results", "Abstract") and
-/// stands alone between blank lines. The
-/// ranking and the worker then read "# guide.pdf > 3.2 Results", so a question in the heading's
-/// words finds the section's parts and a fact names its section. A PDF has no `#` lines, and its
-/// chunks carried the file name alone.
-// ponytail: the nearest heading only, not its parents, and read_papers' rule for one (a short
-// numbered line, or a known section name); take `folio::map`'s sections when a contract's
-// "ARTICLE 12" or a filing's "Item 1A" is seen to rank badly
-fn under_headings(chunks: &mut [Chunk], text: &str) {
-    let (mut at, mut heads) = (0, Vec::new());
-    let mut lines = text.split_inclusive('\n').peekable();
-    let mut alone = true;
-    while let Some(line) = lines.next() {
-        // A heading stands alone between blank lines: a wrapped line of a paragraph that starts
-        // "A Roth IRA" reads as a lettered heading too.
-        let ends = lines.peek().is_none_or(|next| next.trim().is_empty());
-        let heads_one = alone && ends && read_papers::heading(line).is_some();
-        alone = line.trim().is_empty();
-        if heads_one {
-            let title = line.trim();
-            let title = title[..title.floor_char_boundary(HEADING_BYTES)].trim_end();
-            heads.push((at, Arc::<[String]>::from([title.to_owned()])));
-        }
-        at += line.len();
-    }
-    for chunk in chunks.iter_mut().filter(|c| c.heading.is_empty()) {
-        // A chunk that starts with a heading is under it.
-        let first = chunk.text.find('\n').map_or(chunk.text.len(), |i| i + 1);
-        let before = heads.partition_point(|&(at, _)| at < chunk.start + first);
-        if let Some((_, title)) = before.checked_sub(1).map(|i| &heads[i]) {
-            chunk.heading = Arc::clone(title);
-        }
-    }
 }
 
 /// The level and title of a Markdown heading line ("## Rent" is 2 and "Rent"), the title cut to
@@ -3892,33 +3853,6 @@ mod tests {
         );
         let joined: String = chunks.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(joined.replace("\n\n", "\n"), text.replace("\n\n", "\n"));
-    }
-
-    /// A PDF's chunk is under the last section heading before it, as a Markdown file's is under
-    /// its `#` lines; text before the first heading has none.
-    #[test]
-    fn a_pdfs_chunks_are_under_their_section_headings() {
-        let body = |word: &str| format!("{}\n\n", format!("{word} ").repeat(150).trim_end());
-        let text = format!(
-            "{}1 Who Can Open One\n\n{}{}2.1 Limits\n\n{}A Roth IRA Conversion\nis taxed. {}",
-            body("front"),
-            body("open"),
-            body("more"),
-            body("limit"),
-            body("wrapped")
-        );
-        let mut chunks = split(Path::new("guide.pdf"), &text);
-        under_headings(&mut chunks, &text);
-        let under = |word: &str| {
-            let c = (chunks.iter().find(|c| c.text.contains(word))).unwrap();
-            c.header()
-        };
-        assert_eq!(under("front front"), "# guide.pdf");
-        assert_eq!(under("open open"), "# guide.pdf > 1 Who Can Open One");
-        assert_eq!(under("more more"), "# guide.pdf > 1 Who Can Open One");
-        assert_eq!(under("limit limit"), "# guide.pdf > 2.1 Limits");
-        // A paragraph's first line is no heading, however it reads.
-        assert_eq!(under("wrapped wrapped"), "# guide.pdf > 2.1 Limits");
     }
 
     /// A PDF that could not be opened (macOS refused the folder, a sync had not fetched it) is no
