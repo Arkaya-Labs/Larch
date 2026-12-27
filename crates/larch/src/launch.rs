@@ -120,7 +120,10 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
     if let Some(settings) = &settings {
         agent.arg("--settings").arg(&settings.0);
     }
-    agent.args(&opts.args);
+    match opts.agent.as_str() {
+        "codex" => agent.args(overrides_first(&opts.args)),
+        _ => agent.args(&opts.args),
+    };
     let spawned = agent.spawn();
     // npm installs Windows command shims rather than native executables. Try the explicit .cmd
     // name only if the native program was not found, and retain std's batch-file argument escaping.
@@ -538,6 +541,41 @@ fn claude_compacts_at(context: u32, cap: u32) -> u32 {
 /// The most tokens Claude Code's system prompt and tools take before a conversation starts.
 const CLAUDE_PROMPT: u32 = 20_000;
 
+/// The user's Codex arguments with their `-c key=value` overrides first. Codex up to 0.155 (0.165 is
+/// fixed) drops every `-c` before a subcommand once one follows it, so `codex exec -c ...` lost
+/// larch's provider and sent the prompt to OpenAI.
+fn overrides_first(args: &[OsString]) -> Vec<OsString> {
+    let is_override = |v: &str| {
+        let plain = |c: char| c.is_ascii_alphanumeric() || "_-.\"'".contains(c);
+        (v.split_once('=')).is_some_and(|(key, _)| !key.is_empty() && key.chars().all(plain))
+    };
+    let (mut first, mut rest) = (Vec::new(), Vec::new());
+    let mut args = args.iter().peekable();
+    while let Some(arg) = args.next() {
+        let text = arg.to_string_lossy();
+        if text == "--" {
+            rest.push(arg.clone());
+            break;
+        }
+        let next = args
+            .peek()
+            .is_some_and(|v| is_override(&v.to_string_lossy()));
+        if (text == "-c" || text == "--config") && next {
+            first.push(arg.clone());
+            first.extend(args.next().cloned());
+        } else if (text.strip_prefix("--config=").or(text.strip_prefix("-c")))
+            .is_some_and(is_override)
+        {
+            first.push(arg.clone());
+        } else {
+            rest.push(arg.clone());
+        }
+    }
+    first.extend(rest);
+    first.extend(args.cloned());
+    first
+}
+
 /// Whether a folder on PATH holds `agent`, by the names the spawn tries.
 fn on_path(agent: &str) -> bool {
     let names = match cfg!(windows) {
@@ -702,6 +740,36 @@ mod tests {
             "a.b,127.0.0.1,localhost"
         );
         assert_eq!(no_proxy([some(""), some("a.b")]), "a.b,127.0.0.1,localhost");
+    }
+
+    /// Codex 0.155 keeps only the `-c` after a subcommand when there is one, so the user's join
+    /// larch's before it; what is not a `key=value` override, and all after `--`, stays in place.
+    #[test]
+    fn codex_overrides_go_before_its_subcommand() {
+        let moved = |args: &[&str]| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            (overrides_first(&args)
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned()))
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            moved(&["exec", "-c", "a.b=1", "--json", "--config", "c=2", "say hi"]),
+            ["-c", "a.b=1", "--config", "c=2", "exec", "--json", "say hi"]
+        );
+        assert_eq!(
+            moved(&["exec", "--config=a=1", "-cb=2", "hi"]),
+            ["--config=a=1", "-cb=2", "exec", "hi"]
+        );
+        let as_is = [
+            &["exec", "hi"][..],
+            &["exec", "--", "-c", "a=1"],
+            &["sandbox", "bash", "-c", "ls -l"],
+            &["exec", "-c"],
+        ];
+        for args in as_is {
+            assert_eq!(moved(args), args);
+        }
     }
 
     #[test]

@@ -29,7 +29,8 @@ Fixes for 0.1.5, and:
 
 ### Server
 - Claude Code: a picture or PDF in a tool's result no longer fails the request, and its tool search works.
-- Codex: the tools of MCP servers reach the model.
+- Codex: the tools of MCP servers reach the model, and your own `-c` settings after `exec` no longer send an older
+  Codex to OpenAI in place of Larch.
 - `larch launch claude` keeps its session on this machine: it sets aside another gateway, cloud provider or
   key in Claude Code's settings for that session. `larch launch opencode` offers only Larch's model. `larch launch`
   connects only to `larch serve`.
