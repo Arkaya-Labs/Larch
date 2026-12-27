@@ -96,6 +96,24 @@ number in brackets, such as [2]. Be brief. If the question asks about two or mor
 facts answer only some of them, answer those and say which the documents do not answer. If they \
 answer no part of it, reply with only this sentence: ";
 
+/// The system prompt of an answer from whole pages (`AskDocs::read_pages`), before `NOT_FOUND`.
+const PAGES_SYSTEM: &str = "Answer the user's question from the pages below, which a search \
+picked from the user's documents. Each line starts with its number. After each statement, give the \
+number of the line that shows it in brackets, such as [12]. Copy numbers and names exactly as the \
+pages write them, and be brief. If the pages answer only a part of the question, answer that part \
+and say what is missing. If they do not answer it, or only say something about another person, \
+place, thing or year than the one asked about, reply with only this sentence: ";
+
+/// Throwaway switch.
+pub static PAGES: AtomicBool = AtomicBool::new(false);
+
+/// Bytes of a file with no pages that are read around a part the search picked, and the most of a
+/// PDF's page: about a page of a paper.
+const PAGE_BYTES: usize = 6 * 1024;
+
+/// Tokens of the pages one answer reads, at most.
+const PAGES_TOKENS: usize = 9000;
+
 /// The orchestrator's line for two facts, numbered `a` and `b`, that `conflicts` found to
 /// disagree.
 pub fn disagreeing(a: usize, b: usize) -> String {
@@ -2603,7 +2621,16 @@ impl AskDocs {
                 "" => input.question.clone(),
                 search => format!("{}\n{search}", input.question),
             };
-            self.answer_ranked(larch, ctx, workers, &source, &ranked_by, &mut log, stop)?
+            self.answer_ranked(
+                larch,
+                ctx,
+                workers,
+                &source,
+                &ranked_by,
+                &[],
+                &mut log,
+                stop,
+            )?
         };
         if gathered.files == 0 {
             notes.push(format!(
@@ -2676,7 +2703,121 @@ impl AskDocs {
         log: &mut Log,
         stop: &AtomicBool,
     ) -> Result<Answered, SkillError> {
-        self.answer_ranked(larch, ctx, workers, source, source.extract, log, stop)
+        self.answer_ranked(larch, ctx, workers, source, source.extract, &[], log, stop)
+    }
+
+    /// The pages the best parts are on, whole, numbered line by line: what the writer reads and
+    /// cites, with no reader before it. `None` when no part past `read` matches.
+    fn read_pages(
+        &self,
+        larch: &Larch,
+        gathered: &Gathered,
+        ranked_by: &str,
+        read: &[usize],
+        log: &mut Log,
+    ) -> Result<Extracted, SkillError> {
+        let start = Instant::now();
+        let top = self.docs_workers;
+        let ranked = match read.is_empty() {
+            true => rank_docs(&gathered.chunks, ranked_by, top)
+                .map(|c| cover_names(&gathered.chunks, c, ranked_by, top)),
+            false => rank_docs(&gathered.chunks, ranked_by, usize::MAX),
+        }?;
+        // The lines of the pages read before, by file: a second read takes other pages.
+        let span = |c: &Chunk| page_span(gathered, c);
+        let before: Vec<_> = read
+            .iter()
+            .map(|&i| (gathered.chunks[i].file.clone(), span(&gathered.chunks[i])))
+            .collect();
+        let context = crate::max_context(larch) as usize;
+        // Room for the system prompt, the question, the think block and the reply.
+        let room = (self.thinking.budget as usize) + 2 * REPLY_TOKENS as usize;
+        let budget = PAGES_TOKENS.min(context.saturating_sub(room));
+        let mut spans: Vec<(PathBuf, (usize, usize), Arc<[String]>)> = Vec::new();
+        let mut chosen = Vec::new();
+        let mut used = 0;
+        for (i, score) in ranked {
+            if chosen.len() == top {
+                break;
+            }
+            let c = &gathered.chunks[i];
+            let within = |(f, (a, b)): (&PathBuf, (usize, usize))| {
+                *f == c.file && a <= c.start && c.start < b
+            };
+            if before.iter().any(|(f, s)| within((f, *s))) {
+                continue;
+            }
+            if spans.iter().any(|(f, s, _)| within((f, *s))) {
+                chosen.push((i, score));
+                continue;
+            }
+            let (a, b) = span(c);
+            let text = gathered.texts.get(&c.file).and_then(|t| t.get(a..b));
+            let tokens = larch.token_ids(text.unwrap_or(&c.text)).len() * 5 / 4;
+            if used + tokens > budget && !chosen.is_empty() {
+                continue;
+            }
+            used += tokens;
+            spans.push((c.file.clone(), (a, b), c.heading.clone()));
+            chosen.push((i, score));
+        }
+        spans.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+        let (mut facts, mut origin, mut excerpts) = (Facts::default(), Vec::new(), Vec::new());
+        for (file, (a, b), heading) in spans {
+            let text = gathered.texts.get(&file).map_or("", String::as_str);
+            let first = lines(&text[..a]).saturating_add(1);
+            let mut header = format!("# {}", slashed(&file));
+            match gathered.page(&file, first) {
+                Some(page) => header.push_str(&format!(", page {page}")),
+                None => heading
+                    .iter()
+                    .for_each(|h| header.push_str(&format!(" > {h}"))),
+            }
+            let ex = Excerpt {
+                file: file.clone(),
+                header,
+                first,
+                lines: text[a..b]
+                    .lines()
+                    .map(|l| l.trim_end().to_string())
+                    .collect(),
+            };
+            for (n, line) in (first..).zip(&ex.lines) {
+                let quote = squash(line).0;
+                if !quote.is_empty() {
+                    facts.cited.push(Cited {
+                        claim: String::new(),
+                        quote,
+                        file: file.clone(),
+                        line: n,
+                    });
+                    origin.push(excerpts.len());
+                }
+            }
+            excerpts.push(ex);
+        }
+        let place = |&(i, score): &(usize, Option<f64>)| {
+            let c = &gathered.chunks[i];
+            json!({"file": slashed(&c.file), "line": c.line, "score": score})
+        };
+        log.write(step(
+            "pages",
+            ms(start),
+            Some(json!({
+                "chosen": chosen.iter().map(place).collect::<Vec<_>>(),
+                "pages": excerpts.iter().map(|e| e.header.clone()).collect::<Vec<_>>(),
+                "tokens": used,
+                "ranked_by": ranked_by,
+            })),
+        ))?;
+        Ok(Extracted {
+            facts,
+            copy: Value::Null,
+            excerpts,
+            origin,
+            chosen,
+            unread: Vec::new(),
+        })
     }
 
     /// `answer`, whose chunks are ranked by `ranked_by`'s words rather than `source.extract`'s:
@@ -2689,26 +2830,36 @@ impl AskDocs {
         workers: Workers,
         source: &Source,
         ranked_by: &str,
+        read: &[usize],
         log: &mut Log,
         stop: &AtomicBool,
     ) -> Result<Answered, SkillError> {
         let gathered = source.gathered;
-        let mut first = self.extract(
-            larch,
-            ctx,
-            workers,
-            gathered,
-            source.extract,
-            ranked_by,
-            source.today,
-            log,
-            stop,
-        )?;
+        let whole = source.documents && PAGES.load(Ordering::Relaxed);
+        let mut first = match whole {
+            true => self.read_pages(larch, gathered, ranked_by, read, log)?,
+            false => self.extract(
+                larch,
+                ctx,
+                workers,
+                gathered,
+                source.extract,
+                ranked_by,
+                source.today,
+                log,
+                stop,
+            )?,
+        };
         // The best parts gave no fact: the next best are read once before Rust abstains. A long
         // file's answer often ranks just past the parts read (a tax guide's, 21st of 319, 24 Nov),
         // and a model told "not found" does not always ask again with better words.
         let more = first.chosen.len() < gathered.chunks.len();
-        if source.documents && more && first.facts.cited.is_empty() && !first.chosen.is_empty() {
+        if !whole
+            && source.documents
+            && more
+            && first.facts.cited.is_empty()
+            && !first.chosen.is_empty()
+        {
             let read: Vec<usize> = first.chosen.iter().map(|c| c.0).collect();
             let next = self.extract_until(
                 larch,
@@ -2727,11 +2878,11 @@ impl AskDocs {
             first = first.then(next)?;
         }
         let Extracted {
-            facts,
-            copy,
+            mut facts,
+            mut copy,
             excerpts,
             origin,
-            chosen,
+            mut chosen,
             ..
         } = first;
         let namespace = crate::namespace(&ctx.data_dir);
@@ -2745,7 +2896,10 @@ impl AskDocs {
             let start = Instant::now();
             // ponytail: every fact that passed goes to the orchestrator; cap the list by tokens
             // when a run fails with the prompt too long for the context
-            let request = (source.request)(&facts);
+            let request = match whole {
+                true => pages_request(source.question, &facts, &origin, &excerpts),
+                false => (source.request)(&facts),
+            };
             // `again`: the answer before and what it must fix, as the turns after the prompt.
             let write = |thinking: Thinking, again: Option<(&str, &str)>, log: &mut Log| {
                 let mut session = larch.session(SessionOptions {
@@ -3008,6 +3162,25 @@ impl AskDocs {
                 }
             }
         };
+        let mut answered = answered;
+        if whole {
+            facts.cited.retain(|c| cites(&answered, &c.source()));
+            copy = serde_json::to_value(&facts).map_err(|e| SkillError::Log(e.into()))?;
+            log.write(step("verify", 0.0, Some(copy.clone())))?;
+            let none = answered.starts_with(source.not_found.trim_end_matches('.'));
+            if none && facts.cited.is_empty() {
+                answered = source.not_found.to_string();
+            }
+            // Not on the pages of the best parts: the next best are read once.
+            if answered == source.not_found && read.is_empty() && more && !chosen.is_empty() {
+                let done: Vec<usize> = chosen.iter().map(|c| c.0).collect();
+                let mut next =
+                    self.answer_ranked(larch, ctx, workers, source, ranked_by, &done, log, stop)?;
+                chosen.append(&mut next.chosen);
+                next.chosen = chosen;
+                return Ok(next);
+            }
+        }
         for &(i, j) in &facts.conflicts {
             let (a, b) = (&facts.cited[i], &facts.cited[j]);
             notes.push(format!(
@@ -3280,6 +3453,58 @@ impl AskDocs {
             chosen,
             unread,
         })
+    }
+}
+
+/// The bytes of `chunk`'s file read around it: its page, or `PAGE_BYTES` of whole lines around it in
+/// a file with no pages or on a page over that.
+fn page_span(g: &Gathered, chunk: &Chunk) -> (usize, usize) {
+    let end = chunk.start + chunk.text.len();
+    let Some(text) = g.texts.get(&chunk.file) else {
+        return (chunk.start, end);
+    };
+    if let (Some(starts), Some(page)) = (g.pages.get(&chunk.file), g.page(&chunk.file, chunk.line))
+    {
+        let at = |line: Option<&u32>| match line {
+            Some(&l) => (text.split_inclusive('\n').take(l as usize - 1))
+                .map(str::len)
+                .sum(),
+            None => text.len(),
+        };
+        let (a, b): (usize, usize) = (at(starts.get(page - 1)), at(starts.get(page)));
+        // A part that runs on over the page's end is read whole.
+        let b = b.max(end);
+        if b - a <= 2 * PAGE_BYTES {
+            return (a, b);
+        }
+    }
+    let side = PAGE_BYTES.saturating_sub(chunk.text.len()) / 2;
+    let back = fits(text[..chunk.start].split_inclusive('\n').rev(), side);
+    let on = fits(text[end..].split_inclusive('\n'), side);
+    (chunk.start - back, end + on)
+}
+
+/// The request of an answer from whole pages: each page's header and numbered lines, then the
+/// question. `[n]` is `facts.cited[n - 1]`.
+fn pages_request(
+    question: &str,
+    facts: &Facts,
+    origin: &[usize],
+    excerpts: &[Excerpt],
+) -> AnswerRequest {
+    let mut prompt = String::new();
+    let mut open = None;
+    for (n, (c, &k)) in (1..).zip(facts.cited.iter().zip(origin)) {
+        if open != Some(k) {
+            prompt.push_str(&format!("\n{}\n", excerpts[k].header));
+            open = Some(k);
+        }
+        prompt.push_str(&format!("{n}: {}\n", c.quote));
+    }
+    AnswerRequest {
+        system: format!("{PAGES_SYSTEM}{NOT_FOUND}"),
+        prompt: format!("{}\nQuestion: {question}", prompt.trim_start()),
+        facts: facts.cited.clone(),
     }
 }
 

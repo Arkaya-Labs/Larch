@@ -2644,6 +2644,70 @@ fn run() -> Result<ExitCode> {
                 docs_window: config.docs_window,
                 facts_grammar: config.tool_grammar,
             };
+            // Throwaway: many questions on one load, each in every mode of T_MODES ("old,pages").
+            if let Some(rows) = std::env::var_os("T_ROWS") {
+                let out = std::env::var("T_OUT")?;
+                let done = fs::read_to_string(&out).unwrap_or_default();
+                for row in fs::read_to_string(rows)?
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                {
+                    let row: serde_json::Value = serde_json::from_str(row)?;
+                    let text = |k: &str| row[k].as_str().unwrap_or_default().to_string();
+                    for mode in std::env::var("T_MODES")?.split(',') {
+                        let key = format!("\"key\":\"{}:{mode}\"", text("id"));
+                        if done.contains(&key) {
+                            continue;
+                        }
+                        ask_docs::PAGES
+                            .store(mode == "pages", std::sync::atomic::Ordering::Relaxed);
+                        let file = PathBuf::from(text("folder"));
+                        let docs: Vec<larch_agent::folio::Doc> = match file.is_file() {
+                            true => {
+                                use larch_agent::folio::{Rep, source};
+                                let bytes = fs::read(&file)?;
+                                let name = file.file_name().unwrap().to_string_lossy().into_owned();
+                                let (rep, t) = match name.ends_with(".pdf") {
+                                    true => (
+                                        Rep::Pdf,
+                                        larch_agent::skills::read_papers::pdf_text(&bytes)
+                                            .map_err(anyhow::Error::msg)?,
+                                    ),
+                                    false => (Rep::Text, String::from_utf8_lossy(&bytes).into()),
+                                };
+                                vec![source::doc(0, &name, "sha", rep, t)]
+                            }
+                            false => Vec::new(),
+                        };
+                        let input = SkillInput {
+                            folder: text("folder"),
+                            question: text("question"),
+                            search: text("search"),
+                        };
+                        let start = std::time::Instant::now();
+                        let run = skill.run_on(&larch, &ctx, workers, &input, &docs);
+                        let secs = start.elapsed().as_secs_f64();
+                        let mut line = serde_json::json!({"mode": mode, "secs": secs,
+                            "question": text("question"), "want": row["want"]});
+                        match run {
+                            Ok(r) => {
+                                line["answer"] = r.markdown.into();
+                                line["steps"] = serde_json::to_value(&r.steps)?;
+                            }
+                            Err(e) => line["error"] = e.to_string().into(),
+                        }
+                        use std::io::Write;
+                        let mut f = fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&out)?;
+                        let body = serde_json::to_string(&line)?;
+                        writeln!(f, "{{{key},{}", &body[1..])?;
+                        eprintln!("{} {mode} {secs:.1}s", text("id"));
+                    }
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
             let run = skill.run(&larch, &ctx, workers, &input).with_context(|| {
                 format!("ask-docs failed; its steps are in {}", log.dir().display())
             })?;
