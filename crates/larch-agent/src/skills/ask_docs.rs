@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc,
     },
     time::Instant,
@@ -104,8 +104,18 @@ pages write them, and be brief. If the pages answer only a part of the question,
 and say what is missing. If they do not answer it, or only say something about another person, \
 place, thing or year than the one asked about, reply with only this sentence: ";
 
-/// Throwaway switch.
-pub static PAGES: AtomicBool = AtomicBool::new(false);
+/// `PAGES_SYSTEM` for pages numbered as a whole, not line by line.
+const SOURCES_SYSTEM: &str = "Answer the user's question from the sources below: pages that a \
+search picked from the user's documents. After each statement, give the number of the source that \
+shows it in brackets, such as [2]. Copy numbers and names exactly as the source writes them. \
+Answer only what is asked, in a sentence or two, or in a list when the question asks for one. If \
+the sources answer only a part of the question, answer that part and say what is missing. If they \
+do not answer it, or only say something about another person, place, thing or year than the one \
+asked about, reply with only this sentence: ";
+
+/// Throwaway switch: 0 the readers, 1 pages with numbered lines, 2 numbered pages, 3 numbered pages
+/// and no thinking.
+pub static PAGES: AtomicU8 = AtomicU8::new(0);
 
 /// Bytes of a file with no pages that are read around a part the search picked, and the most of a
 /// PDF's page: about a page of a paper.
@@ -2398,6 +2408,15 @@ pub(crate) fn bracketed(
     answer: &str,
     mut f: impl FnMut(&str) -> Option<(String, usize)>,
 ) -> (String, usize) {
+    bracketed_after(answer, |_, inner| f(inner))
+}
+
+/// `bracketed`, whose `f` also gets the text before the citation, back to the bracket or the code
+/// before it.
+fn bracketed_after(
+    answer: &str,
+    mut f: impl FnMut(&str, &str) -> Option<(String, usize)>,
+) -> (String, usize) {
     let (mut out, mut rest, mut unknown) = (String::new(), answer, 0);
     while let Some(open) = rest.find(['[', '`']) {
         if rest[open..].starts_with('`') {
@@ -2409,7 +2428,7 @@ pub(crate) fn bracketed(
         let Some(close) = rest[open..].find(']').map(|c| open + c) else {
             break;
         };
-        let Some((shown, dropped)) = f(&rest[open + 1..close]) else {
+        let Some((shown, dropped)) = f(&rest[..open], &rest[open + 1..close]) else {
             out.push_str(&rest[..=open]);
             rest = &rest[open + 1..];
             continue;
@@ -2835,7 +2854,8 @@ impl AskDocs {
         stop: &AtomicBool,
     ) -> Result<Answered, SkillError> {
         let gathered = source.gathered;
-        let whole = source.documents && PAGES.load(Ordering::Relaxed);
+        let mode = PAGES.load(Ordering::Relaxed);
+        let whole = source.documents && mode > 0;
         let mut first = match whole {
             true => self.read_pages(larch, gathered, ranked_by, read, log)?,
             false => self.extract(
@@ -2897,7 +2917,7 @@ impl AskDocs {
             // ponytail: every fact that passed goes to the orchestrator; cap the list by tokens
             // when a run fails with the prompt too long for the context
             let request = match whole {
-                true => pages_request(source.question, &facts, &origin, &excerpts),
+                true => pages_request(mode > 1, source.question, &facts, &origin, &excerpts),
                 false => (source.request)(&facts),
             };
             // `again`: the answer before and what it must fix, as the turns after the prompt.
@@ -2931,7 +2951,15 @@ impl AskDocs {
                     Err(SkillError::Engine(e))
                 })
             };
+            // An answer's citations as sources, and how many named none.
+            let cite = |text: &str| match whole && mode > 1 {
+                true => cite_sources(text, &facts, &origin),
+                false => cite(text, &request.facts),
+            };
             let mut thinking = self.thinking;
+            if whole && mode == 3 {
+                thinking.budget = 0;
+            }
             let mut a = write(thinking, None, log)?;
             // A think block cut at its budget, then "not found" with no citation, though facts
             // passed: the thinking stopped before it weighed them, so the writer answers again
@@ -2954,9 +2982,7 @@ impl AskDocs {
             // told each, writes it once more, thinking off, before it shows. What it still gets
             // wrong is noted under it.
             let problems_of = |a: &Answer| match source.check {
-                Some(check) if a.finish != Finish::Length => {
-                    check(&cite(a.text.trim(), &request.facts).0, &facts)
-                }
+                Some(check) if a.finish != Finish::Length => check(&cite(a.text.trim()).0, &facts),
                 _ => Vec::new(),
             };
             let problems = problems_of(&a);
@@ -2995,7 +3021,7 @@ impl AskDocs {
             }
             let max_tokens = answer_params(self.family, thinking, namespace).max_tokens;
             let limit = format!("the limit of {max_tokens} tokens");
-            let (text, unknown) = cite(a.text.trim(), &request.facts);
+            let (text, unknown) = cite(a.text.trim());
             let (text, unfounded) = match facts.conflicts.is_empty() && source.documents {
                 true => without_conflict_talk(&text, &request.prompt),
                 false => (text, 0),
@@ -3484,9 +3510,49 @@ fn page_span(g: &Gathered, chunk: &Chunk) -> (usize, usize) {
     (chunk.start - back, end + on)
 }
 
+/// `answer` with each number of each citation, `[n]` being the `n`th page read, written as the
+/// source of the page's line that says most of what stands before the citation: its numbers first,
+/// then its words. And how many numbers named no page.
+fn cite_sources(answer: &str, facts: &Facts, origin: &[usize]) -> (String, usize) {
+    let words = |text: &str| -> BTreeSet<String> {
+        text.split(|c: char| !(c.is_alphanumeric() || c == '.' || c == ','))
+            .map(|w| w.trim_matches(['.', ',']).to_lowercase())
+            .filter(|w| w.len() > 2 || w.bytes().any(|b| b.is_ascii_digit()))
+            .collect()
+    };
+    let mut said = BTreeSet::new();
+    bracketed_after(answer, |before, inner| {
+        let numbers = cited_numbers(inner)?;
+        let now = words(before);
+        // "[1][2]": the second is of the same words.
+        if !now.is_empty() {
+            said = now;
+        }
+        let (mut sources, mut unknown) = (Vec::new(), 0);
+        for n in numbers {
+            let weight = |c: &Cited| -> usize {
+                (words(&c.quote).intersection(&said))
+                    .map(|w| 1 + 3 * usize::from(w.bytes().any(|b| b.is_ascii_digit())))
+                    .sum()
+            };
+            let best = (facts.cited.iter().zip(origin))
+                .filter(|&(_, &k)| k + 1 == n)
+                .map(|(c, _)| c)
+                .rev()
+                .max_by_key(|c| weight(c));
+            match best {
+                Some(c) => sources.push(c.source()),
+                None => unknown += 1,
+            }
+        }
+        Some((sources.join(", "), unknown))
+    })
+}
+
 /// The request of an answer from whole pages: each page's header and numbered lines, then the
 /// question. `[n]` is `facts.cited[n - 1]`.
 fn pages_request(
+    sources: bool,
     question: &str,
     facts: &Facts,
     origin: &[usize],
@@ -3494,6 +3560,22 @@ fn pages_request(
 ) -> AnswerRequest {
     let mut prompt = String::new();
     let mut open = None;
+    if sources {
+        for (n, ex) in (1..).zip(excerpts) {
+            let header = ex.header.trim_start_matches("# ");
+            prompt.push_str(&format!("[{n}] {header}\n"));
+            for line in ex.lines.iter().filter(|l| !l.trim().is_empty()) {
+                prompt.push_str(line);
+                prompt.push('\n');
+            }
+            prompt.push('\n');
+        }
+        return AnswerRequest {
+            system: format!("{SOURCES_SYSTEM}{NOT_FOUND}"),
+            prompt: format!("{prompt}Question: {question}"),
+            facts: Vec::new(),
+        };
+    }
     for (n, (c, &k)) in (1..).zip(facts.cited.iter().zip(origin)) {
         if open != Some(k) {
             prompt.push_str(&format!("\n{}\n", excerpts[k].header));
@@ -4120,6 +4202,41 @@ mod tests {
             assert_eq!(amounts(claim), [is], "{claim}");
         }
         assert_eq!(amounts("in $ and 500 more"), [""; 0]);
+    }
+
+    /// A citation of a page read becomes the line of that page that says the numbers and words
+    /// before it; one that names no page read goes, and is counted.
+    #[test]
+    fn a_page_cited_is_written_as_its_line() {
+        let line = |file: &str, line, quote: &str| Cited {
+            claim: String::new(),
+            quote: quote.into(),
+            file: file.into(),
+            line,
+        };
+        let facts = Facts {
+            cited: vec![
+                line("a.pdf", 1, "Tuning data"),
+                line("a.pdf", 7, "a total of 27,540 annotations."),
+                line("b.md", 3, "Rent: $1,850 a month"),
+                line("b.md", 4, "Late fee: $75"),
+            ],
+            ..Facts::default()
+        };
+        let origin = [0, 0, 1, 1];
+        let written = |answer: &str| cite_sources(answer, &facts, &origin);
+        assert_eq!(
+            written(
+                "They made 27,540 annotations [1]. The late fee is $75 [2], the rent $1,850 [2][1]."
+            ),
+            (
+                "They made 27,540 annotations [a.pdf:7]. The late fee is $75 [b.md:4], the rent \
+                 $1,850 [b.md:3][a.pdf:1]."
+                    .into(),
+                0
+            )
+        );
+        assert_eq!(written("It is so [22]."), ("It is so.".into(), 1));
     }
 
     #[test]

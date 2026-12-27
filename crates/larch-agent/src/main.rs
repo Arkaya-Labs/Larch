@@ -2659,8 +2659,13 @@ fn run() -> Result<ExitCode> {
                         if done.contains(&key) {
                             continue;
                         }
-                        ask_docs::PAGES
-                            .store(mode == "pages", std::sync::atomic::Ordering::Relaxed);
+                        let way = match mode {
+                            "pages" => 1,
+                            "sources" => 2,
+                            "quick" => 3,
+                            _ => 0,
+                        };
+                        ask_docs::PAGES.store(way, std::sync::atomic::Ordering::Relaxed);
                         let file = PathBuf::from(text("folder"));
                         let docs: Vec<larch_agent::folio::Doc> = match file.is_file() {
                             true => {
