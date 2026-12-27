@@ -409,31 +409,41 @@ fn xml_call(body: &str) -> Result<(ToolCall, &str), ParseError> {
 
 /// The tag that ends an XML-body value.
 const PARAM_CLOSE: &str = "</parameter>";
+/// What opens an element of that name, in a value's text.
+const PARAM_OPEN: &str = "<parameter";
 
 /// Where the value at the start of `text` ends, the byte of its `</parameter>`. The templates write
-/// that tag as a whole line of its own, so in a value of several lines a tag inside a line (a Maven
-/// or Jenkins file has `<parameter>` elements) is the value's text. A value written without its line
-/// breaks ends at the first tag, and one without only its last break at a tag its line does not
-/// open, when a parameter or the call's end follows.
-// ponytail: a value with `</parameter>` alone at the start of a line still ends there, as in
-// llama.cpp: the format has no escape. The grammar ends it at the same place.
+/// that tag as a whole line of its own; a model may leave out the break before it, so the tag also
+/// closes at the end of a line of words. In a Maven or Jenkins file, which has `<parameter>`
+/// elements, it is the value's text where its line holds the element's start or goes on after it,
+/// and where it is indented and the call does not go on after it. A value written without its line
+/// breaks ends at the first tag.
+// ponytail: a value whose own text has another such tag still ends there, as in llama.cpp: the
+// format has no escape. The grammar ends it at the same place.
 fn value_end(text: &str) -> Option<usize> {
     let closes = || text.match_indices(PARAM_CLOSE).map(|(i, _)| i);
     let first = closes().next()?;
     if !text[..first].contains('\n') {
         return Some(first);
     }
+    let line = |i: usize| &text[text[..i].rfind('\n').map_or(0, |n| n + 1)..i];
+    let words = |i: usize| {
+        ![PARAM_OPEN, PARAM_CLOSE]
+            .iter()
+            .any(|tag| line(i).contains(tag))
+    };
     let after = |i: usize| &text[i + PARAM_CLOSE.len()..];
+    // The call goes on after a tag that its line does not open.
+    let last = |i: usize| {
+        let next = after(i).trim_start();
+        words(i) && (next.starts_with("<parameter=") || next.starts_with("</function>"))
+    };
     closes()
-        .find(|&i| text[..i].ends_with('\n') && (after(i).is_empty() || after(i).starts_with('\n')))
-        .or_else(|| {
-            closes().find(|&i| {
-                let line = text[..i].rfind('\n').map_or(0, |n| n + 1);
-                let next = after(i).trim_start();
-                !text[line..i].contains("<parameter")
-                    && (next.starts_with("<parameter=") || next.starts_with("</function>"))
-            })
+        .find(|&i| {
+            let ends = after(i).is_empty() || after(i).starts_with('\n');
+            ends && words(i) && (!line(i).ends_with([' ', '\t']) || last(i))
         })
+        .or_else(|| closes().find(|&i| last(i)))
 }
 
 /// The name in a tag that `open` starts, and the text after its `>`.
@@ -869,7 +879,7 @@ const ORDER_BYTES: usize = 4 << 10;
 
 /// One tool's XML body, `<function=NAME>` through `</function>`.
 fn xml_call_regex(name: &str, params: &Value) -> Result<String, GrammarError> {
-    let (free, open) = (free_lines(), format!("<function={}>\n", escape(name)));
+    let (free, open) = (free_value(), format!("<function={}>\n", escape(name)));
     let Some(props) = params["properties"].as_object() else {
         if ["$ref", "anyOf", "oneOf"]
             .iter()
@@ -878,7 +888,7 @@ fn xml_call_regex(name: &str, params: &Value) -> Result<String, GrammarError> {
             let why = format!("the XML body of {name} needs its properties at the top level");
             return Err(GrammarError::Unsupported(why));
         }
-        let param = format!("<parameter=[^<>\n]+>\n{free}</parameter>\n");
+        let param = format!("<parameter=[^<>\n]+>\n{free}");
         return Ok(format!("{open}(?:{param})*</function>"));
     };
     let required = params["required"].as_array().map_or(&[][..], Vec::as_slice);
@@ -892,19 +902,19 @@ fn xml_call_regex(name: &str, params: &Value) -> Result<String, GrammarError> {
         let value = match (strings, &schema["enum"], &schema["const"]) {
             (true, Value::Array(e), _) if e.iter().all(Value::is_string) => {
                 let e: Vec<String> = e.iter().filter_map(Value::as_str).map(escape).collect();
-                format!("(?:{})\n", e.join("|"))
+                format!("(?:{})\n{PARAM_CLOSE}\n", e.join("|"))
             }
-            (true, _, Value::String(c)) => escape(c) + "\n",
+            (true, _, Value::String(c)) => format!("{}\n{PARAM_CLOSE}\n", escape(c)),
             (true, ..) => free.clone(),
             (false, ..) => {
                 // Referenced from the whole schema, so the value's local `$ref`s still resolve.
                 let mut root = params.clone();
                 let pointer = key.replace('~', "~0").replace('/', "~1");
                 root["$ref"] = format!("#/properties/{pointer}").into();
-                json_schema_regex(&root)? + "\n"
+                format!("{}\n{PARAM_CLOSE}\n", json_schema_regex(&root)?)
             }
         };
-        let param = format!("<parameter={}>\n{value}</parameter>\n", escape(key));
+        let param = format!("<parameter={}>\n{value}", escape(key));
         match required.contains(&json!(key)) {
             true => {
                 ordered += &param;
@@ -930,15 +940,28 @@ fn xml_call_regex(name: &str, params: &Value) -> Result<String, GrammarError> {
     Ok(format!("{open}{any}{needed}</function>"))
 }
 
-/// Any lines, each with its line break, none of them `</parameter>` alone: where [`value_end`] ends
-/// a value.
-fn free_lines() -> String {
-    // A line leaves the tag at some character: it ends there, or goes on with another one. Past the
-    // whole tag it has to go on.
-    let line = (PARAM_CLOSE.chars().rev()).fold(r"[^\n]+".to_owned(), |rest, c| {
-        format!(r"(?:{c}{rest}|[^{c}\n][^\n]*)?")
-    });
-    format!(r"(?:{line}\n)*")
+/// A string value and the `</parameter>` that ends it, where [`value_end`] ends it: any text, with
+/// the tag inside it where its line opens it too or goes on after it, or where a space or tab stands
+/// before it. Held to be still inside a value whose tag ends a line of words, a reply could not end
+/// after its call and ran on to its token limit.
+// Each text reads one way only. Were a tag the text's or the value's end by what follows it, every
+// parameter would double the DFA.
+fn free_value() -> String {
+    let (opens, closes) = (&PARAM_OPEN[1..], &PARAM_CLOSE[1..]);
+    // The start of a tag, and the characters that show it was none.
+    let part =
+        (opens.chars().rev().skip(1)).fold(String::new(), |rest, c| format!("(?:{c}{rest})?"));
+    let part = format!("<(?:/?{part}|/{opens})");
+    let other = |tag: &str| {
+        (tag[1..].chars().rev()).fold(String::new(), |rest, c| match rest.is_empty() {
+            true => format!("[^{c}<]"),
+            false => format!("(?:[^{c}<]|{c}{rest})"),
+        })
+    };
+    let other = format!("[^p/<]|p{}|/{}", other(opens), other(closes));
+    let tag = format!(r"{other}|{opens}[^\n]*\n|{closes}[^\n]+\n");
+    let text = format!(r"[ \t]*(?:[^ \t<]|(?:{part})*<(?:{tag}))|[ \t]+{PARAM_CLOSE}\n");
+    format!(r"(?:{text})*(?:[ \t]*(?:{part})+)?{PARAM_CLOSE}\n")
 }
 
 /// The JSON types `schema` admits, from its `type`, `enum` or `const` values, or the members of
@@ -1550,7 +1573,7 @@ mod tests {
             "a\n</parameter b",
             "</parameter",
             "a</parameter>b",
-            "<</parameter>",
+            "<parameter>a</parameter>",
             "  </parameter>\n</parameters>",
             "</parameter> ",
         ] {
@@ -1560,8 +1583,28 @@ mod tests {
             let read = parse(Family::Qwen3, &text, false).call.unwrap();
             assert_eq!(read.args["city"], city);
         }
-        for city in ["</parameter>", "a\n</parameter>\nb"] {
+        for city in ["</parameter>", "<</parameter>", "a\n</parameter>\nb"] {
             assert!(!ok(&g, &text(city)), "{city:?}");
+        }
+    }
+
+    /// A model may leave out the line break before a value's close. The grammar ends the value there
+    /// as the parser does: held to be still inside it, the reply could not end after its call and ran
+    /// on to its token limit.
+    #[test]
+    fn a_reply_ends_after_a_value_closed_on_its_own_line() {
+        let days = "<parameter=days>\n1\n</parameter>\n";
+        for mode in [Mode::Auto, Mode::Required] {
+            let g = grammar(Family::Qwen3, &tools(), true, mode).unwrap();
+            for city in ["Oslo", "Oslo\nwest", "<b>a</b>", ""] {
+                let city_line = format!("<parameter=city>\n{city}</parameter>\n");
+                let text = format!(
+                    "<tool_call>\n<function=get_weather>\n{city_line}{days}</function>\n</tool_call>"
+                );
+                assert!(ok(&g, &text), "{text}");
+                let read = parse(Family::Qwen3, &text, false).call.unwrap();
+                assert_eq!(read.args["city"], city);
+            }
         }
     }
 
