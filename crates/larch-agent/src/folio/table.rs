@@ -7,6 +7,7 @@ use std::{
 };
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 
 use super::ocr::{self, LIMIT};
 use crate::{skills::read_papers::output_until, tool::no_window};
@@ -36,7 +37,7 @@ pub enum Table {
 }
 
 /// The rows and columns of a table that lines up.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Grid {
     /// The lines above the header that name the table ("Table 3. Electrical characteristics").
     pub caption: Vec<String>,
@@ -50,7 +51,7 @@ pub struct Grid {
 }
 
 /// A header cell and the columns it spans.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Cell {
     /// Its text; blank over a column this row names nothing for.
     pub text: String,
