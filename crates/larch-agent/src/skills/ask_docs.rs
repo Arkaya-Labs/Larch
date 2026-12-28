@@ -42,6 +42,7 @@ use crate::{
     skill::{Skill, SkillError, SkillInput, SkillRun, SkillSpec},
     skills::{read_papers, research::spaceless},
     tool::{Registry, ToolCtx, ToolError},
+    web::cards,
     workers::{Answer, Workers, answer},
 };
 
@@ -104,15 +105,6 @@ const PAGE_BYTES: usize = 6 * 1024;
 // ponytail: from one model on an M5, where these take about 7 s to answer from; size it by the
 // machine when a slower one's answers take too long
 const PAGES_TOKENS: usize = 7200;
-
-/// The orchestrator's line for two facts, numbered `a` and `b`, that `conflicts` found to
-/// disagree.
-pub fn disagreeing(a: usize, b: usize) -> String {
-    format!(
-        "Facts [{a}] and [{b}] give different values for the same thing: give both, with their \
-         numbers."
-    )
-}
 
 /// The answer when no fact passed the line check, and the one the orchestrator is told to give
 /// when the facts do not answer the question.
@@ -259,39 +251,6 @@ fn pages_read(
 /// The start of the note under `NOT_FOUND` when the answer was withheld for a name it lacks.
 pub const WITHHELD: &str = "An answer was withheld";
 
-/// The start of the note under a web answer whose cited pages never say a name of the question,
-/// when the subject check did not run or failed.
-pub const UNNAMED: &str = "The pages this answer cites never say";
-
-/// The subject check's system prompt: whether the facts of a web answer whose pages never write a
-/// name of the question are about it.
-const SUBJECT_SYSTEM: &str = "You check whether facts from web pages are about what a question \
-asks about. The pages never write some of the question's names: they may call the same thing \
-another name (\"Texas\" or \"Longhorns\" for \"UT\", \"Federal Reserve\" for \"the Fed\"), or be \
-about something else. Reply with only a JSON object: {\"about\": \"what the facts are about, as \
-the pages name it\", \"verdict\": \"same\" if that is what the question asks about, \
-\"different\" if it is something else, or \"unclear\" if the question could mean it or something \
-else}.";
-
-/// Tokens the subject check's reply may take.
-const SUBJECT_TOKENS: u32 = 100;
-
-/// The subject check's reply.
-#[derive(Debug, Deserialize)]
-struct Subject {
-    about: String,
-    verdict: Verdict,
-}
-
-/// Whether the facts are about what the question names.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Verdict {
-    Same,
-    Different,
-    Unclear,
-}
-
 /// The error of a writer's turn whose thinking was cut and which then said "not found".
 pub(crate) const RETRIED: &str = "thinking cut, then no answer: answered again without thinking";
 
@@ -299,74 +258,12 @@ pub(crate) const RETRIED: &str = "thinking cut, then no answer: answered again w
 /// model then wrote once more (C2): a documents writer's or a web reader's.
 pub const FIXED: &str = "failed the check against its sources: written again";
 
-/// The start of the note when some excerpts' workers gave no list of facts.
-pub const NO_LIST: &str = "No list of facts came back";
-
-/// The answer turn's request: its system prompt, its prompt, and the facts the prompt numbers,
-/// `[n]` being `facts[n - 1]`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AnswerRequest {
+/// The answer turn's request.
+struct AnswerRequest {
     /// The system prompt.
-    pub system: String,
-    /// The question, the numbered facts and a line for each pair that disagrees.
-    pub prompt: String,
-    /// The facts in the order the prompt numbers them.
-    pub facts: Vec<Cited>,
-}
-
-/// The request of the turn that answers from `facts`, under `system`: each line once, with its file,
-/// the section it is in (`texts`, `section`) and the date of a file `dated` dates (a web page's),
-/// and each pair that disagrees (`facts.conflicts`) with `disagreeing`, so that the answer gives
-/// both. The line stands alone, without its worker's claim, which can name the question's subject
-/// for a line about something else (the m1 audit at 97dc246, PR #203).
-pub(crate) fn request(
     system: String,
-    question: &str,
-    facts: &Facts,
-    texts: &BTreeMap<PathBuf, String>,
-    dated: &BTreeMap<PathBuf, String>,
-) -> AnswerRequest {
-    // The number each fact of `facts.cited` has in the prompt, by its index.
-    let (mut shown, mut number): (Vec<Cited>, Vec<usize>) = (Vec::new(), Vec::new());
-    for c in &facts.cited {
-        match shown.iter().position(|s| s.source() == c.source()) {
-            Some(at) => number.push(at + 1),
-            None => {
-                shown.push(c.clone());
-                number.push(shown.len());
-            }
-        }
-    }
-    let listed: String = (1..)
-        .zip(&shown)
-        .map(|(n, c)| {
-            let text = texts.get(&c.file).map_or("", String::as_str);
-            let from: Vec<_> = [slashed(&c.file)]
-                .into_iter()
-                .chain(section(text, c.line))
-                .collect();
-            let mut from = from.join(" > ");
-            if let Some(day) = dated.get(&c.file) {
-                from = format!("{from}, published {day}");
-            }
-            format!("[{n}] \"{}\" (from {from})\n", c.quote)
-        })
-        .collect();
-    let mut pairs: Vec<(usize, usize)> = Vec::new();
-    for &(i, j) in &facts.conflicts {
-        let pair = (number[i], number[j]);
-        if !pairs.contains(&pair) {
-            pairs.push(pair);
-        }
-    }
-    let disagree: String = (pairs.iter())
-        .map(|&(a, b)| format!("{}\n", disagreeing(a, b)))
-        .collect();
-    AnswerRequest {
-        system,
-        prompt: format!("Question: {question}\n\nFacts:\n{listed}{disagree}"),
-        facts: shown,
-    }
+    /// The numbered pages, then the question.
+    prompt: String,
 }
 
 /// How the turn that answers from pages is asked: about the user's documents, or about the web's.
@@ -375,22 +272,23 @@ pub(crate) struct Asked<'a> {
     pub system: &'a str,
     /// The reply when the pages do not answer.
     pub not_found: &'a str,
-    /// The day each file was published, `YYYY-MM-DD`, of those that say one (a web page).
-    pub dated: &'a BTreeMap<PathBuf, String>,
+    /// What each file's header says after its name: a web page's title and day.
+    pub about: &'a BTreeMap<PathBuf, String>,
     /// What stands between the pages and the question.
     pub close: &'a str,
-    /// The question's names must be on a page the answer cites. Not a web page's, which spells a
-    /// name its own way ("Texas" for "UT").
-    pub names: bool,
+    /// The pages are the web's. They are anyone's text, so a line of theirs that looks like a
+    /// source's header is marked (`cards::defused`); and a page spells a name its own way ("Texas"
+    /// for "UT"), so the cited ones need not hold the question's names.
+    pub web: bool,
 }
 
 /// How the user's documents are asked about.
 const DOCUMENTS: Asked = Asked {
     system: PAGES_SYSTEM,
     not_found: NOT_FOUND,
-    dated: &BTreeMap::new(),
+    about: &BTreeMap::new(),
     close: "",
-    names: true,
+    web: false,
 };
 
 /// The request of the turn that answers `question` from `pages`, numbered from 1 in their order.
@@ -399,12 +297,15 @@ fn pages_request(question: &str, pages: &[Excerpt], asked: &Asked) -> AnswerRequ
     for (n, page) in (1..).zip(pages) {
         let from = page.header.trim_start_matches("# ");
         prompt.push_str(&format!("[{n}] {from}"));
-        if let Some(day) = asked.dated.get(&page.file) {
-            prompt.push_str(&format!(", published {day}"));
+        if let Some(about) = asked.about.get(&page.file) {
+            prompt.push_str(&format!(" | {about}"));
         }
         prompt.push('\n');
         for line in page.lines.iter().filter(|l| !l.trim().is_empty()) {
-            prompt.push_str(line);
+            match asked.web {
+                true => prompt.push_str(&cards::defused(line)),
+                false => prompt.push_str(line),
+            }
             prompt.push('\n');
         }
         prompt.push('\n');
@@ -412,7 +313,6 @@ fn pages_request(question: &str, pages: &[Excerpt], asked: &Asked) -> AnswerRequ
     AnswerRequest {
         system: format!("{}{}", asked.system, asked.not_found),
         prompt: format!("{prompt}{}Question: {question}", asked.close),
-        facts: Vec::new(),
     }
 }
 
@@ -764,9 +664,6 @@ pub struct Gathered {
     /// The text of each file read, by its path relative to the folder asked about, which the
     /// excerpts' windows read around their chunks.
     pub texts: BTreeMap<PathBuf, String>,
-    /// Each fetched page's title and the start of its text, where a page names its subject;
-    /// empty for a folder.
-    pub heads: BTreeMap<PathBuf, String>,
     /// Files read.
     pub files: usize,
     /// `.md` and `.txt` files not read: past `MAX_FILES`, over `MAX_FILE_BYTES`, not a plain
@@ -1803,9 +1700,6 @@ pub struct Facts {
     pub moved: usize,
     /// Workers that gave no list of facts, after the retry too, or whose retry lost its excerpt.
     pub unparsed: usize,
-    /// Pairs of `cited` indices whose facts disagree (`conflicts`), each said under the answer.
-    #[serde(default)]
-    pub conflicts: Vec<(usize, usize)>,
 }
 
 /// A fact that passed the line check: the worker's claim, and the line Rust copied as its quote.
@@ -1852,59 +1746,10 @@ const STOP_WORDS: &[&str] = &[
 /// A date in a claim: month (1 to 12), day, and year when it is written.
 pub(crate) type Date = (i64, i64, Option<i64>);
 
-/// The pairs of `cited` (indices, the first one lower) whose facts disagree: from different
-/// files, their claims share three or more words beyond the stop words and numbers, their lines
-/// name the same thing (`label`: a word of one line's text before its first digit is a word of
-/// the other's), and both hold money amounts and no amount of one is in the other, or both hold
-/// dates and no date of one is a date of the other. The label is read from the line Rust copied,
-/// as a claim can repeat the question's words: a worker asked for the rent may call the insurance
-/// premium's line "the monthly rent".
-pub fn conflicts(cited: &[Cited]) -> Vec<(usize, usize)> {
-    let parsed: Vec<_> = cited
-        .iter()
-        .map(|c| {
-            let claim = (words(&c.claim), amounts(&c.claim), dates(&c.claim));
-            (claim, label(&c.quote))
-        })
-        .collect();
-    let mut out = Vec::new();
-    for (i, ((wi, mi, di), li)) in parsed.iter().enumerate() {
-        for (j, ((wj, mj, dj), lj)) in parsed.iter().enumerate().skip(i + 1) {
-            let shared = wi.iter().filter(|w| wj.contains(w)).count();
-            let named = li.iter().any(|w| lj.contains(w));
-            let money = !mi.is_empty() && !mj.is_empty() && !mi.iter().any(|m| mj.contains(m));
-            let date = !di.is_empty()
-                && !dj.is_empty()
-                && !di.iter().any(|a| dj.iter().any(|b| same_date(a, b)));
-            if cited[i].file != cited[j].file && shared >= 3 && named && (money || date) {
-                out.push((i, j));
-            }
-        }
-    }
-    out
-}
-
 /// Whether two dates are one day: the same month and day, and the same year when both say one.
 pub(crate) fn same_date(a: &Date, b: &Date) -> bool {
     a.0 == b.0 && a.1 == b.1 && (a.2.is_none() || b.2.is_none() || a.2 == b.2)
 }
-
-/// The words of a line before its first digit, which name what its value is ("Monthly rent:
-/// $1,850" names "monthly" and "rent"), without the stop words, weekdays and words that say when
-/// rather than what ("next", "now").
-fn label(quote: &str) -> Vec<String> {
-    let before = quote
-        .find(|c: char| c.is_ascii_digit())
-        .unwrap_or(quote.len());
-    let mut out = words(&quote[..before]);
-    out.retain(|w| !WHEN_WORDS.contains(&w.as_str()) && !WEEKDAYS.contains(&w.as_str()));
-    out
-}
-
-/// Words that say when a value holds, not what it is.
-const WHEN_WORDS: &[&str] = &[
-    "date", "day", "last", "new", "next", "now", "on", "since", "until",
-];
 
 /// The days of the week, which a question or a line can name without naming what it is about.
 const WEEKDAYS: &[&str] = &[
@@ -1916,22 +1761,6 @@ const WEEKDAYS: &[&str] = &[
     "saturday",
     "sunday",
 ];
-
-/// The claim's words, lower case, once each: no stop word and nothing with a digit.
-fn words(claim: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for w in claim.split(|c: char| !c.is_alphanumeric()) {
-        let w = w.to_lowercase();
-        if !w.is_empty()
-            && !w.chars().any(|c| c.is_ascii_digit())
-            && !STOP_WORDS.contains(&w.as_str())
-            && !out.contains(&w)
-        {
-            out.push(w);
-        }
-    }
-    out
-}
 
 /// The money amounts in the claim, as their sign and digits: "$1,850.00" is "$1850",
 /// "$1,850.50" "$1850.5", and "£1,850" "£1850", another amount. A magnitude word after it
@@ -2270,13 +2099,6 @@ fn section(text: &str, line: u32) -> Vec<String> {
         }
     }
     open.into_iter().map(|(_, t)| t.to_string()).collect()
-}
-
-/// `answer` with each citation of fact numbers ("[2]", "[1, 3]") written as their sources
-/// ("[lease.md:14]"), and how many numbers named no fact of `cited`: those are dropped, and a
-/// citation of only such numbers goes.
-pub fn cite(answer: &str, cited: &[Cited]) -> (String, usize) {
-    citations(answer, |n| cited.get(n.checked_sub(1)?).map(Cited::source))
 }
 
 /// The most numbers a range citation names: a wider one is no citation.
@@ -2819,7 +2641,7 @@ impl AskDocs {
             .filter(|p| cited.iter().any(|c| p.shows(c)))
             .map(Excerpt::render)
             .collect();
-        let missing = match held.is_empty() || !asked.names {
+        let missing = match held.is_empty() || asked.web {
             true => Vec::new(),
             false => {
                 let files: Vec<&Path> = gathered.texts.keys().map(PathBuf::as_path).collect();
@@ -2942,240 +2764,10 @@ impl AskDocs {
         }
     }
 
-    /// The pipeline of fetched pages: rank `source`'s chunks, one worker per chunk, the line
-    /// check, then the writer's turn and the checks on its answer. The notes it returns end with
-    /// the excerpts that gave no list; the source adds its own after them.
-    pub(crate) fn answer(
-        &self,
-        larch: &Larch,
-        ctx: &ToolCtx,
-        workers: Workers,
-        source: &Source,
-        log: &mut Log,
-        stop: &AtomicBool,
-    ) -> Result<Answered, SkillError> {
-        let gathered = source.gathered;
-        let first = self.extract(
-            larch,
-            ctx,
-            workers,
-            gathered,
-            source.extract,
-            source.extract,
-            source.today,
-            log,
-            stop,
-        )?;
-        let Extracted {
-            facts,
-            copy,
-            excerpts,
-            origin,
-            chosen,
-            ..
-        } = first;
-        let namespace = crate::namespace(&ctx.data_dir);
-
-        // Said under the answer, so a cut reply or a failed worker does not pass for an answer.
-        let mut notes = Vec::new();
-        // No fact passed: Rust abstains, and no model turn can talk its way past that.
-        let answered = if facts.cited.is_empty() {
-            source.not_found.to_string()
-        } else {
-            let start = Instant::now();
-            // ponytail: every fact that passed goes to the orchestrator; cap the list by tokens
-            // when a run fails with the prompt too long for the context
-            let request = (source.request)(&facts);
-            let mut thinking = self.thinking;
-            let mut a = self.write(larch, ctx, &request, thinking, None, log, stop)?;
-            // A think block cut at its budget, then "not found" with no citation, though facts
-            // passed: the thinking stopped before it weighed them, so the writer answers again
-            // without it.
-            let text = a.text.trim();
-            if a.timings.thinking_cut
-                && thinking.budget > 0  // 0: Inkling 2 with thinking off, nothing was cut short
-                && !text.contains('[')
-                && text.starts_with(source.not_found.trim_end_matches('.'))
-            {
-                log.write(AuditEvent {
-                    wall_ms: Some(ms(start)),
-                    detail: Some(json!({"thinking_tokens": thought(larch, &a)})),
-                    ..turn("answer", &a, Some(RETRIED.into()))
-                })?;
-                thinking.budget = 0;
-                a = self.write(larch, ctx, &request, thinking, None, log, stop)?;
-            }
-            let (text, unknown) = cite(a.text.trim(), &request.facts);
-            // The names the question gives that no excerpt the answer cites holds: an answer
-            // from facts about something else, which does not stand. An answer that cites
-            // nothing, as the one that says the documents do not answer, is left as it is. A web
-            // page names its subject once, in its title or byline, so a cited page's head holds
-            // names too, but not a year: a page's dates and footer are not the answer's. Not the
-            // whole page, whose sidebars name other places; a file's other chunks may be about
-            // another home.
-            let cited: Vec<_> = (facts.cited.iter().zip(&origin))
-                .filter(|(c, _)| cites(&text, &c.source()))
-                .collect();
-            let held: Vec<String> = cited.iter().map(|&(_, &k)| excerpts[k].render()).collect();
-            let heads: Vec<String> = (cited.iter())
-                .filter_map(|(c, _)| gathered.heads.get(&c.file).cloned())
-                .collect();
-            let missing = match held.is_empty() {
-                true => Vec::new(),
-                false => {
-                    let not_in_heads = missing_names(source.question, &[], &heads);
-                    (missing_names(source.question, &[], &held).into_iter())
-                        .filter(|n| {
-                            n.bytes().all(|b| b.is_ascii_digit()) || not_in_heads.contains(n)
-                        })
-                        .collect()
-                }
-            };
-            let error = self.ended(ctx, &a, &text, thinking, &mut notes);
-            if unknown > 0 {
-                let (s, were) = plural(unknown, "was", "were");
-                notes.push(format!(
-                    "_{unknown} citation{s} named no fact and {were} dropped._"
-                ));
-            }
-            log.write(AuditEvent {
-                wall_ms: Some(ms(start)),
-                detail: Some(json!({
-                    "unknown_citations": unknown,
-                    "names_not_cited": missing,
-                    "thinking_tokens": thought(larch, &a),
-                })),
-                ..turn("answer", &a, error)
-            })?;
-            if missing.is_empty() {
-                text.trim().to_string()
-            } else {
-                // A page spells a name its own way ("Texas" for "UT", "Federal Reserve" for "the
-                // Fed"), so the model judges whether the cited facts are about the names; a year
-                // has no other spelling, and only gets the note.
-                let (mut unnamed, words): (Vec<String>, Vec<String>) =
-                    (missing.into_iter()).partition(|n| n.bytes().all(|b| b.is_ascii_digit()));
-                let judged = match words.is_empty() {
-                    true => None,
-                    false => {
-                        let listed: String = (cited.iter().enumerate())
-                            .map(|(i, (c, _))| {
-                                let page = (gathered.heads.get(&c.file))
-                                    .and_then(|h| h.lines().find(|l| !l.trim().is_empty()))
-                                    .unwrap_or_default();
-                                format!("[{}] {} (\"{}\"; page: {page})\n", i + 1, c.claim, c.quote)
-                            })
-                            .collect();
-                        let prompt = format!(
-                            "Question: {}\nNames the pages never write: {}\n\nFacts:\n{listed}",
-                            source.question,
-                            words.join(", ")
-                        );
-                        subject(larch, self.family, namespace, &prompt, log, stop)?
-                    }
-                };
-                let names = words.join(", ");
-                let stands = match judged {
-                    Some(Subject {
-                        about,
-                        verdict: Verdict::Different,
-                    }) => {
-                        notes.push(format!(
-                            "_{WITHHELD}: its pages are about {about}, not {names}._"
-                        ));
-                        false
-                    }
-                    Some(Subject {
-                        about,
-                        verdict: Verdict::Same,
-                    }) => {
-                        notes.push(format!(
-                            "_The pages never say {names}; they say {about}, taken as the same \
-                             thing._"
-                        ));
-                        true
-                    }
-                    Some(Subject {
-                        about,
-                        verdict: Verdict::Unclear,
-                    }) => {
-                        notes.push(format!(
-                            "_I took {names} to mean {about}. If you meant something else, say \
-                             which._"
-                        ));
-                        true
-                    }
-                    None => {
-                        unnamed.splice(0..0, words);
-                        true
-                    }
-                };
-                if stands && !unnamed.is_empty() {
-                    notes.push(format!(
-                        "_{UNNAMED} {}, which the question names: check that they are about the \
-                         same thing._",
-                        unnamed.join(", ")
-                    ));
-                }
-                match stands {
-                    true => text.trim().to_string(),
-                    false => source.not_found.to_string(),
-                }
-            }
-        };
-        for &(i, j) in &facts.conflicts {
-            let (a, b) = (&facts.cited[i], &facts.cited[j]);
-            notes.push(format!(
-                "_Conflict: \"{}\" [{}] against \"{}\" [{}]._",
-                a.quote,
-                a.source(),
-                b.quote,
-                b.source()
-            ));
-        }
-        if facts.unparsed > 0 {
-            // The reply, or a session that dropped the excerpt to fit the context: the log's
-            // turns say which.
-            notes.push(format!(
-                "_{NO_LIST} for {} of {} excerpts, so the answer may miss what they say; the \
-                 audit log says why._",
-                facts.unparsed,
-                excerpts.len()
-            ));
-        }
-        Ok(Answered {
-            answer: answered,
-            notes,
-            facts,
-            copy,
-            chosen,
-        })
-    }
-
-    /// The first half of `answer`, which research runs alone each round: rank `gathered`'s chunks
-    /// by `ranked_by`'s words, one worker per chunk on `question`, told `today` when the chunks
-    /// are pages, then the line check. Each worker is a helper the chat shows, as research's are:
-    /// without them a chat's readers ran unseen behind a still tree.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn extract(
-        &self,
-        larch: &Larch,
-        ctx: &ToolCtx,
-        workers: Workers,
-        gathered: &Gathered,
-        question: &str,
-        ranked_by: &str,
-        today: &str,
-        log: &mut Log,
-        stop: &AtomicBool,
-    ) -> Result<Extracted, SkillError> {
-        self.extract_until(
-            larch, ctx, workers, gathered, question, ranked_by, today, log, stop, stop,
-        )
-    }
-
-    /// `extract`, whose workers `cut` ends too: a cut that is not `stop` (research's wall time)
-    /// keeps the facts of the workers done by then.
+    /// The facts research's readers find each round: rank `gathered`'s chunks by `ranked_by`'s
+    /// words, one worker per chunk on `question`, told `today`, then the line check. Each worker is
+    /// a helper the chat shows. `cut` ends the workers too: a cut that is not `stop` (research's
+    /// wall time) keeps the facts of the workers done by then.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn extract_until(
         &self,
@@ -3233,8 +2825,6 @@ impl AskDocs {
         // A debugging switch: the documents' text stays out of the log unless it is asked for.
         let log_replies = std::env::var_os(LOG_REPLIES).is_some_and(|v| v == "1");
         let (mut retried, mut failed, mut unread) = (0, None, Vec::new());
-        // The excerpt each fact of `facts.cited` came from.
-        let mut origin = Vec::new();
         for (k, ((chunk, ex), (answers, error))) in
             chunks.iter().zip(&excerpts).zip(replies).enumerate()
         {
@@ -3302,13 +2892,11 @@ impl AskDocs {
                     Some(c) => {
                         facts.moved += usize::from(u64::from(c.line) != fact.line);
                         facts.cited.push(c);
-                        origin.push(k);
                     }
                     None => facts.dropped += 1,
                 }
             }
         }
-        facts.conflicts = conflicts(&facts.cited);
         let verify_ms = ms(start);
         for t in turns {
             log.write(t)?;
@@ -3335,15 +2923,8 @@ impl AskDocs {
             return Err(SkillError::Engine(e));
         }
         let copy = serde_json::to_value(&facts).map_err(|e| SkillError::Log(e.into()))?;
-        log.write(step("verify", verify_ms, Some(copy.clone())))?;
-        Ok(Extracted {
-            facts,
-            copy,
-            excerpts,
-            origin,
-            chosen,
-            unread,
-        })
+        log.write(step("verify", verify_ms, Some(copy)))?;
+        Ok(Extracted { facts, unread })
     }
 }
 
@@ -3509,46 +3090,22 @@ fn said(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// The fetched pages `AskDocs::answer` takes its chunks from and how its writer is asked.
-pub(crate) struct Source<'a> {
-    /// The chunks, and the texts their windows read.
-    pub gathered: &'a Gathered,
-    /// The user's question, whose names the cited excerpts must hold.
-    pub question: &'a str,
-    /// What the readers extract facts for: `question`, with the days a relative date names.
-    pub extract: &'a str,
-    /// The day a page's readers are told, `YYYY-MM-DD`; a folder's are told none.
-    pub today: &'a str,
-    /// The writer's request for the facts that passed the line check.
-    pub request: &'a dyn Fn(&Facts) -> AnswerRequest,
-    /// The answer when no fact passed, and when an answer is withheld.
-    pub not_found: &'a str,
-}
-
 /// What a documents answer, its citations as sources, must fix to pass its checks (C2): with any, it
 /// is written once more, told them, before it shows.
 type Check<'a> = dyn Fn(&str, &Facts) -> Vec<String> + 'a;
 
-/// What `AskDocs::extract` gives back.
+/// What `AskDocs::extract_until` gives back.
 pub(crate) struct Extracted {
     /// What the line check found.
     pub facts: Facts,
-    /// `facts` as the audit log has it.
-    pub copy: Value,
-    /// What each worker read, in rank order.
-    pub excerpts: Vec<Excerpt>,
-    /// The excerpt each fact of `facts.cited` came from.
-    pub origin: Vec<usize>,
-    /// The chunks the workers read, best first.
-    pub chosen: Vec<(usize, Option<f64>)>,
-    /// Those of `chosen` whose worker the cut stopped before it gave its list.
+    /// The chunks whose worker the cut stopped before it gave its list.
     pub unread: Vec<usize>,
 }
 
-/// What `AskDocs::answer` and `answer_pages` give back.
+/// What `AskDocs::answer_pages` gives back.
 #[derive(Default)]
 pub(crate) struct Answered {
-    /// The writer's answer, its citations as sources, or `Source::not_found`.
+    /// The answer, its citations as sources, or `Asked::not_found`.
     pub answer: String,
     /// Said under the answer.
     pub notes: Vec<String>,
@@ -3746,64 +3303,6 @@ pub(crate) fn answer_params(
         seed: Some(0),
         ..p
     }
-}
-
-/// The subject check (`SUBJECT_SYSTEM`) on `prompt`: one turn with thinking off, held to its
-/// reply's schema; `None` when the turn fails, which the log says.
-fn subject(
-    larch: &Larch,
-    family: Option<Family>,
-    namespace: u64,
-    prompt: &str,
-    log: &mut Log,
-    stop: &AtomicBool,
-) -> Result<Option<Subject>, SkillError> {
-    let start = Instant::now();
-    let mut session = larch.session(SessionOptions {
-        system: Some(SUBJECT_SYSTEM.into()),
-        keep_kv: false,
-        ..SessionOptions::default()
-    });
-    let id = session.id();
-    let schema = json!({
-        "type": "object",
-        "properties": {
-            "about": {"type": "string"},
-            "verdict": {"enum": ["same", "different", "unclear"]},
-        },
-        "required": ["about", "verdict"],
-    });
-    let pattern = json_schema_regex(&schema).expect("the subject schema is ours");
-    let thinking = Thinking {
-        budget: 0,
-        answer_max_tokens: SUBJECT_TOKENS,
-    };
-    let p = GenParams {
-        grammar: Some(Grammar {
-            trigger: None,
-            pattern,
-        }),
-        ..answer_params(family, thinking, namespace)
-    };
-    let sent = SeatAdmission::of(larch).seat(p.class, stop, || session.send(prompt, p));
-    let a = match sent.and_then(|s| answer(id, s, stop)) {
-        Ok(a) => a,
-        Err(e) => {
-            log.write(failed("subject", id, start, &e))?;
-            // The user's stop stays a stop; any other failure leaves the answer with its note.
-            return match e {
-                EngineError::Cancelled => Err(SkillError::Engine(e)),
-                _ => Ok(None),
-            };
-        }
-    };
-    let parsed = serde_json::from_str::<Subject>(a.text.trim()).map_err(|e| e.to_string());
-    log.write(AuditEvent {
-        wall_ms: Some(ms(start)),
-        detail: Some(json!({ "reply": a.text })),
-        ..turn("subject", &a, parsed.as_ref().err().cloned())
-    })?;
-    Ok(parsed.ok())
 }
 
 /// A Rust step's event.

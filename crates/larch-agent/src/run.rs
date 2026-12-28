@@ -2090,10 +2090,8 @@ impl<'a> Turn<'a> {
         let mine = ask.call.name == ask_docs::TOOL
             && refusal
             && (first_person(&task) || names_a_file(&self.agent.ctx, &ask.call.args, &task));
-        // A refusal over a withheld or partial answer stands too: the facts were there, or may be.
-        let partial = [ask_docs::WITHHELD, ask_docs::NO_LIST]
-            .iter()
-            .any(|n| content.contains(n));
+        // A refusal over a withheld answer stands too: the facts were there, or may be.
+        let partial = content.contains(ask_docs::WITHHELD);
         // So does one about a folder this chat read before, when the question is plainly about the
         // files: "what's the capital of peru" after a read is still the model's.
         let again = ask.call.name == ask_docs::TOOL

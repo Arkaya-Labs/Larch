@@ -1129,7 +1129,6 @@ impl Research {
         &self,
         larch: &Larch,
         ctx: &ToolCtx,
-        workers: Workers,
         id: &str,
         question: &str,
         stop: &AtomicBool,
@@ -3337,7 +3336,7 @@ impl crate::tool::Tool for ResearchTool {
             .as_str()
             .and_then(|r| saved_id(&ctx.data_dir, r));
         let ran = match saved {
-            Some(id) => skill.follow_up(larch, ctx, *workers, &id, question, &self.stop),
+            Some(id) => skill.follow_up(larch, ctx, &id, question, &self.stop),
             None if self.plan_only => {
                 let mut log = Log::new(ctx, NAME);
                 // Shown at once: the planner's turn takes seconds.

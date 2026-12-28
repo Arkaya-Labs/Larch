@@ -818,16 +818,18 @@ impl WebAnswer {
         stop: &AtomicBool,
     ) -> Result<Sourced, SkillError> {
         let gathered = gathered(pages);
-        let dated: BTreeMap<PathBuf, String> = (pages.iter())
-            .filter_map(|(k, p)| Some((k.clone(), p.published.clone()?)))
-            .collect();
+        let about = |p: &Page| match &p.published {
+            Some(day) => format!("{} | published {day}", one_line(&p.title)),
+            None => format!("{} | date unknown", one_line(&p.title)),
+        };
+        let about = (pages.iter()).map(|(k, p)| (k.clone(), about(p))).collect();
         let close = format!("{END_OF_PAGES}\nToday is {today}.\n");
         let asked = Asked {
             system: PARTS_SYSTEM,
             not_found: NOT_FOUND,
-            dated: &dated,
+            about: &about,
             close: &close,
-            names: false,
+            web: true,
         };
         let a = (self.docs).answer_pages(
             larch, ctx, &gathered, question, question, &asked, None, log, stop,
@@ -2551,9 +2553,6 @@ pub(crate) fn key(url: &str) -> PathBuf {
     PathBuf::from(place.replace('[', "%5B").replace(']', "%5D"))
 }
 
-/// The start of a page's text that names its subject with its title: the byline, not the footer.
-const HEAD_BYTES: usize = 2048;
-
 /// The pages as ask-docs's gather would have them: each page's Markdown cut into chunks.
 pub(crate) fn gathered(pages: &[(PathBuf, Page)]) -> Gathered {
     let mut g = Gathered {
@@ -2564,9 +2563,6 @@ pub(crate) fn gathered(pages: &[(PathBuf, Page)]) -> Gathered {
         let text = as_read(&page.text);
         g.chunks.extend(ask_docs::split(key, &text));
         g.texts.insert(key.clone(), text);
-        let head = &page.text[..page.text.floor_char_boundary(HEAD_BYTES)];
-        g.heads
-            .insert(key.clone(), format!("{}\n{head}", page.title));
     }
     g
 }
