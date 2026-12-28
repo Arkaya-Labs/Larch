@@ -9,7 +9,7 @@
 //! not a download.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env, fs,
     path::{Path, PathBuf},
     process::Command,
@@ -31,7 +31,10 @@ const LIMIT: Duration = Duration::from_secs(20 * 60);
 const VERSION_LIMIT: Duration = Duration::from_secs(120);
 
 /// Bumped when what the cache keeps changes, so an older cache is read again.
-const CACHE: u32 = 1;
+const CACHE: u32 = 2;
+
+/// How deep `pages` follows Docling's tree of groups and pictures: a deeper one is broken.
+const MAX_DEPTH: usize = 64;
 
 /// A table Docling found: its page, from 1, and its rows and columns.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -40,6 +43,24 @@ pub struct Found {
     pub page: usize,
     /// Its caption, header, body and notes.
     pub grid: Grid,
+}
+
+/// What Docling read in a document: its tables, and each page's text with a mark (`mark`) where
+/// each of its tables is.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Reading {
+    /// The tables, in reading order.
+    pub tables: Vec<Found>,
+    /// Each page's text, from page 1, in Docling's reading order, one line a paragraph, heading,
+    /// list item, caption, page header or footer; a table is one line, its mark, and its caption
+    /// and notes are in it rather than here. Empty for a document with no pages.
+    pub pages: Vec<String>,
+}
+
+/// The line that stands for table `index`, from 0 among the tables Docling found on `page`, in
+/// `Reading::pages`.
+pub fn mark(page: usize, index: usize) -> String {
+    format!("\u{1}table p{page}.t{index}\u{1}")
 }
 
 /// The docling program to run: the one `LARCH_DOCLING` names, else the one
@@ -59,10 +80,7 @@ pub fn program(data_dir: &Path) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// The tables Docling finds in `pdf`, whose bytes hash to `sha256`, in reading order: from
-/// `<data_dir>/agent/extract/` when this version of Docling read the file before, else by running
-/// `program`, then kept there. The models come from `<data_dir>/docling/models` when it is there.
-/// `stop` ends the run.
+/// The tables Docling finds in `pdf`, whose bytes hash to `sha256`, in reading order (`read`).
 pub fn tables(
     program: &Path,
     pdf: &Path,
@@ -70,6 +88,19 @@ pub fn tables(
     data_dir: &Path,
     stop: &AtomicBool,
 ) -> Result<Vec<Found>, String> {
+    read(program, pdf, sha256, data_dir, stop).map(|r| r.tables)
+}
+
+/// What Docling reads in `pdf`, whose bytes hash to `sha256`: from `<data_dir>/agent/extract/`
+/// when this version of Docling read the file before, else by running `program`, then kept there.
+/// The models come from `<data_dir>/docling/models` when it is there. `stop` ends the run.
+pub fn read(
+    program: &Path,
+    pdf: &Path,
+    sha256: &str,
+    data_dir: &Path,
+    stop: &AtomicBool,
+) -> Result<Reading, String> {
     // The hash names the cache file: check it before Docling runs.
     cache_file(data_dir, sha256, "", "")?;
     let version = version(program, stop)?;
@@ -105,9 +136,9 @@ pub fn tables(
     let doc: Value = (fs::read(out.path()).map_err(|e| e.to_string()))
         .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
         .map_err(|e| format!("Docling's output: {e}"))?;
-    let found = parse(&doc)?;
-    keep(&cached, &found);
-    Ok(found)
+    let read = parse(&doc)?;
+    keep(&cached, &read);
+    Ok(read)
 }
 
 /// The folder of the cache of what table readers read in `<data_dir>`, and the file in it for
@@ -133,10 +164,10 @@ pub(super) fn cache_file(
     Ok((dir, file))
 }
 
-/// Keeps `found` in `cached`. A cache that cannot be written only costs the next read another
+/// Keeps `read` in `cached`. A cache that cannot be written only costs the next read another
 /// run.
-pub(super) fn keep(cached: &Path, found: &[Found]) {
-    if let Ok(text) = serde_json::to_string(found) {
+pub(super) fn keep(cached: &Path, read: &impl Serialize) {
+    if let Ok(text) = serde_json::to_string(read) {
         let _ = crate::write_atomic(cached, &text, true);
     }
 }
@@ -199,11 +230,12 @@ fn versions(said: &str) -> Option<String> {
     })
 }
 
-/// The tables of a Docling JSON document (its `DoclingDocument` form), in its reading order.
-/// Header rows are the leading rows whose cells are all column headers; a header cell that spans
-/// columns is one `Cell` over them, and a row or column a spanning cell covers is blank after its
-/// first. A table with no body row is left out.
-fn parse(doc: &Value) -> Result<Vec<Found>, String> {
+/// The tables and page texts of a Docling JSON document (its `DoclingDocument` form), in its
+/// reading order. Header rows are the leading rows whose cells are all column headers; a header
+/// cell that spans columns is one `Cell` over them, and a row or column a spanning cell covers is
+/// blank after its first. A table with no body row is left out, and its caption and notes are
+/// text of its page.
+fn parse(doc: &Value) -> Result<Reading, String> {
     let texts = doc["texts"].as_array();
     let text_of = |r: &Value| {
         let i: usize = r["$ref"].as_str()?.strip_prefix("#/texts/")?.parse().ok()?;
@@ -218,7 +250,10 @@ fn parse(doc: &Value) -> Result<Vec<Found>, String> {
     let tables = (doc["tables"].as_array())
         .ok_or_else(|| "Docling's output has no list of tables".to_owned())?;
     let mut found = Vec::new();
-    for t in tables {
+    // For each table kept, by its place in `tables`: its page and its place among the page's.
+    let mut kept: HashMap<usize, (usize, usize)> = HashMap::new();
+    let mut on_page: HashMap<usize, usize> = HashMap::new();
+    for (i, t) in tables.iter().enumerate() {
         let (Some(page), Some(cells)) = (
             t["prov"][0]["page_no"].as_u64(),
             t["data"]["table_cells"].as_array(),
@@ -291,6 +326,9 @@ fn parse(doc: &Value) -> Result<Vec<Found>, String> {
         if body.is_empty() {
             continue;
         }
+        let index = on_page.entry(page as usize).or_default();
+        kept.insert(i, (page as usize, *index));
+        *index += 1;
         found.push(Found {
             page: page as usize,
             grid: Grid {
@@ -301,7 +339,71 @@ fn parse(doc: &Value) -> Result<Vec<Found>, String> {
             },
         });
     }
-    Ok(found)
+    let count = (doc["pages"].as_object().into_iter().flatten())
+        .filter_map(|(k, _)| k.parse::<usize>().ok())
+        .max()
+        .unwrap_or(0);
+    let mut pages = vec![String::new(); count];
+    let mut seen = HashSet::new();
+    for kid in doc["body"]["children"].as_array().into_iter().flatten() {
+        page_text(doc, kid, &kept, 0, &mut seen, &mut pages);
+    }
+    Ok(Reading {
+        tables: found,
+        pages,
+    })
+}
+
+/// Adds the item `node` refers to ("#/texts/3"), and the items below it, to the text of its page
+/// in `pages`: a text's words on a line, a kept table's mark (`kept`, as `parse` keeps them), and
+/// what is below a group, a picture or a table left out. `seen` keeps a broken tree from being
+/// read twice; one deeper than `MAX_DEPTH` is cut off there.
+fn page_text(
+    doc: &Value,
+    node: &Value,
+    kept: &HashMap<usize, (usize, usize)>,
+    depth: usize,
+    seen: &mut HashSet<(String, usize)>,
+    pages: &mut [String],
+) {
+    let Some((kind, i)) = (node["$ref"].as_str())
+        .and_then(|r| r.strip_prefix("#/")?.split_once('/'))
+        .and_then(|(k, i)| Some((k, i.parse::<usize>().ok()?)))
+    else {
+        return;
+    };
+    if depth > MAX_DEPTH || !seen.insert((kind.to_owned(), i)) {
+        return;
+    }
+    let item = &doc[kind][i];
+    let page = (item["prov"][0]["page_no"].as_u64())
+        .and_then(|p| pages.get_mut((p as usize).checked_sub(1)?));
+    match kind {
+        "texts" => {
+            // A formula's text is blank until a model reads it; `orig` is the text layer's.
+            let text = (item["text"].as_str())
+                .filter(|t| !t.trim().is_empty())
+                .or(item["orig"].as_str())
+                .map(flat)
+                .unwrap_or_default();
+            if let (Some(page), false) = (page, text.is_empty()) {
+                page.push_str(&text);
+                page.push('\n');
+            }
+            return;
+        }
+        "tables" => {
+            if let (Some(&(p, index)), Some(page)) = (kept.get(&i), page) {
+                page.push_str(&mark(p, index));
+                page.push('\n');
+                return;
+            }
+        }
+        _ => {}
+    }
+    for kid in item["children"].as_array().into_iter().flatten() {
+        page_text(doc, kid, kept, depth + 1, seen, pages);
+    }
 }
 
 /// `s` on one line, its runs of white space one space.
@@ -323,6 +425,58 @@ mod tests {
             "start_col_offset_idx": c.0, "end_col_offset_idx": c.1,
             "column_header": head, "row_header": false, "row_section": false,
         })
+    }
+
+    #[test]
+    fn each_page_text_has_its_paragraphs_in_order_and_each_table_once_as_its_mark() {
+        let at = |p: u64| json!([{"page_no": p}]);
+        let doc = json!({
+            "pages": {"1": {}, "2": {}},
+            "body": {"children": [
+                {"$ref": "#/texts/0"}, {"$ref": "#/groups/0"}, {"$ref": "#/tables/0"},
+                {"$ref": "#/tables/1"}, {"$ref": "#/texts/4"}, {"$ref": "#/texts/0"},
+            ]},
+            "groups": [{"children": [{"$ref": "#/texts/1"}, {"$ref": "#/groups/0"}]}],
+            "texts": [
+                {"text": "Yield rose\nwith N.", "prov": at(1)},
+                {"text": "", "orig": "EP = 2 x 3", "prov": at(1)},
+                {"text": "Table 1. Yield.", "prov": at(2)},
+                {"text": "Table 2. Empty.", "prov": at(2)},
+                {"text": "Discussion", "prov": at(2)},
+            ],
+            "tables": [{
+                "prov": at(2),
+                "children": [{"$ref": "#/texts/2"}],
+                "captions": [{"$ref": "#/texts/2"}],
+                "data": {"num_rows": 2, "num_cols": 2, "table_cells": [
+                    cell("Site", (0, 1), (0, 1), true),
+                    cell("pH", (0, 1), (1, 2), true),
+                    cell("A", (1, 2), (0, 1), false),
+                    cell("6.1", (1, 2), (1, 2), false),
+                ]},
+            }, {
+                // No body row: left out, and its caption is text of the page.
+                "prov": at(2),
+                "children": [{"$ref": "#/texts/3"}],
+                "data": {"num_rows": 2, "num_cols": 1, "table_cells": [
+                    cell("Site", (0, 1), (0, 1), true),
+                    cell(" ", (1, 2), (0, 1), false),
+                ]},
+            }],
+        });
+        let read = parse(&doc).unwrap();
+        assert_eq!(read.tables.len(), 1);
+        assert_eq!(read.pages[0], "Yield rose with N.\nEP = 2 x 3\n");
+        let table = mark(2, 0);
+        assert_eq!(
+            read.pages[1],
+            format!("{table}\nTable 2. Empty.\nDiscussion\n")
+        );
+        // No body or pages: no page text.
+        assert_eq!(
+            parse(&json!({"tables": []})).unwrap().pages,
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -361,7 +515,7 @@ mod tests {
                 ]},
             }],
         });
-        let found = parse(&doc).unwrap();
+        let found = parse(&doc).unwrap().tables;
         // The second table is a header over a blank row: left out.
         assert_eq!(found.len(), 1);
         let t = &found[0];
