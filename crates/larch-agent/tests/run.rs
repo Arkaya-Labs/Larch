@@ -944,13 +944,14 @@ fn a_capped_turn_whose_retry_calls_again_still_answers() {
 #[test]
 fn thinking_is_never_shown_or_saved() {
     let fake = Fake::new(32768);
+    config(&fake, "answer_max_tokens = 1024\n");
     let mut agent = fake.agent();
     fake.say("<think>two and two</think>It is 4.");
     let got = events(agent.turn("2+2?").unwrap());
     assert_eq!(text(&got), "It is 4.");
     assert_eq!(agent.history()[2].content, "It is 4.");
     // A step cut off inside the block is a parse error, retried once. Llama 3 does not think, so
-    // its step has no budget, only the 1,024 tokens of the largest call.
+    // its step has no budget, only the user's cap.
     let mut ids = vec![fake.token("<think>")];
     ids.extend([fake.token("x"); 1023]);
     fake.say_tokens(&ids);
@@ -1002,8 +1003,11 @@ fn a_call_that_ends_an_unclosed_think_block_runs() {
 #[test]
 fn a_call_a_block_was_cut_after_at_the_cap_does_not_run() {
     let fake = Fake::new(32768);
-    // No budget: the step's cap is the room of the largest call, 1,024 tokens.
-    config(&fake, "tool_grammar = false\nthinking_budget = 0\n");
+    // No budget: the step's cap is the user's.
+    config(
+        &fake,
+        "tool_grammar = false\nthinking_budget = 0\nanswer_max_tokens = 1024\n",
+    );
     fs::write(fake.files().join("a.txt"), "a\n").unwrap();
     let opts = AgentOptions {
         arch: "qwen3".into(),
@@ -1199,6 +1203,35 @@ fn a_looping_reply_ends_with_a_notice_when_the_app_stops_loops() {
     let n = text(&got).len();
     assert!((200..300).contains(&n), "{n}");
     assert_eq!(names(&got).last(), Some(&"done"), "{got:?}");
+}
+
+/// The first reply of a chat with tools and the retry after a broken call have no cap, as an answer
+/// after a tool has none: at the 1,024 tokens of a short call, each long file was cut in its text
+/// and none was written.
+#[test]
+fn a_long_file_and_a_long_first_answer_are_written_whole() {
+    let fake = Fake::new(32768);
+    // The grammar would not let the broken call be written.
+    config(&fake, "tool_grammar = false\n");
+    let mut agent = fake.agent();
+    let long = "a".repeat(3000);
+    for (name, broken) in [("one.md", false), ("two.md", true)] {
+        if broken {
+            fake.say(&call("write_file", json!({"text": long})));
+        }
+        fake.say(&call("write_file", json!({"path": name, "text": long})));
+        let got = events(agent.turn("write an essay to a file").unwrap());
+        assert_eq!(names(&got).last(), Some(&"confirm"), "{got:?}");
+        fake.say("Written.");
+        let got = events(agent.confirm(true).unwrap());
+        assert_eq!(names(&got), ["result", "text", "done"], "{got:?}");
+        assert_eq!(fs::read_to_string(fake.files().join(name)).unwrap(), long);
+    }
+    fake.say_tokens(&[fake.byte(b'a'); 3000]);
+    let got = events(agent.turn("write an essay").unwrap());
+    assert_eq!(names(&got), ["text", "done"], "{got:?}");
+    assert_eq!(text(&got), long);
+    assert_eq!(fake.unsaid(), 0);
 }
 
 #[test]
