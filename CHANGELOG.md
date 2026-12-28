@@ -37,6 +37,8 @@ Fixes for 0.1.5, and:
 - The Dashboard reads its sources once more after this update, as its rules for dates, signs and
   currencies changed. Entries stay until they are read again.
 - Edits keep a file's Windows line ends and byte order mark.
+- A file or a first answer of more than about 800 words is written whole. A long file failed with "tool call has a
+  malformed tag", and a long answer stopped with "say continue".
 
 ### Server
 - Claude Code: a picture or PDF in a tool's result no longer fails the request, and its tool search works.

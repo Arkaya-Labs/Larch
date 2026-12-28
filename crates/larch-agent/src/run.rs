@@ -1062,6 +1062,13 @@ impl<'a> Turn<'a> {
         };
         let parked = a.session.tokens_in_kv();
         let blocks = |text: &str| blocks_of(turn_tokens(parked, text.len(), reply, close));
+        // `params` holds a step that shows tools to the longest call it expects of them. That is the
+        // room counted above, not how much the model may write: as a cap it cut every file and first
+        // answer past some 800 words (m18 wrote 0 of 6 files of 1,500 words, M5, 28 Dec 2026). So
+        // only the user's own cap holds a reply, as `Kind::Answer`'s.
+        if a.run.phase == Phase::Chat && thinking.answer_max_tokens == 0 {
+            params.max_tokens = 0;
+        }
         let family = a.family;
         let session = &mut a.session;
         let stream = match next {
@@ -4123,7 +4130,8 @@ pub(crate) fn thinks(family: Option<Family>) -> bool {
 /// Mistral get no thinking field. A step that may call a tool gets the budget plus the largest `max_args_tokens`
 /// of the tools shown (or `answer_max_tokens` when that is more), so the hidden block never eats
 /// a call's room; an answer step has no cap unless `answer_max_tokens` sets one, and then still
-/// the room of a call, as the model may call another tool after a result.
+/// the room of a call, as the model may call another tool after a result. The chat counts a step's
+/// room by its cap and then lifts it (`Turn::send`).
 pub(crate) fn params(
     registry: &Registry,
     allow: &[&str],
