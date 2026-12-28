@@ -1112,6 +1112,53 @@ mod tests {
         assert_eq!(prepare(&ctx, "d", &stop, &|_| {}).unwrap(), (0, vec![]));
     }
 
+    /// A scan read at attach is a scan to every reader after it: ask_docs, which reads by parts a set
+    /// too long to hold, and read_papers search the text of its pictures, on the pages they are on.
+    /// Forgotten with the file, that text is gone.
+    #[test]
+    fn a_scan_read_at_attach_is_read_by_parts_with_its_pictures_text() {
+        if !ocr::available() {
+            println!("skipped: OCR is not available on this machine");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // As the tools resolve it (a Mac's temporary folder is behind a link).
+        let scan = fs::canonicalize(dir.path()).unwrap().join("scanned.pdf");
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pages/scanned.pdf");
+        fs::copy(fixture, &scan).unwrap();
+        let ctx = ToolCtx {
+            allowed: vec![scan.clone()],
+            data_dir: dir.path().join("data"),
+            source: String::new(),
+        };
+        let stop = AtomicBool::new(false);
+        let warranty = "The warranty lasts seven years from delivery.";
+        let parts = || {
+            let g = ask_docs::gather_in(&ctx, None, &stop).unwrap();
+            (g.texts.into_values().collect::<String>(), g.pages)
+        };
+        let paper = || source::text(&ctx.data_dir, &scan, &stop, None).unwrap();
+        // Before it is read: its text layer alone, which every reader keeps in the cache.
+        assert!(!parts().0.contains(warranty) && !paper().text.contains(warranty));
+        prepare(&ctx, "c", &stop, &|_| {}).unwrap();
+        let (text, pages) = parts();
+        assert!(text.contains(warranty), "{text}");
+        assert_eq!(pages.into_values().next().unwrap().len(), 3);
+        let read = paper();
+        assert!(read.ocr && read.text.contains(warranty), "{}", read.text);
+        // The dashboard's figures come from text layers alone.
+        let folder = dir.path().to_str().unwrap();
+        let ctx_dir = ToolCtx {
+            allowed: vec![dir.path().into()],
+            ..ctx.clone()
+        };
+        let ledger = ask_docs::gather_from(&ctx_dir, folder, &stop, None).unwrap();
+        assert!(ledger.files == 1 && !ledger.texts.values().any(|t| t.contains(warranty)));
+        source::forget(&ctx.data_dir, &scan).unwrap();
+        assert!(!parts().0.contains(warranty) && !paper().text.contains(warranty));
+    }
+
     /// The user's Stop, a detach or a deleted chat ends the read before its next file, so none of it
     /// is written after what the chat read is deleted.
     #[test]

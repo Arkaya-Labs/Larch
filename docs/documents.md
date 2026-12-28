@@ -64,6 +64,9 @@ For pages that are pictures, Larch reads the text with the OCR built into your O
 and Windows OCR on Windows. On Linux it uses `tesseract` and poppler's `pdftoppm`, if both are installed. Some PDFs can't be read
 by any of these, even though a viewer opens them; Larch says so instead of guessing.
 
+The app reads a scan when you attach it. `larch-agent chat` reads it when the chat starts: a file you name with `--allow`, or
+the files of a folder that holds only documents, 26 at most. Each page is read once and kept.
+
 ## Limits
 
 - Answers are only as good as the model. A small model on a long, technical document will miss

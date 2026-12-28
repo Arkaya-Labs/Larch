@@ -852,10 +852,11 @@ pub fn with_pages(markdown: &str, facts: &Facts, g: &Gathered) -> String {
 /// an error. The walk stops after `MAX_ENTRIES` entries, and `stopped` says so.
 pub fn gather(ctx: &ToolCtx, folder: &str) -> Result<Gathered, ToolError> {
     let mut pdfs = MAX_PDFS;
-    gather_until(ctx, folder, &AtomicBool::default(), &mut pdfs, None)
+    gather_until(ctx, folder, &AtomicBool::default(), &mut pdfs, true, None)
 }
 
-/// `gather` on `folder`, which starts at `start` (a `Gathered::next`), or past where it would be,
+/// `gather` on `folder` for the dashboard, which takes figures from a PDF's text layer alone, never
+/// from the text read from a scan's pictures: a misread digit would be a wrong amount. It starts at `start` (a `Gathered::next`), or past where it would be,
 /// and goes round to the documents before it; `stop` ends each PDF's extraction as in
 /// `gather_in`.
 pub fn gather_from(
@@ -865,7 +866,7 @@ pub fn gather_from(
     start: Option<&Path>,
 ) -> Result<Gathered, ToolError> {
     let mut pdfs = MAX_PDFS;
-    gather_until(ctx, folder, stop, &mut pdfs, start)
+    gather_until(ctx, folder, stop, &mut pdfs, false, start)
 }
 
 /// `gather` on `folder`, or with none on every folder and file attached, each folder's paths
@@ -878,14 +879,14 @@ pub fn gather_in(
 ) -> Result<Gathered, ToolError> {
     let mut pdfs = MAX_PDFS;
     let all = match (folder, ctx.allowed.as_slice()) {
-        (Some(folder), _) => return gather_until(ctx, folder, stop, &mut pdfs, None),
-        (None, [] | [_]) => return gather_until(ctx, &first(ctx), stop, &mut pdfs, None),
+        (Some(folder), _) => return gather_until(ctx, folder, stop, &mut pdfs, true, None),
+        (None, [] | [_]) => return gather_until(ctx, &first(ctx), stop, &mut pdfs, true, None),
         (None, all) => all,
     };
     let mut merged = Gathered::default();
     for (attached, under) in all.iter().zip(under(all)) {
         let shown = attached.to_string_lossy();
-        let g = match gather_until(ctx, &shown, stop, &mut pdfs, None) {
+        let g = match gather_until(ctx, &shown, stop, &mut pdfs, true, None) {
             Ok(g) => g,
             Err(_) => {
                 merged.unlisted.push(attached.clone());
@@ -957,12 +958,14 @@ pub(crate) fn first(ctx: &ToolCtx) -> String {
 }
 
 /// `gather`, which extracts at most `pdfs` PDFs and counts them off, ends an extraction once
-/// `stop` is set, and starts at `start` (`gather_from`).
+/// `stop` is set, reads a PDF with its pictures' text where a chat read those if `scans`
+/// (`pdf_text`), and starts at `start` (`gather_from`).
 fn gather_until(
     ctx: &ToolCtx,
     folder: &str,
     stop: &AtomicBool,
     pdfs: &mut usize,
+    scans: bool,
     start: Option<&Path>,
 ) -> Result<Gathered, ToolError> {
     let (root, mut found, mut gathered) = listed(ctx, folder)?;
@@ -976,7 +979,7 @@ fn gather_until(
     let data = data.as_deref();
     for rel in found {
         let text = (gathered.files < MAX_FILES)
-            .then(|| read(ctx, &bases, &root.join(&rel), data, stop, pdfs))
+            .then(|| read(ctx, &bases, &root.join(&rel), data, stop, pdfs, scans))
             .flatten();
         let text = match text {
             Some(Some(text)) => text,
@@ -1106,6 +1109,7 @@ fn read(
     data: Option<&Path>,
     stop: &AtomicBool,
     pdfs: &mut usize,
+    scans: bool,
 ) -> Option<Option<String>> {
     let (real, meta) = visible(ctx, bases, path, data)?;
     let pdf = extension(&real).is_some_and(|e| e == ".pdf" || e == ".docx");
@@ -1118,7 +1122,7 @@ fn read(
         return None;
     }
     if pdf {
-        let text = pdf_text(ctx, &real, &meta, stop, pdfs)?;
+        let text = pdf_text(ctx, &real, &meta, stop, pdfs, scans)?;
         return Some(Some(text).filter(|t| !t.trim().is_empty()));
     }
     Some(Some(decoded(&fs::read(&real).ok()?)))
@@ -1136,8 +1140,9 @@ pub(crate) fn decoded(bytes: &[u8]) -> String {
     }
 }
 
-/// The text of the PDF at `real`, from the extract cache (`source::cached`) when it was read
-/// before, so a changed file misses by construction. Empty when the reader fails on it, which is
+/// The text of the PDF at `real`, from the extract cache when it was read before, so a changed file
+/// misses by construction: with `scans`, the text with its pictures' where a chat read those
+/// (`source::scanned`), else its text layer (`source::cached`). Empty when the reader fails on it, which is
 /// cached too, so a broken PDF is tried once. `None`, with nothing cached, when `pdfs` is 0, the
 /// file does not open, or `stop` ends the extraction; one extracted counts off `pdfs`.
 fn pdf_text(
@@ -1146,9 +1151,11 @@ fn pdf_text(
     meta: &fs::Metadata,
     stop: &AtomicBool,
     pdfs: &mut usize,
+    scans: bool,
 ) -> Option<String> {
     let stamp = source::Stamp::of(meta)?;
-    let text = match source::cached(&ctx.data_dir, real, stamp) {
+    let read = (scans.then(|| source::scanned(&ctx.data_dir, real, stamp))).flatten();
+    let text = match read.or_else(|| source::cached(&ctx.data_dir, real, stamp)) {
         Some(text) => text,
         None if *pdfs == 0 || stop.load(Ordering::Relaxed) => return None,
         None => {
@@ -4286,12 +4293,12 @@ mod tests {
         let stamp = source::Stamp::of(&meta).unwrap();
         fs::remove_file(&file).unwrap();
         let mut pdfs = MAX_PDFS;
-        assert_eq!(pdf_text(&ctx, &file, &meta, &stop, &mut pdfs), None);
+        assert_eq!(pdf_text(&ctx, &file, &meta, &stop, &mut pdfs, true), None);
         assert_eq!(source::cached(&ctx.data_dir, &file, stamp), None);
         assert_eq!(pdfs, MAX_PDFS, "it was not extracted");
         // One that opens and no reader can read is tried once.
         fs::write(&file, "%PDF-1.4\n").unwrap();
-        let read = pdf_text(&ctx, &file, &meta, &stop, &mut pdfs);
+        let read = pdf_text(&ctx, &file, &meta, &stop, &mut pdfs, true);
         assert_eq!((read.as_deref(), pdfs), (Some(""), MAX_PDFS - 1));
         let kept = source::cached(&ctx.data_dir, &file, stamp);
         assert_eq!(kept.as_deref(), Some(""));

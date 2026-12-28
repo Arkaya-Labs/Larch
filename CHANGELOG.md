@@ -25,6 +25,8 @@ Fixes for 0.1.5, and:
 - A question about documents too long to read whole is answered from the whole pages that match it
   best, read in one go. Several readers used to pull facts out of short parts first, and often missed
   an answer that was there.
+- A scanned PDF too long to read whole is answered from the text read from its pages. It used to be
+  "no text". A chat in the terminal reads scans too.
 - Asking not to search holds: "you don't have to look it up" no longer searches.
 - The Dashboard reads its sources once more after this update, as its rules for dates, signs and
   currencies changed. Entries stay until they are read again.
