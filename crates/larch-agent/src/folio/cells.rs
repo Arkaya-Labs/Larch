@@ -1,12 +1,16 @@
 //! A PDF's table cells, each with where it is and how two readers read it: Docling when it is
-//! installed (`docling`), and Larch's own reader (`table::table` on the page's word boxes). A value
-//! both read the same can be trusted more than one only one reads, and one they read differently
-//! is for a person to check. On 52 open-access crop papers (28 Dec 2026), Docling's value was
-//! right 93.5% of the time; 98.1% where Larch's own reader read the same, 97.7% where it read
-//! otherwise (Larch's own reader is the weaker, so it is most often the wrong one), and 91.0%
-//! where it had no single value. So `Second::Same` can be trusted more, but `Second::Differs`
-//! and `Second::Unread` are both a value only Docling vouches for. Revisit with a stronger second
-//! reader.
+//! installed (`docling`), and a second reader, Indra's tiny models when they are installed
+//! (`indra`), else Larch's own (`table::table` on the page's word boxes). A value both read the
+//! same can be trusted more than one only one reads, and one they read differently is for a
+//! person to check.
+//!
+//! On 52 open-access crop papers (28 Dec 2026), Docling's value was right 93.5% of the time.
+//! With Indra second, it was right 98.0% where Indra read the same, on 35% of the answer key's
+//! cells; Indra read otherwise on 3.6% of Docling's wrong cells and 7.0% of its right ones. With
+//! Larch's own reader second: 98.1% on 19% of the cells, 2.3% and 9.1%. So `Second::Same` can be
+//! trusted more, but neither reader finds Docling's mistakes: most are a table's rows or columns
+//! read wrong, where the second reader has no single value or the same wrong one.
+//! `Second::Differs` and `Second::Unread` are both a value only Docling vouches for.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -18,7 +22,7 @@ use std::{
 use regex::Regex;
 
 use super::{
-    docling,
+    docling, indra,
     table::{self, Grid, Table},
 };
 use crate::skills::read_papers;
@@ -30,6 +34,8 @@ pub enum Reader {
     Docling,
     /// Larch's own, from the places of the words.
     Larch,
+    /// Indra OCR's tiny models.
+    Indra,
 }
 
 /// Where a cell is: its page from 1, its table's place among the tables on that page from 0, and
@@ -107,14 +113,17 @@ pub struct PdfTables {
     /// For each page from 0, the fonts that can turn ± and − into digits there
     /// (`read_papers::unmapped_fonts`): a value on such a page cannot be checked by its text.
     pub fonts: Vec<Vec<String>>,
-    /// Why the tables were read once, or not at all, when they were.
+    /// The reader each of Docling's cells was compared with: `Reader::Indra` when it is
+    /// installed and read the file, else `Reader::Larch`.
+    pub second_reader: Reader,
+    /// What was not installed or could not be read, when something was not.
     pub note: Option<String>,
 }
 
 /// The tables of `pdf`, whose bytes hash to `sha256`: Docling's when it is installed and reads
-/// them, each cell compared with Larch's own reader's on the same page, and Larch's own captioned
-/// tables on pages where Docling found none; else Larch's own, with `note` saying why. A table
-/// read once has every cell `Second::Unread`. `stop` ends either reader. An error only when the
+/// them, each cell compared with the second reader's on the same page (`second_reader`), and
+/// Larch's own captioned tables on pages where Docling found none; else Larch's own, with `note`
+/// saying why. A table read once has every cell `Second::Unread`. `stop` ends either reader. An error only when the
 /// file cannot be read as a PDF.
 pub fn read(
     pdf: &Path,
@@ -127,7 +136,7 @@ pub fn read(
     let mut notes = Vec::new();
     let found = match docling::program(data_dir) {
         None => {
-            notes.push("Docling is not installed (scripts/install-docling.sh)".to_owned());
+            notes.push("Docling is not installed (scripts/install-table-readers.sh)".to_owned());
             None
         }
         Some(program) => (docling::tables(&program, pdf, sha256, data_dir, stop))
@@ -154,6 +163,28 @@ pub fn read(
                 break;
             }
         }
+    }
+    // The second reader of Docling's cells.
+    let mut second_reader = Reader::Larch;
+    let mut theirs: BTreeMap<usize, Vec<Grid>> = BTreeMap::new();
+    let larch = "so Docling's cells are compared with Larch's own reader";
+    match (&found, indra::program(data_dir)) {
+        (None, _) => {}
+        (Some(_), None) => notes.push(format!(
+            "Indra is not installed (scripts/install-table-readers.sh), {larch}"
+        )),
+        (Some(_), Some(program)) => match indra::tables(&program, pdf, sha256, data_dir, stop) {
+            Ok(read) => {
+                second_reader = Reader::Indra;
+                for f in read {
+                    theirs.entry(f.page).or_default().push(f.grid);
+                }
+            }
+            Err(e) => notes.push(format!("Indra could not read the tables ({e}), {larch}")),
+        },
+    }
+    if second_reader == Reader::Larch {
+        theirs = own.clone();
     }
     let mut tables = Vec::new();
     let mut on_page: HashMap<usize, usize> = HashMap::new();
@@ -184,7 +215,7 @@ pub fn read(
             all.sort_by_key(|(page, _, _)| *page);
             for (page, reader, grid) in all {
                 let mut t = add(page, reader, grid);
-                if let (Reader::Docling, Some(grids)) = (reader, own.get(&page)) {
+                if let (Reader::Docling, Some(grids)) = (reader, theirs.get(&page)) {
                     second(&mut t.cells, grids);
                 }
                 tables.push(t);
@@ -196,16 +227,11 @@ pub fn read(
             }
         }
     }
-    let note =
-        (!notes.is_empty()).then(
-            || match tables.iter().any(|t| t.reader == Reader::Docling) {
-                true => format!("{}: each table was read once.", notes.join("; ")),
-                false => format!("{}.", notes.join("; ")),
-            },
-        );
+    let note = (!notes.is_empty()).then(|| format!("{}.", notes.join("; ")));
     Ok(PdfTables {
         tables,
         fonts,
+        second_reader,
         note,
     })
 }
@@ -523,7 +549,7 @@ mod tests {
     /// rows. With `LARCH_DOCLING` naming a docling program, Docling reads it and Larch's own reader
     /// agrees where it can; without, Larch's own reader reads it once, or says why it cannot.
     #[test]
-    fn a_pdfs_table_cells_come_from_docling_when_it_is_there_else_from_larch_once() {
+    fn a_pdfs_table_cells_come_from_docling_checked_by_a_second_reader_else_from_larch_once() {
         let pdf = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pages/scanned.pdf");
         let sha = larch::bench::hex(&larch::bench::sha256(&fs::read(&pdf).unwrap()));
         let dir = tempfile::tempdir().unwrap();
@@ -548,7 +574,15 @@ mod tests {
             println!("Docling is not installed: read by Larch's own reader only");
             return;
         }
-        assert_eq!(got.note, None);
+        // Indra checks Docling when it is installed, else Larch's own reader does.
+        match indra::program(dir.path()) {
+            Some(_) => assert_eq!((got.second_reader, &got.note), (Reader::Indra, &None)),
+            None => {
+                assert_eq!(got.second_reader, Reader::Larch);
+                let note = got.note.as_deref().unwrap_or_default();
+                assert!(note.starts_with("Indra is not installed"), "{note}");
+            }
+        }
         let t = (got.tables.iter()).find(|t| t.page == 2).unwrap();
         let cell = severe(t).unwrap();
         assert_eq!(cell.text, "1 hour");
@@ -563,10 +597,12 @@ mod tests {
         );
         match t.reader {
             // poppler's word boxes read this clean table the same.
-            Reader::Docling if crate::folio::ocr::poppler() => {
+            Reader::Docling
+                if got.second_reader == Reader::Larch && crate::folio::ocr::poppler() =>
+            {
                 assert_eq!(cell.second, Second::Same)
             }
-            Reader::Docling => {}
+            Reader::Docling | Reader::Indra => {}
             // Docling 2.159 reads this plain table as a paragraph: Larch's own keeps it.
             Reader::Larch => {
                 assert_eq!(t.label, "Table 1");
