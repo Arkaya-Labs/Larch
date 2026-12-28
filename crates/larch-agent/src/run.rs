@@ -4415,12 +4415,18 @@ const ANSWERED_ABOVE: &str = "[agent] This search ran with the first one; its re
 /// year, as the same day of another year is further off.
 const HALF_YEAR: i64 = 182;
 
-/// Why the fact `text`, about to be saved on `today` (`YYYY-MM-DD`), may have the wrong year: it
-/// names one that nothing in `history` says, for a date that is nearer in another year. A fact the
-/// user told in December 2026 was saved "in December 2025", as a small model writes the year it
-/// knows best; and "I start on 5 January", told on 28 December, was saved with the year that was
-/// ending 10 times of 10 (m18, 28 Dec 2026). The reason names the year or the date, so the same
-/// call again saves it: the model may have worked it out ("two years ago").
+/// Days a date of this year is off when the same day of the year before or after is within two
+/// months of today, so that one may be meant. At half a year, a model asked about "in April", told
+/// in December, saved it without its year or not at all in 3 of 6 facts (m18, 28 Dec 2026).
+const OTHER_YEAR_NEAR: i64 = 365 - 60;
+
+/// Why the fact `text`, about to be saved on `today` (`YYYY-MM-DD`), may have the wrong year. A
+/// fact the user told in December 2026 was saved "in December 2025", as a small model writes the
+/// year it knows best: a year that nothing in `history` says goes back, but for a date near today.
+/// "I start on 5 January", told on 28 December, was saved with the year that was ending 10 times of
+/// 10 (m18, 28 Dec 2026): so does a date of this year that is near in the next or the last one. The
+/// reason names the year or the date, so the same call again saves it: the model may have worked it
+/// out ("two years ago").
 fn unsaid_year(text: &str, today: &str, history: &[ChatMessage]) -> Option<String> {
     let day = dates::iso(today)?;
     let given = |what: &str| {
@@ -4430,46 +4436,36 @@ fn unsaid_year(text: &str, today: &str, history: &[ChatMessage]) -> Option<Strin
         let year = year.as_str();
         let y: i64 = year.parse().ok()?;
         let date = dates::dated(text, y, day);
-        // How far off its nearest day is, and whether it is past.
-        let off = date.map(|(from, to)| ((from - day).max(day - to), to < day));
-        if off.is_some_and(|(days, _)| days <= HALF_YEAR) {
-            return None;
-        }
+        // How far off its nearest day is.
+        let off = date.map(|(from, to)| (from - day).max(day - to));
         if !today.starts_with(year) {
-            return (!given(year)).then(|| {
+            let near = off.is_some_and(|days| days <= HALF_YEAR);
+            return (!near && !given(year)).then(|| {
                 format!(
                     "nobody said {year}, and today is {today}; save it again with the right date, \
                      or as it is if that is right"
                 )
             });
         }
-        // The prompt names this year with today's date, so only the user's own words say it.
-        let ((from, to), (days, past)) = (date?, off?);
+        let ((from, to), days) = (date?, off?);
         let date = match from == to {
             true => dates::written(from),
             false => dates::written(from).replacen(" 1 ", " ", 1),
         };
-        let (when, other, if_wrong, if_right) = match past {
+        let (why, other) = match to < day {
             true => (
-                format!("was {days} days ago"),
-                y + 1,
-                "still to come",
-                "past",
+                format!("{date} was {days} days ago"),
+                format!("it is still to come, save it again with {}", y + 1),
             ),
             false => (
-                format!("is {days} days ahead"),
-                y - 1,
-                "past",
-                "still to come",
+                format!("{date} is {days} days ahead"),
+                format!("it has happened, save it again with {}", y - 1),
             ),
         };
-        let why = format!("nobody said the year, and {date} {when}");
+        // The prompt names this year with today's date, so only the user's own words say it.
         let said = (history.iter()).any(|m| m.role == Role::User && m.content.contains(year));
-        (!said && !given(&why)).then(|| {
-            format!(
-                "{why} (today is {today}); if it is {if_wrong}, save it again with {other}, or as \
-                 it is if it is {if_right}"
-            )
+        (days >= OTHER_YEAR_NEAR && !said && !given(&why)).then(|| {
+            format!("{why}: if {other}; if {date} is right, save it again with the same words")
         })
     })
 }
@@ -5193,9 +5189,8 @@ mod tests {
         assert_eq!(
             why(ending, "2026-12-28", job).as_deref(),
             Some(
-                "nobody said the year, and January 5 2026 was 357 days ago (today is \
-                 2026-12-28); if it is still to come, save it again with 2027, or as it is if it \
-                 is past"
+                "January 5 2026 was 357 days ago: if it is still to come, save it again with \
+                 2027; if January 5 2026 is right, save it again with the same words"
             )
         );
         let wedding = "The user got married on December 20, 2026.";
@@ -5205,16 +5200,16 @@ mod tests {
             "{ahead}"
         );
         assert!(
-            ahead.contains("if it is past, save it again with 2025"),
+            ahead.contains("if it has happened, save it again with 2025"),
             "{ahead}"
         );
         let trip = why(
-            "The user's trip is in February 2026.",
+            "The user's trip is in January 2026.",
             "2026-12-28",
-            "it's in February",
+            "it's in January",
         );
         let trip = trip.unwrap();
-        assert!(trip.contains("February 2026 was 303 days ago"), "{trip}");
+        assert!(trip.contains("January 2026 was 331 days ago"), "{trip}");
         for (fact, today, user) in [
             // The nearest year, this one or not.
             (
@@ -5241,6 +5236,12 @@ mod tests {
                 "The user moved in October 2026.",
                 "2026-12-28",
                 "in October",
+            ),
+            // Long past, and as far off in the next year.
+            (
+                "The user had knee surgery on 9 April 2026.",
+                "2026-12-28",
+                "I had knee surgery on 9 April",
             ),
             // This year alone names no day, and the user said this one.
             (
