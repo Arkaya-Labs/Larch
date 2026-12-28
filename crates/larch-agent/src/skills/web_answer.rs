@@ -35,8 +35,7 @@ use crate::{
     skill::{Skill, SkillError, SkillInput, SkillRun, SkillSpec},
     skills::{
         ask_docs::{
-            self, AnswerRequest, AskDocs, Cited, Facts, Gathered, Log, Source, citations, cites,
-            ms, squash,
+            self, AskDocs, Cited, Facts, Gathered, Log, Source, citations, cites, ms, squash,
         },
         read_papers::{KV_BLOCK_TOKENS, TEMPLATE_TOKENS, checkable},
         research::{self, Evidence},
@@ -825,9 +824,9 @@ impl WebAnswer {
         let dated: BTreeMap<PathBuf, String> = (pages.iter())
             .filter_map(|(k, p)| Some((k.clone(), p.published.clone()?)))
             .collect();
-        let request = |f: &Facts| AnswerRequest {
-            system: format!("{WRITER_SYSTEM}{NOT_FOUND}"),
-            ..ask_docs::request(true, extract, f, &gathered.texts, &dated)
+        let request = |f: &Facts| {
+            let system = format!("{WRITER_SYSTEM}{NOT_FOUND}");
+            ask_docs::request(system, extract, f, &gathered.texts, &dated)
         };
         let source = Source {
             gathered: &gathered,
@@ -836,8 +835,6 @@ impl WebAnswer {
             today,
             request: &request,
             not_found: NOT_FOUND,
-            documents: false,
-            check: None,
         };
         let a = self.docs.answer(larch, ctx, workers, &source, log, stop)?;
         // The sources the answer cites, once each.
@@ -3518,7 +3515,13 @@ mod tests {
             ..Facts::default()
         };
         let dated = BTreeMap::from([(file, "2026-10-24".to_owned())]);
-        let r = ask_docs::request(true, "the latest game", &facts, &BTreeMap::new(), &dated);
+        let r = ask_docs::request(
+            String::new(),
+            "the latest game",
+            &facts,
+            &BTreeMap::new(),
+            &dated,
+        );
         let line = "[1] \"Texas 34, Ole Miss 27\" (from www.espn.com/game, published 2026-10-24)";
         assert!(r.prompt.contains(line), "{}", r.prompt);
     }

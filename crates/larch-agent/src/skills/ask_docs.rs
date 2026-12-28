@@ -1,7 +1,10 @@
 //! The ask-docs skill: answer a question from a folder of the user's documents. Rust gathers and
-//! ranks the chunks, one worker per chunk picks the numbered lines that answer it, Rust copies
-//! each picked line as the fact's quote, and one session writes the answer from the numbered
-//! facts, citing their numbers, which Rust turns into `file:line`.
+//! ranks the chunks, and one turn reads the whole pages the best ones are on and answers, citing
+//! each page by its number, which Rust turns into the `file:line` that shows it.
+//!
+//! No worker reads the chunks first, as one per 1 KB chunk did up to 0.1.5: asked for the facts of
+//! a lone chunk, m18 wrote `[]` for chunks that hold the answer, and answered from the same page
+//! asked plainly (27 Dec 2026). Web pages still go through workers (`AskDocs::extract`).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc,
     },
     time::Instant,
@@ -37,7 +40,7 @@ use crate::{
     parse::Family,
     run::{self, Kind},
     skill::{Skill, SkillError, SkillInput, SkillRun, SkillSpec},
-    skills::read_papers,
+    skills::{read_papers, research::spaceless},
     tool::{Registry, ToolCtx, ToolError},
     workers::{Answer, Workers, answer},
 };
@@ -67,9 +70,9 @@ pub const MAX_PDFS: usize = 20;
 
 /// The most extensions a `NO_READABLE` line lists.
 const MAX_SAW: usize = 5;
-/// Chunks that go to the workers by default (config.toml's `docs_workers`): one group of the
-/// default pool, which runs `max_workers - 1` = 7 sessions at once, so an eighth would wait for
-/// the slowest of the first seven.
+/// The parts whose pages are read by default (config.toml's `docs_workers`), and the chunks a web
+/// answer's workers get: one group of the default pool, which runs `max_workers - 1` = 7 sessions at
+/// once, so an eighth would wait for the slowest of the first seven.
 // ponytail: 7 by that arithmetic; the Mac bench's --docs-workers 7 against 14 picks the default
 pub const DOCS_WORKERS: usize = 7;
 
@@ -84,28 +87,8 @@ list and no other text: [{\"line\": 12, \"claim\": \"the fact in your own words,
 is about\"}], where line is the number of the line that shows the fact. If nothing in the excerpt \
 helps answer the question, reply with only [].";
 
-/// The orchestrator's system prompt, before `NOT_FOUND`. A worker can still pass on a near miss,
-/// so the rule on what a fact must be about is said here again.
-// Rust, not the model, says when two facts disagree (`conflicts`): asked to, the model called a
-// rent and an insurance premium "conflicting values for the same thing".
-const ANSWER_SYSTEM: &str = "Answer the user's question from the numbered facts below and \
-nothing else. Each fact says the file and section it comes from. Use only facts about exactly what \
-the question names: the same place, person, thing or year. A fact about something similar, such \
-as another home, account or year, does not answer the question. After each fact you use, give its \
-number in brackets, such as [2]. Be brief. If the question asks about two or more things and the \
-facts answer only some of them, answer those and say which the documents do not answer. If they \
-answer no part of it, reply with only this sentence: ";
-
-/// The system prompt of an answer from whole pages (`AskDocs::read_pages`), before `NOT_FOUND`.
-const PAGES_SYSTEM: &str = "Answer the user's question from the pages below, which a search \
-picked from the user's documents. Each line starts with its number. After each statement, give the \
-number of the line that shows it in brackets, such as [12]. Copy numbers and names exactly as the \
-pages write them, and be brief. If the pages answer only a part of the question, answer that part \
-and say what is missing. If they do not answer it, or only say something about another person, \
-place, thing or year than the one asked about, reply with only this sentence: ";
-
-/// `PAGES_SYSTEM` for pages numbered as a whole, not line by line.
-const SOURCES_SYSTEM: &str = "Answer the user's question from the sources below: pages that a \
+/// The system prompt of an answer from the pages read, before `NOT_FOUND`.
+const PAGES_SYSTEM: &str = "Answer the user's question from the sources below: pages that a \
 search picked from the user's documents. After each statement, give the number of the source that \
 shows it in brackets, such as [2]. Copy numbers and names exactly as the source writes them. \
 Answer only what is asked, in a sentence or two, or in a list when the question asks for one. If \
@@ -113,16 +96,14 @@ the sources answer only a part of the question, answer that part and say what is
 do not answer it, or only say something about another person, place, thing or year than the one \
 asked about, reply with only this sentence: ";
 
-/// Throwaway switch: 0 the readers, 1 pages with numbered lines, 2 numbered pages, 3 numbered pages
-/// and no thinking.
-pub static PAGES: AtomicU8 = AtomicU8::new(0);
-
-/// Bytes of a file with no pages that are read around a part the search picked, and the most of a
-/// PDF's page: about a page of a paper.
+/// Bytes read around a part the search picked, of a file with no pages or of a longer page: about a
+/// page of a paper.
 const PAGE_BYTES: usize = 6 * 1024;
 
-/// Tokens of the pages one answer reads, at most.
-const PAGES_TOKENS: usize = 9000;
+/// Tokens of the pages one answer reads, at most: 7 pages of a paper.
+// ponytail: from one model on an M5, where these take about 7 s to answer from; size it by the
+// machine when a slower one's answers take too long
+const PAGES_TOKENS: usize = 7200;
 
 /// The orchestrator's line for two facts, numbered `a` and `b`, that `conflicts` found to
 /// disagree.
@@ -321,23 +302,6 @@ pub const FIXED: &str = "failed the check against its sources: written again";
 /// The start of the note when some excerpts' workers gave no list of facts.
 pub const NO_LIST: &str = "No list of facts came back";
 
-/// A Llama 3 orchestrator's system prompt, before `NOT_FOUND`: its facts are the lines alone.
-// The m1 audit at 97dc246 (PR #203): its workers' claims named the question's subject for a line
-// about something else (the renters premium as "the Alder Street rent and the renters insurance
-// together", the phone plan's line as "the gym membership"), its orchestrator answered from the
-// claim over the line, and the part-answer sentence had it answer "which is cheaper" with "the
-// documents do not answer".
-// ponytail: Llama 3 only, from one model's audit; give the other families the lines alone when a
-// bench of theirs shows the orchestrator taking a claim over its line
-const LINES_ANSWER_SYSTEM: &str = "Answer the user's question from the numbered facts below and \
-nothing else. Each fact is a line of the user's documents, with the file and section it comes \
-from. Use only facts about exactly what the question names: the same place, person, thing or \
-year. A fact about something similar, such as another home, account or year, does not answer the \
-question. After each fact you use, give its number in brackets, such as [2]. When the question \
-asks about two things, as a comparison or a sum does, give the fact for each, with its number, \
-then the answer. Be brief. If no fact is about what the question asks, reply with only this \
-sentence: ";
-
 /// The answer turn's request: its system prompt, its prompt, and the facts the prompt numbers,
 /// `[n]` being `facts[n - 1]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -350,31 +314,13 @@ pub struct AnswerRequest {
     pub facts: Vec<Cited>,
 }
 
-/// The answer turn's request for `family`. Each fact comes with its file and the section its
-/// line is in (`texts`, `section`), so that the router's password does not pass for the cabin's,
+/// The request of the turn that answers from `facts`, under `system`: each line once, with its file,
+/// the section it is in (`texts`, `section`) and the date of a file `dated` dates (a web page's),
 /// and each pair that disagrees (`facts.conflicts`) with `disagreeing`, so that the answer gives
-/// both and an older status report's date does not pass for the newer one's. Every family but
-/// Llama 3 gets each fact as its claim and line, every fact in `facts.cited` order; Llama 3 gets
-/// each line once, as the line alone, and `LINES_ANSWER_SYSTEM`.
-pub fn answer_request(
-    family: Option<Family>,
-    question: &str,
-    facts: &Facts,
-    texts: &BTreeMap<PathBuf, String>,
-) -> AnswerRequest {
-    request(
-        family == Some(Family::Llama3),
-        question,
-        facts,
-        texts,
-        &BTreeMap::new(),
-    )
-}
-
-/// `answer_request` with each fact as its line alone (`lines`, `LINES_ANSWER_SYSTEM`) or as its
-/// claim and line, and the date of a file `dated` dates (a web page's).
+/// both. The line stands alone, without its worker's claim, which can name the question's subject
+/// for a line about something else (the m1 audit at 97dc246, PR #203).
 pub(crate) fn request(
-    lines: bool,
+    system: String,
     question: &str,
     facts: &Facts,
     texts: &BTreeMap<PathBuf, String>,
@@ -383,7 +329,7 @@ pub(crate) fn request(
     // The number each fact of `facts.cited` has in the prompt, by its index.
     let (mut shown, mut number): (Vec<Cited>, Vec<usize>) = (Vec::new(), Vec::new());
     for c in &facts.cited {
-        match shown.iter().position(|s| lines && s.source() == c.source()) {
+        match shown.iter().position(|s| s.source() == c.source()) {
             Some(at) => number.push(at + 1),
             None => {
                 shown.push(c.clone());
@@ -403,10 +349,7 @@ pub(crate) fn request(
             if let Some(day) = dated.get(&c.file) {
                 from = format!("{from}, published {day}");
             }
-            match lines {
-                true => format!("[{n}] \"{}\" (from {from})\n", c.quote),
-                false => format!("[{n}] {} (from {from}: \"{}\")\n", c.claim, c.quote),
-            }
+            format!("[{n}] \"{}\" (from {from})\n", c.quote)
         })
         .collect();
     let mut pairs: Vec<(usize, usize)> = Vec::new();
@@ -419,14 +362,29 @@ pub(crate) fn request(
     let disagree: String = (pairs.iter())
         .map(|&(a, b)| format!("{}\n", disagreeing(a, b)))
         .collect();
-    let system = match lines {
-        true => format!("{LINES_ANSWER_SYSTEM}{NOT_FOUND}"),
-        false => format!("{ANSWER_SYSTEM}{NOT_FOUND}"),
-    };
     AnswerRequest {
         system,
         prompt: format!("Question: {question}\n\nFacts:\n{listed}{disagree}"),
         facts: shown,
+    }
+}
+
+/// The request of the turn that answers `question` from `pages`, numbered from 1 in their order.
+fn pages_request(question: &str, pages: &[Excerpt]) -> AnswerRequest {
+    let mut prompt = String::new();
+    for (n, page) in (1..).zip(pages) {
+        let from = page.header.trim_start_matches("# ");
+        prompt.push_str(&format!("[{n}] {from}\n"));
+        for line in page.lines.iter().filter(|l| !l.trim().is_empty()) {
+            prompt.push_str(line);
+            prompt.push('\n');
+        }
+        prompt.push('\n');
+    }
+    AnswerRequest {
+        system: format!("{PAGES_SYSTEM}{NOT_FOUND}"),
+        prompt: format!("{prompt}Question: {question}"),
+        facts: Vec::new(),
     }
 }
 
@@ -599,6 +557,12 @@ impl Excerpt {
             out.push_str(&format!("{n}: {line}\n"));
         }
         out
+    }
+
+    /// Whether `cited`'s line is one of these.
+    fn shows(&self, cited: &Cited) -> bool {
+        let at = cited.line.checked_sub(self.first).map(|at| at as usize);
+        self.file == cited.file && at.is_some_and(|at| at < self.lines.len())
     }
 
     /// The fact as cited: its claim, and the text of the line it names as its quote, with every
@@ -785,10 +749,6 @@ pub struct Gathered {
     pub unlisted: Vec<PathBuf>,
     /// The walk stopped after `MAX_ENTRIES` entries, so files past them were not looked at.
     pub stopped: bool,
-    /// Read from a folder by `gather`: its chunks go by score alone (`rank`), as a folder of 25
-    /// notes under `rank_pages` would give most of 7 slots to files that only share a word with
-    /// the question. Fetched pages, each found for the question, go through `rank_pages`.
-    pub folder: bool,
     /// The extensions of the files `gather` saw and does not read, such as `.pages`.
     pub others: BTreeSet<String>,
     /// PDFs and Word documents that gave no text: a scan, or a file the reader could not open.
@@ -860,7 +820,8 @@ pub fn with_pages(markdown: &str, facts: &Facts, g: &Gathered) -> String {
     if paged.is_empty() {
         return markdown.to_owned();
     }
-    bracketed(markdown, |inner| {
+    let mut last = String::new();
+    bracketed_after(markdown, |before, inner| {
         let parts: Vec<&str> = inner.split(", ").collect();
         parts.iter().any(|p| paged.contains_key(*p)).then(|| {
             let mut shown: Vec<&str> = Vec::new();
@@ -868,12 +829,17 @@ pub fn with_pages(markdown: &str, facts: &Facts, g: &Gathered) -> String {
                 .iter()
                 .map(|p| paged.get(*p).map_or(*p, String::as_str))
             {
-                // Two lines of one page cite it once.
+                // Two lines of one page cite it once, in one bracket or in two side by side.
                 if !shown.contains(&p) {
                     shown.push(p);
                 }
             }
-            (shown.join("; "), 0)
+            let shown = shown.join("; ");
+            if before.trim().is_empty() && shown == last {
+                return (String::new(), 0);
+            }
+            last.clone_from(&shown);
+            (shown, 0)
         })
     })
     .0
@@ -916,10 +882,7 @@ pub fn gather_in(
         (None, [] | [_]) => return gather_until(ctx, &first(ctx), stop, &mut pdfs, None),
         (None, all) => all,
     };
-    let mut merged = Gathered {
-        folder: true,
-        ..Gathered::default()
-    };
+    let mut merged = Gathered::default();
     for (attached, under) in all.iter().zip(under(all)) {
         let shown = attached.to_string_lossy();
         let g = match gather_until(ctx, &shown, stop, &mut pdfs, None) {
@@ -1059,10 +1022,7 @@ fn gather_until(
 /// saw. An attached file is its own folder's one document.
 fn listed(ctx: &ToolCtx, folder: &str) -> Result<(PathBuf, Vec<PathBuf>, Gathered), ToolError> {
     let root = ctx.resolve(folder, false)?;
-    let mut g = Gathered {
-        folder: true,
-        ..Gathered::default()
-    };
+    let mut g = Gathered::default();
     if let (Some(parent), Some(name)) = (root.parent().filter(|_| root.is_file()), root.file_name())
     {
         let found = match is_doc(Path::new(name)) {
@@ -1841,15 +1801,11 @@ pub(crate) fn slashed(file: &Path) -> String {
     parts.join("/")
 }
 
-/// What a worker reading `file` shows as its helper's task: "Reading" and the file's name, or for
-/// a fetched page (not of a `folder`), whose file is its URL without the scheme
-/// (`web_answer::key`), its site without "www.".
-pub(crate) fn reading(file: &Path, folder: bool) -> String {
-    let name = match folder {
-        true => file.file_name(),
-        false => file.iter().next(),
-    };
-    let name = name.map_or_else(|| slashed(file), |n| n.to_string_lossy().into_owned());
+/// What a worker reading the fetched page `file`, its URL without the scheme (`web_answer::key`),
+/// shows as its helper's task: "Reading" and its site without "www.".
+fn reading(file: &Path) -> String {
+    let site = file.iter().next();
+    let name = site.map_or_else(|| slashed(file), |n| n.to_string_lossy().into_owned());
     format!("Reading {}", name.strip_prefix("www.").unwrap_or(&name))
 }
 
@@ -2266,62 +2222,6 @@ pub fn missing_names(question: &str, files: &[&Path], texts: &[String]) -> Vec<S
     names
 }
 
-/// `answer` cut into sentences, each with the blank after it: a sentence ends at ".", "?" or
-/// "!" before a blank or the end of the text.
-pub(crate) fn sentences(answer: &str) -> Vec<&str> {
-    let mut ends: Vec<usize> = answer
-        .char_indices()
-        .filter(|&(i, c)| {
-            matches!(c, '.' | '?' | '!')
-                && answer[i + 1..]
-                    .chars()
-                    .next()
-                    .is_none_or(char::is_whitespace)
-        })
-        .map(|(i, _)| i + 1)
-        .collect();
-    ends.push(answer.len());
-    let mut start = 0;
-    ends.into_iter()
-        .map(|end| {
-            let s = &answer[start..end];
-            start = end;
-            s
-        })
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-/// Stems of the words a sentence that says facts disagree uses.
-const CONFLICT_WORDS: &[&str] = &["conflict", "contradict", "disagree", "inconsistent"];
-
-/// `answer` without the sentences that say facts disagree, and how many went. Only Rust says that
-/// (`conflicts`); the run calls this when it found no conflict, so such a sentence is the model's
-/// mistake, as when it called a rent and an insurance premium "conflicting values for the same
-/// thing". The name of a file it cites is not what a sentence says. When `read`, the prompt the
-/// answer was written from, has such a word, it is the question's or the documents' own ("any
-/// conflict of interest is reported within 30 days"), and every sentence stays.
-// ponytail: the words are four stems; widen them when the audit log shows the model saying it
-// another way
-pub fn without_conflict_talk(answer: &str, read: &str) -> (String, usize) {
-    let says = |text: &str| {
-        let text = text.to_lowercase();
-        CONFLICT_WORDS.iter().any(|w| text.contains(w))
-    };
-    if says(read) {
-        return (answer.trim().to_string(), 0);
-    }
-    let (mut kept, mut dropped) = (String::new(), 0);
-    for sentence in sentences(answer) {
-        if says(&bracketed(sentence, |_| Some((String::new(), 0))).0) {
-            dropped += 1;
-        } else {
-            kept.push_str(sentence);
-        }
-    }
-    (kept.trim().to_string(), dropped)
-}
-
 /// The headings open at `line` of `text` (counted from 1), outermost first, each cut as a chunk's
 /// are: the section the line is in, which its chunk's header, the headings at the chunk's first
 /// line, may not be.
@@ -2465,14 +2365,16 @@ fn code(text: &str) -> usize {
     if run >= 3 { text.len() } else { run }
 }
 
-/// The ask-docs skill: gather, rank, workers, the line check, then the answer.
+/// The ask-docs skill: gather, rank, then one answer from the pages of the best parts, checked.
+/// Its settings are also those of a web answer's workers and writer (`AskDocs::answer`).
 #[derive(Clone, Copy, Debug)]
 pub struct AskDocs {
     /// The model's tool-call family, which says whether its requests get a thinking field.
     pub family: Option<Family>,
     /// The answer's thinking budget, as a chat step's; the workers never think.
     pub thinking: Thinking,
-    /// Chunks the workers read, one each (config.toml's `docs_workers`).
+    /// Parts whose pages are read, and a web answer's workers, one a chunk (config.toml's
+    /// `docs_workers`).
     pub docs_workers: usize,
     /// Tokens of the chunk's file a worker reads on each side of its chunk (config.toml's
     /// `docs_window`); 0 is the chunk alone.
@@ -2510,20 +2412,10 @@ impl Skill for AskDocs {
         &self,
         larch: &Larch,
         ctx: &ToolCtx,
-        workers: Workers,
+        _workers: Workers, // one turn reads the pages
         input: &SkillInput,
     ) -> Result<SkillRun, SkillError> {
-        let stop = AtomicBool::default();
-        self.run_until(
-            larch,
-            ctx,
-            workers,
-            input,
-            false,
-            &[],
-            &mut Vec::new(),
-            &stop,
-        )
+        self.run_on(larch, ctx, input, &[])
     }
 }
 
@@ -2535,21 +2427,11 @@ impl AskDocs {
         &self,
         larch: &Larch,
         ctx: &ToolCtx,
-        workers: Workers,
         input: &SkillInput,
         docs: &[folio::Doc],
     ) -> Result<SkillRun, SkillError> {
         let never = AtomicBool::default();
-        self.run_until(
-            larch,
-            ctx,
-            workers,
-            input,
-            false,
-            docs,
-            &mut Vec::new(),
-            &never,
-        )
+        self.run_until(larch, ctx, input, false, docs, &mut Vec::new(), &never)
     }
 
     /// The skill with config.toml's settings, on a model whose tool calls are `family`'s: what a
@@ -2573,7 +2455,6 @@ impl AskDocs {
         &self,
         larch: &Larch,
         ctx: &ToolCtx,
-        workers: Workers,
         input: &SkillInput,
         all: bool,
         docs: &[folio::Doc],
@@ -2612,22 +2493,11 @@ impl AskDocs {
         if !left.is_empty() {
             gathered.chunks = left;
         }
-        let request = |f: &Facts| answer_request(self.family, &input.question, f, &gathered.texts);
         // On a chat's documents, the checks of the notes below, run before the answer shows (C2).
         let sections = folio::map::labels(docs);
         let check = |text: &str, facts: &Facts| {
             let shown = cite::lettered(&with_pages(text, facts, &gathered), docs);
             cite::to_fix(&shown, docs, &input.question, &sections)
-        };
-        let source = Source {
-            gathered: &gathered,
-            question: &input.question,
-            extract: &input.question,
-            today: "",
-            request: &request,
-            not_found: NOT_FOUND,
-            documents: true,
-            check: (!docs.is_empty()).then_some(&check as &Check),
         };
         let Answered {
             answer: answered,
@@ -2640,15 +2510,10 @@ impl AskDocs {
                 "" => input.question.clone(),
                 search => format!("{}\n{search}", input.question),
             };
-            self.answer_ranked(
-                larch,
-                ctx,
-                workers,
-                &source,
-                &ranked_by,
-                &[],
-                &mut log,
-                stop,
+            let check = (!docs.is_empty()).then_some(&check as &Check);
+            let question = &input.question;
+            self.answer_pages(
+                larch, ctx, &gathered, question, &ranked_by, check, &mut log, stop,
             )?
         };
         if gathered.files == 0 {
@@ -2710,7 +2575,339 @@ impl AskDocs {
         })
     }
 
-    /// The pipeline both sources share: rank `source`'s chunks, one worker per chunk, the line
+    /// The answer to `question` from the documents `gathered` holds: one turn reads the pages the
+    /// chunks that match `ranked_by` best are on, whole, and writes it. When it says that they do
+    /// not answer the question, the next best are read once: a long file's answer often ranks just
+    /// past the parts read (a tax guide's, 21st of 319, 24 Nov), and a model told "not found" does
+    /// not always ask again with better words.
+    #[allow(clippy::too_many_arguments)]
+    fn answer_pages(
+        &self,
+        larch: &Larch,
+        ctx: &ToolCtx,
+        gathered: &Gathered,
+        question: &str,
+        ranked_by: &str,
+        check: Option<&Check>,
+        log: &mut Log,
+        stop: &AtomicBool,
+    ) -> Result<Answered, SkillError> {
+        let mut read: Vec<(usize, Option<f64>)> = Vec::new();
+        loop {
+            let first = read.is_empty();
+            let (pages, chosen) = self.pick_pages(larch, gathered, ranked_by, &read, log)?;
+            read.extend(chosen);
+            let mut answered = match pages.is_empty() {
+                true => Answered {
+                    answer: NOT_FOUND.into(),
+                    ..Answered::default()
+                },
+                false => {
+                    self.write_pages(larch, ctx, gathered, question, &pages, check, log, stop)?
+                }
+            };
+            let again = first && !pages.is_empty() && read.len() < gathered.chunks.len();
+            if answered.answer != NOT_FOUND || !again {
+                answered.chosen = read;
+                return Ok(answered);
+            }
+        }
+    }
+
+    /// The pages the best `docs_workers` chunks past those in `read` are on, in the order of their
+    /// files, up to `PAGES_TOKENS` and the room the context leaves; and the chunks on them, the best
+    /// first with their scores.
+    #[allow(clippy::type_complexity)]
+    fn pick_pages(
+        &self,
+        larch: &Larch,
+        gathered: &Gathered,
+        ranked_by: &str,
+        read: &[(usize, Option<f64>)],
+        log: &mut Log,
+    ) -> Result<(Vec<Excerpt>, Vec<(usize, Option<f64>)>), SkillError> {
+        let (chunks, top) = (&gathered.chunks, self.docs_workers);
+        let budget = (crate::max_context(larch) as usize)
+            .saturating_sub(REPLY_TOKENS as usize * 2) // the reply, the prompt around the pages
+            .min(PAGES_TOKENS);
+        let pick = || -> rusqlite::Result<_> {
+            let ranked = match read.is_empty() {
+                true => cover_names(chunks, rank_docs(chunks, ranked_by, top)?, ranked_by, top),
+                false => rank_docs(chunks, ranked_by, top + read.len())?,
+            };
+            let (mut spans, mut chosen) = (Vec::<(&Path, usize, usize)>::new(), Vec::new());
+            let mut left = budget;
+            for (i, score) in ranked {
+                let c = &chunks[i];
+                let on =
+                    |&(f, a, b): &(&Path, usize, usize)| f == c.file && (a..b).contains(&c.start);
+                if chosen.len() == top || read.iter().any(|r| r.0 == i) {
+                    continue;
+                }
+                if !spans.iter().any(on) {
+                    let (a, b) = page_span(gathered, c);
+                    let text = gathered.texts.get(&c.file).and_then(|t| t.get(a..b));
+                    let tokens = larch.token_ids(text.unwrap_or(&c.text)).len();
+                    // The best page is read whatever it takes.
+                    if tokens > left && !spans.is_empty() {
+                        continue;
+                    }
+                    left = left.saturating_sub(tokens);
+                    spans.push((&c.file, a, b));
+                }
+                chosen.push((i, score));
+            }
+            // The rest of the pages' chunks are read too.
+            for (i, c) in chunks.iter().enumerate() {
+                let on = |s: &(&Path, usize, usize)| s.0 == c.file && (s.1..s.2).contains(&c.start);
+                if spans.iter().any(on) && !chosen.iter().chain(read).any(|r| r.0 == i) {
+                    chosen.push((i, None));
+                }
+            }
+            spans.sort();
+            // The lines around two parts of one long page can overlap: each is shown once.
+            for i in 1..spans.len() {
+                let (file, _, end) = spans[i - 1];
+                let span = &mut spans[i];
+                if span.0 == file {
+                    span.1 = span.1.max(end);
+                    span.2 = span.2.max(span.1);
+                }
+            }
+            spans.retain(|s| s.1 < s.2);
+            let pages: Vec<Excerpt> = (spans.into_iter())
+                .map(|(file, a, b)| page(gathered, file, a, b))
+                .collect();
+            Ok((pages, chosen))
+        };
+        log.step("pages", pick, |(pages, chosen)| {
+            let part = |&(i, score): &(usize, Option<f64>)| {
+                let c = &chunks[i];
+                json!({"file": slashed(&c.file), "line": c.line, "score": score})
+            };
+            json!({
+                "chosen": chosen.iter().map(part).collect::<Vec<_>>(),
+                "pages": pages.iter().map(|p| p.header.as_str()).collect::<Vec<_>>(),
+                "ranked_by": ranked_by,
+            })
+        })
+    }
+
+    /// The answer to `question` written from `pages`, its citations as sources, and the checks on it.
+    #[allow(clippy::too_many_arguments)]
+    fn write_pages(
+        &self,
+        larch: &Larch,
+        ctx: &ToolCtx,
+        gathered: &Gathered,
+        question: &str,
+        pages: &[Excerpt],
+        check: Option<&Check>,
+        log: &mut Log,
+        stop: &AtomicBool,
+    ) -> Result<Answered, SkillError> {
+        let start = Instant::now();
+        let request = pages_request(question, pages);
+        // With the app's think block the same pages gave one answer fewer of 20, and took a third
+        // longer (m18 on an M5, 28 Dec 2026).
+        let thinking = Thinking {
+            budget: 0,
+            ..self.thinking
+        };
+        let mut a = self.write(larch, ctx, &request, thinking, None, log, stop)?;
+        // A quote or number of the answer that its cited page does not back (C2): the writer,
+        // told each, writes it once more before it shows. What it still gets wrong goes to the
+        // audit log.
+        let problems_of = |a: &Answer| match check {
+            Some(check) if a.finish != Finish::Length => {
+                let (text, cited, _) = cite_pages(a.text.trim(), question, pages);
+                let facts = Facts {
+                    cited,
+                    ..Facts::default()
+                };
+                check(&text, &facts)
+            }
+            _ => Vec::new(),
+        };
+        let problems = problems_of(&a);
+        // The retry's turn when its answer is not the one shown, for the log.
+        let mut dropped = None;
+        if !problems.is_empty() {
+            log.write(AuditEvent {
+                wall_ms: Some(ms(start)),
+                detail: Some(json!({ "problems": problems })),
+                ..turn("answer", &a, Some(FIXED.into()))
+            })?;
+            let fix = format!(
+                "A check of your answer against the documents found: {}. Write your whole answer \
+                 again: take each quote and number exactly from the source you cite, and cite that \
+                 source, or say that the documents do not show it.",
+                problems.join("; ")
+            );
+            // The answer stays as it was unless the retry mends it: one that fails (its prompt is
+            // longer), is empty or cut, or has as many problems is no better, and the check may be
+            // the one that is wrong.
+            let before = a.text.trim().to_owned();
+            match self.write(
+                larch,
+                ctx,
+                &request,
+                thinking,
+                Some((&before, &fix)),
+                log,
+                stop,
+            ) {
+                Ok(again)
+                    if again.finish != Finish::Length
+                        && !again.text.trim().is_empty()
+                        && problems_of(&again).len() < problems.len() =>
+                {
+                    a = again;
+                }
+                Ok(again) => dropped = Some(again),
+                Err(SkillError::Engine(e)) if e != EngineError::Cancelled => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let (text, cited, unknown) = cite_pages(a.text.trim(), question, pages);
+        let mut notes = Vec::new();
+        let error = self.ended(ctx, &a, &text, thinking, &mut notes);
+        if unknown > 0 {
+            let (s, were) = plural(unknown, "was", "were");
+            notes.push(format!(
+                "_{unknown} citation{s} named no page and {were} dropped._"
+            ));
+        }
+        // The names the question gives that no page the answer cites holds: an answer about
+        // something else, which does not stand. One that cites nothing is left as it is.
+        let held: Vec<String> = (pages.iter())
+            .filter(|p| cited.iter().any(|c| p.shows(c)))
+            .map(Excerpt::render)
+            .collect();
+        let missing = match held.is_empty() {
+            true => Vec::new(),
+            false => {
+                let files: Vec<&Path> = gathered.texts.keys().map(PathBuf::as_path).collect();
+                missing_names(question, &files, &held)
+            }
+        };
+        log.write(AuditEvent {
+            wall_ms: Some(ms(start)),
+            detail: Some(json!({"unknown_citations": unknown, "names_not_cited": missing})),
+            ..turn("answer", dropped.as_ref().unwrap_or(&a), error)
+        })?;
+        let mut answer = text.trim().to_string();
+        if !missing.is_empty() {
+            // "Do not answer" is the cited pages', not the documents': say when the files do name
+            // them, so the person knows to ask after that part.
+            let in_files: Vec<&str> = (missing.iter())
+                .filter(|n| {
+                    (gathered.texts.values())
+                        .flat_map(|t| t.split(|c: char| !c.is_alphanumeric()))
+                        .any(|w| w.eq_ignore_ascii_case(n))
+                })
+                .map(String::as_str)
+                .collect();
+            notes.push(format!(
+                "_{WITHHELD}: no page it cited names {}, which the question names.{}_",
+                missing.join(", "),
+                match in_files.is_empty() {
+                    true => String::new(),
+                    false => format!(
+                        " The documents do name {}, on pages the answer did not come from: ask \
+                         about that part.",
+                        in_files.join(", ")
+                    ),
+                }
+            ));
+            answer = NOT_FOUND.into();
+        } else if cited.is_empty() && answer.starts_with(NOT_FOUND.trim_end_matches('.')) {
+            answer = NOT_FOUND.into();
+        }
+        let facts = Facts {
+            cited,
+            dropped: unknown,
+            ..Facts::default()
+        };
+        let copy = serde_json::to_value(&facts).map_err(|e| SkillError::Log(e.into()))?;
+        log.write(step("verify", 0.0, Some(copy.clone())))?;
+        Ok(Answered {
+            answer,
+            notes,
+            facts,
+            copy,
+            chosen: Vec::new(),
+        })
+    }
+
+    /// One turn of the answer's writer on `request`; with `again`, the answer before and what it
+    /// must fix, as the turns after the prompt. One that fails is logged.
+    #[allow(clippy::too_many_arguments)]
+    fn write(
+        &self,
+        larch: &Larch,
+        ctx: &ToolCtx,
+        request: &AnswerRequest,
+        thinking: Thinking,
+        again: Option<(&str, &str)>,
+        log: &mut Log,
+        stop: &AtomicBool,
+    ) -> Result<Answer, SkillError> {
+        let start = Instant::now();
+        let mut session = larch.session(SessionOptions {
+            system: Some(request.system.clone()),
+            // One turn, then dropped, which frees any park: nothing could reuse its KV.
+            keep_kv: false,
+            ..SessionOptions::default()
+        });
+        let id = session.id();
+        let p = answer_params(self.family, thinking, crate::namespace(&ctx.data_dir));
+        let reply = SeatAdmission::of(larch).seat(p.class, stop, || match again {
+            None => session.send(&request.prompt, p),
+            Some((before, fix)) => {
+                let message = |role: &str, content: &str| Message {
+                    role: role.into(),
+                    content: content.into(),
+                };
+                let messages = vec![
+                    message("system", &request.system),
+                    message("user", &request.prompt),
+                    message("assistant", before),
+                    message("user", fix),
+                ];
+                session.generate(Prompt::Messages(messages), p)
+            }
+        });
+        reply.and_then(|s| answer(id, s, stop)).or_else(|e| {
+            log.write(failed("answer", id, start, &e))?;
+            Err(SkillError::Engine(e))
+        })
+    }
+
+    /// Why the writer's turn `a`, `text` with its citations as sources, is no whole answer, for the
+    /// log, if it is none; and the note that says so.
+    fn ended(
+        &self,
+        ctx: &ToolCtx,
+        a: &Answer,
+        text: &str,
+        thinking: Thinking,
+        notes: &mut Vec<String>,
+    ) -> Option<String> {
+        if a.finish == Finish::Length {
+            let p = answer_params(self.family, thinking, crate::namespace(&ctx.data_dir));
+            let limit = format!("the limit of {} tokens", p.max_tokens);
+            notes.push(format!("_The answer stops at {limit}._"));
+            Some(format!("cut at {limit}"))
+        } else if text.trim().is_empty() {
+            notes.push("_The model gave an empty answer._".into());
+            Some("empty answer".into())
+        } else {
+            None
+        }
+    }
+
+    /// The pipeline of fetched pages: rank `source`'s chunks, one worker per chunk, the line
     /// check, then the writer's turn and the checks on its answer. The notes it returns end with
     /// the excerpts that gave no list; the source adds its own after them.
     pub(crate) fn answer(
@@ -2722,187 +2919,24 @@ impl AskDocs {
         log: &mut Log,
         stop: &AtomicBool,
     ) -> Result<Answered, SkillError> {
-        self.answer_ranked(larch, ctx, workers, source, source.extract, &[], log, stop)
-    }
-
-    /// The pages the best parts are on, whole, numbered line by line: what the writer reads and
-    /// cites, with no reader before it. `None` when no part past `read` matches.
-    fn read_pages(
-        &self,
-        larch: &Larch,
-        gathered: &Gathered,
-        ranked_by: &str,
-        read: &[usize],
-        log: &mut Log,
-    ) -> Result<Extracted, SkillError> {
-        let start = Instant::now();
-        let top = self.docs_workers;
-        let ranked = match read.is_empty() {
-            true => rank_docs(&gathered.chunks, ranked_by, top)
-                .map(|c| cover_names(&gathered.chunks, c, ranked_by, top)),
-            false => rank_docs(&gathered.chunks, ranked_by, usize::MAX),
-        }?;
-        // The lines of the pages read before, by file: a second read takes other pages.
-        let span = |c: &Chunk| page_span(gathered, c);
-        let before: Vec<_> = read
-            .iter()
-            .map(|&i| (gathered.chunks[i].file.clone(), span(&gathered.chunks[i])))
-            .collect();
-        let context = crate::max_context(larch) as usize;
-        // Room for the system prompt, the question, the think block and the reply.
-        let room = (self.thinking.budget as usize) + 2 * REPLY_TOKENS as usize;
-        let budget = PAGES_TOKENS.min(context.saturating_sub(room));
-        let mut spans: Vec<(PathBuf, (usize, usize), Arc<[String]>)> = Vec::new();
-        let mut chosen = Vec::new();
-        let mut used = 0;
-        for (i, score) in ranked {
-            if chosen.len() == top {
-                break;
-            }
-            let c = &gathered.chunks[i];
-            let within = |(f, (a, b)): (&PathBuf, (usize, usize))| {
-                *f == c.file && a <= c.start && c.start < b
-            };
-            if before.iter().any(|(f, s)| within((f, *s))) {
-                continue;
-            }
-            if spans.iter().any(|(f, s, _)| within((f, *s))) {
-                chosen.push((i, score));
-                continue;
-            }
-            let (a, b) = span(c);
-            let text = gathered.texts.get(&c.file).and_then(|t| t.get(a..b));
-            let tokens = larch.token_ids(text.unwrap_or(&c.text)).len() * 5 / 4;
-            if used + tokens > budget && !chosen.is_empty() {
-                continue;
-            }
-            used += tokens;
-            spans.push((c.file.clone(), (a, b), c.heading.clone()));
-            chosen.push((i, score));
-        }
-        spans.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
-        let (mut facts, mut origin, mut excerpts) = (Facts::default(), Vec::new(), Vec::new());
-        for (file, (a, b), heading) in spans {
-            let text = gathered.texts.get(&file).map_or("", String::as_str);
-            let first = lines(&text[..a]).saturating_add(1);
-            let mut header = format!("# {}", slashed(&file));
-            match gathered.page(&file, first) {
-                Some(page) => header.push_str(&format!(", page {page}")),
-                None => heading
-                    .iter()
-                    .for_each(|h| header.push_str(&format!(" > {h}"))),
-            }
-            let ex = Excerpt {
-                file: file.clone(),
-                header,
-                first,
-                lines: text[a..b]
-                    .lines()
-                    .map(|l| l.trim_end().to_string())
-                    .collect(),
-            };
-            for (n, line) in (first..).zip(&ex.lines) {
-                let quote = squash(line).0;
-                if !quote.is_empty() {
-                    facts.cited.push(Cited {
-                        claim: String::new(),
-                        quote,
-                        file: file.clone(),
-                        line: n,
-                    });
-                    origin.push(excerpts.len());
-                }
-            }
-            excerpts.push(ex);
-        }
-        let place = |&(i, score): &(usize, Option<f64>)| {
-            let c = &gathered.chunks[i];
-            json!({"file": slashed(&c.file), "line": c.line, "score": score})
-        };
-        log.write(step(
-            "pages",
-            ms(start),
-            Some(json!({
-                "chosen": chosen.iter().map(place).collect::<Vec<_>>(),
-                "pages": excerpts.iter().map(|e| e.header.clone()).collect::<Vec<_>>(),
-                "tokens": used,
-                "ranked_by": ranked_by,
-            })),
-        ))?;
-        Ok(Extracted {
+        let gathered = source.gathered;
+        let first = self.extract(
+            larch,
+            ctx,
+            workers,
+            gathered,
+            source.extract,
+            source.extract,
+            source.today,
+            log,
+            stop,
+        )?;
+        let Extracted {
             facts,
-            copy: Value::Null,
+            copy,
             excerpts,
             origin,
             chosen,
-            unread: Vec::new(),
-        })
-    }
-
-    /// `answer`, whose chunks are ranked by `ranked_by`'s words rather than `source.extract`'s:
-    /// the question with the words the model said the documents may use (`SkillInput::search`).
-    #[allow(clippy::too_many_arguments)]
-    fn answer_ranked(
-        &self,
-        larch: &Larch,
-        ctx: &ToolCtx,
-        workers: Workers,
-        source: &Source,
-        ranked_by: &str,
-        read: &[usize],
-        log: &mut Log,
-        stop: &AtomicBool,
-    ) -> Result<Answered, SkillError> {
-        let gathered = source.gathered;
-        let mode = PAGES.load(Ordering::Relaxed);
-        let whole = source.documents && mode > 0;
-        let mut first = match whole {
-            true => self.read_pages(larch, gathered, ranked_by, read, log)?,
-            false => self.extract(
-                larch,
-                ctx,
-                workers,
-                gathered,
-                source.extract,
-                ranked_by,
-                source.today,
-                log,
-                stop,
-            )?,
-        };
-        // The best parts gave no fact: the next best are read once before Rust abstains. A long
-        // file's answer often ranks just past the parts read (a tax guide's, 21st of 319, 24 Nov),
-        // and a model told "not found" does not always ask again with better words.
-        let more = first.chosen.len() < gathered.chunks.len();
-        if !whole
-            && source.documents
-            && more
-            && first.facts.cited.is_empty()
-            && !first.chosen.is_empty()
-        {
-            let read: Vec<usize> = first.chosen.iter().map(|c| c.0).collect();
-            let next = self.extract_until(
-                larch,
-                ctx,
-                workers,
-                gathered,
-                source.extract,
-                ranked_by,
-                source.today,
-                log,
-                stop,
-                stop,
-                true,
-                &read,
-            )?;
-            first = first.then(next)?;
-        }
-        let Extracted {
-            mut facts,
-            mut copy,
-            excerpts,
-            origin,
-            mut chosen,
             ..
         } = first;
         let namespace = crate::namespace(&ctx.data_dir);
@@ -2916,51 +2950,9 @@ impl AskDocs {
             let start = Instant::now();
             // ponytail: every fact that passed goes to the orchestrator; cap the list by tokens
             // when a run fails with the prompt too long for the context
-            let request = match whole {
-                true => pages_request(mode > 1, source.question, &facts, &origin, &excerpts),
-                false => (source.request)(&facts),
-            };
-            // `again`: the answer before and what it must fix, as the turns after the prompt.
-            let write = |thinking: Thinking, again: Option<(&str, &str)>, log: &mut Log| {
-                let mut session = larch.session(SessionOptions {
-                    system: Some(request.system.clone()),
-                    // One turn, then dropped, which frees any park: nothing could reuse its KV.
-                    keep_kv: false,
-                    ..SessionOptions::default()
-                });
-                let id = session.id();
-                let p = answer_params(self.family, thinking, namespace);
-                let reply = SeatAdmission::of(larch).seat(p.class, stop, || match again {
-                    None => session.send(&request.prompt, p),
-                    Some((before, fix)) => {
-                        let message = |role: &str, content: &str| Message {
-                            role: role.into(),
-                            content: content.into(),
-                        };
-                        let messages = vec![
-                            message("system", &request.system),
-                            message("user", &request.prompt),
-                            message("assistant", before),
-                            message("user", fix),
-                        ];
-                        session.generate(Prompt::Messages(messages), p)
-                    }
-                });
-                reply.and_then(|s| answer(id, s, stop)).or_else(|e| {
-                    log.write(failed("answer", id, start, &e))?;
-                    Err(SkillError::Engine(e))
-                })
-            };
-            // An answer's citations as sources, and how many named none.
-            let cite = |text: &str| match whole && mode > 1 {
-                true => cite_sources(text, &facts, &origin),
-                false => cite(text, &request.facts),
-            };
+            let request = (source.request)(&facts);
             let mut thinking = self.thinking;
-            if whole && mode == 3 {
-                thinking.budget = 0;
-            }
-            let mut a = write(thinking, None, log)?;
+            let mut a = self.write(larch, ctx, &request, thinking, None, log, stop)?;
             // A think block cut at its budget, then "not found" with no citation, though facts
             // passed: the thinking stopped before it weighed them, so the writer answers again
             // without it.
@@ -2976,56 +2968,9 @@ impl AskDocs {
                     ..turn("answer", &a, Some(RETRIED.into()))
                 })?;
                 thinking.budget = 0;
-                a = write(thinking, None, log)?;
+                a = self.write(larch, ctx, &request, thinking, None, log, stop)?;
             }
-            // A quote or number of the answer that its cited page does not back (C2): the writer,
-            // told each, writes it once more, thinking off, before it shows. What it still gets
-            // wrong is noted under it.
-            let problems_of = |a: &Answer| match source.check {
-                Some(check) if a.finish != Finish::Length => check(&cite(a.text.trim()).0, &facts),
-                _ => Vec::new(),
-            };
-            let problems = problems_of(&a);
-            // The retry's turn when its answer is not the one shown, for the log.
-            let mut dropped = None;
-            if !problems.is_empty() {
-                log.write(AuditEvent {
-                    wall_ms: Some(ms(start)),
-                    detail: Some(
-                        json!({"problems": problems, "thinking_tokens": thought(larch, &a)}),
-                    ),
-                    ..turn("answer", &a, Some(FIXED.into()))
-                })?;
-                thinking.budget = 0;
-                let fix = format!(
-                    "A check of your answer against the documents found: {}. Write your whole \
-                     answer again: take each quote and number exactly from the fact you cite, and \
-                     cite that fact, or say that the documents do not show it.",
-                    problems.join("; ")
-                );
-                // The answer stays as it was unless the retry mends it: one that fails (its prompt
-                // is longer), is empty or cut, or has as many problems is no better, and the check
-                // may be the one that is wrong.
-                match write(thinking, Some((a.text.trim(), &fix)), log) {
-                    Ok(again)
-                        if again.finish != Finish::Length
-                            && !again.text.trim().is_empty()
-                            && problems_of(&again).len() < problems.len() =>
-                    {
-                        a = again;
-                    }
-                    Ok(again) => dropped = Some(again),
-                    Err(SkillError::Engine(e)) if e != EngineError::Cancelled => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            let max_tokens = answer_params(self.family, thinking, namespace).max_tokens;
-            let limit = format!("the limit of {max_tokens} tokens");
-            let (text, unknown) = cite(a.text.trim());
-            let (text, unfounded) = match facts.conflicts.is_empty() && source.documents {
-                true => without_conflict_talk(&text, &request.prompt),
-                false => (text, 0),
-            };
+            let (text, unknown) = cite(a.text.trim(), &request.facts);
             // The names the question gives that no excerpt the answer cites holds: an answer
             // from facts about something else, which does not stand. An answer that cites
             // nothing, as the one that says the documents do not answer, is left as it is. A web
@@ -3043,77 +2988,32 @@ impl AskDocs {
             let missing = match held.is_empty() {
                 true => Vec::new(),
                 false => {
-                    let files: Vec<&Path> = match source.documents {
-                        true => gathered.texts.keys().map(PathBuf::as_path).collect(),
-                        false => Vec::new(),
-                    };
-                    let not_in_heads = missing_names(source.question, &files, &heads);
-                    (missing_names(source.question, &files, &held).into_iter())
+                    let not_in_heads = missing_names(source.question, &[], &heads);
+                    (missing_names(source.question, &[], &held).into_iter())
                         .filter(|n| {
                             n.bytes().all(|b| b.is_ascii_digit()) || not_in_heads.contains(n)
                         })
                         .collect()
                 }
             };
-            let error = if a.finish == Finish::Length {
-                notes.push(format!("_The answer stops at {limit}._"));
-                Some(format!("cut at {limit}"))
-            } else if text.trim().is_empty() {
-                notes.push("_The model gave an empty answer._".into());
-                Some("empty answer".into())
-            } else {
-                None
-            };
+            let error = self.ended(ctx, &a, &text, thinking, &mut notes);
             if unknown > 0 {
                 let (s, were) = plural(unknown, "was", "were");
                 notes.push(format!(
                     "_{unknown} citation{s} named no fact and {were} dropped._"
                 ));
             }
-            if unfounded > 0 {
-                let (s, was) = plural(unfounded, "was", "were");
-                notes.push(format!(
-                    "_{unfounded} sentence{s} that said the facts disagree {was} dropped: the \
-                     facts' values are for different things._"
-                ));
-            }
-            let last = dropped.as_ref().unwrap_or(&a);
             log.write(AuditEvent {
                 wall_ms: Some(ms(start)),
                 detail: Some(json!({
                     "unknown_citations": unknown,
-                    "conflict_sentences_dropped": unfounded,
                     "names_not_cited": missing,
-                    "thinking_tokens": thought(larch, last),
+                    "thinking_tokens": thought(larch, &a),
                 })),
-                ..turn("answer", last, error)
+                ..turn("answer", &a, error)
             })?;
             if missing.is_empty() {
                 text.trim().to_string()
-            } else if source.documents {
-                // "Do not answer" is the facts', not the documents': say when the files do name
-                // them, so the person knows to ask after that part.
-                let in_files: Vec<&str> = (missing.iter())
-                    .filter(|n| {
-                        (gathered.texts.values())
-                            .flat_map(|t| t.split(|c: char| !c.is_alphanumeric()))
-                            .any(|w| w.eq_ignore_ascii_case(n))
-                    })
-                    .map(String::as_str)
-                    .collect();
-                notes.push(format!(
-                    "_{WITHHELD}: no fact it cited names {}, which the question names.{}_",
-                    missing.join(", "),
-                    match in_files.is_empty() {
-                        true => String::new(),
-                        false => format!(
-                            " The documents do name {}, in parts the facts did not come from: \
-                             ask about that part.",
-                            in_files.join(", ")
-                        ),
-                    }
-                ));
-                source.not_found.to_string()
             } else {
                 // A page spells a name its own way ("Texas" for "UT", "Federal Reserve" for "the
                 // Fed"), so the model judges whether the cited facts are about the names; a year
@@ -3188,25 +3088,6 @@ impl AskDocs {
                 }
             }
         };
-        let mut answered = answered;
-        if whole {
-            facts.cited.retain(|c| cites(&answered, &c.source()));
-            copy = serde_json::to_value(&facts).map_err(|e| SkillError::Log(e.into()))?;
-            log.write(step("verify", 0.0, Some(copy.clone())))?;
-            let none = answered.starts_with(source.not_found.trim_end_matches('.'));
-            if none && facts.cited.is_empty() {
-                answered = source.not_found.to_string();
-            }
-            // Not on the pages of the best parts: the next best are read once.
-            if answered == source.not_found && read.is_empty() && more && !chosen.is_empty() {
-                let done: Vec<usize> = chosen.iter().map(|c| c.0).collect();
-                let mut next =
-                    self.answer_ranked(larch, ctx, workers, source, ranked_by, &done, log, stop)?;
-                chosen.append(&mut next.chosen);
-                next.chosen = chosen;
-                return Ok(next);
-            }
-        }
         for &(i, j) in &facts.conflicts {
             let (a, b) = (&facts.cited[i], &facts.cited[j]);
             notes.push(format!(
@@ -3254,26 +3135,12 @@ impl AskDocs {
         stop: &AtomicBool,
     ) -> Result<Extracted, SkillError> {
         self.extract_until(
-            larch,
-            ctx,
-            workers,
-            gathered,
-            question,
-            ranked_by,
-            today,
-            log,
-            stop,
-            stop,
-            true,
-            &[],
+            larch, ctx, workers, gathered, question, ranked_by, today, log, stop, stop,
         )
     }
 
     /// `extract`, whose workers `cut` ends too: a cut that is not `stop` (research's wall time)
-    /// keeps the facts of the workers done by then. With `helpers`, each worker is a helper the
-    /// chat shows (`Workers::run_helpers`), named by what it reads (`reading`). The chunks in
-    /// `read` (indices into `gathered.chunks`) were read before and are left out: the next best
-    /// are ranked in their place, and none when `read` holds every match.
+    /// keeps the facts of the workers done by then.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn extract_until(
         &self,
@@ -3287,29 +3154,13 @@ impl AskDocs {
         log: &mut Log,
         stop: &AtomicBool,
         cut: &AtomicBool,
-        helpers: bool,
-        read: &[usize],
     ) -> Result<Extracted, SkillError> {
         // The chunks the workers read, so a run that found nothing shows what it looked at.
         let place = |c: &Chunk| json!({"file": slashed(&c.file), "line": c.line});
         let top = self.docs_workers;
         let chosen = log.step(
             "rank",
-            || match (gathered.folder, read.is_empty()) {
-                (true, true) => rank_docs(&gathered.chunks, ranked_by, top)
-                    .map(|c| cover_names(&gathered.chunks, c, ranked_by, top)),
-                (false, true) => rank_pages(&gathered.chunks, ranked_by, top),
-                // The best past those read: the same ranking over both, less the ones read.
-                (folder, false) => match folder {
-                    true => rank_docs(&gathered.chunks, ranked_by, top + read.len()),
-                    false => rank(&gathered.chunks, ranked_by, top + read.len()),
-                }
-                .map(|c| {
-                    (c.into_iter().filter(|(i, _)| !read.contains(i)))
-                        .take(top)
-                        .collect()
-                }),
-            },
+            || rank_pages(&gathered.chunks, ranked_by, top),
             |chosen| {
                 let chosen: Vec<_> = chosen
                     .iter()
@@ -3322,29 +3173,13 @@ impl AskDocs {
                 json!({ "chosen": chosen, "ranked_by": ranked_by })
             },
         )?;
-        // Nothing past the chunks read matches: no worker runs, and no prompt is anchored for none.
-        if !read.is_empty() && chosen.is_empty() {
-            let facts = Facts::default();
-            let copy = serde_json::to_value(&facts).map_err(|e| SkillError::Log(e.into()))?;
-            return Ok(Extracted {
-                facts,
-                copy,
-                excerpts: Vec::new(),
-                origin: Vec::new(),
-                chosen,
-                unread: Vec::new(),
-            });
-        }
         let chunks: Vec<_> = chosen.iter().map(|&(i, _)| &gathered.chunks[i]).collect();
         let excerpts: Vec<_> = (chunks.iter())
             .map(|c| excerpt(gathered, c, self.docs_window))
             .collect();
-        // The question in the system prompt, so every worker of the run shares its KV. A page's
-        // reader gets the day too, for its "latest" and "last" (a user's football score, 27 Oct).
-        let system = match gathered.folder {
-            true => format!("{WORKER_SYSTEM}\n\nQuestion: {question}"),
-            false => format!("{WORKER_SYSTEM}\n\nToday is {today}.\nQuestion: {question}"),
-        };
+        // The question in the system prompt, so every worker of the run shares its KV. The day too,
+        // for its "latest" and "last" (a user's football score, 27 Oct).
+        let system = format!("{WORKER_SYSTEM}\n\nToday is {today}.\nQuestion: {question}");
         let prompts: Vec<_> = excerpts.iter().map(Excerpt::render).collect();
         let namespace = crate::namespace(&ctx.data_dir);
         let p = GenParams {
@@ -3353,12 +3188,7 @@ impl AskDocs {
         };
         let start = Instant::now();
         let check = |a: &Answer| parse_facts(&a.text, a.finish).err().map(|e| e.to_string());
-        let tasks: Vec<String> = match helpers {
-            true => (chunks.iter())
-                .map(|c| reading(&c.file, gathered.folder))
-                .collect(),
-            false => Vec::new(),
-        };
+        let tasks: Vec<String> = chunks.iter().map(|c| reading(&c.file)).collect();
         let replies =
             workers.run_helpers(larch, &system, &prompts, &tasks, &p, check, |_, _| {}, cut);
         let workers_ms = ms(start);
@@ -3430,8 +3260,8 @@ impl AskDocs {
                 continue;
             };
             // ponytail: with docs_window over 0, two chosen chunks' windows can show one line, and
-            // both workers' facts on it go to the answer; drop repeats by file:line when the Mac
-            // run at --docs-window 128 shows them
+            // both workers' facts on it go to the answer; drop repeats by file:line when a run
+            // at docs_window 128 shows them
             for fact in list {
                 match ex.cite(&fact) {
                     Some(c) => {
@@ -3484,7 +3314,7 @@ impl AskDocs {
 
 /// The bytes of `chunk`'s file read around it: its page, or `PAGE_BYTES` of whole lines around it in
 /// a file with no pages or on a page over that.
-fn page_span(g: &Gathered, chunk: &Chunk) -> (usize, usize) {
+pub(crate) fn page_span(g: &Gathered, chunk: &Chunk) -> (usize, usize) {
     let end = chunk.start + chunk.text.len();
     let Some(text) = g.texts.get(&chunk.file) else {
         return (chunk.start, end);
@@ -3510,88 +3340,108 @@ fn page_span(g: &Gathered, chunk: &Chunk) -> (usize, usize) {
     (chunk.start - back, end + on)
 }
 
-/// `answer` with each number of each citation, `[n]` being the `n`th page read, written as the
-/// source of the page's line that says most of what stands before the citation: its numbers first,
-/// then its words. And how many numbers named no page.
-fn cite_sources(answer: &str, facts: &Facts, origin: &[usize]) -> (String, usize) {
+/// The bytes `from..to` of `file` in `g`, whole lines, headed by the file and the page they start on
+/// or, in a file with no pages, the headings open there.
+fn page(g: &Gathered, file: &Path, from: usize, to: usize) -> Excerpt {
+    let text = g.texts.get(file).map_or("", String::as_str);
+    let first = lines(&text[..from]).saturating_add(1);
+    let mut header = format!("# {}", slashed(file));
+    match g.page(file, first) {
+        Some(page) => header.push_str(&format!(", page {page}")),
+        None => (section(text, first).iter()).for_each(|h| header.push_str(&format!(" > {h}"))),
+    }
+    Excerpt {
+        file: file.to_owned(),
+        header,
+        first,
+        lines: (text[from..to].lines())
+            .map(|l| l.trim_end().to_owned())
+            .collect(),
+    }
+}
+
+/// `answer` with each number of each citation, `[n]` being `pages[n - 1]`, written as the source of
+/// that page's line which says most of the sentence the citation ends, its figures before its words
+/// and those before what `question` says too, which a title or an address repeats; the lines so
+/// cited, each once, with what they are cited for; and how many numbers named no page.
+fn cite_pages(answer: &str, question: &str, pages: &[Excerpt]) -> (String, Vec<Cited>, usize) {
+    // Of a script written without spaces, its characters.
     let words = |text: &str| -> BTreeSet<String> {
-        text.split(|c: char| !(c.is_alphanumeric() || c == '.' || c == ','))
+        text.split(|c: char| spaceless(c) || !(c.is_alphanumeric() || c == '.' || c == ','))
             .map(|w| w.trim_matches(['.', ',']).to_lowercase())
             .filter(|w| w.len() > 2 || w.bytes().any(|b| b.is_ascii_digit()))
+            .chain(text.chars().filter(|&c| spaceless(c)).map(String::from))
             .collect()
     };
-    let mut said = BTreeSet::new();
-    bracketed_after(answer, |before, inner| {
+    // A figure weighs by its digits: "$1,850" is found on fewer lines than the "2" of "Table 2". A
+    // year is a word.
+    let weight = |word: &String| match year_of(word) {
+        Some(_) => 1,
+        None => 1 + word.bytes().filter(u8::is_ascii_digit).count(),
+    };
+    let asked = words(question);
+    let (mut cited, mut claim, mut said) = (Vec::<Cited>::new(), String::new(), BTreeSet::new());
+    let mut last = String::new();
+    let (text, unknown) = bracketed_after(answer, |before, inner| {
         let numbers = cited_numbers(inner)?;
+        // "[1][2]": the second is for the same words.
         let now = words(before);
-        // "[1][2]": the second is of the same words.
-        if !now.is_empty() {
-            said = now;
+        let more = now.is_empty();
+        if !more {
+            let line = before.trim_end().rsplit('\n').next().unwrap_or(before);
+            let sentence = (line.rsplit(". ").flat_map(|s| s.rsplit('。')))
+                .find(|s| !words(s).is_empty())
+                .unwrap_or(before);
+            let from = sentence.trim_start_matches(['.', ',', ';', ' ']);
+            (claim, said) = (squash(from).0, words(sentence));
         }
         let (mut sources, mut unknown) = (Vec::new(), 0);
         for n in numbers {
-            let weight = |c: &Cited| -> usize {
-                (words(&c.quote).intersection(&said))
-                    .map(|w| 1 + 3 * usize::from(w.bytes().any(|b| b.is_ascii_digit())))
-                    .sum()
+            let score = |line: &String| -> (usize, usize) {
+                let (new, old): (Vec<_>, Vec<_>) = (words(line).into_iter())
+                    .filter(|w| said.contains(w))
+                    .partition(|w| !asked.contains(w));
+                let sum = |w: Vec<String>| w.iter().map(weight).sum();
+                (sum(new), sum(old))
             };
-            let best = (facts.cited.iter().zip(origin))
-                .filter(|&(_, &k)| k + 1 == n)
-                .map(|(c, _)| c)
-                .rev()
-                .max_by_key(|c| weight(c));
-            match best {
-                Some(c) => sources.push(c.source()),
-                None => unknown += 1,
+            let page = n.checked_sub(1).and_then(|n| pages.get(n));
+            // The first of the best lines.
+            let best = page.and_then(|p| {
+                (p.lines.iter().enumerate().rev())
+                    .filter(|(_, l)| !l.trim().is_empty())
+                    .max_by_key(|(_, l)| score(l))
+                    .map(|(i, l)| Cited {
+                        claim: claim.clone(),
+                        quote: squash(l).0,
+                        file: p.file.clone(),
+                        // A line the page shows is a line of a file that `u32` counts.
+                        line: p.first.saturating_add(u32::try_from(i).unwrap_or(u32::MAX)),
+                    })
+            });
+            let Some(c) = best else {
+                unknown += 1;
+                continue;
+            };
+            let source = c.source();
+            if !cited.iter().any(|d| d.source() == source) {
+                cited.push(c);
+            }
+            if !sources.contains(&source) {
+                sources.push(source);
             }
         }
-        Some((sources.join(", "), unknown))
-    })
+        let shown = sources.join(", ");
+        // The same line again, as "[1][1]", goes.
+        if more && shown == last {
+            return Some((String::new(), unknown));
+        }
+        last.clone_from(&shown);
+        Some((shown, unknown))
+    });
+    (text, cited, unknown)
 }
 
-/// The request of an answer from whole pages: each page's header and numbered lines, then the
-/// question. `[n]` is `facts.cited[n - 1]`.
-fn pages_request(
-    sources: bool,
-    question: &str,
-    facts: &Facts,
-    origin: &[usize],
-    excerpts: &[Excerpt],
-) -> AnswerRequest {
-    let mut prompt = String::new();
-    let mut open = None;
-    if sources {
-        for (n, ex) in (1..).zip(excerpts) {
-            let header = ex.header.trim_start_matches("# ");
-            prompt.push_str(&format!("[{n}] {header}\n"));
-            for line in ex.lines.iter().filter(|l| !l.trim().is_empty()) {
-                prompt.push_str(line);
-                prompt.push('\n');
-            }
-            prompt.push('\n');
-        }
-        return AnswerRequest {
-            system: format!("{SOURCES_SYSTEM}{NOT_FOUND}"),
-            prompt: format!("{prompt}Question: {question}"),
-            facts: Vec::new(),
-        };
-    }
-    for (n, (c, &k)) in (1..).zip(facts.cited.iter().zip(origin)) {
-        if open != Some(k) {
-            prompt.push_str(&format!("\n{}\n", excerpts[k].header));
-            open = Some(k);
-        }
-        prompt.push_str(&format!("{n}: {}\n", c.quote));
-    }
-    AnswerRequest {
-        system: format!("{PAGES_SYSTEM}{NOT_FOUND}"),
-        prompt: format!("{}\nQuestion: {question}", prompt.trim_start()),
-        facts: facts.cited.clone(),
-    }
-}
-
-/// Where `AskDocs::answer` takes its chunks from and how its writer is asked: a folder's
-/// documents (ask-docs) or fetched pages (web-answer).
+/// The fetched pages `AskDocs::answer` takes its chunks from and how its writer is asked.
 pub(crate) struct Source<'a> {
     /// The chunks, and the texts their windows read.
     pub gathered: &'a Gathered,
@@ -3605,18 +3455,11 @@ pub(crate) struct Source<'a> {
     pub request: &'a dyn Fn(&Facts) -> AnswerRequest,
     /// The answer when no fact passed, and when an answer is withheld.
     pub not_found: &'a str,
-    /// The chunks are the user's documents, so the answer checks tuned on them run: a name the
-    /// question shares with a file's name must be in what the answer cites, and a sentence that
-    /// says facts disagree goes when Rust found none. Web pages' URLs name more than their pages
-    /// do, and a news answer says "conflict" of a war.
-    pub documents: bool,
-    /// What the writer's answer, its citations as sources (`cite`), must fix to pass the checks
-    /// shown under it (C2): with any, it is written once more, told them, before it shows.
-    pub check: Option<&'a Check<'a>>,
 }
 
-/// What an answer, its citations as sources, must fix (`Source::check`).
-pub(crate) type Check<'a> = dyn Fn(&str, &Facts) -> Vec<String> + 'a;
+/// What a documents answer, its citations as sources, must fix to pass its checks (C2): with any, it
+/// is written once more, told them, before it shows.
+type Check<'a> = dyn Fn(&str, &Facts) -> Vec<String> + 'a;
 
 /// What `AskDocs::extract` gives back.
 pub(crate) struct Extracted {
@@ -3634,27 +3477,8 @@ pub(crate) struct Extracted {
     pub unread: Vec<usize>,
 }
 
-impl Extracted {
-    /// This round and `next`, a later one over other chunks, as one: the chunks and excerpts of
-    /// both in the order read, each fact still by its excerpt, and the counts summed, so a worker
-    /// of either round that gave no list is still said.
-    fn then(mut self, next: Extracted) -> Result<Extracted, SkillError> {
-        let before = self.excerpts.len();
-        self.origin.extend(next.origin.iter().map(|k| k + before));
-        self.excerpts.extend(next.excerpts);
-        self.chosen.extend(next.chosen);
-        self.facts.cited.extend(next.facts.cited);
-        self.facts.dropped += next.facts.dropped;
-        self.facts.moved += next.facts.moved;
-        self.facts.unparsed += next.facts.unparsed;
-        self.unread.extend(next.unread);
-        self.facts.conflicts = conflicts(&self.facts.cited);
-        self.copy = serde_json::to_value(&self.facts).map_err(|e| SkillError::Log(e.into()))?;
-        Ok(self)
-    }
-}
-
-/// What `AskDocs::answer` gives back.
+/// What `AskDocs::answer` and `answer_pages` give back.
+#[derive(Default)]
 pub(crate) struct Answered {
     /// The writer's answer, its citations as sources, or `Source::not_found`.
     pub answer: String,
@@ -3985,7 +3809,7 @@ const SEARCH: &str = "Optional: terms the documents may use";
 pub(crate) struct DocsTool {
     /// The engine and the skill's settings; `None` in `Registry::builtin`, whose specs the step
     /// parameters and the bench read, and which runs no model.
-    pub(crate) engine: Option<(Larch, AskDocs, Workers)>,
+    pub(crate) engine: Option<(Larch, AskDocs)>,
     /// Ends the run when set (`AskDocs::run_until`): a chat sets it when its turn is dropped.
     pub(crate) stop: Arc<AtomicBool>,
     /// The parts this turn's earlier calls read, which a retry leaves out (`AskDocs::run_until`).
@@ -4022,7 +3846,7 @@ impl crate::tool::Tool for DocsTool {
 
     /// The skill's answer in Markdown: the cited answer or `NOT_FOUND`, and the notes under it.
     fn call(&self, args: &Value, ctx: &ToolCtx) -> Result<String, ToolError> {
-        let Some((larch, skill, workers)) = &self.engine else {
+        let Some((larch, skill)) = &self.engine else {
             return Err(ToolError::Invalid(format!(
                 "{TOOL} runs only in a chat, which has the model's engine"
             )));
@@ -4051,9 +3875,7 @@ impl crate::tool::Tool for DocsTool {
         };
         let mut read = (self.read.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
         let docs = &self.docs;
-        match skill.run_until(
-            larch, ctx, *workers, &input, all, docs, &mut read, &self.stop,
-        ) {
+        match skill.run_until(larch, ctx, &input, all, docs, &mut read, &self.stop) {
             // The folder too, so "which folder did you read?" has an answer (a user's chat named
             // another one).
             Ok(run) => {
@@ -4130,6 +3952,198 @@ mod tests {
         assert_eq!(pages_read(&chosen(&[4]), &g, &docs), None);
     }
 
+    /// A citation of a page read becomes the line of that page that says the numbers and words
+    /// before it; one that names no page read goes, and is counted.
+    #[test]
+    fn a_page_cited_is_written_as_its_line() {
+        let page = |file: &str, first, text: &str| Excerpt {
+            file: file.into(),
+            header: format!("# {file}"),
+            first,
+            lines: text.lines().map(str::to_owned).collect(),
+        };
+        let pages = [
+            page(
+                "a.pdf",
+                40,
+                "Tuning data\n\nWe made 100 prompts\nand a total of 27,540 annotations.",
+            ),
+            page("b.md", 3, "Rent: $1,850 a month\nLate fee: $75"),
+            page("c.txt", 1, "入場料は大人のみ。\n休館日は毎週火曜日です。"),
+        ];
+        let answer =
+            "They made 27,540 annotations [1]. The late fee is $75 [2], the rent $1,850 [2][2][1].";
+        let (text, cited, unknown) = cite_pages(answer, "What was made?", &pages);
+        assert_eq!(
+            text,
+            "They made 27,540 annotations [a.pdf:43]. The late fee is $75 [b.md:4], the rent \
+             $1,850 [b.md:3][a.pdf:40]."
+        );
+        assert_eq!(unknown, 0);
+        // Each line once, with what it is cited for.
+        let said: Vec<_> = (cited.iter())
+            .map(|c| (c.source(), c.claim.as_str(), c.quote.as_str()))
+            .collect();
+        assert_eq!(
+            said[..2],
+            [
+                (
+                    "a.pdf:43".into(),
+                    "They made 27,540 annotations",
+                    "and a total of 27,540 annotations."
+                ),
+                ("b.md:4".into(), "The late fee is $75", "Late fee: $75"),
+            ]
+        );
+        assert_eq!(said.len(), 4);
+        let (text, cited, unknown) = cite_pages("It is so [22, 0].", "Is it?", &pages);
+        assert_eq!((text.as_str(), cited.len(), unknown), ("It is so.", 0, 2));
+        let (text, _, _) = cite_pages("大人だけです。火曜日は休みです [3]。", "休みは?", &pages);
+        assert_eq!(text, "大人だけです。火曜日は休みです [c.txt:2]。");
+    }
+
+    /// The line cited is the one that shows the fact, not one that repeats the question, a year or
+    /// the sentence before: answers of m18 that cited a title or the line of an address (28 Dec
+    /// 2026).
+    #[test]
+    fn a_citation_goes_to_the_line_of_the_fact_not_of_the_questions_words() {
+        let bench = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/agent");
+        let miso = "Can my cat Miso live with me at Alder Street, and how much does Miso weigh?";
+        for (file, question, answer, line) in [
+            (
+                "docs/lease-alder-street.md",
+                "What is the monthly rent for the apartment at 42 Alder Street?",
+                "The monthly rent for the apartment at 42 Alder Street, Apartment 3B, Riverton is \
+                 $1,850, due on the first day of each month [1].",
+                14,
+            ),
+            (
+                "docs/lease-alder-street.md",
+                miso,
+                "Yes, your cat Miso can live with you at 42 Alder Street, Apartment 3B. The lease \
+                 allows one cat with a pet deposit of $300 [1].",
+                34,
+            ),
+            (
+                "docs/vet-records-miso.md",
+                miso,
+                "Miso weighed 4.6 kg as of 2 September 2026 [1].",
+                17,
+            ),
+            (
+                "docs/trip-plan-lisbon.md",
+                "Is my dentist appointment before or after my return flight from Lisbon?",
+                "Your return flight from Lisbon departs on Thursday 29 October 2026 [1].",
+                8,
+            ),
+            (
+                "docfollow/docs/r1-conflict.md",
+                "What pass@1 did it get on AIME 2024?",
+                "It achieved a pass@1 score of 71.0% on AIME 2024 [1].",
+                11,
+            ),
+            (
+                "docfollow/docs/r1-conflict.md",
+                "What pass@1 did it get on AIME 2024?",
+                "The abstract also mentions a score of 73.9% [1].",
+                7,
+            ),
+        ] {
+            let text = fs::read_to_string(bench.join(file)).unwrap();
+            let page = Excerpt {
+                file: file.into(),
+                header: format!("# {file}"),
+                first: 1,
+                lines: text.lines().map(str::to_owned).collect(),
+            };
+            let (_, cited, _) = cite_pages(answer, question, &[page]);
+            assert_eq!(cited[0].line, line, "{answer}: {}", cited[0].quote);
+        }
+    }
+
+    /// A part of a paged file is read with its whole page; one of a file with no pages, or on a page
+    /// of many screens, with whole lines around it.
+    #[test]
+    fn a_part_is_read_with_its_page_or_the_lines_around_it() {
+        let row = |n: usize| format!("Row {n} of the table, with its value beside it.\n");
+        let rows = |r: std::ops::Range<usize>| r.map(row).collect::<String>();
+        let read = |text: &str, pages: Option<Vec<u32>>, find: &str| {
+            let mut g = Gathered::default();
+            let file = PathBuf::from("a.pdf");
+            let start = text.find(find).unwrap();
+            g.texts.insert(file.clone(), text.into());
+            if let Some(pages) = pages {
+                g.pages.insert(file.clone(), pages);
+            }
+            let chunk = Chunk {
+                file: file.clone(),
+                line: lines(&text[..start]) + 1,
+                heading: Arc::from([]),
+                start,
+                text: text[start..].lines().next().unwrap().into(),
+            };
+            let (from, to) = page_span(&g, &chunk);
+            page(&g, &file, from, to)
+        };
+        // Three pages of 20 rows: the second, whole.
+        let text = rows(1..61);
+        let got = read(&text, Some(vec![1, 21, 41]), "Row 30 ");
+        assert_eq!(got.header, "# a.pdf, page 2");
+        assert_eq!((got.first, got.lines.len()), (21, 20));
+        assert_eq!(got.lines[0], row(21).trim_end());
+        // No pages: whole lines each side, up to PAGE_BYTES in all, under the headings open there.
+        let text = format!("# Rates\n{}", rows(1..1001));
+        let got = read(&text, None, "Row 500 ");
+        let bytes: usize = got.lines.iter().map(|l| l.len() + 1).sum();
+        assert_eq!(got.header, "# a.pdf > Rates");
+        assert!((PAGE_BYTES - 200..=PAGE_BYTES).contains(&bytes), "{bytes}");
+        assert!(got.lines.contains(&row(500).trim_end().to_owned()));
+        assert_eq!(got.lines[0], row(got.first as usize - 1).trim_end());
+        // One page of a thousand rows is read the same way.
+        let long = read(&text, Some(vec![1]), "Row 500 ");
+        assert_eq!((long.first, &long.lines), (got.first, &got.lines));
+        // The file's first and last lines are its edges.
+        assert_eq!(read(&text, None, "Row 1 ").first, 1);
+        let last = read(&text, None, "Row 1000 ");
+        assert_eq!(last.lines.last(), Some(&row(1000).trim_end().to_owned()));
+    }
+
+    /// Each fact's line once and alone, under its file and section, and each pair that disagrees on
+    /// the lines shown.
+    #[test]
+    fn a_request_shows_each_line_once_and_the_pairs_that_disagree() {
+        let fact = |claim: &str, quote: &str, file: &str, line| Cited {
+            claim: claim.into(),
+            quote: quote.into(),
+            file: file.into(),
+            line,
+        };
+        let rent = fact("Rent is $1,450", "rent is $1,450 per", "lease.md", 4);
+        let again = fact("the rent", "rent is $1,450 per", "lease.md", 4);
+        let mail = fact("Rent is $1,500", "Rent: $1,500 from May.", "mail.txt", 2);
+        let facts = Facts {
+            cited: vec![rent.clone(), again, mail.clone()],
+            conflicts: vec![(0, 2), (1, 2)],
+            ..Facts::default()
+        };
+        let lease = "# Lease\n\n# Rent\nrent is $1,450 per\nmonth.\n";
+        let texts = BTreeMap::from([("lease.md".into(), lease.to_owned())]);
+        let q = "How much is the rent?";
+        let got = request("rules".into(), q, &facts, &texts, &BTreeMap::new());
+        assert_eq!(
+            got.prompt,
+            "Question: How much is the rent?\n\nFacts:\n\
+             [1] \"rent is $1,450 per\" (from lease.md > Rent)\n\
+             [2] \"Rent: $1,500 from May.\" (from mail.txt)\n\
+             Facts [1] and [2] give different values for the same thing: give both, with their \
+             numbers.\n"
+        );
+        assert_eq!(
+            (got.facts, got.system.as_str()),
+            (vec![rent, mail], "rules")
+        );
+    }
+
     /// P9: a piece cut inside a table names the table's header row after its headings, so its
     /// rows keep their columns; the piece that holds the header row, and text after the table,
     /// do not; the text stays the file's, line for line.
@@ -4202,41 +4216,6 @@ mod tests {
             assert_eq!(amounts(claim), [is], "{claim}");
         }
         assert_eq!(amounts("in $ and 500 more"), [""; 0]);
-    }
-
-    /// A citation of a page read becomes the line of that page that says the numbers and words
-    /// before it; one that names no page read goes, and is counted.
-    #[test]
-    fn a_page_cited_is_written_as_its_line() {
-        let line = |file: &str, line, quote: &str| Cited {
-            claim: String::new(),
-            quote: quote.into(),
-            file: file.into(),
-            line,
-        };
-        let facts = Facts {
-            cited: vec![
-                line("a.pdf", 1, "Tuning data"),
-                line("a.pdf", 7, "a total of 27,540 annotations."),
-                line("b.md", 3, "Rent: $1,850 a month"),
-                line("b.md", 4, "Late fee: $75"),
-            ],
-            ..Facts::default()
-        };
-        let origin = [0, 0, 1, 1];
-        let written = |answer: &str| cite_sources(answer, &facts, &origin);
-        assert_eq!(
-            written(
-                "They made 27,540 annotations [1]. The late fee is $75 [2], the rent $1,850 [2][1]."
-            ),
-            (
-                "They made 27,540 annotations [a.pdf:7]. The late fee is $75 [b.md:4], the rent \
-                 $1,850 [b.md:3][a.pdf:1]."
-                    .into(),
-                0
-            )
-        );
-        assert_eq!(written("It is so [22]."), ("It is so.".into(), 1));
     }
 
     #[test]

@@ -1511,13 +1511,11 @@ fn the_sections_run_in_order_and_the_report_is_saved_after_each() {
         docs: Some(bench::doc_set(docs.path()).unwrap()),
         memory: Some(memory),
     };
-    // The anchors (of the chat's tool list, of none, and the docs question's worker anchor)
-    // take no token of the script.
+    // The anchors (of the chat's tool list and of none) take no token of the script.
     fake.say("4.");
     fake.say(&call("read_file", json!({"path": "notes/todo.txt"})));
     fake.say("Milk, the plumber and the passport.");
-    // The one excerpt's worker finds nothing, so no answer step runs.
-    fake.say("[]");
+    fake.say("The documents do not answer this question.");
     fake.say("41 Alder Street.");
     let (mut lines, mut saved) = (Vec::new(), Vec::new());
     let mut report = Report::default();
@@ -1558,9 +1556,9 @@ fn the_sections_run_in_order_and_the_report_is_saved_after_each() {
         .collect();
     assert_eq!(sections, ["toolcalls", "multistep", "docs", "memory"]);
     let hits: Vec<_> = report.prefix_cache.iter().map(|c| c.hits).collect();
-    // Every section reuses an anchored prefix, the docs worker its own.
+    // Every section reuses an anchored prefix but the docs, which answer in one turn each.
     assert!(
-        hits[0] > 0 && hits.windows(2).all(|w| w[0] < w[1]),
+        hits[0] > 0 && hits[0] < hits[1] && hits[1] == hits[2] && hits[2] < hits[3],
         "{hits:?}"
     );
     let last = report.prefix_cache.last().unwrap();
@@ -3819,9 +3817,8 @@ fn a_docs_follow_up_after_read_papers_quotes_the_methods_section() {
     }]);
     fs::write(dir.path().join("questions.json"), questions.to_string()).unwrap();
     let set = bench::doc_set(dir.path()).unwrap();
-    // The reader's summary, then ask_docs: one worker on the paper's one chunk, then the answer.
+    // The reader's summary, then ask_docs's answer from the paper's one page.
     fake.say("ResNet learns residual functions through shortcut connections.");
-    fake.say(r#"[{"line": 10, "claim": "Shortcut connections perform identity mapping"}]"#);
     fake.say("Shortcut connections perform identity mapping [1].");
     let docs = bench::run_docs(
         &fake.larch,

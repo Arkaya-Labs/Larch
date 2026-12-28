@@ -2339,7 +2339,7 @@ impl<'a> Turn<'a> {
                 progress: Some(tell),
             }),
             _ => Box::new(ask_docs::DocsTool {
-                engine: Some((a.larch.clone(), skill, workers)),
+                engine: Some((a.larch.clone(), skill)),
                 stop: Arc::clone(&stop),
                 read: Arc::clone(&a.run.docs_read),
                 docs: match (&a.large, &a.held) {

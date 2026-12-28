@@ -29,8 +29,8 @@ Larch asks the model to quote the document and name the page, so you can look ea
 compares each quote with the page it cites. In this release the result goes only to the agent's log (`agent/log` in your data
 directory); the chat does not show it. Check any quote you rely on against the page.
 
-For a set too long to read whole, Larch answers from facts it found in the sections. It removes a citation that matches none of
-them and says so under the answer.
+For a set too long to read whole, Larch answers from the pages it picked. It removes a citation of a page it did not read and
+says so under the answer.
 
 A quote that is on the page doesn't prove the answer is right: the model can still draw the wrong conclusion from it.
 
@@ -42,10 +42,10 @@ Larch picks one of three ways to read a set of documents, based on its size and 
 |---|---|
 | Fits easily in the context | Reads it as part of the chat |
 | Fits in the context with room for the conversation | Reads it once and keeps it in GPU memory, so each question only pays for its own words |
-| Too long for the context | Splits it into sections, reads the sections in parallel and answers from the ones that matter |
+| Too long for the context | Searches it for the pages that match your question best, reads those whole and answers from them |
 
 You don't choose. If a first read would take too long on your hardware, Larch stops it, says so in
-the chat, and reads the set by section instead.
+the chat, and searches the set for each question instead.
 
 ## After a restart
 

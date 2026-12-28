@@ -2,8 +2,8 @@
 
 `larch-agent doc-checks` runs two checks in seconds, on the CPU, with no model:
 
-- **Piece check (T1).** For each question with gold passages: are they in the parts ask_docs reads
-  (its first read of 7 parts, and the second read after a miss), and at what rank? A wrong answer on
+- **Piece check (T1).** For each question with gold passages: are they on the pages ask_docs reads
+  (its first read, the pages of the best 7 parts, and the second read after a miss), and at what rank? A wrong answer on
   the long-document route is then a picking miss (the answer was never read) or a writing miss.
 - **Mutation check (T0b).** A right answer is built from each gold passage, quoted and plain, with its
   page cited. Then one thing is changed (a number, a year, a name, a "not", or only a "the" or a comma)
@@ -19,7 +19,7 @@ larch-agent doc-checks --docs bench/agent/docfollow/docs.json \
   --questions bench/agent/docfollow/questions.jsonl --cache bench/agent/doc-checks/data/cache
 ```
 
-`--parts` and `--window` set the read as config.toml's `docs_workers` and `docs_window`; `--json`
+`--parts` sets the parts a read takes the pages of, as config.toml's `docs_workers`; `--json`
 writes every row and changed answer. A row's optional `search` holds the words a model gave ask_docs
 (its `ranked_by` in the audit log), which the ranking adds to the question; without it the rank is a
 cold question's.

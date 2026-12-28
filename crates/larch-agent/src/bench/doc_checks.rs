@@ -95,37 +95,28 @@ pub struct Piece {
     pub id: String,
     /// Parts the documents were cut into.
     pub parts: usize,
-    /// The gold passages read in the first read (as `need` counts them).
+    /// The gold passages are on the pages of the first read (as `need` counts them).
     pub first: bool,
-    /// Read in the first read or the second, which runs after a first read with no fact.
+    /// On those or the second read's, which runs when the first does not answer.
     pub second: bool,
     /// The place of the gold's parts in the whole ranking, from 1 (the worst part's for "all", the
     /// best passage's for "any"); none when a part shares no word with the question.
     pub rank: Option<usize>,
-    /// Inside a first-read excerpt with `--window` lines around it; none when the window is 0.
-    pub window: Option<bool>,
     /// Gold passages not found in the extracted text: an extraction miss, not a picking one.
     pub unfound: Vec<String>,
 }
 
-/// What `pieces` reads: the parts per read and the excerpt window, as config.toml's
-/// `docs_workers` and `docs_window`.
-#[derive(Clone, Copy, Debug)]
-pub struct Reading {
-    /// Parts per read.
-    pub parts: usize,
-    /// Tokens of the file read on each side of a part.
-    pub window: u32,
-}
-
 /// The piece check of `row`, whose documents are `files` (`docs.json`'s files, by id), as the
-/// app reads them attached: `gather_in`, then the ranking ask_docs' first and second reads use.
-/// `data_dir` holds the PDF extract cache.
+/// app reads them attached: `gather_in`, then the pages of the best `top` parts (config.toml's
+/// `docs_workers`), as ask_docs' first and second reads take them. `data_dir` holds the PDF extract
+/// cache.
+// ponytail: no token cap on a read, which needs a model's tokenizer; it cuts only pages far longer
+// than a paper's
 pub fn pieces(
     row: &Row,
     files: &BTreeMap<String, PathBuf>,
     data_dir: &Path,
-    reading: Reading,
+    top: usize,
 ) -> anyhow::Result<Piece> {
     let attached: Vec<PathBuf> = (row.docs.iter())
         .map(|d| {
@@ -147,23 +138,35 @@ pub fn pieces(
         "" => row.question.clone(),
         search => format!("{}\n{search}", row.question),
     };
-    let top = reading.parts;
+    // Every part on the pages of `parts`.
+    let on_pages = |parts: &[usize]| -> Vec<usize> {
+        let pages: Vec<_> = (parts.iter())
+            .map(|&i| (&g.chunks[i].file, ask_docs::page_span(&g, &g.chunks[i])))
+            .collect();
+        let read = |c: &ask_docs::Chunk| {
+            (pages.iter()).any(|&(f, (a, z))| *f == c.file && (a..z).contains(&c.start))
+        };
+        (0..g.chunks.len())
+            .filter(|&i| read(&g.chunks[i]))
+            .collect()
+    };
     let first: Vec<usize> = ask_docs::rank_docs(&g.chunks, &ranked_by, top)
         .map(|c| ask_docs::cover_names(&g.chunks, c, &ranked_by, top))?
         .into_iter()
         .map(|(i, _)| i)
         .collect();
+    let first = on_pages(&first);
     let second: Vec<usize> = (ask_docs::rank_docs(&g.chunks, &ranked_by, top + first.len())?)
         .into_iter()
         .map(|(i, _)| i)
         .filter(|i| !first.contains(i))
         .take(top)
         .collect();
+    let second = on_pages(&second);
     let all = ask_docs::rank_all(&g.chunks, &ranked_by)?;
     let mut unfound = Vec::new();
     // Per gold passage: the parts it is on.
     let mut on: Vec<Vec<usize>> = Vec::new();
-    let mut windowed: Vec<bool> = Vec::new();
     for gold in row.gold.iter().flatten() {
         let Some(text) = &gold.text else { continue };
         let name = (files.get(&gold.doc))
@@ -181,15 +184,6 @@ pub fn pieces(
                 .map(|(i, _)| i)
                 .collect(),
         );
-        if reading.window > 0 {
-            let wanted = cite::compared(text, true).0;
-            windowed.push((first.iter()).any(|&i| {
-                let ex = ask_docs::excerpt(&g, &g.chunks[i], reading.window);
-                cite::compared(&ex.lines.join("\n"), true)
-                    .0
-                    .contains(&wanted)
-            }));
-        }
     }
     let read = |set: &[usize]| {
         let held = |parts: &Vec<usize>| parts.iter().all(|i| set.contains(i));
@@ -217,17 +211,12 @@ pub fn pieces(
         Need::All => r.into_iter().max(),
         Need::Any => r.into_iter().min(),
     });
-    let window = (reading.window > 0).then(|| match row.need {
-        Need::All => !windowed.is_empty() && unfound.is_empty() && windowed.iter().all(|&w| w),
-        Need::Any => windowed.iter().any(|&w| w),
-    });
     Ok(Piece {
         id: row.id.clone(),
         parts: g.chunks.len(),
         first: read(&first),
         second: read(&both),
         rank,
-        window: window.map(|w| w || read(&first)),
         unfound,
     })
 }
@@ -559,10 +548,8 @@ pub fn tally(mutations: &[Mutation]) -> Vec<Tally> {
 pub struct Report {
     /// `SCHEMA`.
     pub schema: &'static str,
-    /// Parts per read and the window.
+    /// Parts per read, each with its page.
     pub parts: usize,
-    /// The excerpt window, in tokens a side.
-    pub window: u32,
     /// The piece check, per row with gold.
     pub pieces: Vec<Piece>,
     /// The mutation check's counts.
@@ -578,7 +565,7 @@ pub fn run(
     docs_json: &Path,
     questions: &Path,
     cache: &Path,
-    reading: Reading,
+    parts: usize,
 ) -> anyhow::Result<Report> {
     let read = |p: &Path| fs::read_to_string(p).with_context(|| format!("reading {}", p.display()));
     let entries: DocsFile = serde_json::from_str(&read(docs_json)?)
@@ -631,7 +618,7 @@ pub fn run(
             skipped.push(format!("{}: document {d} is not in the cache", row.id));
             continue;
         }
-        match pieces(row, &files, scratch.path(), reading) {
+        match pieces(row, &files, scratch.path(), parts) {
             Ok(p) => pieces_out.push(p),
             Err(e) => skipped.push(format!("{e:#}")),
         }
@@ -639,8 +626,7 @@ pub fn run(
     }
     Ok(Report {
         schema: SCHEMA,
-        parts: reading.parts,
-        window: reading.window,
+        parts,
         tally: tally(&mutations_out),
         pieces: pieces_out,
         mutations: mutations_out,
@@ -661,8 +647,8 @@ pub fn table(r: &Report) -> String {
     let second = count(&|p| p.second);
     let unfound = count(&|p| !p.unfound.is_empty());
     out += &format!(
-        "Piece check (T1), {n} rows, {} parts a read, window {}:\n",
-        r.parts, r.window
+        "Piece check (T1), {n} rows, the pages of {} parts a read:\n",
+        r.parts
     );
     out += &format!(
         "  gold read in the first read:      {first} ({})\n",
@@ -672,10 +658,6 @@ pub fn table(r: &Report) -> String {
         "  gold read by the second read:     {second} ({})\n",
         pct(second, n)
     );
-    if r.window > 0 {
-        let w = count(&|p| p.window == Some(true));
-        out += &format!("  gold inside a first-read window:  {w} ({})\n", pct(w, n));
-    }
     out += &format!("  gold not in the extracted text:   {unfound}\n");
     let mut ranks: Vec<usize> = r.pieces.iter().filter_map(|p| p.rank).collect();
     ranks.sort_unstable();
@@ -836,24 +818,20 @@ mod tests {
         r.docs = vec!["m".into()];
         r.gold.as_mut().expect("gold")[0].doc = "m".into();
         r.question = "How long is the warranty?".into();
-        let reading = Reading {
-            parts: 1,
-            window: 0,
-        };
-        let p = pieces(&r, &files, dir.path(), reading).expect("checked");
+        let p = pieces(&r, &files, dir.path(), 1).expect("checked");
         assert!(p.first && p.second);
         assert_eq!(p.rank, Some(1));
         // "last" finds "lasts" by its stem (`ask_docs::rank_docs`).
         r.question = "How long does it last?".into();
-        let p = pieces(&r, &files, dir.path(), reading).expect("checked");
+        let p = pieces(&r, &files, dir.path(), 1).expect("checked");
         assert_eq!((p.first, p.rank), (true, Some(1)));
         // No word in common: not read, no rank.
         r.question = "What is the guarantee period?".into();
-        let p = pieces(&r, &files, dir.path(), reading).expect("checked");
+        let p = pieces(&r, &files, dir.path(), 1).expect("checked");
         assert!(!p.first);
         assert_eq!(p.rank, None);
         r.gold.as_mut().expect("gold")[0].text = Some("not in the manual".into());
-        let p = pieces(&r, &files, dir.path(), reading).expect("checked");
+        let p = pieces(&r, &files, dir.path(), 1).expect("checked");
         assert_eq!(p.unfound, ["not in the manual"]);
     }
 }

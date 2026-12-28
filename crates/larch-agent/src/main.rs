@@ -302,7 +302,7 @@ enum Cmd {
         /// none.
         #[arg(long, default_value_t = config::Thinking::default().answer_max_tokens)]
         answer_max_tokens: u32,
-        /// Chunks each document question gives its workers, as config.toml's `docs_workers`.
+        /// Parts whose pages each document question reads, as config.toml's `docs_workers`.
         #[arg(
             long,
             requires = "docs",
@@ -310,10 +310,6 @@ enum Cmd {
             value_parser = clap::value_parser!(u64).range(1..=i64::MAX as u64)
         )]
         docs_workers: u64,
-        /// Tokens of a chunk's file a docs worker reads on each side of it, as config.toml's
-        /// `docs_window`: 0 is the chunk alone.
-        #[arg(long, requires = "docs", default_value_t = AskDocs::default().docs_window)]
-        docs_window: u32,
         /// The replay set (bench/agent/replay), run in place of the other sections: each web
         /// question that names its saved search and pages (`pages`, a folder under the set)
         /// answered by `--reader` on them, nothing searched or fetched, then scored. The shipped
@@ -479,12 +475,9 @@ enum Cmd {
         /// The folder holding the documents' files.
         #[arg(long)]
         cache: PathBuf,
-        /// Parts per read, as config.toml's `docs_workers`.
+        /// Parts per read, each with its page, as config.toml's `docs_workers`.
         #[arg(long, default_value_t = larch_agent::skills::ask_docs::DOCS_WORKERS)]
         parts: usize,
-        /// Tokens around each part, as config.toml's `docs_window`.
-        #[arg(long, default_value_t = 0)]
-        window: u32,
         /// Where the report goes.
         #[arg(long)]
         json: Option<PathBuf>,
@@ -1799,7 +1792,6 @@ fn run() -> Result<ExitCode> {
             thinking_budget,
             answer_max_tokens,
             docs_workers,
-            docs_window,
             replay,
             reader,
             live,
@@ -1968,7 +1960,6 @@ fn run() -> Result<ExitCode> {
             }
             if let Some(set) = &mut inputs.docs {
                 set.workers = usize::try_from(docs_workers)?;
-                set.window = docs_window;
             }
             if quick {
                 inputs = inputs.quick();
@@ -2011,7 +2002,7 @@ fn run() -> Result<ExitCode> {
                 }),
                 docs: inputs.docs.as_ref().map(|_| bench::Docs::default()),
                 docs_workers: inputs.docs.as_ref().map(|s| s.workers),
-                docs_window: inputs.docs.as_ref().map(|s| s.window),
+                docs_window: None,
                 memory: inputs.memory.as_ref().map(|_| bench::Memory::default()),
                 replay: (replay.as_ref())
                     .filter(|_| !live)
@@ -2477,12 +2468,10 @@ fn run() -> Result<ExitCode> {
             questions,
             cache,
             parts,
-            window,
             json,
         } => {
             use larch_agent::bench::doc_checks;
-            let reading = doc_checks::Reading { parts, window };
-            let report = doc_checks::run(&docs, &questions, &cache, reading)?;
+            let report = doc_checks::run(&docs, &questions, &cache, parts)?;
             print!("{}", doc_checks::table(&report));
             if let Some(json) = json {
                 fs::write(&json, serde_json::to_string_pretty(&report)?)
@@ -2644,75 +2633,6 @@ fn run() -> Result<ExitCode> {
                 docs_window: config.docs_window,
                 facts_grammar: config.tool_grammar,
             };
-            // Throwaway: many questions on one load, each in every mode of T_MODES ("old,pages").
-            if let Some(rows) = std::env::var_os("T_ROWS") {
-                let out = std::env::var("T_OUT")?;
-                let done = fs::read_to_string(&out).unwrap_or_default();
-                for row in fs::read_to_string(rows)?
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                {
-                    let row: serde_json::Value = serde_json::from_str(row)?;
-                    let text = |k: &str| row[k].as_str().unwrap_or_default().to_string();
-                    for mode in std::env::var("T_MODES")?.split(',') {
-                        let key = format!("\"key\":\"{}:{mode}\"", text("id"));
-                        if done.contains(&key) {
-                            continue;
-                        }
-                        let way = match mode {
-                            "pages" => 1,
-                            "sources" => 2,
-                            "quick" => 3,
-                            _ => 0,
-                        };
-                        ask_docs::PAGES.store(way, std::sync::atomic::Ordering::Relaxed);
-                        let file = PathBuf::from(text("folder"));
-                        let docs: Vec<larch_agent::folio::Doc> = match file.is_file() {
-                            true => {
-                                use larch_agent::folio::{Rep, source};
-                                let bytes = fs::read(&file)?;
-                                let name = file.file_name().unwrap().to_string_lossy().into_owned();
-                                let (rep, t) = match name.ends_with(".pdf") {
-                                    true => (
-                                        Rep::Pdf,
-                                        larch_agent::skills::read_papers::pdf_text(&bytes)
-                                            .map_err(anyhow::Error::msg)?,
-                                    ),
-                                    false => (Rep::Text, String::from_utf8_lossy(&bytes).into()),
-                                };
-                                vec![source::doc(0, &name, "sha", rep, t)]
-                            }
-                            false => Vec::new(),
-                        };
-                        let input = SkillInput {
-                            folder: text("folder"),
-                            question: text("question"),
-                            search: text("search"),
-                        };
-                        let start = std::time::Instant::now();
-                        let run = skill.run_on(&larch, &ctx, workers, &input, &docs);
-                        let secs = start.elapsed().as_secs_f64();
-                        let mut line = serde_json::json!({"mode": mode, "secs": secs,
-                            "question": text("question"), "want": row["want"]});
-                        match run {
-                            Ok(r) => {
-                                line["answer"] = r.markdown.into();
-                                line["steps"] = serde_json::to_value(&r.steps)?;
-                            }
-                            Err(e) => line["error"] = e.to_string().into(),
-                        }
-                        use std::io::Write;
-                        let mut f = fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(&out)?;
-                        let body = serde_json::to_string(&line)?;
-                        writeln!(f, "{{{key},{}", &body[1..])?;
-                        eprintln!("{} {mode} {secs:.1}s", text("id"));
-                    }
-                }
-                return Ok(ExitCode::SUCCESS);
-            }
             let run = skill.run(&larch, &ctx, workers, &input).with_context(|| {
                 format!("ask-docs failed; its steps are in {}", log.dir().display())
             })?;

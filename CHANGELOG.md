@@ -22,6 +22,9 @@ Fixes for 0.1.5, and:
 ### Agent
 - Answers from documents and web pages check their quotes, numbers and page numbers before they
   show, and are written once more when a check fails.
+- A question about documents too long to read whole is answered from the whole pages that match it
+  best, read in one go. Several readers used to pull facts out of short parts first, and often missed
+  an answer that was there.
 - Asking not to search holds: "you don't have to look it up" no longer searches.
 - The Dashboard reads its sources once more after this update, as its rules for dates, signs and
   currencies changed. Entries stay until they are read again.
