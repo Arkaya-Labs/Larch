@@ -1431,7 +1431,8 @@ impl Papers {
             };
             seen_as_read(paths, seen);
             let urls: Vec<&str> = links.iter().map(String::as_str).collect();
-            let pages = fetch::fetch_documents(&urls, &ctx.data_dir, seen, pictures.is_some());
+            let pages =
+                fetch::fetch_documents(&urls, &ctx.data_dir, seen, pictures.is_some(), stop);
             for (link, page) in links.iter().zip(pages) {
                 files.push(PathBuf::from(link));
                 let page = page.map_err(|e| e.to_string()).and_then(|mut p| {

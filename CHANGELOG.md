@@ -27,6 +27,7 @@ Fixes for 0.1.5, and:
   an answer that was there.
 - A scanned PDF too long to read whole is answered from the text read from its pages. It used to be
   "no text". A chat in the terminal reads scans too.
+- Stop ends a turn at once while a linked page still loads. It waited up to 10 seconds for a site that did not answer.
 - It reads Word files (`.docx`), attached or in a folder.
 - "I start a new job on 5 January", told in December, is remembered for next January, not the one that is long past.
 - Asking not to search holds: "you don't have to look it up" no longer searches.
