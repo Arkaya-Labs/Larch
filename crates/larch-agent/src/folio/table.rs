@@ -104,15 +104,24 @@ pub fn table(words: &[Word]) -> Table {
         return Table::Uncertain(text);
     }
     let placed: Vec<Option<Vec<Placed>>> = segs.iter().map(|s| place(s, &cols)).collect();
+    // A row label may span the label columns, as "Control" or "LSD (0.05)" under two of them
+    // does, or a section row ("Experiment 2") the whole width: it is the row's first cell, in the
+    // first column, a word or alone. A value over two columns is no row.
+    fn label(p: &[Placed], (i, e): (usize, &Placed)) -> bool {
+        e.0 == e.1
+            || (i == 0 && e.0 == 0)
+                && (p.len() == 1 || e.2.chars().next().is_some_and(char::is_alphabetic))
+    }
     fn row(p: &Option<Vec<Placed>>) -> Option<&Vec<Placed>> {
-        p.as_ref().filter(|p| p.iter().all(|e| e.0 == e.1))
+        p.as_ref()
+            .filter(|p| p.iter().enumerate().all(|e| label(p, e)))
     }
     let values = |p: &Option<Vec<Placed>>| row(p).is_some_and(|p| p.iter().any(|e| e.0 > 0));
-    // A header names columns: nothing in it spans from the row labels, and it has no row label
-    // or no number but years. A body counts.
+    // A header names columns: nothing in it spans from the row labels but its first cell, and it
+    // has no row label or no number but years. A body counts.
     let header_like = |p: &Option<Vec<Placed>>| {
         p.as_ref().is_some_and(|p| {
-            (p.iter().any(|e| e.0 > 0) && p.iter().all(|e| e.0 > 0 || e.1 == 0))
+            (p.iter().any(|e| e.0 > 0) && p.iter().enumerate().all(|e| label(p, e) || e.1.0 > 0))
                 && (p[0].0 > 0 || !p.iter().any(|e| e.0 > 0 && counts(&e.2)))
         })
     };
@@ -142,12 +151,262 @@ pub fn table(words: &[Word]) -> Table {
         return Table::Uncertain(text);
     };
     let head: Vec<&Vec<Placed>> = placed[top..first].iter().flatten().collect();
+    let (mut caption, mut notes) = (text[..top].to_vec(), text[last + 1..].to_vec());
+    // A caption under its table, as Nature's journals set it, is its caption all the same.
+    if caption.is_empty()
+        && let Some(at) = notes.iter().position(|l| CAPTION.is_match(l))
+    {
+        caption = notes.split_off(at);
+    }
     Table::Rows(Grid {
-        caption: text[..top].to_vec(),
+        caption,
         header: header(&head, cols.len()),
         body,
-        notes: text[last + 1..].to_vec(),
+        notes,
     })
+}
+
+/// The first line of a table's caption: "Table 3.", "TABLE 3 |", "Table S2:", "Tab. 3". A
+/// sentence that starts so ("Table 2 shows ...") has no rows under it, so `regions` drops it.
+static CAPTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:Table|TABLE|Tab\.)\s*S?\d+[A-Za-z]?(?:$|[\s.:|(])").expect("a valid pattern")
+});
+
+/// The first line of a figure's caption, which ends a table above it.
+static FIGURE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:Figure|FIGURE|Fig\.)\s*S?\d+").expect("a valid pattern"));
+
+/// Lines after a caption line that may still be its caption, before the first row.
+const CAPTION_LINES: usize = 6;
+
+/// Lines under a table's last row that may be its footnotes.
+const NOTE_LINES: usize = 10;
+
+/// A line of running text has at least this many words in one segment...
+const PROSE_WORDS: usize = 8;
+
+/// ...over at least this share of the width the table may take.
+const PROSE_WIDTH: f64 = 0.6;
+
+/// The words of each table on a page of `words`, one table's in each, as `table` reads them: from
+/// each line that starts a table's caption down to its rows' end and the footnotes under them,
+/// in the page's column the caption is in when the page has two and the rows keep to it. A page
+/// whose tables have no such caption (a datasheet, a statement) is one table, as before: its words
+/// are all of it. Without this, a journal page's running text above and beside a table was read
+/// as part of it, so nearly every table there was "layout uncertain" (28 Dec 2026: 75 of 99
+/// tables in 26 crop-science papers).
+pub fn regions(words: &[Word]) -> Vec<Vec<Word>> {
+    let all = lines(words);
+    let h = median(words.iter().map(|w| w.y1 - w.y0));
+    let (left, right) = (
+        words.iter().map(|w| w.x0).fold(f64::INFINITY, f64::min),
+        words.iter().map(|w| w.x1).fold(f64::NEG_INFINITY, f64::max),
+    );
+    if h <= 0.0 || left >= right {
+        return vec![words.to_vec()];
+    }
+    let mid = (left + right) / 2.0;
+    let crosses = |l: &[Word]| l.iter().any(|w| w.x0 < mid - h && w.x1 > mid + h);
+    // Two columns when more lines of running text are two runs, one each side of the middle, than
+    // one run over it; a table's rows, of many cells, count for neither.
+    let (mut one, mut two) = (0, 0);
+    for l in &all {
+        let runs = segments(l, CELL_GAP * h);
+        let words = |s: &Seg| s.text.split_whitespace().count();
+        match &runs[..] {
+            [a] if words(a) >= 4 && a.x0 < mid && a.x1 > mid => one += 1,
+            [a, b] if words(a) >= 3 && words(b) >= 3 && a.x1 < mid && b.x0 > mid => two += 1,
+            _ => {}
+        }
+    }
+    let two = two > one;
+    let mut out: Vec<Vec<Word>> = Vec::new();
+    for (k, line) in all.iter().enumerate() {
+        // On a page of two columns, the line as it reads in each.
+        let halves: Vec<Vec<Word>> = match two {
+            true => {
+                let (l, r): (Vec<Word>, Vec<Word>) = line
+                    .iter()
+                    .cloned()
+                    .partition(|w| (w.x0 + w.x1) / 2.0 < mid);
+                vec![l, r]
+            }
+            false => vec![line.clone()],
+        };
+        for half in halves {
+            let Some(first) = half.first() else { continue };
+            let text: String = half
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            // A caption line inside a table already read is a row of it ("Table 2 (continued)").
+            if !CAPTION.is_match(&text) || out.iter().any(|r| r.contains(first)) {
+                continue;
+            }
+            // The rows keep to the caption's column unless the lines under it cross the middle.
+            let side = |w: &Word| match (two, (first.x0 + first.x1) / 2.0 < mid) {
+                (false, _) => true,
+                (true, true) => (w.x0 + w.x1) / 2.0 < mid,
+                (true, false) => (w.x0 + w.x1) / 2.0 >= mid,
+            };
+            let near = |lines: &[Vec<Word>]| {
+                let n = lines.len().min(CAPTION_LINES + 4);
+                two && lines[..n].iter().filter(|l| crosses(l)).count() * 2 > n.max(1)
+            };
+            let wide = near(&all[k + 1..]);
+            let mine: Vec<Word> = (words.iter())
+                .filter(|w| w.y0 >= first.y0 - h / 2.0 && (wide || side(w)))
+                .cloned()
+                .collect();
+            if let Some(region) = region(&mine, h, true) {
+                out.push(region);
+                continue;
+            }
+            // A caption under its table (Nature's journals): the rows are read upward, as the
+            // same lines turned upside down, with the caption's own lines under it.
+            let above: Vec<Vec<Word>> = all[..k].iter().rev().cloned().collect();
+            let wide = near(&above);
+            let flip = |w: &Word| Word {
+                y0: -w.y1,
+                y1: -w.y0,
+                ..w.clone()
+            };
+            let up: Vec<Word> = (words.iter())
+                .filter(|w| w.y1 <= first.y1 + h / 2.0 && (wide || side(w)))
+                .map(flip)
+                .collect();
+            let Some(rows) = region(&up, h, false) else {
+                continue;
+            };
+            let mut region: Vec<Word> = rows.iter().map(flip).collect();
+            let caption = (words.iter())
+                .filter(|w| w.y0 >= first.y0 - h / 2.0 && (wide || side(w)))
+                .cloned()
+                .collect::<Vec<_>>();
+            region.extend(tail(&caption, h));
+            out.push(region);
+        }
+    }
+    match out.is_empty() {
+        true => vec![words.to_vec()],
+        false => out,
+    }
+}
+
+/// The words of the table whose caption is the first line of `words`, which are the words at and
+/// under it in its column; `None` when no row follows the caption.
+/// Rows are lines of two cells or more and the short lines between them (a row label alone, a
+/// wrapped header); running text, the next caption or a wide gap ends them. Footnotes are the
+/// lines after that in a smaller font than the running text of height `h`, or that start like one.
+fn region(words: &[Word], h: f64, notes: bool) -> Option<Vec<Word>> {
+    let lines = lines(words);
+    let width = (words.iter().map(|w| w.x1).fold(f64::NEG_INFINITY, f64::max))
+        - (words.iter().map(|w| w.x0).fold(f64::INFINITY, f64::min));
+    let text = |l: &[Word]| {
+        l.iter()
+            .map(|w| w.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let tall = |l: &[Word]| median(l.iter().map(|w| w.y1 - w.y0));
+    let segs = |l: &[Word]| segments(l, CELL_GAP * tall(l));
+    let prose = |l: &[Word]| {
+        let s = segs(l);
+        s.len() == 1 && l.len() >= PROSE_WORDS && s[0].x1 - s[0].x0 >= PROSE_WIDTH * width
+    };
+    let start = |l: &[Word]| {
+        let t = text(l);
+        CAPTION.is_match(&t) || FIGURE.is_match(&t)
+    };
+    // The space between line `i` and the one above it.
+    let gap = |i: usize| {
+        (lines[i].iter().map(|w| w.y0)).fold(f64::INFINITY, f64::min)
+            - (lines[i - 1].iter().map(|w| w.y1)).fold(f64::NEG_INFINITY, f64::max)
+    };
+    let wide_gap = |i: usize| gap(i) > 2.5 * tall(&lines[i - 1]).max(h / 2.0);
+    let top = (1..lines.len().min(CAPTION_LINES + 1)).find(|&i| segs(&lines[i]).len() >= 2)?;
+    let mut last = top;
+    let mut i = top + 1;
+    while i < lines.len() {
+        let l = &lines[i];
+        if start(l) || prose(l) || wide_gap(i) {
+            break;
+        }
+        if segs(l).len() >= 2 {
+            last = i;
+        } else if i > last + 2 {
+            // Three lines of one cell each in a row: no longer the table.
+            break;
+        }
+        i += 1;
+    }
+    let mut end = last;
+    for (j, l) in lines
+        .iter()
+        .enumerate()
+        .skip(last + 1)
+        .take(NOTE_LINES * usize::from(notes))
+    {
+        let small = tall(l) < 0.92 * h;
+        if start(l) || wide_gap(j) || !(small || note(&text(l))) {
+            break;
+        }
+        end = j;
+    }
+    Some(lines[..=end].iter().flatten().cloned().collect())
+}
+
+/// The words of the lines of a caption under its table that follow its first line, the first of
+/// `words`:
+/// each close under the one above, until a gap, running text in the font of the page's text of
+/// height `h`, or the next caption.
+fn tail(words: &[Word], h: f64) -> Vec<Word> {
+    let lines = lines(words);
+    let mut out = Vec::new();
+    for (i, l) in lines
+        .iter()
+        .enumerate()
+        .skip(1)
+        .take(CAPTION_LINES + NOTE_LINES)
+    {
+        let tall = median(l.iter().map(|w| w.y1 - w.y0));
+        let gap = (l.iter().map(|w| w.y0)).fold(f64::INFINITY, f64::min)
+            - (lines[i - 1].iter().map(|w| w.y1)).fold(f64::NEG_INFINITY, f64::max);
+        let text: String = l
+            .iter()
+            .map(|w| w.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if gap > 1.2 * tall || CAPTION.is_match(&text) || FIGURE.is_match(&text) {
+            break;
+        }
+        // Running text set as the page's is the end; a caption is set smaller (or is the start).
+        if tall >= 0.98 * h && i > CAPTION_LINES {
+            break;
+        }
+        out.extend(l.iter().cloned());
+    }
+    out
+}
+
+/// Whether a line starts as a table's footnote does: a mark, or the words that say what its
+/// values are.
+fn note(line: &str) -> bool {
+    static NOTE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^(?:[*†‡§¶#]|[a-z]\s|\(?[a-z1-9]\)|Note|Notes|Values|Data|Means?\b|Different|Within|Columns?|Abbreviations|LSD|SE|SD|SEM|CV|ns\b|NS\b|n\s*=|Source)",
+        )
+        .expect("a valid pattern")
+    });
+    NOTE.is_match(line)
+}
+
+/// The middle of `values`, 0 with none.
+fn median(values: impl Iterator<Item = f64>) -> f64 {
+    let mut v: Vec<f64> = values.collect();
+    v.sort_by(f64::total_cmp);
+    v.get(v.len() / 2).copied().unwrap_or(0.0)
 }
 
 /// `tables`, one per page in page order, each joined onto the one before when it continues it:
@@ -306,7 +565,10 @@ fn word(text: &str, edges: [&str; 4]) -> Result<Word, String> {
 }
 
 /// `words` in lines, top to bottom, each left to right: a word is on a line when half of the
-/// smaller height is shared, so a raised footnote mark stays on its line.
+/// smaller height is shared with the line's tallest word, so a raised footnote mark stays on its
+/// line. The line's band is that word's, not all its words' together: poppler's boxes are taller
+/// than the line pitch, so a grown band took in the line under it, and the one under that (a
+/// three-line caption beside its table read as one line, 28 Dec 2026).
 fn lines(words: &[Word]) -> Vec<Vec<Word>> {
     let mut sorted: Vec<&Word> = words.iter().collect();
     sorted.sort_by(|a, b| (a.y0 + a.y1).total_cmp(&(b.y0 + b.y1)));
@@ -316,7 +578,9 @@ fn lines(words: &[Word]) -> Vec<Vec<Word>> {
             Some((y0, y1, line))
                 if 2.0 * (y1.min(w.y1) - y0.max(w.y0)) >= (w.y1 - w.y0).min(*y1 - *y0) =>
             {
-                (*y0, *y1) = (y0.min(w.y0), y1.max(w.y1));
+                if w.y1 - w.y0 > *y1 - *y0 {
+                    (*y0, *y1) = (w.y0, w.y1);
+                }
                 line.push(w.clone());
             }
             _ => lines.push((w.y0, w.y1, vec![w.clone()])),
@@ -1092,5 +1356,168 @@ mod tests {
     fn years_name_columns_and_amounts_count() {
         assert!(!counts("2023") && !counts("Q1") && !counts("FY2023") && !counts("—"));
         assert!(counts("$ 96,773") && counts("(34)") && counts("-2") && counts("December 31,"));
+    }
+
+    /// `text` set from `x` at the top `y` in a font `size` points high, 5/9 of that a character.
+    fn set(y: f64, x: f64, size: f64, text: &str) -> Vec<Word> {
+        let (char_w, space) = (size * 5.0 / 9.0, size * 2.5 / 9.0);
+        let mut x = x;
+        (text.split(' '))
+            .map(|w| {
+                let x0 = x;
+                x += char_w * w.chars().count() as f64;
+                let word = Word {
+                    text: w.into(),
+                    x0,
+                    y0: y,
+                    x1: x,
+                    y1: y + size,
+                };
+                x += space;
+                word
+            })
+            .collect()
+    }
+
+    /// A results page as journals set it: running text, a table under its caption, its
+    /// footnote in a smaller font, then running text again.
+    #[rustfmt::skip]
+    fn journal_page() -> Vec<Word> {
+        let prose = "seeds treated for ten minutes at both field strengths germinated faster than the control";
+        let mut words = Vec::new();
+        for (i, y) in [40.0, 52.0, 64.0].into_iter().enumerate() {
+            words.extend(set(y, 40.0, 9.0, &format!("{prose} {i}")));
+        }
+        words.extend(set(84.0, 40.0, 9.0, "Table 1. Effect of magnetic seed stimulation on germination."));
+        words.extend(page(&[
+            (100.0, &[(40.0, "Field"), (110.0, "Time"), (170.0, "MGT (days)"), (280.0, "FG (%)")]),
+            (114.0, &[(40.0, "50 mT"), (110.0, "5"), (170.0, "9.3 ± 0.75 a"), (280.0, "70 ± 2.88 b")]),
+            (128.0, &[(110.0, "10"), (170.0, "8.75 ± 0.43 a"), (280.0, "67 ± 1.73 b")]),
+            (142.0, &[(40.0, "100 mT"), (110.0, "5"), (170.0, "6.45 ± 0.25 b"), (280.0, "76 ± 3.46 ab")]),
+            // A row label set over the two label columns.
+            (156.0, &[(60.0, "Control"), (170.0, "9.46 ± 0.26"), (280.0, "63 ± 1.15")]),
+        ]));
+        words.extend(set(172.0, 40.0, 7.0, "Means not sharing a letter in a column differ at p ≤ 0.05; ± SE, n = 4."));
+        for (i, y) in [192.0, 204.0].into_iter().enumerate() {
+            words.extend(set(y, 40.0, 9.0, &format!("{prose} {i}")));
+        }
+        words
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn a_journal_table_is_read_apart_from_the_running_text_around_it() {
+        let words = journal_page();
+        let regions = regions(&words);
+        assert_eq!(regions.len(), 1);
+        let t = table(&regions[0]);
+        let g = grid(&t);
+        assert_eq!(g.caption, ["Table 1. Effect of magnetic seed stimulation on germination."]);
+        assert_eq!(g.notes.len(), 1);
+        assert!(g.notes[0].starts_with("Means not sharing"));
+        assert!(!t.markdown().contains("germinated faster"));
+        let want = gold(
+            &["Time", "MGT (days)", "FG (%)"],
+            &[
+                ("50 mT", &["5", "9.3 ± 0.75 a", "70 ± 2.88 b"]),
+                ("", &["10", "8.75 ± 0.43 a", "67 ± 1.73 b"]),
+                ("100 mT", &["5", "6.45 ± 0.25 b", "76 ± 3.46 ab"]),
+                ("Control", &["", "9.46 ± 0.26", "63 ± 1.15"]),
+            ],
+        );
+        assert_eq!(triples(&t), want);
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn a_table_in_one_column_of_two_leaves_the_other_out() {
+        let left = "the plots were sown in late April on silt loam soil";
+        let right = "yield rose with the dose in both years of the trial here";
+        let mut words = Vec::new();
+        for i in 0..6 {
+            let y = 40.0 + 12.0 * i as f64;
+            words.extend(set(y, 40.0, 9.0, left));
+            words.extend(set(y, 330.0, 9.0, right));
+        }
+        words.extend(set(120.0, 40.0, 9.0, "Table 2. Soil at the site."));
+        words.extend(page(&[
+            (136.0, &[(40.0, "Depth"), (120.0, "pH"), (180.0, "SOC (%)")]),
+            (150.0, &[(40.0, "0-15 cm"), (120.0, "6.8"), (180.0, "1.92")]),
+            (164.0, &[(40.0, "15-30 cm"), (120.0, "7.1"), (180.0, "−0.15")]),
+        ]));
+        for i in 6..14 {
+            words.extend(set(40.0 + 12.0 * i as f64, 330.0, 9.0, right));
+        }
+        let regions = regions(&words);
+        assert_eq!(regions.len(), 1);
+        assert!(regions[0].iter().all(|w| w.x1 < 300.0), "the right column stays out");
+        let t = table(&regions[0]);
+        let want = gold(
+            &["pH", "SOC (%)"],
+            &[("0-15 cm", &["6.8", "1.92"]), ("15-30 cm", &["7.1", "−0.15"])],
+        );
+        assert_eq!(triples(&t), want);
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn a_caption_under_its_table_reads_the_rows_above_it() {
+        let prose = "the grain yield of both cultivars rose with each added dose of nitrogen";
+        let mut words = set(40.0, 40.0, 9.0, prose);
+        words.extend(page(&[
+            (70.0, &[(40.0, "Cultivar"), (160.0, "C"), (240.0, "AMF")]),
+            (84.0, &[(40.0, "MAVKA"), (160.0, "75.00 a ± 5.18"), (240.0, "81.67 a ± 4.41")]),
+            (98.0, &[(40.0, "MERLIN"), (160.0, "50.00 a ± 5.93"), (240.0, "51.67 a ± 7.39")]),
+        ]));
+        words.extend(set(116.0, 40.0, 8.0, "Table 3. Seed germination (%), ± standard deviation, n = 4."));
+        words.extend(set(144.0, 40.0, 9.0, prose));
+        let regions = regions(&words);
+        assert_eq!(regions.len(), 1);
+        let t = table(&regions[0]);
+        let g = grid(&t);
+        assert_eq!(g.caption, ["Table 3. Seed germination (%), ± standard deviation, n = 4."]);
+        let want = gold(
+            &["C", "AMF"],
+            &[("MAVKA", &["75.00 a ± 5.18", "81.67 a ± 4.41"]), ("MERLIN", &["50.00 a ± 5.93", "51.67 a ± 7.39"])],
+        );
+        assert_eq!(triples(&t), want);
+    }
+
+    #[test]
+    fn a_page_with_no_table_caption_is_one_table_and_a_sentence_is_no_caption() {
+        let words = income_statement();
+        assert_eq!(regions(&words), vec![words.clone()]);
+        let mut text = set(
+            40.0,
+            40.0,
+            9.0,
+            "Table 2 shows that yield rose with the dose in every year",
+        );
+        text.extend(set(
+            52.0,
+            40.0,
+            9.0,
+            "of the trial, and the rise was largest on the sandy plots",
+        ));
+        assert_eq!(regions(&text), vec![text.clone()]);
+    }
+
+    #[test]
+    fn a_caption_beside_its_table_stays_lines_of_its_own() {
+        // Poppler's boxes are taller than the line pitch: 12.8 high, 10 apart.
+        let line = |y: f64, text: &str| {
+            let mut w = set(y, 40.0, 9.0, text);
+            w.iter_mut().for_each(|w| w.y1 = w.y0 + 12.8);
+            w
+        };
+        let words: Vec<Word> = [
+            (0.0, "Table 1 Weather data at the"),
+            (10.0, "experimental station during"),
+            (20.0, "course of experimentation"),
+        ]
+        .iter()
+        .flat_map(|&(y, t)| line(y, t))
+        .collect();
+        assert_eq!(lines(&words).len(), 3);
     }
 }

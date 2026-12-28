@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -18,6 +18,7 @@ use std::{
 };
 
 use larch::{Finish, GenParams, Larch, TextEvent};
+use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::{
@@ -549,6 +550,128 @@ pub fn pdf_text(bytes: &[u8]) -> Result<String, String> {
         Ok(Err(e)) => Err(format!("the PDF could not be read: {e}")),
         Err(_) => Err("the PDF could not be read: its reader failed on this file".into()),
     }
+}
+
+/// For each page of a PDF, from the first, the fonts on it whose characters a text reader may
+/// read as other characters, so a number found on such a page is not proof that the page prints
+/// it. The Advent fonts many journals were set in until about 2019 draw "±" and "−" with fonts of
+/// their own whose codes, and even Unicode maps, are a "6" and a "2": every reader here (poppler,
+/// pdf-extract, PDFKit, PDFium) gave "8.91±1.19" as "8.9161.19" and "−0.01" as "20.01" (28 Dec
+/// 2026, 3 of 26 crop-science papers). A font is named when it draws three characters or fewer in
+/// the whole file, digits and a comma or a stop (a symbol font in a digit's place; a text font
+/// draws more), or it has no
+/// Unicode map and either its name is a symbol font's or its encoding names glyphs no reader can
+/// map ("C211", "H11002", "g3"). Fonts inside a form XObject are not looked at. The names are as
+/// the file gives them, without the subset prefix.
+// ponytail: tuned on the 26-paper set; add a rule when a check finds a page whose symbols read
+// wrong and none of these named its font
+pub fn unmapped_fonts(bytes: &[u8]) -> Result<Vec<Vec<String>>, String> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use pdf_extract::{Document, Object};
+    static SYMBOL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)AdvPi\d|AdvPSSym|MathematicalPi|MathPi|EuropeanPi|UniversalGreek|PI_chars")
+            .expect("a valid pattern")
+    });
+    static OPAQUE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:C\d+|H\d{5}|g\d+|G\d+|cid\d+)$").expect("a valid pattern")
+    });
+    let read = || -> Result<Vec<Vec<String>>, String> {
+        let mut doc = Document::load_mem(bytes).map_err(|e| e.to_string())?;
+        if doc.is_encrypted() && doc.encryption_state.is_none() {
+            doc.decrypt("").map_err(|e| e.to_string())?;
+        }
+        let name = |o: Option<&Object>| -> String {
+            let n = (o.and_then(|o| o.as_name().ok()))
+                .map(|n| String::from_utf8_lossy(n).into_owned())
+                .unwrap_or_default();
+            n.split_once('+').map_or(n.clone(), |(_, b)| b.to_owned())
+        };
+        // Each page's fonts by base name, those with no map a reader trusts, and the codes each
+        // font draws in the whole file.
+        let (mut used, mut suspect) = (Vec::new(), BTreeSet::new());
+        let mut drawn: BTreeMap<String, BTreeSet<u8>> = BTreeMap::new();
+        for (_, id) in doc.get_pages() {
+            let fonts = doc.get_page_fonts(id).unwrap_or_default();
+            let mut here = BTreeSet::new();
+            let mut key: BTreeMap<Vec<u8>, String> = BTreeMap::new();
+            for (k, font) in &fonts {
+                let base = name(font.get(b"BaseFont").ok());
+                key.insert(k.clone(), base.clone());
+                if font.has(b"ToUnicode") {
+                    continue;
+                }
+                let encoding = font.get(b"Encoding").ok().and_then(|e| match e {
+                    Object::Reference(r) => doc.get_dictionary(*r).ok(),
+                    Object::Dictionary(d) => Some(d),
+                    _ => None,
+                });
+                let opaque = (encoding.and_then(|e| e.get(b"Differences").ok()))
+                    .and_then(|d| d.as_array().ok())
+                    .is_some_and(|d| {
+                        (d.iter()).any(|g| {
+                            g.as_name()
+                                .is_ok_and(|g| OPAQUE.is_match(&String::from_utf8_lossy(g)))
+                        })
+                    });
+                if SYMBOL.is_match(&base) || opaque {
+                    suspect.insert(base);
+                }
+            }
+            let mut current: Option<String> = None;
+            let ops = doc
+                .get_and_decode_page_content(id)
+                .map(|c| c.operations)
+                .unwrap_or_default();
+            for op in ops {
+                let strings: Vec<&[u8]> = match op.operator.as_str() {
+                    "Tf" => {
+                        current = (op.operands.first().and_then(|o| o.as_name().ok()))
+                            .and_then(|k| key.get(k).cloned());
+                        Vec::new()
+                    }
+                    "Tj" | "'" => op.operands.iter().filter_map(|o| o.as_str().ok()).collect(),
+                    "\"" => op
+                        .operands
+                        .get(2)
+                        .and_then(|o| o.as_str().ok())
+                        .into_iter()
+                        .collect(),
+                    "TJ" => (op.operands.first().and_then(|o| o.as_array().ok()))
+                        .map(|a| a.iter().filter_map(|o| o.as_str().ok()).collect())
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                if let Some(font) = &current
+                    && !strings.is_empty()
+                {
+                    here.insert(font.clone());
+                    (drawn.entry(font.clone()).or_default())
+                        .extend(strings.iter().flat_map(|s| s.iter().copied()));
+                }
+            }
+            used.push(here);
+        }
+        suspect.extend(
+            (drawn.iter())
+                .filter(|(_, codes)| {
+                    let shown: Vec<&u8> =
+                        codes.iter().filter(|c| !c.is_ascii_whitespace()).collect();
+                    shown.len() <= 3
+                        && shown.iter().any(|c| c.is_ascii_digit())
+                        && shown
+                            .iter()
+                            .all(|c| c.is_ascii_digit() || b",.;:".contains(c))
+                })
+                .map(|(font, _)| font.clone()),
+        );
+        Ok((used.into_iter())
+            .map(|here| here.into_iter().filter(|f| suspect.contains(f)).collect())
+            .collect())
+    };
+    // The parser panics on some malformed files, as in `pdf_text`.
+    std::panic::catch_unwind(read)
+        .unwrap_or_else(|_| Err("the PDF's fonts could not be read".into()))
 }
 
 /// `text` without its references: everything from the last line that is only a references
@@ -1932,6 +2055,64 @@ mod tests {
         );
         let text = pdf_text(&encrypted).unwrap();
         assert!(text.contains("USB offline update"), "{text:?}");
+    }
+
+    /// A PDF whose numbered objects are `objects` (the first the catalog), with its cross-reference
+    /// table.
+    fn pdf_of(objects: &[String]) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).bytes());
+        }
+        let xref = pdf.len();
+        pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+        for o in offsets {
+            pdf.extend(format!("{o:010} 00000 n \n").bytes());
+        }
+        let size = objects.len() + 1;
+        pdf.extend(
+            format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").bytes(),
+        );
+        pdf
+    }
+
+    #[test]
+    fn symbol_fonts_that_read_as_digits_are_named_on_their_pages() {
+        let stream = |s: &str| format!("<< /Length {} >>\nstream\n{s}\nendstream", s.len());
+        let page = |contents: usize| {
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {contents} 0 R \
+                 /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> >>"
+            )
+        };
+        let pdf = pdf_of(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [6 0 R 7 0 R 8 0 R] /Count 3 >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            // Draws "±" at the code of "6", as a PLoS table of 2014 does.
+            "<< /Type /Font /Subtype /Type1 /BaseFont /PMHEAB+AdvP3D3256 /Encoding /WinAnsiEncoding >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /DKOLBI+AdvPi2 /Encoding /WinAnsiEncoding >>".into(),
+            page(9),
+            page(10),
+            page(11),
+            stream("BT /F1 9 Tf 72 720 Td (8.91) Tj /F2 9 Tf (6) Tj /F1 9 Tf (1.19) Tj ET"),
+            stream("BT /F1 9 Tf 72 720 Td (Yield rose by 6 2 percent in 2019, on all plots.) Tj ET"),
+            stream("BT /F1 9 Tf 72 720 Td (82.20) Tj /F3 9 Tf (6 \\(xy\\) <=>) Tj ET"),
+        ]);
+        let pages = unmapped_fonts(&pdf).unwrap();
+        assert_eq!(
+            pages,
+            [
+                vec!["AdvP3D3256".to_owned()],
+                vec![],
+                vec!["AdvPi2".to_owned()]
+            ]
+        );
+        // All of the readers here read it as the digit.
+        assert!(pdf_text(&pdf).unwrap().contains("8.9161.19"));
+        assert!(unmapped_fonts(b"%PDF-1.7 not a pdf").is_err());
     }
     use super::*;
 
