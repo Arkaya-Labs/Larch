@@ -1,0 +1,769 @@
+//! One extraction run over a set of papers (`extract`). Each paper's pages go to one worker turn
+//! that fills the form (`extract::Row`, held to its schema by a grammar, thinking off). Code
+//! checks every row against the paper (`extract::check_row`), and the sure failures go back once,
+//! in the same session, as feedback (`extract::feedback`). The model fixes a value or keeps it
+//! with a reason; code checks the second answer again, and what still fails stays on the row as
+//! a flag for the person. Nothing here changes a value the model copied: the SDs and effects
+//! after (`converted`) are code's, and say how they were made.
+
+use std::{path::Path, sync::atomic::AtomicBool};
+
+use larch::{EngineError, Finish, GenParams, Larch};
+use serde::Serialize;
+
+use super::{
+    Printed,
+    convert::sd_from_cv,
+    effect::{Arms, log_response_ratio},
+    extract::{
+        Cited, Problem, Row, SpreadType, arms, check_row, feedback, flag, named, row_schema, sd_of,
+    },
+};
+use crate::{
+    config::Thinking,
+    folio::{Doc, Rep, source},
+    parse::Family,
+    skills::{ask_docs, read_papers},
+    workers::{Answer, Workers},
+};
+
+/// What every paper's worker is told, so the workers of a run share its KV.
+pub const SYSTEM: &str = "You extract data for a meta-analysis from one paper. The user gives the \
+review's question and the paper's pages, each after a [Page N] line.
+
+Answer with a JSON list of rows, one row for each comparison of a treatment with its control that \
+the question asks for. Give a separate row for each outcome, site, year, dose and time point that \
+the paper reports separately. Answer [] when the paper reports none.
+
+For each number, give three things: value, the number exactly as the paper prints it, with all \
+its decimals (\"5.40\", not \"5.4\"); page, the N of the [Page N] line before it; and quote, a few \
+words copied exactly from that page around the number, such as its table row or its sentence.
+
+Use null for anything the paper does not print. Never compute, round or guess a value. \
+spread_type is what the paper calls its spread values: SD, SE, LSD, CV (in percent) or none. \
+treatment_n and control_n are the replicates, plots or participants behind each mean. p_value is \
+the p value or significance mark the paper prints for this comparison.";
+
+/// The most tokens one answer takes: a row with its quotes is about 300 to 400, and a field
+/// trial can have two dozen. A smaller context gives a fifth of itself (`answer_tokens`).
+pub const ANSWER_TOKENS: u32 = 12_000;
+
+/// Tokens kept for the feedback message and the chat template's turns around the prompts.
+pub const FEEDBACK_TOKENS: u32 = 2_048;
+
+/// The most tokens one answer of a run takes, after its thinking, in a context of `ctx` tokens.
+pub fn answer_tokens(ctx: u32) -> u32 {
+    ANSWER_TOKENS.min(ctx / 5)
+}
+
+/// The tokens a paper's pages may take in a context of `ctx`: the session holds the system
+/// prompt (`system` tokens), the pages, the first answer with its `thinking`, the feedback and a
+/// second answer with its thinking, and a worker's session fails rather than drop any of them.
+pub fn page_tokens(ctx: u32, system: u32, thinking: u32) -> u32 {
+    ctx.saturating_sub(system + 2 * (answer_tokens(ctx) + thinking) + FEEDBACK_TOKENS)
+}
+
+/// How a run reads its papers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    /// Send each paper's sure failures back once (`retry_for`). Off, a run shows the checks off.
+    pub feedback: bool,
+    /// Tokens each answer may think before it fills the form; 0 turns thinking off. Inkling 2
+    /// thinks in a message of its own, which the form's grammar cannot follow, so it never thinks
+    /// here.
+    pub thinking: u32,
+}
+
+/// One paper to extract from.
+#[derive(Clone, Debug)]
+pub struct Paper {
+    /// Its text by page.
+    pub doc: Doc,
+    /// For each page from the first, whether its text cannot be checked: a font with no Unicode
+    /// map prints symbols as other characters ("±" as "6"), so a value could match a wrong number.
+    pub cannot_check: Vec<bool>,
+    /// What the review extracts from it: the question, the treatment, control and outcomes.
+    pub question: String,
+}
+
+impl Paper {
+    /// The file at `file` as paper `index`, read as folio reads a file (through its extract cache
+    /// under `data_dir`), with the question it is read for. A PDF's fonts say which pages cannot
+    /// be checked; a text file's form feeds, if any, split its pages, and every page can be.
+    pub fn read(
+        data_dir: &Path,
+        file: &Path,
+        index: usize,
+        question: &str,
+        stop: &AtomicBool,
+    ) -> Result<Paper, String> {
+        let read = source::text(data_dir, file, stop, None)?;
+        let name = file.file_name().map_or_else(
+            || file.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let cannot_check = match read.rep {
+            Rep::Pdf => read_papers::unmapped_fonts(&read_papers::bytes_of(file)?)
+                .map_err(|e| format!("reading the fonts of {name}: {e}"))?
+                .iter()
+                .map(|f| !f.is_empty())
+                .collect(),
+            _ => Vec::new(),
+        };
+        Ok(Paper {
+            doc: source::doc(index, &name, &read.sha256, read.rep, read.text),
+            cannot_check,
+            question: question.to_owned(),
+        })
+    }
+}
+
+/// The numbers with a decimal point in `text`: results and tables have many, an introduction
+/// or a discussion few.
+fn decimals(text: &str) -> usize {
+    let b = text.as_bytes();
+    (1..b.len().saturating_sub(1))
+        .filter(|&i| b[i] == b'.' && b[i - 1].is_ascii_digit() && b[i + 1].is_ascii_digit())
+        .count()
+}
+
+/// Whether `text` describes a trial's design, where its replicates or arm sizes are: such a page
+/// is kept before others with as few decimals.
+fn design(text: &str) -> bool {
+    let text = text.to_lowercase();
+    [
+        "replicat",
+        "randomi",
+        "block design",
+        "plots",
+        "participants",
+        "sample size",
+    ]
+    .iter()
+    .any(|w| text.contains(w))
+}
+
+/// `doc`'s pages, each after its "[Page N]" line, within `tokens` as `count` counts them, and
+/// whether any were left out. A paper that does not fit loses its references first (its tables
+/// can follow them, so they stay when the paper fits). Then the pages with the fewest decimal
+/// numbers go, a page that describes the design (its replicates) after the others and the first
+/// page last of all. Each leaves its "[Page N]" line and a note, so the page numbers stay the
+/// PDF's. A paper still too long is cut in the middle (`read_papers::fit`), which the text says.
+pub fn pages_text(doc: &Doc, tokens: u32, count: &dyn Fn(&str) -> usize) -> (String, bool) {
+    let fits = |text: &str| count(text) <= tokens as usize;
+    let pages = |end: usize| -> Vec<&str> {
+        (doc.pages.iter().enumerate())
+            .take_while(|(i, page)| page.start < end || *i == 0)
+            .map(|(_, page)| doc.text[page.start..page.end.min(end).max(page.start)].trim())
+            .collect()
+    };
+    let render = |pages: &[&str], keep: &[bool]| {
+        let mut out = String::new();
+        for (i, (text, kept)) in pages.iter().zip(keep).enumerate() {
+            let text = match kept {
+                true => text,
+                false => "(Left out to fit: this page has few result numbers.)",
+            };
+            out.push_str(&format!("[Page {}]\n{text}\n\n", i + 1));
+        }
+        out
+    };
+    let all = pages(doc.text.len());
+    let whole = render(&all, &vec![true; all.len()]);
+    if fits(&whole) {
+        return (whole, false);
+    }
+    let pages = pages(read_papers::without_references(&doc.text).len());
+    let mut keep = vec![true; pages.len()];
+    let mut order: Vec<usize> = (1..pages.len()).collect();
+    // Pages that do not describe the design first, then the fewest decimals; of those, the
+    // longest, which frees the most.
+    order.sort_by_key(|&i| {
+        let page = pages[i];
+        (design(page), decimals(page), std::cmp::Reverse(page.len()))
+    });
+    let mut text = render(&pages, &keep);
+    for i in order.into_iter().chain([0]) {
+        if fits(&text) {
+            return (text, true);
+        }
+        keep[i] = false;
+        text = render(&pages, &keep);
+    }
+    // `fit` counts 4 bytes a token; a page of numbers tokenizes near 2 (36 KB of a field trial
+    // took 22.7K tokens), so it gets half the tokens.
+    // ponytail: cut by tokens if a dev-set paper has a page that alone is over the budget
+    (
+        read_papers::fit(&render(&pages, &vec![true; pages.len()]), tokens / 2).0,
+        true,
+    )
+}
+
+/// The user turn for `paper`, within `tokens` as `count` counts them, and whether pages were left
+/// out.
+pub fn prompt(paper: &Paper, tokens: u32, count: &dyn Fn(&str) -> usize) -> (String, bool) {
+    let question = format!("Question: {}\n\n", paper.question.trim());
+    let left = (tokens as usize).saturating_sub(count(&question)) as u32;
+    let (pages, cut) = pages_text(&paper.doc, left, count);
+    (format!("{question}{pages}"), cut)
+}
+
+/// The rows of an answer, or why it gives none.
+fn rows_of(a: &Answer) -> Result<Vec<Row>, String> {
+    ask_docs::parse_list::<Row>(&a.text, matches!(a.finish, Finish::Length))
+        .map_err(|e| e.to_string())
+}
+
+/// What the run made of one paper.
+#[derive(Clone, Debug, Serialize)]
+pub struct Extracted {
+    /// The paper's file name.
+    pub paper: String,
+    /// Whether its pages were cut to fit the prompt.
+    pub cut: bool,
+    /// The first answer's rows, or why they could not be read.
+    pub first: Result<Vec<Row>, String>,
+    /// Each first row's problems.
+    pub first_problems: Vec<Vec<Problem>>,
+    /// What went back to the model after the first answer, if anything did.
+    pub feedback: Option<String>,
+    /// The final rows: the second answer's when it was read, else the first's.
+    pub rows: Vec<Row>,
+    /// Each final row's problems, sure and soft: what the person sees flagged.
+    pub problems: Vec<Vec<Problem>>,
+    /// Why the second answer was not used, or why the paper has no answer.
+    pub error: Option<String>,
+    /// Prompt tokens over both turns.
+    pub prompt_tokens: u32,
+    /// Generated tokens over both turns.
+    pub generated_tokens: u32,
+}
+
+/// The feedback for an answer to `paper`: a reply that cannot be read gets its parse error, and
+/// rows get their sure failures (`extract::feedback`); `None` when nothing failed.
+pub fn retry_for(paper: &Paper, a: &Answer) -> Option<String> {
+    match rows_of(a) {
+        Err(e) => Some(format!(
+            "Your answer could not be read as a list of rows: {e}. Give the whole list of rows \
+             again."
+        )),
+        Ok(rows) => {
+            let problems: Vec<_> = (rows.iter())
+                .map(|r| check_row(r, &paper.doc, &paper.cannot_check))
+                .collect();
+            feedback(&rows, &problems)
+        }
+    }
+}
+
+/// Extracts rows from each of `papers`: one worker turn each, and at most one feedback turn.
+/// `family` and `namespace` are the model's, for the parameters (greedy and seeded; a worker's
+/// with thinking off, an answer's with a thinking budget).
+pub fn extract(
+    larch: &Larch,
+    workers: &Workers,
+    (family, namespace): (Option<Family>, u64),
+    papers: &[Paper],
+    options: Options,
+    stop: &AtomicBool,
+) -> Result<Vec<Extracted>, larch::api::GrammarError> {
+    let ctx = larch.deployment().ctx_max;
+    let answer = answer_tokens(ctx);
+    let mut grammar = ask_docs::list_grammar(&row_schema())?;
+    let thinking = match family {
+        Some(Family::Inkling) => 0,
+        _ => options.thinking,
+    };
+    let p = match thinking {
+        0 => GenParams {
+            max_tokens: answer,
+            ..ask_docs::params(family, namespace)
+        },
+        budget => {
+            // The form starts after the think block; a grammar from the first token would forbid it.
+            grammar.trigger = Some("</think>".into());
+            let thinking = Thinking {
+                budget,
+                answer_max_tokens: answer,
+            };
+            ask_docs::answer_params(family, thinking, namespace)
+        }
+    };
+    let p = GenParams {
+        grammar: Some(grammar),
+        ..p
+    };
+    let count = |text: &str| larch.token_ids(text).len();
+    let pages = page_tokens(ctx, count(SYSTEM) as u32, thinking);
+    let (prompts, cuts): (Vec<_>, Vec<_>) = papers.iter().map(|x| prompt(x, pages, &count)).unzip();
+    let tasks: Vec<_> = (papers.iter())
+        .map(|x| format!("Extracting data from {}", x.doc.name))
+        .collect();
+    let retry = |i: usize, a: &Answer| {
+        (options.feedback)
+            .then(|| retry_for(&papers[i], a))
+            .flatten()
+    };
+    let replies =
+        workers.run_helpers_indexed(larch, SYSTEM, &prompts, &tasks, &p, retry, |_, _| {}, stop);
+    Ok((papers.iter().zip(cuts).zip(replies))
+        .map(|((paper, cut), (answers, error))| judged(paper, cut, &answers, error))
+        .collect())
+}
+
+/// One paper's `Extracted` from its answers: the first, and the one after feedback if any.
+/// `cut` says its pages were left out to fit; `error` is the engine's, if a turn failed.
+pub fn judged(
+    paper: &Paper,
+    cut: bool,
+    answers: &[Answer],
+    error: Option<EngineError>,
+) -> Extracted {
+    let check = |rows: &[Row]| -> Vec<Vec<Problem>> {
+        (rows.iter())
+            .map(|r| check_row(r, &paper.doc, &paper.cannot_check))
+            .collect()
+    };
+    let first = answers.first().map_or_else(
+        || Err(error.as_ref().map_or("no answer".into(), |e| e.to_string())),
+        rows_of,
+    );
+    let first_rows = first.as_ref().map_or(&[][..], Vec::as_slice);
+    let first_problems = check(first_rows);
+    let sent = (answers.len() > 1)
+        .then(|| answers.first().and_then(|a| retry_for(paper, a)))
+        .flatten();
+    let (rows, error) = match (answers.get(1).map(rows_of), &first) {
+        // The first answer could not be read, so the second is the whole list.
+        (Some(Ok(rows)), Err(_)) => (rows, error.map(|e| e.to_string())),
+        // The named rows alone, in their order: each takes its row's place.
+        (Some(Ok(again)), Ok(_)) => {
+            let named = named(&first_problems);
+            match again.len() == named.len() {
+                true => {
+                    let mut rows = first_rows.to_vec();
+                    for (i, row) in named.into_iter().zip(again) {
+                        rows[i] = row;
+                    }
+                    (rows, error.map(|e| e.to_string()))
+                }
+                false => (
+                    first_rows.to_vec(),
+                    Some(format!(
+                        "after feedback the model gave {} rows for the {} named, so the first \
+                         answer's rows are kept",
+                        again.len(),
+                        named.len()
+                    )),
+                ),
+            }
+        }
+        (Some(Err(e)), _) => (
+            first_rows.to_vec(),
+            Some(format!("the answer after feedback could not be read: {e}")),
+        ),
+        (None, _) => (first_rows.to_vec(), error.map(|e| e.to_string())),
+    };
+    let problems = check(&rows);
+    let sum = |f: fn(&Answer) -> u32| answers.iter().map(f).sum();
+    Extracted {
+        paper: paper.doc.name.clone(),
+        cut,
+        first,
+        first_problems,
+        feedback: sent,
+        rows,
+        problems,
+        error,
+        prompt_tokens: sum(|a| a.usage.prompt_tokens),
+        generated_tokens: sum(|a| a.usage.completion_tokens),
+    }
+}
+
+/// A row's numbers as code makes them for pooling: the means, SDs and replicates, how each SD was
+/// made, and the log response ratio with its variance when both means are positive.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Converted {
+    /// Treatment mean, SD and replicates.
+    pub treatment: (f64, f64, f64),
+    /// Control mean, SD and replicates.
+    pub control: (f64, f64, f64),
+    /// How the SDs were made: "SD" as printed, "SE x sqrt(n)", or "CV x mean".
+    pub sd_from: &'static str,
+    /// ln(treatment / control), bias-corrected as metafor's ROM, and its variance.
+    pub lnrr: Option<(f64, f64)>,
+}
+
+/// `row`'s numbers for pooling, or why it has none: a row with an LSD or no spread needs an SD
+/// filled in from the other studies, which is not built yet.
+// ponytail: LSD rows need the error df and no-spread rows a pooled CV (convert.rs has both); add
+// them when the crop dev set shows how many rows lack an SD
+pub fn converted(row: &Row) -> Result<Converted, &'static str> {
+    let (m1, sd1, n1, m2, sd2, n2, sd_from) = match row.spread_type {
+        SpreadType::Sd | SpreadType::Se => {
+            let (t, c) = arms(row).ok_or("a mean, spread or count is missing or not a number")?;
+            let from = match row.spread_type {
+                SpreadType::Sd => "SD",
+                _ => "SE x sqrt(n)",
+            };
+            (
+                t.mean.value,
+                sd_of(&t),
+                t.n,
+                c.mean.value,
+                sd_of(&c),
+                c.n,
+                from,
+            )
+        }
+        SpreadType::Cv => {
+            let num = |c: &Option<Cited>| {
+                c.as_ref()
+                    .and_then(|c| Printed::parse(c.value.trim()))
+                    .map(|p| p.value)
+            };
+            let get = |m, s, n| -> Option<(f64, f64, f64)> {
+                let (m, cv, n) = (num(m)?, num(s)?, num(n)?);
+                Some((m, sd_from_cv(cv, m).ok()?, n))
+            };
+            let (t, c) = (
+                get(&row.treatment_mean, &row.treatment_spread, &row.treatment_n),
+                get(&row.control_mean, &row.control_spread, &row.control_n),
+            );
+            let ((m1, sd1, n1), (m2, sd2, n2)) = t
+                .zip(c)
+                .ok_or("a mean, CV or count is missing or not a number")?;
+            (m1, sd1, n1, m2, sd2, n2, "CV x mean")
+        }
+        SpreadType::Lsd => return Err("the paper gives an LSD, which needs the error df"),
+        SpreadType::None => return Err("the paper prints no spread"),
+    };
+    let lnrr = log_response_ratio(&Arms {
+        m1,
+        sd1,
+        n1,
+        m2,
+        sd2,
+        n2,
+    })
+    .ok()
+    .map(|e| (e.yi, e.vi));
+    Ok(Converted {
+        treatment: (m1, sd1, n1),
+        control: (m2, sd2, n2),
+        sd_from,
+        lnrr,
+    })
+}
+
+/// The CSV a spreadsheet opens: one line per final row of `papers`, with its numbers as printed,
+/// code's conversions, and its flags.
+pub fn csv(papers: &[Extracted]) -> String {
+    let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let value = |c: &Option<Cited>| c.as_ref().map_or("", |c| c.value.as_str()).to_owned();
+    let mut out = String::from(
+        "paper,treatment,control,outcome,site,year,unit,spread_type,treatment_mean,\
+         treatment_spread,treatment_n,control_mean,control_spread,control_n,p_value,treatment_sd,\
+         control_sd,sd_from,lnrr,lnrr_variance,flags,note\n",
+    );
+    for x in papers {
+        for (row, problems) in x.rows.iter().zip(&x.problems) {
+            let c = converted(row);
+            let (sd1, sd2, from, yi, vi) = match &c {
+                Ok(c) => (
+                    c.treatment.1.to_string(),
+                    c.control.1.to_string(),
+                    c.sd_from.to_owned(),
+                    c.lnrr.map_or(String::new(), |l| l.0.to_string()),
+                    c.lnrr.map_or(String::new(), |l| l.1.to_string()),
+                ),
+                Err(why) => (
+                    String::new(),
+                    String::new(),
+                    (*why).to_owned(),
+                    String::new(),
+                    String::new(),
+                ),
+            };
+            let flags: Vec<_> = problems.iter().map(flag).collect();
+            let spread = serde_json::to_value(row.spread_type)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            let fields = [
+                x.paper.clone(),
+                row.treatment.clone(),
+                row.control.clone(),
+                row.outcome.clone(),
+                row.site.clone().unwrap_or_default(),
+                row.year.clone().unwrap_or_default(),
+                row.unit.clone().unwrap_or_default(),
+                spread,
+                value(&row.treatment_mean),
+                value(&row.treatment_spread),
+                value(&row.treatment_n),
+                value(&row.control_mean),
+                value(&row.control_spread),
+                value(&row.control_n),
+                value(&row.p_value),
+                sd1,
+                sd2,
+                from,
+                yi,
+                vi,
+                flags.join("; "),
+                row.note.clone().unwrap_or_default(),
+            ];
+            let line: Vec<_> = fields.iter().map(|f| quote(f)).collect();
+            out.push_str(&line.join(","));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use larch::{Timings, Usage};
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::folio::Rep;
+
+    /// A three-page paper: methods, a results table, and references.
+    fn paper() -> Paper {
+        let methods = "Materials and methods. Each treatment had four replicate plots, laid out \
+                       in randomized complete blocks at one site in 2021.\n";
+        let results = "Table 2. Grain yield (t ha-1). Values are means \u{b1} SE (n = 4).\n\
+                       Control 4.87 \u{b1} 0.28 b\nKelpak 5.42 \u{b1} 0.31 a\np = 0.23\n";
+        let refs = "References\n1. A. Smith. 2001.\n";
+        let text = format!("{methods}\u{c}{results}\u{c}{refs}\u{c}");
+        Paper {
+            doc: source::doc(0, "trial.pdf", "", Rep::Pdf, text),
+            cannot_check: vec![],
+            question: "Biostimulant vs untreated control: grain yield.".into(),
+        }
+    }
+
+    fn cited(value: &str, page: u32, quote: &str) -> Value {
+        json!({"value": value, "page": page, "quote": quote})
+    }
+
+    /// The table's row as a model gives it, with the treatment mean as `mean`.
+    fn row(mean: &str) -> Value {
+        json!({
+            "treatment": "Kelpak", "control": "Control", "outcome": "grain yield",
+            "site": null, "year": "2021", "unit": "t ha-1", "spread_type": "SE",
+            "treatment_mean": cited(mean, 2, "Kelpak 5.42 \u{b1} 0.31 a"),
+            "treatment_spread": cited("0.31", 2, "Kelpak 5.42 \u{b1} 0.31 a"),
+            "treatment_n": cited("4", 2, "(n = 4)"),
+            "control_mean": cited("4.87", 2, "Control 4.87 \u{b1} 0.28 b"),
+            "control_spread": cited("0.28", 2, "Control 4.87 \u{b1} 0.28 b"),
+            "control_n": cited("4", 2, "(n = 4)"),
+            "p_value": cited("0.23", 2, "p = 0.23"),
+            "note": null
+        })
+    }
+
+    fn answer(text: &str) -> Answer {
+        Answer {
+            session: 1,
+            text: text.into(),
+            finish: Finish::Eos,
+            usage: Usage {
+                prompt_tokens: 100,
+                completion_tokens: 50,
+                cached_tokens: 0,
+            },
+            timings: Timings::default(),
+            thinking: None,
+        }
+    }
+
+    #[test]
+    fn pages_are_numbered_from_one_and_references_go_only_when_too_long() {
+        let bytes = |t: &str| t.len() / 4;
+        let p = paper();
+        let (text, cut) = pages_text(&p.doc, 10_000, &bytes);
+        assert!(!cut);
+        assert!(
+            text.starts_with("[Page 1]\nMaterials and methods."),
+            "{text}"
+        );
+        assert!(text.contains("[Page 2]\nTable 2. Grain yield"), "{text}");
+        assert!(text.contains("[Page 3]\nReferences"), "{text}");
+        // Too long for the budget: the references go first.
+        let short = (bytes(&text) - 5) as u32;
+        let (text, cut) = pages_text(&p.doc, short, &bytes);
+        assert!(cut);
+        assert!(!text.contains("A. Smith"), "{text}");
+        assert!(text.contains("Kelpak 5.42"), "{text}");
+        let (prompt, _) = prompt(&p, 10_000, &bytes);
+        assert!(prompt.starts_with("Question: Biostimulant vs untreated control"));
+    }
+
+    #[test]
+    fn the_pages_with_fewest_results_go_next() {
+        let bytes = |t: &str| t.len() / 4;
+        let intro = "Introduction. Biostimulants are used more and more. ".repeat(20);
+        let text = format!(
+            "Title and abstract: yield rose 9.1%.\n\u{c}{intro}\n\u{c}Table 2. Yield 5.42 \u{b1} 0.31 \
+             and 4.87 \u{b1} 0.28.\n\u{c}Methods: four replicates.\n\u{c}References\n1. A. Smith. \
+             2001.\n\u{c}"
+        );
+        let doc = source::doc(0, "t.pdf", "", Rep::Pdf, text);
+        let (all, _) = pages_text(&doc, 100_000, &bytes);
+        let (text, cut) = pages_text(&doc, (bytes(&all) - intro.len() / 4 + 30) as u32, &bytes);
+        assert!(cut);
+        assert!(
+            text.contains("[Page 2]\n(Left out to fit: this page has few result numbers.)"),
+            "{text}"
+        );
+        for kept in ["[Page 1]\nTitle", "[Page 3]\nTable 2", "[Page 4]\nMethods"] {
+            assert!(text.contains(kept), "{kept}: {text}");
+        }
+        assert!(
+            !text.contains("A. Smith") && !text.contains("[Page 5]"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_context_holds_two_answers_with_their_thinking() {
+        let answer = answer_tokens(32_768);
+        assert_eq!(answer, 6_553);
+        assert_eq!(
+            page_tokens(32_768, 300, 0),
+            32_768 - 300 - 2 * answer - FEEDBACK_TOKENS
+        );
+        assert_eq!(
+            page_tokens(32_768, 300, 0) - page_tokens(32_768, 300, 2_048),
+            4_096
+        );
+        assert_eq!(answer_tokens(131_072), ANSWER_TOKENS);
+        assert_eq!(page_tokens(4_096, 300, 4_096), 0);
+    }
+
+    #[test]
+    fn a_right_answer_gets_no_feedback() {
+        let text = serde_json::to_string(&json!([row("5.42")])).unwrap();
+        assert_eq!(retry_for(&paper(), &answer(&text)), None);
+    }
+
+    #[test]
+    fn a_mistyped_value_gets_feedback_with_its_place() {
+        let text = serde_json::to_string(&json!([row("5.24")])).unwrap();
+        let fb = retry_for(&paper(), &answer(&text)).expect("feedback");
+        assert!(fb.contains("Row 1 (Kelpak vs Control, 2021)"), "{fb}");
+        assert!(
+            fb.contains("treatment_mean \"5.24\" is not in your quote on page 2"),
+            "{fb}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_answer_gets_its_parse_error() {
+        let fb = retry_for(&paper(), &answer("[{\"treatment\": 3}]")).expect("feedback");
+        assert!(fb.starts_with("Your answer could not be read"), "{fb}");
+    }
+
+    #[test]
+    fn judged_keeps_both_answers_and_checks_the_second() {
+        let p = paper();
+        let mut other = row("5.42");
+        other["outcome"] = json!("straw yield");
+        let wrong = serde_json::to_string(&json!([other, row("5.24")])).unwrap();
+        // The feedback names only the second row, and the second answer gives it alone.
+        let right = serde_json::to_string(&json!([row("5.42")])).unwrap();
+        let x = judged(&p, false, &[answer(&wrong), answer(&right)], None);
+        let fb = x.feedback.as_deref().unwrap();
+        assert!(
+            fb.contains("only these 1 rows, in this order: Row 2."),
+            "{fb}"
+        );
+        assert!(x.first_problems[1].iter().any(Problem::sure));
+        assert!(
+            !x.problems.iter().flatten().any(Problem::sure),
+            "{:?}",
+            x.problems
+        );
+        assert_eq!(x.rows.len(), 2);
+        assert_eq!(x.rows[0].outcome, "straw yield");
+        assert_eq!(x.rows[1].treatment_mean.as_ref().unwrap().value, "5.42");
+        assert_eq!((x.prompt_tokens, x.generated_tokens), (200, 100));
+        // A second answer of another length keeps the first's rows, and says so.
+        let two = serde_json::to_string(&json!([row("5.42"), row("5.42")])).unwrap();
+        let x = judged(&p, false, &[answer(&wrong), answer(&two)], None);
+        assert_eq!(x.rows[1].treatment_mean.as_ref().unwrap().value, "5.24");
+        assert!(
+            x.error
+                .is_some_and(|e| e.contains("gave 2 rows for the 1 named"))
+        );
+        // A second answer that cannot be read keeps the first's rows, and says so.
+        let x = judged(&p, false, &[answer(&wrong), answer("[{")], None);
+        assert_eq!(x.rows[1].treatment_mean.as_ref().unwrap().value, "5.24");
+        assert!(x.error.is_some_and(|e| e.contains("after feedback")));
+        // A first answer that could not be read: the second is the whole list.
+        let x = judged(&p, false, &[answer("[{"), answer(&right)], None);
+        assert_eq!(x.rows.len(), 1);
+        // No answer at all.
+        let x = judged(&p, false, &[], Some(EngineError::Cancelled));
+        assert!(x.first.is_err() && x.rows.is_empty());
+    }
+
+    #[test]
+    fn conversions_say_how_the_sd_was_made() {
+        let r: Row = serde_json::from_value(row("5.42")).unwrap();
+        let c = converted(&r).unwrap();
+        assert_eq!(c.sd_from, "SE x sqrt(n)");
+        assert!((c.treatment.1 - 0.62).abs() < 1e-12 && (c.control.1 - 0.56).abs() < 1e-12);
+        // ln(5.42 / 4.87) + (0.62²/(4·5.42²) − 0.56²/(4·4.87²)) / 2, as metafor's ROM.
+        let (r1, r2) = (
+            0.62f64.powi(2) / (4.0 * 5.42f64.powi(2)),
+            0.56f64.powi(2) / (4.0 * 4.87f64.powi(2)),
+        );
+        let (yi, vi) = c.lnrr.unwrap();
+        assert!((yi - ((5.42f64 / 4.87).ln() + (r1 - r2) / 2.0)).abs() < 1e-15);
+        assert!((vi - (r1 + r2)).abs() < 1e-15);
+        let mut cv = r.clone();
+        cv.spread_type = SpreadType::Cv;
+        cv.treatment_spread.as_mut().unwrap().value = "10".into();
+        cv.control_spread.as_mut().unwrap().value = "10".into();
+        let c = converted(&cv).unwrap();
+        assert_eq!(c.sd_from, "CV x mean");
+        assert!((c.treatment.1 - 0.542).abs() < 1e-12);
+        let mut lsd = r.clone();
+        lsd.spread_type = SpreadType::Lsd;
+        assert!(converted(&lsd).is_err());
+        let mut missing = r;
+        missing.control_n = None;
+        assert!(converted(&missing).is_err());
+    }
+
+    #[test]
+    fn the_csv_quotes_every_field_and_carries_the_flags() {
+        let p = paper();
+        let wrong = serde_json::to_string(&json!([row("5.24")])).unwrap();
+        let mut x = judged(&p, false, &[answer(&wrong)], None);
+        x.rows[0].note = Some("said \"5.24\"".into());
+        let csv = csv(&[x]);
+        let mut lines = csv.lines();
+        assert!(
+            lines
+                .next()
+                .unwrap()
+                .starts_with("paper,treatment,control,outcome")
+        );
+        let line = lines.next().unwrap();
+        assert!(
+            line.starts_with("\"trial.pdf\",\"Kelpak\",\"Control\""),
+            "{line}"
+        );
+        assert!(
+            line.contains("treatment_mean 5.24 (page 2) is not in its quote"),
+            "{line}"
+        );
+        assert!(line.contains("\"said \"\"5.24\"\"\""), "{line}");
+        assert_eq!(lines.next(), None);
+    }
+}

@@ -1,0 +1,838 @@
+//! Runs the meta-analysis extraction (`meta_analysis::run`) on a development set and scores a
+//! model's rows twice against values people extracted: with the checks off (the first answers,
+//! shown with no flags) and on (after one feedback round, with what still fails flagged). It also
+//! counts which of the first answers' real errors the checks caught, so the dev set shows where
+//! a model's errors are and whether the checks see them.
+//!
+//! With `--text clean` each paper is read from the publisher's own text instead of its PDF (a
+//! text file whose form feeds split it into parts), so a value that is right from the clean text
+//! and wrong from the PDF is pinned on the PDF reading. For a part whose gold compares log
+//! ratios, the run also pools every row the model gave and every gold row (REML, as metafor's
+//! default), so a reader sees how far the errors move the pooled result.
+//!
+//! The set is a JSON-lines manifest kept out of the repository, because its papers and values
+//! are other people's. Each line is {"paper", "pdf", "clean", "question", "gold": [row, ...]},
+//! where a
+//! gold row has treatment, control, outcome, "compare" ("values": means, SDs and counts; or
+//! "lnrr": ln(treatment / control) and counts, for a gold set whose units were converted) and
+//! t_mean, t_sd, t_n, c_mean, c_sd, c_n (null where unknown).
+//!
+//! usage: meta_extract <manifest.jsonl> --model <gguf> [--out <dir>] [--limit <papers>]
+//!        [--skip <papers>] [--part <name>] [--text pdf|clean] [--max-context <tokens>]
+//!        [--workers <n>] [--gpu] [--thinking <tokens>] [--set <knob=value>]... [--serve <url>]
+//!        [--seed <n>]
+//!
+//! On the CPU, `--set prefill_chunk_tokens=128` keeps each prompt step under the engine's 60 s
+//! step limit on a small machine.
+//!
+//! With `--serve <url>` the model turns go to a running `larch serve` instead (its
+//! /v1/chat/completions, one paper at a time), so a run uses that server's build and memory
+//! settings; `--model` then only gives the tokenizer that sizes each prompt, and `--max-context`
+//! must be the server's. Thinking off, each turn is greedy and held to the form by
+//! `response_format`. With any `--thinking`, the server ignores a thinking budget and renders a
+//! JSON answer with thinking off, so the turn asks for thinking (`enable_thinking`) with no
+//! `response_format`, samples as the model card says for thinking (seeded with `--seed`), may
+//! take what the context leaves (at most 16,000 tokens), and is read as the in-process run reads
+//! it. Both arms read the same pages.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::BufReader,
+    path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, bail};
+use larch::{Finish, Timings, Usage};
+use larch_agent::{
+    meta_analysis::{
+        Printed,
+        effect::{Arms, Effect, log_response_ratio},
+        extract::{Problem, Row, row_schema},
+        pool::{Pooled, Tau2, Test, random_effects},
+        run::{self, Extracted, Paper},
+    },
+    workers::{Answer, Workers},
+};
+use larch_model::{
+    Tokenizer,
+    gguf::{Gguf, Value},
+};
+use serde::{Deserialize, Serialize};
+
+/// One row of values people extracted.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Gold {
+    treatment: String,
+    control: String,
+    outcome: String,
+    compare: Compare,
+    t_mean: Option<f64>,
+    t_sd: Option<f64>,
+    t_n: Option<f64>,
+    c_mean: Option<f64>,
+    c_sd: Option<f64>,
+    c_n: Option<f64>,
+}
+
+/// What a gold row's numbers can be compared on.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Compare {
+    /// Means, SDs and counts as the paper gives them (SDs as code converts them).
+    Values,
+    /// ln(treatment mean / control mean) and the counts.
+    Lnrr,
+}
+
+/// One manifest line.
+#[derive(Debug, Deserialize)]
+struct Line {
+    #[serde(default)]
+    part: String,
+    paper: String,
+    pdf: PathBuf,
+    #[serde(default)]
+    clean: Option<PathBuf>,
+    question: String,
+    gold: Vec<Gold>,
+}
+
+/// A field of a gold row as a model row gives it: right, wrong, or not given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+enum Mark {
+    Right,
+    Wrong,
+    Missing,
+}
+
+/// How close a number must be to count as the gold one: a mean within half a percent (the
+/// gold's own rounding), an SD within 2% (gold SDs are often back-calculated from an SE or a CI),
+/// a log ratio within 0.01.
+const MEAN_TOL: f64 = 0.005;
+const SD_TOL: f64 = 0.02;
+const LNRR_TOL: f64 = 0.01;
+
+fn near(got: Option<f64>, want: f64, rel: f64) -> Mark {
+    match got {
+        None => Mark::Missing,
+        Some(g) if (g - want).abs() <= rel * want.abs().max(1e-9) => Mark::Right,
+        Some(_) => Mark::Wrong,
+    }
+}
+
+/// A cited value as a number, when it is one.
+fn num(c: &Option<larch_agent::meta_analysis::extract::Cited>) -> Option<f64> {
+    c.as_ref()
+        .and_then(|c| Printed::parse(c.value.trim()))
+        .map(|p| p.value)
+}
+
+/// Each scored field of `gold` as `row` gives it, by name.
+fn marks(gold: &Gold, row: &Row) -> Vec<(&'static str, Mark)> {
+    let converted = run::converted(row).ok();
+    let mut out = Vec::new();
+    let mut count = |name, want: Option<f64>, got: Option<f64>| {
+        if let Some(w) = want {
+            out.push((name, near(got, w, 1e-9)));
+        }
+    };
+    count("t_n", gold.t_n, num(&row.treatment_n));
+    count("c_n", gold.c_n, num(&row.control_n));
+    match gold.compare {
+        Compare::Values => {
+            let fields = [
+                ("t_mean", gold.t_mean, num(&row.treatment_mean), MEAN_TOL),
+                ("c_mean", gold.c_mean, num(&row.control_mean), MEAN_TOL),
+                ("t_sd", gold.t_sd, converted.map(|c| c.treatment.1), SD_TOL),
+                ("c_sd", gold.c_sd, converted.map(|c| c.control.1), SD_TOL),
+            ];
+            for (name, want, got, tol) in fields {
+                if let Some(w) = want {
+                    out.push((name, near(got, w, tol)));
+                }
+            }
+        }
+        Compare::Lnrr => {
+            if let (Some(t), Some(c)) = (gold.t_mean, gold.c_mean)
+                && t > 0.0
+                && c > 0.0
+            {
+                let got = num(&row.treatment_mean)
+                    .zip(num(&row.control_mean))
+                    .filter(|&(t, c)| t > 0.0 && c > 0.0)
+                    .map(|(t, c)| (t / c).ln());
+                let want = (t / c).ln();
+                out.push((
+                    "lnrr",
+                    match got {
+                        None => Mark::Missing,
+                        Some(g) if (g - want).abs() <= LNRR_TOL => Mark::Right,
+                        Some(_) => Mark::Wrong,
+                    },
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// The words of `text` worth matching on: lower case, letters and digits, three or more long.
+fn words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// For each gold row, the model row it is scored against (each used once): the one with the
+/// most right fields, then the most shared words of outcome, treatment and control. A gold row
+/// with no right field and no shared word has none.
+fn matched(gold: &[Gold], rows: &[Row]) -> Vec<Option<usize>> {
+    let mut used = vec![false; rows.len()];
+    gold.iter()
+        .map(|g| {
+            let want = words(&format!("{} {} {}", g.outcome, g.treatment, g.control));
+            let best = (0..rows.len())
+                .filter(|&i| !used[i])
+                .map(|i| {
+                    let r = &rows[i];
+                    let right = marks(g, r).iter().filter(|m| m.1 == Mark::Right).count();
+                    let have = words(&format!("{} {} {}", r.outcome, r.treatment, r.control));
+                    let shared = want.iter().filter(|w| have.contains(w)).count();
+                    (right, shared, i)
+                })
+                .filter(|&(right, shared, _)| right > 0 || shared > 0)
+                .max_by_key(|&(right, shared, i)| (right, shared, std::cmp::Reverse(i)));
+            best.map(|(_, _, i)| {
+                used[i] = true;
+                i
+            })
+        })
+        .collect()
+}
+
+/// Counts over fields, for one paper or a whole run.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+struct Tally {
+    /// Gold fields scored.
+    fields: usize,
+    /// Right in the first answer (checks off).
+    right_off: usize,
+    /// Wrong in the first answer: every one reaches the person unflagged with checks off.
+    wrong_off: usize,
+    /// Of those, on a row a sure check failed on: the errors the checks saw.
+    wrong_off_caught: usize,
+    /// Right in the first answer, on a row a sure check failed on: false alarms.
+    right_off_alarmed: usize,
+    /// Right after feedback (checks on).
+    right_on: usize,
+    /// Wrong after feedback.
+    wrong_on: usize,
+    /// Of those, on a row with no flag: what the person would trust and is wrong.
+    wrong_on_unflagged: usize,
+    /// Right after feedback, on a flagged row: what flags cost the person.
+    right_on_flagged: usize,
+    /// Rows the model gave, first answer and final.
+    rows_first: usize,
+    rows_final: usize,
+    /// Rows with at least one sure problem, first answer and final.
+    sure_first: usize,
+    sure_final: usize,
+}
+
+impl Tally {
+    fn add(&mut self, b: &Tally) {
+        self.fields += b.fields;
+        self.right_off += b.right_off;
+        self.wrong_off += b.wrong_off;
+        self.wrong_off_caught += b.wrong_off_caught;
+        self.right_off_alarmed += b.right_off_alarmed;
+        self.right_on += b.right_on;
+        self.wrong_on += b.wrong_on;
+        self.wrong_on_unflagged += b.wrong_on_unflagged;
+        self.right_on_flagged += b.right_on_flagged;
+        self.rows_first += b.rows_first;
+        self.rows_final += b.rows_final;
+        self.sure_first += b.sure_first;
+        self.sure_final += b.sure_final;
+    }
+}
+
+/// One gold field as a model row gave it.
+#[derive(Clone, Copy, Debug, Serialize)]
+struct Scored {
+    /// The gold row, from 0.
+    gold: usize,
+    /// The model row it was matched with.
+    row: Option<usize>,
+    field: &'static str,
+    mark: Mark,
+    /// The row had a sure problem.
+    sure: bool,
+    /// The row had any flag.
+    flagged: bool,
+}
+
+/// The scored fields of `gold` against `rows` and their problems: for each gold field, its mark
+/// and whether its row had a sure problem (`sure`) or any flag (`flagged`).
+fn scored(gold: &[Gold], rows: &[Row], problems: &[Vec<Problem>]) -> Vec<Scored> {
+    let blank = Row {
+        treatment: String::new(),
+        control: String::new(),
+        outcome: String::new(),
+        site: None,
+        year: None,
+        unit: None,
+        spread_type: larch_agent::meta_analysis::extract::SpreadType::None,
+        treatment_mean: None,
+        treatment_spread: None,
+        treatment_n: None,
+        control_mean: None,
+        control_spread: None,
+        control_n: None,
+        p_value: None,
+        note: None,
+    };
+    let mut out = Vec::new();
+    for (j, (g, at)) in gold.iter().zip(matched(gold, rows)).enumerate() {
+        let (row, sure, flagged) = match at {
+            Some(i) => (
+                &rows[i],
+                problems[i].iter().any(Problem::sure),
+                !problems[i].is_empty(),
+            ),
+            None => (&blank, false, false),
+        };
+        out.extend(marks(g, row).into_iter().map(|(field, mark)| Scored {
+            gold: j,
+            row: at,
+            field,
+            mark,
+            sure,
+            flagged,
+        }));
+    }
+    out
+}
+
+fn tally(off: &[Scored], on: &[Scored], x: &Extracted) -> Tally {
+    let first = x.first.as_deref().unwrap_or(&[]);
+    let mut t = Tally {
+        fields: off.len(),
+        rows_first: first.len(),
+        rows_final: x.rows.len(),
+        sure_first: x
+            .first_problems
+            .iter()
+            .filter(|p| p.iter().any(Problem::sure))
+            .count(),
+        sure_final: x
+            .problems
+            .iter()
+            .filter(|p| p.iter().any(Problem::sure))
+            .count(),
+        ..Tally::default()
+    };
+    for &Scored { mark, sure, .. } in off {
+        match mark {
+            Mark::Right => {
+                t.right_off += 1;
+                t.right_off_alarmed += usize::from(sure);
+            }
+            Mark::Wrong => {
+                t.wrong_off += 1;
+                t.wrong_off_caught += usize::from(sure);
+            }
+            Mark::Missing => {}
+        }
+    }
+    for &Scored { mark, flagged, .. } in on {
+        match mark {
+            Mark::Right => {
+                t.right_on += 1;
+                t.right_on_flagged += usize::from(flagged);
+            }
+            Mark::Wrong => {
+                t.wrong_on += 1;
+                t.wrong_on_unflagged += usize::from(!flagged);
+            }
+            Mark::Missing => {}
+        }
+    }
+    t
+}
+
+fn pct(n: usize, d: usize) -> String {
+    match d {
+        0 => "-".into(),
+        d => format!("{:.1}%", 100.0 * n as f64 / d as f64),
+    }
+}
+
+fn summary(name: &str, t: &Tally) -> String {
+    format!(
+        "{name}: {} gold fields, {} rows given (final {})\n\
+         checks off: right {} ({}), wrong {} ({}), all unflagged\n\
+         checks on:  right {} ({}), wrong {} ({}), wrong and unflagged {} ({}), right but \
+         flagged {}\n\
+         first answers: the checks saw {} of {} wrong fields ({}), and raised {} false alarms \
+         on {} right fields ({})\n",
+        t.fields,
+        t.rows_first,
+        t.rows_final,
+        t.right_off,
+        pct(t.right_off, t.fields),
+        t.wrong_off,
+        pct(t.wrong_off, t.fields),
+        t.right_on,
+        pct(t.right_on, t.fields),
+        t.wrong_on,
+        pct(t.wrong_on, t.fields),
+        t.wrong_on_unflagged,
+        pct(t.wrong_on_unflagged, t.fields),
+        t.right_on_flagged,
+        t.wrong_off_caught,
+        t.wrong_off,
+        pct(t.wrong_off_caught, t.wrong_off),
+        t.right_off_alarmed,
+        t.right_off,
+        pct(t.right_off_alarmed, t.right_off),
+    )
+}
+
+/// A log response ratio, when both means are positive and its variance is.
+fn lnrr(arms: Arms) -> Option<Effect> {
+    log_response_ratio(&arms)
+        .ok()
+        .filter(|e| e.yi.is_finite() && e.vi.is_finite() && e.vi > 0.0)
+}
+
+/// The pooled log response ratio of `effects` (REML, z test: metafor's defaults), as a line.
+fn pooled_line(name: &str, effects: &[Effect]) -> String {
+    let p: Result<Pooled, _> = random_effects(effects, Tau2::Reml, Test::Wald, 0.95);
+    match p {
+        Ok(p) => format!(
+            "{name}: k {}, pooled lnRR {:.4} (95% CI {:.4} to {:.4}), ratio {:.3}, tau2 {:.4}, \
+             I2 {:.1}%\n",
+            p.k,
+            p.estimate,
+            p.ci_lower,
+            p.ci_upper,
+            p.estimate.exp(),
+            p.tau2,
+            p.i2
+        ),
+        Err(e) => format!("{name}: k {}, not pooled: {e}\n", effects.len()),
+    }
+}
+
+/// What one HTTP turn took, for the audit.
+#[derive(Clone, Debug, Default, Serialize)]
+struct TurnStat {
+    seconds: f64,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    /// Tokens of `reasoning_content`, as the tokenizer counts them.
+    thinking_tokens: usize,
+    finish_reason: String,
+    max_tokens: u32,
+}
+
+/// One model turn over HTTP: `messages` to `url`'s /v1/chat/completions, as an `Answer`.
+/// Thinking off, it is greedy and `response_format` holds the reply to a list of rows. Thinking
+/// on, it samples as the model card says for thinking (seeded with `seed`), with no
+/// `response_format`, because the server renders a JSON answer with thinking off.
+fn turn(
+    url: &str,
+    messages: &[serde_json::Value],
+    thinking: bool,
+    (max_tokens, seed): (u32, u64),
+    count: &dyn Fn(&str) -> usize,
+) -> anyhow::Result<(Answer, TurnStat)> {
+    let mut body = serde_json::json!({
+        "model": "local",
+        "messages": messages,
+        "stream": false,
+        "max_tokens": max_tokens,
+    });
+    match thinking {
+        false => {
+            body["reasoning_effort"] = "none".into();
+            body["temperature"] = 0.into();
+            body["seed"] = 0.into();
+            body["response_format"] = serde_json::json!({
+                "type": "json_schema",
+                "json_schema": {"name": "rows", "schema": {"type": "array", "items": row_schema()}},
+            });
+        }
+        true => {
+            body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": true});
+            for (k, v) in [
+                ("temperature", 1.0),
+                ("top_p", 0.95),
+                ("top_k", 20.0),
+                ("min_p", 0.0),
+                ("presence_penalty", 0.0),
+            ] {
+                body[k] = v.into();
+            }
+            body["seed"] = seed.into();
+        }
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout_read(Duration::from_secs(4 * 3600))
+        .build();
+    let url = format!("{}/v1/chat/completions", url.trim_end_matches('/'));
+    let start = Instant::now();
+    let reply = (agent.post(&url))
+        .set("Content-Type", "application/json")
+        .send_string(&serde_json::to_string(&body)?)?
+        .into_string()?;
+    let reply: serde_json::Value = serde_json::from_str(&reply)?;
+    let choice = &reply["choices"][0];
+    let text = choice["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let reasoning = choice["message"]["reasoning_content"]
+        .as_str()
+        .unwrap_or("");
+    let tokens = |k: &str| reply["usage"][k].as_u64().unwrap_or(0) as u32;
+    let finish = choice["finish_reason"].as_str().unwrap_or("").to_owned();
+    let stat = TurnStat {
+        seconds: start.elapsed().as_secs_f64(),
+        prompt_tokens: tokens("prompt_tokens"),
+        completion_tokens: tokens("completion_tokens"),
+        thinking_tokens: count(reasoning),
+        finish_reason: finish.clone(),
+        max_tokens,
+    };
+    let answer = Answer {
+        session: 0,
+        text,
+        finish: match finish.as_str() {
+            "length" => Finish::Length,
+            _ => Finish::Eos,
+        },
+        usage: Usage {
+            prompt_tokens: stat.prompt_tokens,
+            completion_tokens: stat.completion_tokens,
+            cached_tokens: 0,
+        },
+        timings: Timings::default(),
+        thinking: (!reasoning.is_empty()).then(|| reasoning.to_owned()),
+    };
+    Ok((answer, stat))
+}
+
+/// The most tokens a thinking turn may take: what `ctx` leaves after `used`, less 512 for the
+/// template, and at most 16,000 (the 16 GB setup's room for thinking and answer).
+const THINK_TURN_TOKENS: u32 = 16_000;
+
+/// `paper` read over HTTP as `run::extract` reads it in process: one turn, and one feedback turn
+/// on its sure failures. Its pages are sized as a thinking-off run sizes them, so both arms read
+/// the same text; the server sends no thinking back in the history, so a thinking turn has what
+/// is left of `ctx`.
+fn over_http(
+    url: &str,
+    paper: &Paper,
+    ctx: u32,
+    (options, seed): (run::Options, u64),
+    count: &dyn Fn(&str) -> usize,
+) -> anyhow::Result<(Extracted, Vec<TurnStat>)> {
+    let answer = run::answer_tokens(ctx);
+    let pages = run::page_tokens(ctx, count(run::SYSTEM) as u32, 0);
+    let (prompt, cut) = run::prompt(paper, pages, count);
+    let mut messages = vec![
+        serde_json::json!({"role": "system", "content": run::SYSTEM}),
+        serde_json::json!({"role": "user", "content": prompt}),
+    ];
+    let thinking = options.thinking > 0;
+    let max = |messages: &[serde_json::Value]| -> u32 {
+        if !thinking {
+            return answer;
+        }
+        let used: usize = (messages.iter())
+            .map(|m| count(m["content"].as_str().unwrap_or("")) + 8)
+            .sum();
+        THINK_TURN_TOKENS.min(ctx.saturating_sub(used as u32 + 512))
+    };
+    let (mut answers, mut stats, mut error) = (Vec::new(), Vec::new(), None);
+    match turn(url, &messages, thinking, (max(&messages), seed), count) {
+        Ok((first, stat)) => {
+            let feedback = options
+                .feedback
+                .then(|| run::retry_for(paper, &first))
+                .flatten();
+            messages.push(serde_json::json!({"role": "assistant", "content": first.text}));
+            answers.push(first);
+            stats.push(stat);
+            if let Some(feedback) = feedback {
+                messages.push(serde_json::json!({"role": "user", "content": feedback}));
+                match turn(url, &messages, thinking, (max(&messages), seed), count) {
+                    Ok((again, stat)) => {
+                        answers.push(again);
+                        stats.push(stat);
+                    }
+                    Err(e) => error = Some(e.to_string()),
+                }
+            }
+        }
+        Err(e) => error = Some(e.to_string()),
+    }
+    let mut x = run::judged(paper, cut, &answers, None);
+    if let Some(e) = error {
+        eprintln!("{}: {e}", x.paper);
+        x.error.get_or_insert(e);
+    }
+    let secs: f64 = stats.iter().map(|s| s.seconds).sum();
+    eprintln!(
+        "{}: {} rows, {} turns, {secs:.0} s, {} tokens out",
+        x.paper,
+        x.rows.len(),
+        stats.len(),
+        x.generated_tokens
+    );
+    Ok((x, stats))
+}
+
+/// The model's architecture name, from its GGUF header.
+fn arch_of(model: &Path) -> anyhow::Result<String> {
+    let file = fs::File::open(model).with_context(|| format!("opening {}", model.display()))?;
+    let len = file.metadata()?.len();
+    let g = Gguf::read(BufReader::new(file), len)?;
+    Ok(g.get("general.architecture")
+        .and_then(Value::as_str)
+        .context("the GGUF names no architecture")?
+        .to_owned())
+}
+
+fn main() -> anyhow::Result<()> {
+    let mut args = std::env::args().skip(1);
+    let usage = "usage: meta_extract <manifest.jsonl> --model <gguf> [--out <dir>] \
+                 [--limit <papers>] [--skip <papers>] [--part <name>] [--text pdf|clean] \
+                 [--max-context <tokens>] [--workers <n>] [--gpu] [--thinking <tokens>] \
+                 [--set <knob=value>]... [--serve <url>] [--seed <n>]";
+    let manifest = PathBuf::from(args.next().context(usage)?);
+    let (mut model, mut out) = (None::<PathBuf>, PathBuf::from("meta-extract-out"));
+    let (mut limit, mut skip, mut part) = (usize::MAX, 0, None::<String>);
+    let (mut max_context, mut workers, mut gpu) = (32_768u32, 2usize, false);
+    let mut clean = false;
+    let mut knobs = Vec::new();
+    let mut thinking = 0u32;
+    let mut serve = None::<String>;
+    let mut seed = 1u64;
+    while let Some(a) = args.next() {
+        let mut value = || args.next().context(usage);
+        match a.as_str() {
+            "--model" => model = Some(value()?.into()),
+            "--out" => out = value()?.into(),
+            "--limit" => limit = value()?.parse()?,
+            "--skip" => skip = value()?.parse()?,
+            "--part" => part = Some(value()?),
+            "--max-context" => max_context = value()?.parse()?,
+            "--workers" => workers = value()?.parse()?,
+            "--gpu" => gpu = true,
+            "--set" => knobs.push(larch::knob::assignment(&value()?)?),
+            "--thinking" => thinking = value()?.parse()?,
+            "--serve" => serve = Some(value()?),
+            "--seed" => seed = value()?.parse()?,
+            "--text" => {
+                clean = match value()?.as_str() {
+                    "pdf" => false,
+                    "clean" => true,
+                    _ => bail!("{usage}"),
+                }
+            }
+            _ => bail!("{usage}"),
+        }
+    }
+    let model = model.context(usage)?;
+    fs::create_dir_all(&out)?;
+    let data_dir = out.join("data");
+    fs::create_dir_all(&data_dir)?;
+    let stop = AtomicBool::new(false);
+
+    let lines: Vec<Line> = fs::read_to_string(&manifest)?
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let lines: Vec<Line> = (lines.into_iter())
+        .filter(|l| part.as_deref().is_none_or(|p| l.part == p))
+        .skip(skip)
+        .take(limit)
+        .collect();
+    let mut papers = Vec::new();
+    let mut golds = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        let file = match (clean, &l.clean) {
+            (false, _) => &l.pdf,
+            (true, Some(c)) => c,
+            (true, None) => {
+                eprintln!("skipping {}: it has no clean text", l.paper);
+                continue;
+            }
+        };
+        match Paper::read(&data_dir, file, i, &l.question, &stop) {
+            Ok(mut p) => {
+                p.doc.name = l.paper.clone();
+                papers.push(p);
+                golds.push((l.part.clone(), l.gold.clone()));
+            }
+            Err(e) => eprintln!("skipping {}: {e}", l.paper),
+        }
+    }
+    eprintln!("{} papers read", papers.len());
+
+    let arch = arch_of(&model)?;
+    let family = larch_agent::parse::family_for(&arch, None);
+    let options = run::Options {
+        feedback: true,
+        thinking,
+    };
+    let start = Instant::now();
+    let mut turns: BTreeMap<String, Vec<TurnStat>> = BTreeMap::new();
+    let (extracted, workers) = match &serve {
+        Some(url) => {
+            let file = fs::File::open(&model)?;
+            let len = file.metadata()?.len();
+            let tokenizer = Tokenizer::from_gguf(&Gguf::read(BufReader::new(file), len)?)?;
+            let count = |text: &str| tokenizer.encode(text, false).len();
+            eprintln!("sending turns to {url} (context {max_context})");
+            let mut extracted = Vec::new();
+            for p in &papers {
+                let (x, stats) = over_http(url, p, max_context, (options, seed), &count)?;
+                turns.insert(x.paper.clone(), stats);
+                extracted.push(x);
+            }
+            (extracted, 1)
+        }
+        None => {
+            let device = match gpu {
+                true => 0,
+                false => larch_kernels::CPU,
+            };
+            let mut opts = larch::LoadOptions::new(model.clone(), device);
+            opts.max_context = max_context;
+            opts.knob_overrides = knobs;
+            let (larch, context) = larch_agent::load_fitting(opts, larch::Larch::load)?;
+            eprintln!("loaded {} ({arch}, context {context})", model.display());
+            let workers = Workers {
+                max_workers: workers,
+                prefix_cache: false,
+            };
+            let namespace = larch_agent::namespace(&data_dir);
+            let run = (family, namespace);
+            let extracted = run::extract(&larch, &workers, run, &papers, options, &stop)?;
+            (extracted, workers.max_workers)
+        }
+    };
+    let seconds = start.elapsed().as_secs_f64();
+
+    let mut audit = String::new();
+    let mut by_part: BTreeMap<String, Tally> = BTreeMap::new();
+    let mut all = Tally::default();
+    let mut report = String::new();
+    // For each part that compares log ratios: the gold's effects, and the effects of every row
+    // the model gave, checks off and on.
+    let mut pools: BTreeMap<String, [Vec<Effect>; 3]> = BTreeMap::new();
+    for (x, (part, gold)) in extracted.iter().zip(&golds) {
+        let first = x.first.as_deref().unwrap_or(&[]);
+        let off = scored(gold, first, &x.first_problems);
+        let on = scored(gold, &x.rows, &x.problems);
+        let t = tally(&off, &on, x);
+        if gold.iter().any(|g| g.compare == Compare::Lnrr) {
+            let pool = pools.entry(part.clone()).or_default();
+            pool[0].extend(gold.iter().filter_map(|g| {
+                lnrr(Arms {
+                    m1: g.t_mean?,
+                    sd1: g.t_sd?,
+                    n1: g.t_n?,
+                    m2: g.c_mean?,
+                    sd2: g.c_sd?,
+                    n2: g.c_n?,
+                })
+            }));
+            let model = |rows: &[Row]| -> Vec<Effect> {
+                (rows.iter())
+                    .filter_map(|r| run::converted(r).ok())
+                    .filter_map(|c| {
+                        let ((m1, sd1, n1), (m2, sd2, n2)) = (c.treatment, c.control);
+                        lnrr(Arms {
+                            m1,
+                            sd1,
+                            n1,
+                            m2,
+                            sd2,
+                            n2,
+                        })
+                    })
+                    .collect()
+            };
+            pool[1].extend(model(first));
+            pool[2].extend(model(&x.rows));
+        }
+        by_part.entry(part.clone()).or_default().add(&t);
+        all.add(&t);
+        let line = serde_json::json!({
+            "part": part, "extracted": x, "gold": gold, "tally": t, "off": off, "on": on,
+            "turns": turns.get(&x.paper),
+        });
+        audit.push_str(&serde_json::to_string(&line)?);
+        audit.push('\n');
+        report.push_str(&format!(
+            "{} ({part}): fields {}, right off {} / on {}, wrong off {} (caught {}) / on {} \
+             (unflagged {}), rows {} -> {}, feedback {}, cut {}, tokens {} + {}{}\n",
+            x.paper,
+            t.fields,
+            t.right_off,
+            t.right_on,
+            t.wrong_off,
+            t.wrong_off_caught,
+            t.wrong_on,
+            t.wrong_on_unflagged,
+            t.rows_first,
+            t.rows_final,
+            x.feedback.is_some(),
+            x.cut,
+            x.prompt_tokens,
+            x.generated_tokens,
+            x.error
+                .as_ref()
+                .map_or(String::new(), |e| format!(", error: {e}")),
+        ));
+    }
+    report.push('\n');
+    for (part, t) in &by_part {
+        report.push_str(&summary(part, t));
+        report.push('\n');
+    }
+    report.push_str(&summary("all", &all));
+    for (part, [gold, off, on]) in &pools {
+        report.push_str(&format!("\n{part}, pooled over every row:\n"));
+        report.push_str(&pooled_line("  people's values", gold));
+        report.push_str(&pooled_line("  model, checks off", off));
+        report.push_str(&pooled_line("  model, checks on", on));
+    }
+    report.push_str(&format!(
+        "\nmodel {} ({arch}), {} text, thinking {thinking}, {} papers, {seconds:.0} s ({:.0} s per \
+         paper), workers {}\n",
+        model
+            .file_name()
+            .map_or(String::new(), |n| n.to_string_lossy().into_owned()),
+        if clean { "clean" } else { "PDF" },
+        papers.len(),
+        seconds / papers.len().max(1) as f64,
+        workers,
+    ));
+    fs::write(out.join("audit.jsonl"), audit)?;
+    fs::write(out.join("table.csv"), run::csv(&extracted))?;
+    fs::write(out.join("score.txt"), &report)?;
+    print!("{report}");
+    Ok(())
+}
