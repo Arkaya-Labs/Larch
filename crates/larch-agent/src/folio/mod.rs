@@ -20,7 +20,9 @@ use std::{
 };
 
 pub mod cache;
+pub mod cells;
 pub mod cite;
+pub mod docling;
 pub mod held;
 pub mod map;
 pub mod ocr;

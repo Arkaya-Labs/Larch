@@ -23,7 +23,10 @@ use super::{
 use crate::{
     audit::{Audit, AuditEvent},
     config::Thinking,
-    folio::{Doc, Page, Range, Rep, cite, map, ocr, source, table, tools, visible::Visible},
+    folio::{
+        Doc, Page, Range, Rep, cells, cite, docling, map, ocr, source, table, tools,
+        visible::Visible,
+    },
     parse::{self, Family, ToolCall, ValidateError},
     router::Intent,
     run,
@@ -926,7 +929,7 @@ fn extras(
         out += &pictures_of(doc, &pages, &pdf, &ctx.data_dir, stop);
     }
     if tables {
-        out += &tables_of(&pages, &pdf, stop);
+        out += &tables_of(&pages, &pdf, (&doc.sha256, &ctx.data_dir), stop);
     }
     out
 }
@@ -964,9 +967,75 @@ fn pictures_of(
     out
 }
 
+/// The tables on `pages` of `pdf`, whose bytes hash to `sha256`: Docling's when it is installed
+/// in `data_dir` and reads them, else from their words' places; joined where one runs on to the
+/// next page (`table::join`).
+fn tables_of(
+    pages: &[usize],
+    pdf: &Path,
+    (sha256, data_dir): (&str, &Path),
+    stop: &AtomicBool,
+) -> String {
+    let Some(program) = docling::program(data_dir) else {
+        return tables_by_words(pages, pdf, stop);
+    };
+    let found = match docling::tables(&program, pdf, sha256, data_dir, stop) {
+        Ok(found) => found,
+        Err(e) => {
+            let why = format!(
+                "Docling could not read the tables ({e}), so they are read from the places of the words.\n"
+            );
+            return why + &tables_by_words(pages, pdf, stop);
+        }
+    };
+    let (Some(first), Some(last)) = (pages.first(), pages.last()) else {
+        return String::new();
+    };
+    let on = match first == last {
+        true => format!("page {}", first + 1),
+        false => format!("pages {} to {}", first + 1, last + 1),
+    };
+    let mut here: Vec<(usize, table::Table)> = (found.into_iter())
+        .filter_map(|t| Some((t.page.checked_sub(1)?, table::Table::Rows(t.grid))))
+        .filter(|(p, _)| pages.contains(p))
+        .collect();
+    // Docling can miss a plain table set like the text around it: a page where it found none
+    // keeps the tables with a "Table N" caption that the places of its words make.
+    let missed: Vec<usize> = (pages.iter().copied())
+        .filter(|p| here.iter().all(|(q, _)| q != p))
+        .collect();
+    for &i in &missed {
+        let Ok(words) = table::words(pdf, i, stop) else {
+            continue;
+        };
+        let named = |t: &table::Table| match t {
+            table::Table::Rows(g) => !cells::label(&g.caption).is_empty(),
+            table::Table::Uncertain(..) => false,
+        };
+        here.extend(
+            (table::regions(&words).iter())
+                .map(|r| table::table(r))
+                .filter(named)
+                .map(|t| (i, t)),
+        );
+    }
+    here.sort_by_key(|(p, _)| *p);
+    let shown: Vec<String> = (table::join(here.into_iter().map(|(_, t)| t).collect()).iter())
+        .map(table::Table::markdown)
+        .collect();
+    match shown.is_empty() {
+        true => format!("Docling found no table on {on}.\n"),
+        false => format!(
+            "[tables read by Docling on {on}, or from the places of the words on a page where \
+             it found none]\n{}\n",
+            shown.join("\n\n")
+        ),
+    }
+}
+
 /// The tables on `pages` of `pdf`, from their words' places, joined where one runs on to the next
 /// page (`table::join`).
-fn tables_of(pages: &[usize], pdf: &Path, stop: &AtomicBool) -> String {
+fn tables_by_words(pages: &[usize], pdf: &Path, stop: &AtomicBool) -> String {
     let mut found = Vec::new();
     for &i in pages {
         match table::words(pdf, i, stop) {
@@ -1526,5 +1595,23 @@ mod tests {
             cut.contains(&format!("{} {LEFT_OUT}\n\nQuestion", &long[..LAST_BYTES])),
             "{cut}"
         );
+    }
+
+    #[test]
+    fn a_captioned_table_is_shown_whether_docling_reads_it_or_the_places_of_the_words_do() {
+        if !table::available() {
+            return;
+        }
+        let pdf = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pages/scanned.pdf");
+        let sha = larch::bench::hex(&larch::bench::sha256(&std::fs::read(&pdf).unwrap()));
+        let dir = tempfile::tempdir().unwrap();
+        let got = tables_of(&[1], &pdf, (&sha, dir.path()), &AtomicBool::new(false));
+        assert!(got.contains("| Severe | 1 hour | 8 hours |"), "{got}");
+        let by = match docling::program(dir.path()) {
+            // Docling 2.159 reads this plain table as a paragraph, so the places of its words do.
+            Some(_) => "[tables read by Docling on page 2, or from the places of the words",
+            None => "[tables read from the places of the words on page 2]",
+        };
+        assert!(got.starts_with(by), "{got}");
     }
 }

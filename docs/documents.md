@@ -62,6 +62,20 @@ For pages that are pictures, Larch reads the text with the OCR built into your O
 and Windows OCR on Windows. On Linux it uses `tesseract` if it's installed. Some PDFs can't be read
 by any of these, even though a viewer opens them; Larch says so instead of guessing.
 
+## Tables
+
+With `tables=true`, Larch reads a PDF page's tables as rows and columns from the places of its
+words: poppler's word boxes when poppler is installed, else Vision OCR of the page on a Mac.
+For much better tables, install [Docling](https://github.com/docling-project/docling) (MIT), a
+small table model that runs on your machine, with `scripts/install-docling.sh`. It needs uv or
+Python 3.10 or later; its models take about 670 MB of disk, and its Python packages more. Larch
+then reads tables with Docling, keeps what it read in `agent/extract` in your data directory,
+and falls back to its own reader if Docling fails. On a page where Docling finds no table, a
+table with a "Table N" caption that Larch's own reader finds is still shown. On 52 open-access
+crop-science papers, Docling put 64 to 76% of table cells in the right row and column, against
+25 to 34% for Larch's own reader with poppler. Set `LARCH_DOCLING` to a `docling` program to use
+one installed elsewhere. Larch runs it offline and never downloads its models.
+
 ## Limits
 
 - Answers are only as good as the model. A small model on a long, technical document will miss
