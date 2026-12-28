@@ -27,6 +27,8 @@ Fixes for 0.1.5, and:
   an answer that was there.
 - A scanned PDF too long to read whole is answered from the text read from its pages. It used to be
   "no text". A chat in the terminal reads scans too.
+- A web answer that is not in the first part of its pages is looked for in the rest of them before Larch says
+  that the pages do not answer.
 - It reads Word files (`.docx`), attached or in a folder.
 - "I start a new job on 5 January", told in December, is remembered for next January, not the one that is long past.
 - Asking not to search holds: "you don't have to look it up" no longer searches.
