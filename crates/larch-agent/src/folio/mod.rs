@@ -25,6 +25,7 @@ pub mod cells;
 pub mod cite;
 pub mod docling;
 pub mod held;
+pub mod indra;
 pub mod map;
 pub mod ocr;
 pub mod source;
