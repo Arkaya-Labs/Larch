@@ -1163,10 +1163,11 @@ impl WebAnswer {
                         }
                     }
                 }
-                // What the reader saw of what the answer cites: the question and today's date (its
-                // month's number too), every hit, and each card it cites; a passage card's whole page, as
-                // the quotes are checked, so a page's number the passage left out is no note.
-                let passages = self::per_page() < PER_PAGE;
+                // What may hold an answer's number: the question and today's date (its month's number
+                // too), every hit, and each card it cites with its whole page, as the quotes are
+                // checked, so a page's number the card left out is no note. Checked on the cards
+                // alone, the note stood under 9 of some 500 saved answers and all 9 were right; the
+                // cited pages held 8 of the numbers (m18 and m2 on the M5, 28 Dec 2026).
                 let (_, month) = dates::year_month(today);
                 let seen: String = [format!("{question} {} {month}\n", dates::written(today))]
                     .into_iter()
@@ -1176,8 +1177,7 @@ impl WebAnswer {
                     )
                     .chain(sources.iter().map(|(c, (_, p))| {
                         let day = c.published.as_deref().unwrap_or_default();
-                        let text = if passages { &p.text } else { &c.text };
-                        format!("{} {} {day} {text}\n", c.title, c.url)
+                        format!("{} {} {day} {}\n{}\n", c.title, c.url, c.text, p.text)
                     }))
                     .collect();
                 let loose = off_pages(&text, &seen);

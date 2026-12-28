@@ -1613,7 +1613,7 @@ fn a_quote_as_a_reader_sees_the_page_gets_no_note() {
 }
 
 #[test]
-fn a_number_no_cited_card_or_snippet_holds_gets_a_note() {
+fn a_number_no_cited_page_or_snippet_holds_gets_a_note() {
     let fake = Fake::new(32768);
     let (tower, found) = site(&[(TOWER, MD, TOWER_PAGE)]);
     let tmp = tempfile::tempdir().unwrap();
@@ -1633,6 +1633,26 @@ fn a_number_no_cited_card_or_snippet_holds_gets_a_note() {
         notes(&run.markdown),
         ["_215, 49 and 2.2 are not in the pages it cites._"]
     );
+    // One the cited page holds past the part the reader saw is in it: no note. One it does not
+    // hold keeps its note.
+    let filler = "Visitors walk along the water every day of the week.\n\n".repeat(400);
+    let long = format!("{TOWER_PAGE}\n{filler}Painters came 87 times.\n\n{filler}");
+    let (_long, on_long) = site(&[(TOWER, MD, long.leak())]);
+    for (answer, note) in [
+        (
+            "It is 212 metres tall, and was painted 87 times [1].",
+            vec![],
+        ),
+        (
+            "It is 212 metres tall, and was painted 88 times [1].",
+            vec!["_88 is not in the pages it cites._"],
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        fake.say(answer);
+        let run = read(&fake, tmp.path(), &on_long, TOWER_QUESTION);
+        assert_eq!(notes(&run.markdown), note);
+    }
     // A number only the search's snippet holds is in what the reader saw.
     let snippet = json!([{"title": "Harbor Tower", "url": tower.url(TOWER),
                           "snippet": "The tower opened in 1999."}]);
