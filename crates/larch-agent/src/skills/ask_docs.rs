@@ -1519,13 +1519,18 @@ fn stems(question: &str) -> String {
             match n < 4 || w.contains(|c: char| c.is_ascii_digit()) {
                 true => format!("\"{w}\""),
                 false => {
-                    let stem: String = w.chars().take((n - 2).max(4)).collect();
-                    format!("\"{w}\" OR \"{stem}\"*")
+                    format!("\"{w}\" OR \"{}\"*", stem(&w))
                 }
             }
         })
         .collect();
     words.join(" OR ")
+}
+
+/// `word`, of four letters or more, without its last two, down to four.
+fn stem(word: &str) -> String {
+    let n = word.chars().count();
+    word.chars().take(n.saturating_sub(2).max(4)).collect()
 }
 
 /// `rank` for the chunks of a folder's documents: each word matched by its stem and a chunk's
@@ -3360,78 +3365,44 @@ fn page(g: &Gathered, file: &Path, from: usize, to: usize) -> Excerpt {
     }
 }
 
-/// `answer` with each number of each citation, `[n]` being `pages[n - 1]`, written as the source of
-/// that page's line which says most of the sentence the citation ends, its figures before its words
-/// and those before what `question` says too, which a title or an address repeats; the lines so
-/// cited, each once, with what they are cited for; and how many numbers named no page.
+/// `answer` with each number of each citation, `[n]` being `pages[n - 1]`, written as the sources of
+/// that page's lines which show what stands before the citation (`shown_by`); the lines so cited,
+/// each once, with what they are cited for; and how many numbers named no page.
 fn cite_pages(answer: &str, question: &str, pages: &[Excerpt]) -> (String, Vec<Cited>, usize) {
-    // Of a script written without spaces, its characters.
-    let words = |text: &str| -> BTreeSet<String> {
-        text.split(|c: char| spaceless(c) || !(c.is_alphanumeric() || c == '.' || c == ','))
-            .map(|w| w.trim_matches(['.', ',']).to_lowercase())
-            .filter(|w| w.len() > 2 || w.bytes().any(|b| b.is_ascii_digit()))
-            .chain(text.chars().filter(|&c| spaceless(c)).map(String::from))
-            .collect()
-    };
-    // A figure weighs by its digits: "$1,850" is found on fewer lines than the "2" of "Table 2". A
-    // year is a word.
-    let weight = |word: &String| match year_of(word) {
-        Some(_) => 1,
-        None => 1 + word.bytes().filter(u8::is_ascii_digit).count(),
-    };
-    let asked = words(question);
-    let (mut cited, mut claim, mut said) = (Vec::<Cited>::new(), String::new(), BTreeSet::new());
-    let mut last = String::new();
+    let asked = said(question);
+    let (mut cited, mut claim, mut last) = (Vec::<Cited>::new(), String::new(), String::new());
     let (text, unknown) = bracketed_after(answer, |before, inner| {
         let numbers = cited_numbers(inner)?;
         // "[1][2]": the second is for the same words.
-        let now = words(before);
-        let more = now.is_empty();
+        let more = !before.contains(char::is_alphanumeric);
         if !more {
-            let line = before.trim_end().rsplit('\n').next().unwrap_or(before);
-            let sentence = (line.rsplit(". ").flat_map(|s| s.rsplit('。')))
-                .find(|s| !words(s).is_empty())
-                .unwrap_or(before);
-            let from = sentence.trim_start_matches(['.', ',', ';', ' ']);
-            (claim, said) = (squash(from).0, words(sentence));
+            claim = squash(before.trim_start_matches(['.', ',', ';', ' '])).0;
         }
         let (mut sources, mut unknown) = (Vec::new(), 0);
         for n in numbers {
-            let score = |line: &String| -> (usize, usize) {
-                let (new, old): (Vec<_>, Vec<_>) = (words(line).into_iter())
-                    .filter(|w| said.contains(w))
-                    .partition(|w| !asked.contains(w));
-                let sum = |w: Vec<String>| w.iter().map(weight).sum();
-                (sum(new), sum(old))
-            };
-            let page = n.checked_sub(1).and_then(|n| pages.get(n));
-            // The first of the best lines.
-            let best = page.and_then(|p| {
-                (p.lines.iter().enumerate().rev())
-                    .filter(|(_, l)| !l.trim().is_empty())
-                    .max_by_key(|(_, l)| score(l))
-                    .map(|(i, l)| Cited {
-                        claim: claim.clone(),
-                        quote: squash(l).0,
-                        file: p.file.clone(),
-                        // A line the page shows is a line of a file that `u32` counts.
-                        line: p.first.saturating_add(u32::try_from(i).unwrap_or(u32::MAX)),
-                    })
-            });
-            let Some(c) = best else {
+            let Some(p) = n.checked_sub(1).and_then(|n| pages.get(n)) else {
                 unknown += 1;
                 continue;
             };
-            let source = c.source();
-            if !cited.iter().any(|d| d.source() == source) {
-                cited.push(c);
-            }
-            if !sources.contains(&source) {
-                sources.push(source);
+            for i in shown_by(&claim, &asked, &p.lines) {
+                let c = Cited {
+                    claim: claim.clone(),
+                    quote: squash(&p.lines[i]).0,
+                    file: p.file.clone(),
+                    // A line the page shows is a line of a file that `u32` counts.
+                    line: p.first.saturating_add(u32::try_from(i).unwrap_or(u32::MAX)),
+                };
+                let source = c.source();
+                if !cited.iter().any(|d| d.source() == source) {
+                    cited.push(c);
+                }
+                if !sources.contains(&source) {
+                    sources.push(source);
+                }
             }
         }
         let shown = sources.join(", ");
-        // The same line again, as "[1][1]", goes.
+        // The same lines again, as "[1][1]", go.
         if more && shown == last {
             return Some((String::new(), unknown));
         }
@@ -3439,6 +3410,73 @@ fn cite_pages(answer: &str, question: &str, pages: &[Excerpt]) -> (String, Vec<C
         Some((shown, unknown))
     });
     (text, cited, unknown)
+}
+
+/// The lines of `lines` that show `claim`, at most 3, the best first: the one that says most of it,
+/// its figures before its words, and what the question (`asked`, its `said`) does not say before
+/// what a title or an address repeats of it; then the one that says most of the rest, while one
+/// says two words of it or a figure.
+fn shown_by(claim: &str, asked: &BTreeSet<String>, lines: &[String]) -> Vec<usize> {
+    let figure = |w: &str| w.contains(|c: char| c.is_ascii_digit());
+    // A word in another form is the same: "preferred" and "prefer".
+    let same = |a: &str, b: &str| {
+        let stem = |a: &str, b: &str| a.len() >= 4 && b.starts_with(a);
+        a == b || !figure(a) && !figure(b) && (stem(a, b) || stem(b, a))
+    };
+    let says = |line: &BTreeSet<String>, w: &str| line.iter().any(|l| same(l, w));
+    // "$1,850" is on fewer lines than the "2" of "Table 2"; a year is a word.
+    let weight = |w: &str| match year_of(w) {
+        Some(_) => 1,
+        None => 1 + 2 * w.bytes().filter(u8::is_ascii_digit).count(),
+    };
+    let lines: Vec<(usize, BTreeSet<String>)> = (lines.iter().enumerate())
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(i, l)| (i, said(l)))
+        .collect();
+    let (mut left, mut shown) = (said(claim), Vec::new());
+    while shown.len() < 3 {
+        let score = |line: &BTreeSet<String>| {
+            let sum = |new: bool| -> usize {
+                (left.iter())
+                    .filter(|w| says(line, w) && says(asked, w) != new)
+                    .map(|w| weight(w))
+                    .sum()
+            };
+            (sum(true), sum(false))
+        };
+        // The first of the best lines.
+        let best = (lines.iter().rev())
+            .map(|(i, line)| (score(line), *i, line))
+            .max_by_key(|b| b.0);
+        let Some(((new, old), i, line)) = best else {
+            break;
+        };
+        if !shown.is_empty() && (new == 0 || new + old < 2) {
+            break;
+        }
+        shown.push(i);
+        left.retain(|w| !says(line, w));
+    }
+    shown
+}
+
+/// The words of `text` that say something, in small letters and cut to their stems, and its figures
+/// ("1,850"); of a script written without spaces, its characters.
+fn said(text: &str) -> BTreeSet<String> {
+    let word = |w: &str| {
+        let w = w.trim_matches(['.', ',']).to_lowercase();
+        let n = w.chars().count();
+        match w.contains(|c: char| c.is_ascii_digit()) {
+            true => Some(w),
+            false if n < 3 || asks(&w) => None,
+            false if n < 4 => Some(w),
+            false => Some(stem(&w)),
+        }
+    };
+    text.split(|c: char| spaceless(c) || !(c.is_alphanumeric() || c == '.' || c == ','))
+        .filter_map(word)
+        .chain(text.chars().filter(|&c| spaceless(c)).map(String::from))
+        .collect()
 }
 
 /// The fetched pages `AskDocs::answer` takes its chunks from and how its writer is asked.
@@ -3998,67 +4036,123 @@ mod tests {
         assert_eq!(said.len(), 4);
         let (text, cited, unknown) = cite_pages("It is so [22, 0].", "Is it?", &pages);
         assert_eq!((text.as_str(), cited.len(), unknown), ("It is so.", 0, 2));
-        let (text, _, _) = cite_pages("大人だけです。火曜日は休みです [3]。", "休みは?", &pages);
-        assert_eq!(text, "大人だけです。火曜日は休みです [c.txt:2]。");
+        let (text, _, _) = cite_pages("火曜日は休みです [3]。", "いつ?", &pages);
+        assert_eq!(text, "火曜日は休みです [c.txt:2]。");
     }
 
-    /// The line cited is the one that shows the fact, not one that repeats the question, a year or
-    /// the sentence before: answers of m18 that cited a title or the line of an address (28 Dec
-    /// 2026).
+    /// The lines cited show the facts, not a title or an address that repeats the question: answers
+    /// models gave (28 Dec 2026), and the lines that show each.
     #[test]
-    fn a_citation_goes_to_the_line_of_the_fact_not_of_the_questions_words() {
+    fn a_citation_goes_to_the_lines_that_show_the_facts() {
         let bench = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/agent");
+        let lines = |file: &str| -> Vec<String> {
+            let text = fs::read_to_string(bench.join(file)).unwrap();
+            text.lines().map(str::to_owned).collect()
+        };
+        let rent = "What is the monthly rent for the apartment at 42 Alder Street?";
+        let dentist = "Is my dentist appointment before or after my return flight from Lisbon?";
         let miso = "Can my cat Miso live with me at Alder Street, and how much does Miso weigh?";
-        for (file, question, answer, line) in [
+        let both = "How much do I pay each month for the Alder Street rent and the renters \
+                    insurance together?";
+        let aime = "What pass@1 did it get on AIME 2024?";
+        let cases: [(&str, &str, &str, &[usize]); 13] = [
             (
                 "docs/lease-alder-street.md",
-                "What is the monthly rent for the apartment at 42 Alder Street?",
+                rent,
+                "The monthly rent for the apartment at 42 Alder Street is $1,850",
+                &[14],
+            ),
+            (
+                "docs/lease-alder-street.md",
+                rent,
                 "The monthly rent for the apartment at 42 Alder Street, Apartment 3B, Riverton is \
-                 $1,850, due on the first day of each month [1].",
-                14,
+                 $1,850, due on the first day of each month",
+                &[14, 3],
             ),
             (
                 "docs/lease-alder-street.md",
                 miso,
                 "Yes, your cat Miso can live with you at 42 Alder Street, Apartment 3B. The lease \
-                 allows one cat with a pet deposit of $300 [1].",
-                34,
+                 allows one cat with a pet deposit of $300",
+                &[34, 3],
             ),
             (
                 "docs/vet-records-miso.md",
                 miso,
-                "Miso weighed 4.6 kg as of 2 September 2026 [1].",
-                17,
+                "Miso weighed 4.6 kg as of 2 September 2026",
+                &[17],
+            ),
+            (
+                "docs/vet-records-miso.md",
+                miso,
+                "Miso weighed 4.6 kg on 2 September 2026 (her history: 4.3 kg at adoption, 4.5 kg \
+                 in February 2025, 4.4 kg in February 2026)",
+                &[26, 17],
+            ),
+            (
+                "docs/insurance-renters-renewal.txt",
+                both,
+                "plus $18.50 for the renters insurance, collected by direct debit on the 1st of \
+                 each month",
+                &[21, 22],
             ),
             (
                 "docs/trip-plan-lisbon.md",
-                "Is my dentist appointment before or after my return flight from Lisbon?",
-                "Your return flight from Lisbon departs on Thursday 29 October 2026 [1].",
-                8,
+                dentist,
+                "and your return flight from Lisbon departs on **Thursday 29 October 2026**",
+                &[8],
+            ),
+            (
+                "docs/dentist-appointment.txt",
+                "When is my next dentist appointment?",
+                "Your next dentist appointment is on **Tuesday 3 November 2026 at 08:30** with Dr. \
+                 Imani Okafor for a six-monthly check-up and cleaning",
+                &[8, 9],
+            ),
+            (
+                "docs/gym-membership.txt",
+                "How much notice do I need to give to cancel my gym membership?",
+                "You need to give **30 days' written notice** to cancel your gym membership",
+                &[13],
+            ),
+            (
+                "docs/residents-meeting-notes-2026.md",
+                "How much will the annual residents' association dues be from January 2027?",
+                "The annual dues will be $640 starting January 2027",
+                &[429],
             ),
             (
                 "docfollow/docs/r1-conflict.md",
-                "What pass@1 did it get on AIME 2024?",
-                "It achieved a pass@1 score of 71.0% on AIME 2024 [1].",
-                11,
+                aime,
+                "It achieved a pass@1 score of 71.0% on AIME 2024",
+                &[11],
             ),
             (
                 "docfollow/docs/r1-conflict.md",
-                "What pass@1 did it get on AIME 2024?",
-                "The abstract also mentions a score of 73.9% [1].",
-                7,
+                aime,
+                "The abstract also mentions a score of 73.9%",
+                &[7],
             ),
-        ] {
-            let text = fs::read_to_string(bench.join(file)).unwrap();
-            let page = Excerpt {
-                file: file.into(),
-                header: format!("# {file}"),
-                first: 1,
-                lines: text.lines().map(str::to_owned).collect(),
-            };
-            let (_, cited, _) = cite_pages(answer, question, &[page]);
-            assert_eq!(cited[0].line, line, "{answer}: {}", cited[0].quote);
+            // No line says a word of it: the first with text.
+            ("docs/gym-membership.txt", aime, "Nothing alike", &[1]),
+        ];
+        for (file, question, claim, want) in cases {
+            let got: Vec<usize> = (shown_by(claim, &said(question), &lines(file)).into_iter())
+                .map(|i| i + 1)
+                .collect();
+            assert_eq!(got, want, "{file}: {claim}");
         }
+        // Two statements before one citation: each has its line.
+        let rules = [
+            "Task IDs must be a string value.",
+            "Task IDs must be generated by the receiver when creating a task.",
+            "Task IDs must be unique among all tasks controlled by the receiver.",
+        ];
+        let claim = "The task ID is generated by the receiver when creating a task. Task IDs must \
+                     be unique among all tasks controlled by the receiver";
+        let asked = said("Who generates a task's ID?");
+        assert_eq!(shown_by(claim, &asked, &rules.map(String::from)), [2, 1]);
+        assert_eq!(shown_by(claim, &asked, &[]), [0; 0]);
     }
 
     /// A part of a paged file is read with its whole page; one of a file with no pages, or on a page
