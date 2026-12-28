@@ -653,9 +653,9 @@ impl WebAnswer {
             None => None,
         };
         match self.reader {
-            Reader::Chunks => {
-                self.answer_pages(larch, ctx, &resolved, today, &pages, older, log, stop)
-            }
+            Reader::Chunks => self.answer_pages(
+                larch, ctx, &resolved, today, &pages, older, false, log, stop,
+            ),
             Reader::Plain => {
                 let read = self.read_pages(
                     larch,
@@ -684,8 +684,11 @@ impl WebAnswer {
                 if let Some(parked) = parked {
                     parked.lock().expect("the parked session").reset();
                 }
-                let (answer, mut markdown, facts, line, evidence) =
-                    self.answer_pages(larch, ctx, &resolved, today, &pages, older, log, stop)?;
+                // One turn after the cards: the next best parts answered none of the questions the
+                // best ones did not, and took about 5 s more (m18 on an M5, 28 Dec 2026).
+                let once = refusal.is_some();
+                let (answer, mut markdown, facts, line, evidence) = self
+                    .answer_pages(larch, ctx, &resolved, today, &pages, older, once, log, stop)?;
                 // Not under "not found", as `answered` leaves out `older`: the chat's refusal
                 // path shows the notes over the model's own answer.
                 match refusal {
@@ -813,7 +816,8 @@ impl WebAnswer {
 
     /// One turn over the best parts of `pages` for `question`, told `today` and each page's title
     /// and day, the re-check and the numbered sources, with `older` (the line that says every page
-    /// is older than the days asked about) first.
+    /// is older than the days asked about) first. The next best parts are read when those do not
+    /// answer, but with `once`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn answer_pages(
         &self,
@@ -823,6 +827,7 @@ impl WebAnswer {
         today: &str,
         pages: &[(PathBuf, Page)],
         older: Option<String>,
+        once: bool,
         log: &mut Log,
         stop: &AtomicBool,
     ) -> Result<Sourced, SkillError> {
@@ -843,6 +848,7 @@ impl WebAnswer {
             about: &about,
             close: &close,
             web: true,
+            once,
         };
         let a = (self.docs).answer_pages(
             larch, ctx, &gathered, question, question, &asked, None, log, stop,

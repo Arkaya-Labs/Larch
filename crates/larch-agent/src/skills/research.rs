@@ -1201,6 +1201,7 @@ impl Research {
             &run::today(),
             &pages,
             None,
+            false,
             &mut log,
             stop,
         )?;

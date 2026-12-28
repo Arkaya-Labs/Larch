@@ -2493,8 +2493,8 @@ fn cards_that_do_not_answer_have_the_best_parts_of_the_pages_read_before_it_give
     assert_eq!(run.answer, height, "{}", run.markdown);
     assert!(run.markdown.contains(&tower.url(TOWER)), "{}", run.markdown);
     assert!(run.markdown.ends_with(TOO_LONG), "{}", run.markdown);
-    // Neither do the best parts, nor the next ones: the refusal, once and with no such note.
-    let run = ask(&[NOT_FOUND, NOT_FOUND, NOT_FOUND]);
+    // Neither do the best parts: the refusal, with no such note and no read of the next ones.
+    let run = ask(&[NOT_FOUND, NOT_FOUND]);
     assert_eq!(run.markdown, NOT_FOUND);
     // An answer from the cards is the answer.
     assert_eq!(ask(&[READ_TOWER]).answer, READ_TOWER);

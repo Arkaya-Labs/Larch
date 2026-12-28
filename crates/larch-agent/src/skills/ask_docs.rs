@@ -280,6 +280,8 @@ pub(crate) struct Asked<'a> {
     /// source's header is marked (`cards::defused`); and a page spells a name its own way ("Texas"
     /// for "UT"), so the cited ones need not hold the question's names.
     pub web: bool,
+    /// The next best pages are not read when the best do not answer.
+    pub once: bool,
 }
 
 /// How the user's documents are asked about.
@@ -289,6 +291,7 @@ const DOCUMENTS: Asked = Asked {
     about: &BTreeMap::new(),
     close: "",
     web: false,
+    once: false,
 };
 
 /// The request of the turn that answers `question` from `pages`, numbered from 1 in their order.
@@ -2431,7 +2434,7 @@ impl AskDocs {
 
     /// The answer to `question` from the documents `gathered` holds: one turn reads the pages the
     /// chunks that match `ranked_by` best are on, whole, and writes it. When it says that they do
-    /// not answer the question, the next best are read once: a long file's answer often ranks just
+    /// not answer the question, the next best are read once but with `asked.once`: a long file's answer often ranks just
     /// past the parts read (a tax guide's, 21st of 319, 24 Nov), and a model told "not found" does
     /// not always ask again with better words.
     #[allow(clippy::too_many_arguments)]
@@ -2461,7 +2464,8 @@ impl AskDocs {
                     larch, ctx, gathered, question, &pages, asked, check, log, stop,
                 )?,
             };
-            let again = first && !pages.is_empty() && read.len() < gathered.chunks.len();
+            let again =
+                first && !asked.once && !pages.is_empty() && read.len() < gathered.chunks.len();
             if answered.answer != asked.not_found || !again {
                 answered.chosen = read;
                 return Ok(answered);
