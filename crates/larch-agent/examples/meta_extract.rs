@@ -683,6 +683,10 @@ fn main() -> anyhow::Result<()> {
         .skip(skip)
         .take(limit)
         .collect();
+    // Without Docling the arm would measure Larch's own tables, not Docling's.
+    if tables && larch_agent::folio::docling::program(&data_dir).is_none() {
+        bail!("--tables needs Docling: run scripts/install-docling.sh, or set LARCH_DOCLING");
+    }
     let mut papers = Vec::new();
     let mut golds = Vec::new();
     for (i, l) in lines.iter().enumerate() {
@@ -697,10 +701,6 @@ fn main() -> anyhow::Result<()> {
         match Paper::read(&data_dir, file, i, &l.question, tables, &stop) {
             Ok(mut p) => {
                 if let Some(note) = &p.tables_note {
-                    // Without Docling the arm would measure Larch's own tables, not the two readers.
-                    if note.contains("not installed") {
-                        bail!("--tables: {note}");
-                    }
                     eprintln!("{}: {note}", l.paper);
                 }
                 p.doc.name = l.paper.clone();
