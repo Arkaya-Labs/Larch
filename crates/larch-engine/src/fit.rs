@@ -240,9 +240,45 @@ fn other_gpu_bytes(before: &DeviceProps) -> u64 {
         return others;
     }
     #[cfg(all(not(test), target_os = "macos"))]
-    return *READ.get_or_init(|| read_others(before));
+    return *READ.get_or_init(|| {
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(SETTLE_MS));
+        settled(|| read_others(before), pause)
+    });
     #[cfg(any(test, not(target_os = "macos")))]
     read_others(before)
+}
+
+/// Between two readings of [`settled`], in ms.
+#[cfg(all(not(test), target_os = "macos"))]
+const SETTLE_MS: u64 = 250;
+/// Readings in a row that did not fall, after which [`settled`] takes what is held as held: a
+/// second, which a load beside another GPU app pays once a process.
+#[cfg(any(test, target_os = "macos"))]
+const SETTLE_STILL: u32 = 4;
+/// The most readings [`settled`] waits for: ten seconds.
+#[cfg(any(test, target_os = "macos"))]
+const SETTLE_MOST: u32 = 40;
+
+/// What `read` gives once it is a desktop's ([`DESKTOP_GPU`]) or stops falling, with a `pause`
+/// before each further reading. The driver counts an ended process's memory until it has taken all
+/// of it back, so a load right after another Larch closed would plan around a model that is going, and
+/// keep that plan for as long as the process runs. On the 24 GB M5 it still counted m18's 17.9 GB for
+/// up to half a second after the process was gone, never flat for longer than 0.2 s: of 20 chats started at
+/// once after another, 8 were refused as too big and 3 ran most of the experts on the CPU (14 to 26
+/// tok/s against 35). With this wait, 10 of 10 got the whole plan, as fast to load (28 Dec 2026).
+#[cfg(any(test, target_os = "macos"))]
+fn settled(mut read: impl FnMut() -> u64, mut pause: impl FnMut()) -> u64 {
+    let (mut held, mut still) = (read(), 0);
+    for _ in 0..SETTLE_MOST {
+        if held <= DESKTOP_GPU || still == SETTLE_STILL {
+            break;
+        }
+        pause();
+        let now = read();
+        still = if now < held { 0 } else { still + 1 };
+        held = now;
+    }
+    held
 }
 
 /// The reading [`other_gpu_bytes`] keeps.
@@ -1902,6 +1938,26 @@ mod tests {
         assert_eq!((brought, super::others_now(&metal)), (3 << 30, 2 << 30));
         assert_eq!(super::headroom(&metal, &moe, true), 2 << 30);
         GPU_IN_USE.set(0);
+    }
+
+    /// A load right after another Larch closed waits for the driver to take its memory back, and
+    /// plans on what is left; beside an app that keeps its memory it waits a second, on a quiet
+    /// machine not at all, and on one whose use never settles ten seconds.
+    #[test]
+    fn a_plan_waits_for_a_closed_apps_gpu_memory() {
+        let settled = |readings: &[u64]| {
+            let pauses = std::cell::Cell::new(0);
+            let read = || readings[pauses.get().min(readings.len() - 1)] << 20;
+            let held = super::settled(read, || pauses.set(pauses.get() + 1));
+            (held >> 20, pauses.get())
+        };
+        assert_eq!(settled(&[700]), (700, 0));
+        assert_eq!(settled(&[17_000, 17_000, 9_000, 4_000, 690]), (690, 4));
+        assert_eq!(settled(&[2_300]), (2_300, 4));
+        // The app that stays keeps its share after the one that closed is gone.
+        assert_eq!(settled(&[19_000, 6_000, 2_300]), (2_300, 6));
+        let falling: Vec<u64> = (0..100).map(|i| 17_000 - i).collect();
+        assert_eq!(settled(&falling), (17_000 - 40, 40));
     }
 
     /// Any MoE on a unified GPU (Qwen 3 or Qwen 3.5) leaves 15 % to the OS, 4 % on Metal when its
