@@ -450,11 +450,18 @@ fn three_questions_cite_only_real_quotes_from_the_right_urls() {
     let tmp = tempfile::tempdir().unwrap();
     // Two pages of one host and one of another: with two pages to fetch, the distinct hosts go
     // first, so the lower-ranked news page is fetched and the issue is not.
-    let code = Site::new(&[
-        (ZEST, HTML, ZEST_HTML),
-        (ISSUE, MD, "# Crash\n\nIt crashed.\n"),
-    ]);
-    let news = Site::new(&[(NEWS, MD, NEWS_PAGE)]);
+    // The model reads pages in the order of their URLs, and the scripted one cites the first, so
+    // the release's site needs the port that sorts first.
+    let (code, news) = loop {
+        let code = Site::new(&[
+            (ZEST, HTML, ZEST_HTML),
+            (ISSUE, MD, "# Crash\n\nIt crashed.\n"),
+        ]);
+        let news = Site::new(&[(NEWS, MD, NEWS_PAGE)]);
+        if code.base < news.base {
+            break (code, news);
+        }
+    };
     let skill = WebAnswer {
         pages: 2,
         ..WebAnswer::default()
