@@ -933,7 +933,7 @@ fn the_plan_names_a_first_model_and_one_on_disk_is_not_downloaded_again() {
     assert_eq!(plan["first_model"], "small.gguf");
     assert!(plan["gpu_memory"].is_u64());
     f.good(&args);
-    let file = f.roots.data_dir().join("models/small.gguf");
+    let file = f.roots.data_dir().join("models").join("small.gguf");
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(&file, "fixture").unwrap();
     // The catalog's repository does not exist, so a download would fail.

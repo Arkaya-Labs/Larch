@@ -212,7 +212,7 @@ impl ToolCtx {
             let first = self.allowed.first().map(|f| first_folder(f)).transpose()?;
             let inside = (self.allowed.iter()).any(|a| expanded.starts_with(a))
                 || first.as_ref().is_some_and(|f| expanded.starts_with(f));
-            let rest: PathBuf = expanded.components().skip(1).collect();
+            let rest = below_root(&expanded);
             let top = rest.components().next();
             match (first, top) {
                 (Some(first), Some(top)) if !inside && first.join(top).exists() => first.join(rest),
@@ -333,6 +333,14 @@ fn other_home(path: &str) -> bool {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     })
+}
+
+/// `path` less its root and, on Windows, its drive: joined onto a folder, a path that keeps its root
+/// replaces the folder there, so another folder's file was read from the first one's drive.
+fn below_root(path: &Path) -> PathBuf {
+    path.components()
+        .skip_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+        .collect()
 }
 
 /// The first allowed folder's real path: where relative paths start and the git tools run.
@@ -835,7 +843,7 @@ pub fn moved(call: &ToolCall, ctx: &ToolCtx) -> Option<String> {
         return None;
     }
     let real = plain(ctx.resolve(path.to_str()?, false).ok()?);
-    let there = first.join(path.components().skip(1).collect::<PathBuf>());
+    let there = first.join(below_root(path));
     (fs::canonicalize(there).ok().map(plain) == Some(real.clone()))
         .then(|| real.display().to_string())
 }
@@ -1032,6 +1040,26 @@ mod tests {
             PathBuf::from(r"\\server\share\repo")
         );
         assert_eq!(p("/home/u/repo"), PathBuf::from("/home/u/repo"));
+    }
+
+    #[test]
+    fn below_root_leaves_no_drive_and_no_root() {
+        assert_eq!(
+            below_root(Path::new("/src/../a.md")),
+            Path::new("src/../a.md")
+        );
+        #[cfg(windows)]
+        for path in [
+            r"D:\src\a.md",
+            r"\\?\D:\src\a.md",
+            r"\\server\share\src\a.md",
+        ] {
+            assert_eq!(
+                below_root(Path::new(path)),
+                Path::new(r"src\a.md"),
+                "{path}"
+            );
+        }
     }
 
     #[cfg(any(unix, windows))]
