@@ -1152,14 +1152,35 @@ fn a_stopped_and_continued_process_is_no_hang() {
         opts.on_fault = larch_engine::OnFault::Exit;
         opts.step_timeout_floor = Some(Duration::from_secs(1));
         let load: Loader = Box::new(|_, _, _| Ok(Box::new(Paced(FakeModel::new(64)))));
+        let start = Instant::now();
         let e = start_with(opts, load).unwrap();
-        // About 3 s of steps: stopped long before the last.
+        // Steps for 9 s at least, so the stop lands among them however slow the machine is, and
+        // the request ends 20 steps after it.
         let request = Request {
             ignore_eos: true,
-            ..Request::new(vec![1], 150)
+            ..Request::new(vec![1], 450)
         };
-        assert_eq!(finish(e.submit(request).unwrap()).len(), 150);
+        let request = e.submit(request).unwrap();
+        let (mut last, mut stopped, mut after) = (Instant::now(), false, 0);
+        while after < 20 {
+            let event = request.events.recv_timeout(DEADLINE);
+            let now = Instant::now();
+            let gap = now - std::mem::replace(&mut last, now);
+            assert!(
+                matches!(
+                    event,
+                    Ok(EngineEvent::Token { .. } | EngineEvent::Prefilled { .. })
+                ),
+                "stopped: {stopped}, then {event:?}"
+            );
+            stopped |= gap > Duration::from_secs(2);
+            after += usize::from(stopped);
+            // What the parent prints if this process never ends.
+            println!("{gap:?} to the event at {:?}", start.elapsed());
+        }
+        drop(request);
         e.shutdown();
+        println!("shut down at {:?}", start.elapsed());
         return;
     }
     let name = "a_stopped_and_continued_process_is_no_hang";
