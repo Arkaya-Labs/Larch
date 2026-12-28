@@ -12,6 +12,7 @@ use std::{
 use regex::Regex;
 use serde_json::{Value, json};
 
+use crate::folio::source;
 use crate::skills::{
     ask_docs::{self, MAX_ENTRIES},
     read_papers,
@@ -485,11 +486,19 @@ pub(crate) fn read_window(args: &Value, ctx: &ToolCtx) -> Result<(Vec<String>, u
     }
     let bytes = fs::read(&real).map_err(io)?;
     // A PDF's bytes are no text to the model: its text, as read_papers reads it, instead, with
-    // pdftotext in a child process first, so a malformed file cannot hang the chat there.
+    // pdftotext in a child process first, so a malformed file cannot hang the chat there. A scan's
+    // has the text of its pictures where a chat read those, as every document tool's does: without
+    // it, m18 took back read_papers' right answer, as the file "doesn't say" (M5, 28 Dec 2026).
     let text = match bytes.starts_with(b"%PDF-") {
-        true => read_papers::tidy(
-            &read_papers::text_of(&real, &AtomicBool::new(false)).map_err(ToolError::Invalid)?,
-        ),
+        true => {
+            let scan = source::Stamp::of(&meta)
+                .and_then(|stamp| source::scanned(&ctx.data_dir, &real, stamp));
+            read_papers::tidy(&match scan {
+                Some(text) => text,
+                None => read_papers::text_of(&real, &AtomicBool::new(false))
+                    .map_err(ToolError::Invalid)?,
+            })
+        }
         false => decoded(&bytes).ok_or_else(|| {
             ToolError::Invalid(format!(
                 "'{path}' is not a text file; read_file reads text files and PDFs"
