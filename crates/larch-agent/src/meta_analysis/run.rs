@@ -142,16 +142,17 @@ impl Paper {
 }
 
 /// What heads a page's tables in a prompt: how to read a cell line and how to quote one.
-const TABLES_HEAD: &str = "Tables on this page, as a table reader read them: for each table, a \
-[columns] line gives its column headers, then one line per row gives the row's id, its label and \
-its cells in the columns' order, with | between them. To use a value from a table here, quote \
-its row's line from the [row id].";
+const TABLE_HEAD: &str = "A table, as a table reader read it: its [columns] line gives the column \
+headers, then one line per row gives the row's id, its label and its cells in the columns' order, \
+with | between them. To use a value from it, quote its row's line from the [row id].";
 
 /// One table for a prompt, a line per body row so its headers are said once: its label, page and
 /// caption; "[p7.t0 columns] head | head > head"; "[p7.t0.r2] row label | cell | cell"; its notes.
 /// A row's id with the column's place names a cell (`cells::CellId`), as `two_readers` reads it.
 fn table_lines(t: &PdfTable) -> String {
     let cols = t.cells.iter().map(|c| c.id.col).max().unwrap_or(0);
+    // Columns before the first cell hold row labels (`cells` joins a second label column in).
+    let first = t.cells.iter().map(|c| c.id.col).min().unwrap_or(1);
     let mut heads = vec![String::new(); cols + 1];
     let mut rows: BTreeMap<usize, (&str, Vec<&str>)> = BTreeMap::new();
     for c in &t.cells {
@@ -173,28 +174,38 @@ fn table_lines(t: &PdfTable) -> String {
         false => format!("{name}, page {}: {caption}", t.page),
     }];
     let id = format!("p{}.t{}", t.page, t.index);
-    out.push(format!("[{id} columns] {}", heads[1..].join(" | ")));
-    out.extend(
-        rows.iter()
-            .map(|(r, (label, cells))| format!("[{id}.r{r}] {label} | {}", cells[1..].join(" | "))),
-    );
+    out.push(format!("[{id} columns] {}", heads[first..].join(" | ")));
+    out.extend(rows.iter().map(|(r, (label, cells))| {
+        format!("[{id}.r{r}] {label} | {}", cells[first..].join(" | "))
+    }));
     if !t.grid.notes.is_empty() {
         out.push(format!("Notes: {}", t.grid.notes.join(" ")));
     }
     out.join("\n")
 }
 
-/// `text` (pages split by form feeds) with each page's `tables` before its own text, so a
-/// page's last line, which holds its printed number, stays last.
+/// A table for a prompt with the line that says how to read and quote it (`TABLE_HEAD`).
+fn table_text(t: &PdfTable) -> String {
+    format!("{TABLE_HEAD}\n{}", table_lines(t))
+}
+
+/// The paper's text (pages split by form feeds) with its `tables`: Docling's text of each page
+/// with each of its tables once, where it sits (`PdfTables::page_texts`), when Docling read the
+/// file; else `text` with each page's tables before its own text, so a page's last line, which
+/// holds its printed number, stays last. The receipts check quotes against this same text.
 pub fn with_tables(text: &str, tables: &PdfTables) -> String {
+    let docling = tables.page_texts(table_text);
+    if !docling.is_empty() {
+        return docling.join("\u{c}");
+    }
     let mut pages: Vec<String> = text.split('\u{c}').map(str::to_owned).collect();
     for (i, page) in pages.iter_mut().enumerate() {
         let lines: Vec<String> = (tables.tables.iter())
             .filter(|t| t.page == i + 1 && !t.cells.is_empty())
-            .map(table_lines)
+            .map(table_text)
             .collect();
         if !lines.is_empty() {
-            *page = format!("{TABLES_HEAD}\n{}\n\n{page}", lines.join("\n\n"));
+            *page = format!("{}\n\n{page}", lines.join("\n\n"));
         }
     }
     pages.join("\u{c}")
@@ -887,12 +898,14 @@ mod tests {
                 cells: vec![cell],
             }],
             fonts: vec![vec![], vec![]],
+            second_reader: Reader::Larch,
             note: None,
+            pages: vec![],
         };
         let text = with_tables("Methods.\n1\u{c}Kelpak 5.42 a\n2", &tables);
         let pages: Vec<&str> = text.split('\u{c}').collect();
         assert_eq!(pages[0], "Methods.\n1");
-        assert!(pages[1].starts_with(TABLES_HEAD));
+        assert!(pages[1].starts_with(TABLE_HEAD));
         assert!(pages[1].contains(
             "Table 2, page 2: Table 2. Grain yield\n[p2.t0 columns] Grain yield\n\
              [p2.t0.r0] Kelpak | 5.42 a\n"
@@ -901,5 +914,36 @@ mod tests {
         assert!(pages[1].ends_with("\n\nKelpak 5.42 a\n2"));
         let doc = source::doc(0, "t.pdf", "", Rep::Pdf, text.clone());
         assert_eq!(doc.pages[1].label.as_deref(), Some("2"));
+
+        // When Docling read the file, its page text holds each table once, where it sits.
+        let mark = crate::folio::docling::mark(2, 0);
+        let docling = PdfTables {
+            pages: vec![
+                "Methods.\n".into(),
+                format!("Results.\n{mark}\nDiscussion.\n"),
+            ],
+            ..tables.clone()
+        };
+        let text = with_tables("ignored\u{c}ignored", &docling);
+        let pages: Vec<&str> = text.split('\u{c}').collect();
+        assert_eq!(pages[0], "Methods.\n");
+        assert!(
+            pages[1].starts_with(&format!("Results.\n{TABLE_HEAD}\n")),
+            "{}",
+            pages[1]
+        );
+        assert!(
+            pages[1].contains("[p2.t0.r0] Kelpak | 5.42 a\nDiscussion."),
+            "{}",
+            pages[1]
+        );
+        assert!(!text.contains("ignored") && !text.contains('\u{1}'));
+
+        // Cells from column 2 on, when column 1 is joined into the row labels.
+        let mut joined = tables.tables[0].clone();
+        joined.cells[0].id.col = 2;
+        joined.cells[0].row_label = "Shandaweel, Kelpak".into();
+        assert!(table_lines(&joined).contains("[p2.t0.r0] Shandaweel, Kelpak | 5.42 a"));
+        assert!(table_lines(&joined).contains("[p2.t0 columns] Grain yield\n"));
     }
 }
