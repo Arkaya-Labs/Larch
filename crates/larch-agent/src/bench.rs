@@ -3867,9 +3867,9 @@ pub struct ReplaySet {
 
 impl ReplaySet {
     /// The report's replay section before any question ran: `readers` on the chunks reader's
-    /// `workers` and the chunks writer's `thinking`. The plain reader reads as a small model
+    /// `workers`. The plain reader reads as a small model
     /// (`web_answer::READ_THINKING`, no pages' days) until `run_rows` sets the loaded model's.
-    pub fn section(&self, readers: &[Reader], workers: Workers, thinking: Thinking) -> Replay {
+    pub fn section(&self, readers: &[Reader], workers: Workers) -> Replay {
         Replay {
             questions: self.file.clone(),
             readers: readers.to_vec(),
@@ -3878,7 +3878,7 @@ impl ReplaySet {
             plain_thinking_budget: web_answer::READ_THINKING,
             page_dates: false,
             short_answer: self.short,
-            chunks_thinking_budget: thinking.budget,
+            chunks_thinking_budget: 0,
             rows: Vec::new(),
             repeated: None,
         }
@@ -4101,7 +4101,8 @@ pub struct Replay {
     /// before it.
     #[serde(default)]
     pub short_answer: bool,
-    /// The chunks writer's thinking budget (`--thinking-budget`).
+    /// The chunks reader's thinking budget: 0 since its one turn never thinks, `--thinking-budget`
+    /// for its writer up to 0.1.5.
     pub chunks_thinking_budget: u32,
     /// One per question and reader: the questions in file order, each one's readers in order,
     /// whichever ran first, run after run.
@@ -4207,7 +4208,7 @@ fn run_rows(
     *section(report, at) = Some(Replay {
         plain_thinking_budget: plain_thinking,
         page_dates: dates,
-        ..set.section(readers, workers, thinking)
+        ..set.section(readers, workers)
     });
     // So the first row does not pay the engine's cold start: weights paged in, GPU pipelines
     // built. Namespace 0 is no reader's, so it leaves their prefix cache as it was.
@@ -4832,7 +4833,7 @@ pub struct Stages {
 /// The stages of a run whose audit lines are `events`, with `first_visible_ms` as the caller
 /// timed it. Each turn's prefill is its time to first token, its generation its tokens over its
 /// speed, summed: wall time where the turns run one after another (a chat), more than it where
-/// workers run them at once (the chunks reader, ask_docs).
+/// workers run them at once (research's page readers).
 pub fn stages(events: &[AuditEvent], first_visible_ms: Option<f64>) -> Stages {
     let steps = |name: &str| {
         let ms = (events.iter())

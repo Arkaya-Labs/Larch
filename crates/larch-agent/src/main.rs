@@ -2006,10 +2006,10 @@ fn run() -> Result<ExitCode> {
                 memory: inputs.memory.as_ref().map(|_| bench::Memory::default()),
                 replay: (replay.as_ref())
                     .filter(|_| !live)
-                    .map(|set| set.section(&readers, workers, thinking)),
+                    .map(|set| set.section(&readers, workers)),
                 live: (replay.as_ref())
                     .filter(|_| live)
-                    .map(|set| set.section(&readers, workers, thinking)),
+                    .map(|set| set.section(&readers, workers)),
                 everyday: everyday.as_ref().map(|set| bench::Everyday {
                     questions: set.file.clone(),
                     live,

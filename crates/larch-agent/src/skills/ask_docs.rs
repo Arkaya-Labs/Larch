@@ -4,7 +4,8 @@
 //!
 //! No worker reads the chunks first, as one per 1 KB chunk did up to 0.1.5: asked for the facts of
 //! a lone chunk, m18 wrote `[]` for chunks that hold the answer, and answered from the same page
-//! asked plainly (27 Dec 2026). Web pages still go through workers (`AskDocs::extract`).
+//! asked plainly (27 Dec 2026). A web answer reads the best parts of its pages the same way; only
+//! research's pages still go through workers (`AskDocs::extract_until`).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -71,9 +72,8 @@ pub const MAX_PDFS: usize = 20;
 
 /// The most extensions a `NO_READABLE` line lists.
 const MAX_SAW: usize = 5;
-/// The parts whose pages are read by default (config.toml's `docs_workers`), and the chunks a web
-/// answer's workers get: one group of the default pool, which runs `max_workers - 1` = 7 sessions at
-/// once, so an eighth would wait for the slowest of the first seven.
+/// The parts whose pages are read by default (config.toml's `docs_workers`, named for the workers
+/// that read a part each up to 0.1.5: one group of the default pool's 7 at once).
 // ponytail: 7 by that arithmetic; the Mac bench's --docs-workers 7 against 14 picks the default
 pub const DOCS_WORKERS: usize = 7;
 
@@ -2221,15 +2221,15 @@ fn code(text: &str) -> usize {
 }
 
 /// The ask-docs skill: gather, rank, then one answer from the pages of the best parts, checked.
-/// Its settings are also those of a web answer's workers and writer (`AskDocs::answer`).
+/// Its settings are also those of a web answer from its pages' best parts, and of research's
+/// workers.
 #[derive(Clone, Copy, Debug)]
 pub struct AskDocs {
     /// The model's tool-call family, which says whether its requests get a thinking field.
     pub family: Option<Family>,
     /// The answer's thinking budget, as a chat step's; the workers never think.
     pub thinking: Thinking,
-    /// Parts whose pages are read, and a web answer's workers, one a chunk (config.toml's
-    /// `docs_workers`).
+    /// Parts whose pages are read (config.toml's `docs_workers`).
     pub docs_workers: usize,
     /// Tokens of the chunk's file a worker reads on each side of its chunk (config.toml's
     /// `docs_window`); 0 is the chunk alone.
@@ -2301,8 +2301,8 @@ impl AskDocs {
         }
     }
 
-    /// `run`, which `stop` ends with `EngineError::Cancelled`: no worker group starts once it is
-    /// set, and every stream of the workers and of the answer is dropped before its next token.
+    /// `run`, which `stop` ends with `EngineError::Cancelled`: the answer's stream is dropped before
+    /// its next token.
     /// `docs`, the chat's documents when it reads them by parts, give the answer the chat's page
     /// citations and their checks (`cite::lettered`, `cite::to_fix`); none, the files' own.
     #[allow(clippy::too_many_arguments)]
@@ -2414,12 +2414,11 @@ impl AskDocs {
             .collect::<Vec<_>>()
             .join("\n\n");
         let line = format!(
-            "{NAME} on {}: \"{}\": {} facts cited, {} dropped, {} workers without a list",
+            "{NAME} on {}: \"{}\": {} facts cited, {} dropped",
             input.folder,
             input.question,
             facts.cited.len(),
-            facts.dropped,
-            facts.unparsed
+            facts.dropped
         );
         memory::note(&ctx.data_dir, &line).map_err(SkillError::Log)?;
         Ok(SkillRun {
@@ -3113,7 +3112,7 @@ pub(crate) struct Answered {
     pub facts: Facts,
     /// `facts` as the audit log has it.
     pub copy: Value,
-    /// The chunks the workers read, best first.
+    /// The chunks on the pages read, best first.
     pub chosen: Vec<(usize, Option<f64>)>,
 }
 
@@ -3729,42 +3728,6 @@ mod tests {
         assert_eq!(read(&text, None, "Row 1 ").first, 1);
         let last = read(&text, None, "Row 1000 ");
         assert_eq!(last.lines.last(), Some(&row(1000).trim_end().to_owned()));
-    }
-
-    /// Each fact's line once and alone, under its file and section, and each pair that disagrees on
-    /// the lines shown.
-    #[test]
-    fn a_request_shows_each_line_once_and_the_pairs_that_disagree() {
-        let fact = |claim: &str, quote: &str, file: &str, line| Cited {
-            claim: claim.into(),
-            quote: quote.into(),
-            file: file.into(),
-            line,
-        };
-        let rent = fact("Rent is $1,450", "rent is $1,450 per", "lease.md", 4);
-        let again = fact("the rent", "rent is $1,450 per", "lease.md", 4);
-        let mail = fact("Rent is $1,500", "Rent: $1,500 from May.", "mail.txt", 2);
-        let facts = Facts {
-            cited: vec![rent.clone(), again, mail.clone()],
-            conflicts: vec![(0, 2), (1, 2)],
-            ..Facts::default()
-        };
-        let lease = "# Lease\n\n# Rent\nrent is $1,450 per\nmonth.\n";
-        let texts = BTreeMap::from([("lease.md".into(), lease.to_owned())]);
-        let q = "How much is the rent?";
-        let got = request("rules".into(), q, &facts, &texts, &BTreeMap::new());
-        assert_eq!(
-            got.prompt,
-            "Question: How much is the rent?\n\nFacts:\n\
-             [1] \"rent is $1,450 per\" (from lease.md > Rent)\n\
-             [2] \"Rent: $1,500 from May.\" (from mail.txt)\n\
-             Facts [1] and [2] give different values for the same thing: give both, with their \
-             numbers.\n"
-        );
-        assert_eq!(
-            (got.facts, got.system.as_str()),
-            (vec![rent, mail], "rules")
-        );
     }
 
     /// P9: a piece cut inside a table names the table's header row after its headings, so its

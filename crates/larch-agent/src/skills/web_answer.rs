@@ -1,10 +1,10 @@
 //! The web-answer skill: answer a question from the live web. The registry's `web_search` finds
-//! pages, `fetch_pages` fetches the top ones and saves each, ask-docs's pipeline reads them
-//! (`AskDocs::answer`) with each page's Markdown as a document whose location is its URL, and
+//! pages, `fetch_pages` fetches the top ones and saves each, one turn reads them and answers, and
 //! before the answer goes out Rust reads each cited page's saved copy and keeps only the quotes it
 //! shows. Only the search and the fetch reach the network. No session that reads page text has a
-//! tool: a worker sees one excerpt, the writer only the lines Rust copied. With `web_reader =
-//! "plain"`, one reading turn answers from the pages' cards instead (`WebAnswer::read_pages`).
+//! tool. The turn reads a card of each of the first pages (`WebAnswer::read_pages`), or, with
+//! `web_reader = "chunks"`, for pages too long for that and for a question about a saved report, the
+//! best parts of all of them as ask-docs reads a folder's (`WebAnswer::answer_pages`).
 
 use std::{
     collections::BTreeMap,
@@ -365,7 +365,7 @@ pub(crate) type Sourced = (String, String, Value, String, Vec<Evidence>);
 pub enum Reader {
     /// One reading turn over the pages' cards (`WebAnswer::read_pages`).
     Plain,
-    /// ask-docs's pipeline: a reader a chunk, then a writer over their facts.
+    /// One turn over the best parts of all the pages (`WebAnswer::answer_pages`).
     #[default]
     Chunks,
 }
@@ -373,7 +373,7 @@ pub enum Reader {
 /// The web-answer skill: search, fetch, a reader over the pages, the re-check.
 #[derive(Clone, Copy, Debug)]
 pub struct WebAnswer {
-    /// The pipeline's settings, as config.toml sets them for ask-docs.
+    /// The chunks reader's settings, as config.toml sets them for ask-docs.
     pub docs: AskDocs,
     /// Pages fetched (config.toml's `web_pages`), distinct hosts first; the plain reader fetches
     /// at most `READ_PAGES`.
@@ -672,7 +672,7 @@ impl WebAnswer {
                 if let Some(read) = read {
                     return Ok(read);
                 }
-                // The chunks reader never reads the parked KV: its workers get the blocks.
+                // The chunks reader never reads the parked KV: its turn gets the blocks.
                 if let Some(parked) = parked {
                     parked.lock().expect("the parked session").reset();
                 }
@@ -801,10 +801,9 @@ impl WebAnswer {
         Ok((n, read.filter(stands)))
     }
 
-    /// ask-docs's pipeline over `pages`, the re-check and the numbered sources, with `older` (the
-    /// line that says every page is older than the days asked about) first. The readers and the
-    /// writer get `extract`, the readers `today` too; the cited excerpts must name what `question`
-    /// names.
+    /// One turn over the best parts of `pages` for `question`, told `today` and each page's title
+    /// and day, the re-check and the numbered sources, with `older` (the line that says every page
+    /// is older than the days asked about) first.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn answer_pages(
         &self,
@@ -818,9 +817,13 @@ impl WebAnswer {
         stop: &AtomicBool,
     ) -> Result<Sourced, SkillError> {
         let gathered = gathered(pages);
-        let about = |p: &Page| match &p.published {
-            Some(day) => format!("{} | published {day}", one_line(&p.title)),
-            None => format!("{} | date unknown", one_line(&p.title)),
+        let about = |p: &Page| {
+            let day = (p.published.as_ref()).map(|day| format!("published {day}"));
+            let day = day.unwrap_or_else(|| "date unknown".into());
+            match one_line(&p.title) {
+                "" => day,
+                title => format!("{title} | {day}"),
+            }
         };
         let about = (pages.iter()).map(|(k, p)| (k.clone(), about(p))).collect();
         let close = format!("{END_OF_PAGES}\nToday is {today}.\n");
@@ -856,10 +859,9 @@ impl WebAnswer {
         let notes = [not_verified(&cited, &unverified), a.notes].concat();
         let (text, markdown) = answered(text, older, listed, notes);
         let line = format!(
-            "{} sources, {} could not verify, {} workers without a list",
+            "{} sources, {} could not verify",
             sources.len(),
-            unverified.len(),
-            a.facts.unparsed
+            unverified.len()
         );
         let evidence = (1..).zip(&sources).map(|(n, c)| evidence(pages, n, c));
         Ok((text, markdown, a.copy, line, evidence.collect()))
@@ -3491,31 +3493,6 @@ mod tests {
         let asked = dates::relative(question, dates::iso("2026-10-27").unwrap());
         assert!(asked.is_some());
         assert_eq!(pick_dated(&[hit(old), hit(new)], 1, question, asked), [new]);
-    }
-
-    #[test]
-    fn a_fact_from_a_dated_page_shows_its_date_to_the_writer() {
-        // The writer picks the latest game among several pages' facts by their dates.
-        let file = PathBuf::from("www.espn.com/game");
-        let facts = ask_docs::Facts {
-            cited: vec![Cited {
-                claim: "Texas beat Ole Miss".into(),
-                quote: "Texas 34, Ole Miss 27".into(),
-                file: file.clone(),
-                line: 3,
-            }],
-            ..ask_docs::Facts::default()
-        };
-        let dated = BTreeMap::from([(file, "2026-10-24".to_owned())]);
-        let r = ask_docs::request(
-            String::new(),
-            "the latest game",
-            &facts,
-            &BTreeMap::new(),
-            &dated,
-        );
-        let line = "[1] \"Texas 34, Ole Miss 27\" (from www.espn.com/game, published 2026-10-24)";
-        assert!(r.prompt.contains(line), "{}", r.prompt);
     }
 
     #[test]

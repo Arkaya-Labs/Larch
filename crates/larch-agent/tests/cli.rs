@@ -777,50 +777,6 @@ fn ask_docs_takes_its_folders_from_config_toml() {
 }
 
 #[test]
-fn a_page_reader_logs_its_replies_only_when_asked() {
-    let dir = data_dir(TEMPLATE);
-    replay_set(dir.path());
-    let results = dir.path().join("bench/results");
-    fs::create_dir_all(&results).unwrap();
-    let args = [
-        "bench",
-        "--machine",
-        "test",
-        "--answer-max-tokens",
-        "16",
-        "--replay",
-        "replay",
-        "--json",
-        "bench/results/agent-replay-test-tiny.json",
-    ];
-    let steps = |env: &[(&str, &str)]| -> Vec<serde_json::Value> {
-        let out = agent_with(dir.path(), &args, "", env, "tiny", true);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "{stderr}");
-        let audit = results.join("agent-replay-test-tiny-audit.jsonl");
-        (fs::read_to_string(audit).unwrap().lines())
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
-    };
-    let worker = |env: &[(&str, &str)]| {
-        let steps = steps(env);
-        let event = steps.iter().find(|e| e["step"] == "worker");
-        event.unwrap_or_else(|| panic!("{steps:?}"))["detail"].clone()
-    };
-    // Asked for, each worker's reply is in the log beside its hash; else its hash alone.
-    let asked = worker(&[("LARCH_AGENT_LOG_REPLIES", "1")]);
-    assert!(
-        asked["reply"].is_string() && asked["reply_sha256"].is_string(),
-        "{asked}"
-    );
-    let plain = worker(&[]);
-    assert!(
-        plain["reply"].is_null() && plain["reply_sha256"].is_string(),
-        "{plain}"
-    );
-}
-
-#[test]
 fn ask_docs_fails_on_a_config_toml_key_it_does_not_know() {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir_all(dir.path().join("docs")).unwrap();
