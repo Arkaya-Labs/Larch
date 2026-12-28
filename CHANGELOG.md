@@ -25,6 +25,10 @@ Fixes for 0.1.5, and:
 - A question about documents too long to read whole is answered from the whole pages that match it
   best, read in one go. Several readers used to pull facts out of short parts first, and often missed
   an answer that was there.
+- A scanned PDF too long to read whole is answered from the text read from its pages. It used to be
+  "no text". A chat in the terminal reads scans too.
+- It reads Word files (`.docx`), attached or in a folder.
+- "I start a new job on 5 January", told in December, is remembered for next January, not the one that is long past.
 - Asking not to search holds: "you don't have to look it up" no longer searches.
 - The Dashboard reads its sources once more after this update, as its rules for dates, signs and
   currencies changed. Entries stay until they are read again.
@@ -43,6 +47,8 @@ Fixes for 0.1.5, and:
 ### Engine
 - A model file that needs something larch does not run is refused when it loads, with the reason, and
   not at the first message. Split models load for Inkling 2 and repack.
+- Mac: a model loads right after another Larch closed. It was sometimes refused as too big, or ran slowly until
+  the next restart, as the closed one's memory still counted.
 - The same `seed` gives a different text than in 0.1.5.
 - Split models read their saved documents once more.
 

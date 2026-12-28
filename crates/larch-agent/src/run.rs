@@ -33,7 +33,7 @@ use crate::{
     config::Thinking,
     context,
     folio::{self, source},
-    memory,
+    memory::{self, dates},
     parse::{self, Family, ParseError, Parsed, ToolCall, ValidateError},
     router,
     signals::{self, Force, Hit, Limit},
@@ -3271,24 +3271,11 @@ impl Agent {
         self.seen().refuses(url)
     }
 
-    /// Why a `remember` call goes back to the model before it saves: its fact names a year that is
-    /// not this one and that nothing the model was given says. A fact the user told in December 2026
-    /// was saved "in December 2025" (15 Dec 2026): a small model writes the year it knows best.
-    /// This refusal names the year, so the same call again saves it: the model may have worked it
-    /// out ("two years ago").
+    /// Why a `remember` call goes back to the model before it saves (`unsaid_year`).
     fn unsaid_year(&self, call: &ToolCall) -> Option<ToolError> {
         let text = (call.name == "remember").then(|| call.args["text"].as_str())??;
-        let (today, history) = (today(), self.session.history());
-        let said = |year: &str| {
-            today.starts_with(year)
-                || (history.iter()).any(|m| m.role != Role::Assistant && m.content.contains(year))
-        };
-        let year = (web_answer::YEAR.find_iter(text)).find(|y| !said(y.as_str()))?;
-        Some(ToolError::Invalid(format!(
-            "not saved yet: nobody said {}, and today is {today}; save it again with the right \
-             date, or as it is if that is right",
-            year.as_str()
-        )))
+        let why = unsaid_year(text, &today(), &self.session.history())?;
+        Some(ToolError::Invalid(format!("not saved yet: {why}")))
     }
 
     /// The answer an earlier web_answer call in this chat gave to `call`'s question, in any case
@@ -4422,6 +4409,65 @@ first or runs a skill goes alone in its reply.";
 /// call's result holds what they found.
 const ANSWERED_ABOVE: &str = "[agent] This search ran with the first one; its result is above.";
 
+/// Days from today within which a date's year is the one a user means who leaves it out: half a
+/// year, as the same day of another year is further off.
+const HALF_YEAR: i64 = 182;
+
+/// Days a date of this year is off when the same day of the year before or after is within two
+/// months of today, so that one may be meant. At half a year, a model asked about "in April", told
+/// in December, saved it without its year or not at all in 3 of 6 facts (m18, 28 Dec 2026).
+const OTHER_YEAR_NEAR: i64 = 365 - 60;
+
+/// Why the fact `text`, about to be saved on `today` (`YYYY-MM-DD`), may have the wrong year. A
+/// fact the user told in December 2026 was saved "in December 2025", as a small model writes the
+/// year it knows best: a year that nothing in `history` says goes back, but for a date near today.
+/// "I start on 5 January", told on 28 December, was saved with the year that was ending 10 times of
+/// 10 (m18, 28 Dec 2026): so does a date of this year that is near in the next or the last one. The
+/// reason names the year or the date, so the same call again saves it: the model may have worked it
+/// out ("two years ago").
+fn unsaid_year(text: &str, today: &str, history: &[ChatMessage]) -> Option<String> {
+    let day = dates::iso(today)?;
+    let given = |what: &str| {
+        (history.iter()).any(|m| m.role != Role::Assistant && m.content.contains(what))
+    };
+    web_answer::YEAR.find_iter(text).find_map(|year| {
+        let year = year.as_str();
+        let y: i64 = year.parse().ok()?;
+        let date = dates::dated(text, y, day);
+        // How far off its nearest day is.
+        let off = date.map(|(from, to)| (from - day).max(day - to));
+        if !today.starts_with(year) {
+            let near = off.is_some_and(|days| days <= HALF_YEAR);
+            return (!near && !given(year)).then(|| {
+                format!(
+                    "nobody said {year}, and today is {today}; save it again with the right date, \
+                     or as it is if that is right"
+                )
+            });
+        }
+        let ((from, to), days) = (date?, off?);
+        let date = match from == to {
+            true => dates::written(from),
+            false => dates::written(from).replacen(" 1 ", " ", 1),
+        };
+        let (why, other) = match to < day {
+            true => (
+                format!("{date} was {days} days ago"),
+                format!("it is still to come, save it again with {}", y + 1),
+            ),
+            false => (
+                format!("{date} is {days} days ahead"),
+                format!("it has happened, save it again with {}", y - 1),
+            ),
+        };
+        // The prompt names this year with today's date, so only the user's own words say it.
+        let said = (history.iter()).any(|m| m.role == Role::User && m.content.contains(year));
+        (days >= OTHER_YEAR_NEAR && !said && !given(&why)).then(|| {
+            format!("{why}: if {other}; if {date} is right, save it again with the same words")
+        })
+    })
+}
+
 /// A call's name and its arguments with sorted keys, which a repeat of it shares.
 fn call_key(call: &ToolCall) -> String {
     format!("{} {}", call.name, tool::args_hash(&call.args))
@@ -5111,6 +5157,116 @@ mod tests {
                 real(&file)
             )
         );
+    }
+
+    #[test]
+    fn a_fact_takes_the_nearest_year_and_a_far_one_goes_back_once() {
+        let message = |role, content: &str| ChatMessage {
+            role,
+            content: content.into(),
+            truncated: false,
+            tool_calls: vec![],
+            tool_call_id: String::new(),
+            images: vec![],
+        };
+        let prompt = "Today is 2026-12-28.";
+        let why = |fact: &str, today: &str, user: &str| {
+            let mut history = vec![message(Role::System, prompt), message(Role::User, user)];
+            let why = unsaid_year(fact, today, &history)?;
+            // The same call again saves it, once the reason is in the chat.
+            history.push(message(
+                Role::Tool,
+                &format!("failed: not saved yet: {why}"),
+            ));
+            assert_eq!(unsaid_year(fact, today, &history), None, "{fact}");
+            Some(why)
+        };
+        // The Mac run of 28 Dec 2026: the year that was ending, for a job still to come.
+        let job = "I start a new job on 5 January";
+        let ending = "The user starts a new job on 5 January 2026.";
+        assert_eq!(
+            why(ending, "2026-12-28", job).as_deref(),
+            Some(
+                "January 5 2026 was 357 days ago: if it is still to come, save it again with \
+                 2027; if January 5 2026 is right, save it again with the same words"
+            )
+        );
+        let wedding = "The user got married on December 20, 2026.";
+        let ahead = why(wedding, "2026-01-03", "I got married on December 20").unwrap();
+        assert!(
+            ahead.contains("December 20 2026 is 351 days ahead"),
+            "{ahead}"
+        );
+        assert!(
+            ahead.contains("if it has happened, save it again with 2025"),
+            "{ahead}"
+        );
+        let trip = why(
+            "The user's trip is in January 2026.",
+            "2026-12-28",
+            "it's in January",
+        );
+        let trip = trip.unwrap();
+        assert!(trip.contains("January 2026 was 331 days ago"), "{trip}");
+        for (fact, today, user) in [
+            // The nearest year, this one or not.
+            (
+                "The user starts a new job on 5 January 2027.",
+                "2026-12-28",
+                job,
+            ),
+            (
+                "The user starts a new job on 2027-01-05.",
+                "2026-12-28",
+                job,
+            ),
+            (
+                "The user's trip is in February 2027.",
+                "2026-12-28",
+                "in February",
+            ),
+            (
+                "The user moved on 25 December 2025.",
+                "2026-01-03",
+                "at Christmas",
+            ),
+            (
+                "The user moved in October 2026.",
+                "2026-12-28",
+                "in October",
+            ),
+            // Long past, and as far off in the next year.
+            (
+                "The user had knee surgery on 9 April 2026.",
+                "2026-12-28",
+                "I had knee surgery on 9 April",
+            ),
+            // This year alone names no day, and the user said this one.
+            (
+                "The user started at the bakery in 2026.",
+                "2026-12-28",
+                "this year",
+            ),
+            (
+                ending,
+                "2026-12-28",
+                "I started a new job on 5 January 2026",
+            ),
+        ] {
+            assert_eq!(why(fact, today, user), None, "{fact}");
+        }
+        // A year nobody said, far or without a day.
+        for fact in [
+            "The user started in December 2025.",
+            "The user's father was born in 1951.",
+        ] {
+            let why = why(fact, "2026-12-15", "I started this month").unwrap();
+            assert!(why.starts_with("nobody said "), "{why}");
+            assert!(
+                why.contains("and today is 2026-12-15; save it again"),
+                "{why}"
+            );
+        }
     }
 
     #[test]

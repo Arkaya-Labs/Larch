@@ -135,11 +135,27 @@ pub fn cached(data_dir: &Path, file: &Path, stamp: Stamp) -> Option<String> {
     fs::read_to_string(cached_at(data_dir, file, stamp)).ok()
 }
 
+/// Where the extract cache keeps `file`'s text with the text read from its pictures (`text`), beside
+/// its text layer's: by this OCR version too, so a newer one reads the pictures again.
+fn scanned_at(data_dir: &Path, file: &Path, stamp: Stamp) -> PathBuf {
+    cached_at(data_dir, file, stamp).with_extension(format!("ocr{}.txt", ocr::VERSION))
+}
+
+/// The cached text of a PDF with the text read from its pictures, as `cached` gives its text layer:
+/// what a reader that never waits on OCR reads. None until a read with pictures (`text`) found some.
+pub fn scanned(data_dir: &Path, file: &Path, stamp: Stamp) -> Option<String> {
+    fs::read_to_string(scanned_at(data_dir, file, stamp)).ok()
+}
+
 /// Keeps `text`, the text of `file` with `stamp`, in the extract cache, whole or not at all.
 pub fn save(data_dir: &Path, file: &Path, stamp: Stamp, text: &str) -> io::Result<()> {
-    let path = cached_at(data_dir, file, stamp);
+    write(&cached_at(data_dir, file, stamp), text)
+}
+
+/// Writes `text` to `path` in the extract cache.
+fn write(path: &Path, text: &str) -> io::Result<()> {
     fs::create_dir_all(path.parent().expect("a file in agent/extract"))?;
-    crate::write_atomic(&path, text, true)
+    crate::write_atomic(path, text, true)
 }
 
 /// A local file's text as `text` read it, and what its source record entry keeps.
@@ -160,7 +176,8 @@ pub struct Extract {
 /// The text of `file`, as read_papers reads it (`read_papers::text_of`): from the extract cache
 /// under `data_dir` when this extractor read the file before, else read and cached. With
 /// `pictures`, a PDF's thin pages get the text this machine's OCR reads from their pictures
-/// (`with_pictures`), and `pictures` hears each page. `stop` ends an extraction. A failure is not
+/// (`with_pictures`), and `pictures` hears each page; without, they have that text once such a read
+/// kept it (`scanned`). `stop` ends an extraction. A failure is not
 /// cached, so it is tried at each read and says why; a PDF that ask_docs cached as unreadable
 /// stays so until the file changes.
 pub fn text(
@@ -193,11 +210,22 @@ pub fn text(
     let sha = hex(&sha256(&bytes));
     let (text, ocr) = match (rep, pictures) {
         // The extract cache keeps the text layer alone, as ask_docs reads it; the OCR cache keeps
-        // each page's pictures' text beside it.
+        // each page's pictures' text beside it, and `scanned` the two together, for ask_docs.
         (Rep::Pdf, Some(progress)) if ocr::available() => {
-            with_pictures(data_dir, Some(file), &sha, between(&text), stop, progress)?
+            let read = with_pictures(data_dir, Some(file), &sha, between(&text), stop, progress)?;
+            if read.1 {
+                // One that cannot be written leaves ask_docs the text layer, as before the read.
+                let _ = write(
+                    &scanned_at(data_dir, file, stamp),
+                    &format!("{}\u{c}", read.0),
+                );
+            }
+            read
         }
-        (Rep::Pdf, _) => (between(&text).to_owned(), false),
+        (Rep::Pdf, _) => match scanned(data_dir, file, stamp) {
+            Some(read) => (between(&read).to_owned(), true),
+            None => (between(&text).to_owned(), false),
+        },
         _ => (text, false),
     };
     Ok(Extract {
@@ -415,12 +443,14 @@ pub fn files(data_dir: &Path) -> Vec<PathBuf> {
 pub fn forget(data_dir: &Path, path: &Path) -> io::Result<Vec<String>> {
     if let Some(stamp) = fs::metadata(path).ok().and_then(|m| Stamp::of(&m)) {
         remove(&cached_at(data_dir, path, stamp))?;
+        remove(&scanned_at(data_dir, path, stamp))?;
     }
     let source = path.display().to_string();
     let mut shas = Vec::new();
     for e in (entries(data_dir).into_iter()).filter(|e| e.source == source) {
         if let Some(stamp) = e.stamp {
             remove(&cached_at(data_dir, path, stamp))?;
+            remove(&scanned_at(data_dir, path, stamp))?;
         }
         shas.push(e.sha256);
     }
@@ -858,6 +888,13 @@ pub(crate) mod tests {
         let (data, file) = (tmp.path().join("data"), tmp.path().join("scanned.pdf"));
         fs::copy(scanned(), &file).unwrap();
         let stop = no_stop();
+        // Before its pictures are read, the text layer alone: the scan is an empty page.
+        let plain = text(&data, &file, &stop, None).unwrap();
+        assert!(
+            !plain.ocr && plain.text.starts_with('\u{c}'),
+            "{:?}",
+            plain.text
+        );
         let heard = std::cell::RefCell::new(Vec::new());
         let progress = |line: &str| heard.borrow_mut().push(line.to_owned());
         let read = text(&data, &file, &stop, Some(&progress)).unwrap();
@@ -883,13 +920,8 @@ pub(crate) mod tests {
         let quote = "\"The warranty lasts seven years from delivery.\" [p. 1]";
         let checked = cite::check(quote, std::slice::from_ref(&d), &[]);
         assert_eq!((checked.matched, checked.notes), (1, Vec::<String>::new()));
-        // Without OCR, the text layer alone, as before: the scan is an empty page.
-        let plain = text(&data, &file, &stop, None).unwrap();
-        assert!(
-            !plain.ocr && plain.text.starts_with('\u{c}'),
-            "{:?}",
-            plain.text
-        );
+        // Read again without OCR, it is the text that was read.
+        assert_eq!(text(&data, &file, &stop, None).unwrap(), read);
         // The source record names the OCR, and a reopen gives the text that was read.
         let entry = Entry::file("scanned.pdf", &file, &read);
         assert_eq!(

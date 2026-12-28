@@ -1822,6 +1822,19 @@ impl Agent {
         Ok(())
     }
 
+    /// Reads the chat's attached documents before its first question (`folio::prepare`): a scan's
+    /// pages from their pictures, which `pictures` hears one by one, so every tool then finds their
+    /// text in the caches. The documents left out, each with why.
+    pub fn read_ahead(
+        &self,
+        stop: &AtomicBool,
+        pictures: &dyn Fn(&str),
+    ) -> Result<Vec<folio::LeftOut>, AgentError> {
+        folio::prepare(&self.ctx, &self.chat_id, stop, pictures)
+            .map(|(_, left_out)| left_out)
+            .map_err(AgentError::Documents)
+    }
+
     /// Reads the chat's documents (its attached files, and `links`, the web links of the user's
     /// message, which `folio::links` finds: PDFs, share links and articles) and holds them by size (`folio::route`): small ones as
     /// plain text in the system prompt, medium ones pinned in the engine, with the chip's states

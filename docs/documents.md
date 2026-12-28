@@ -1,7 +1,8 @@
 # Ask about your documents
 
 Larch can read PDFs, papers, notes and web pages and answer questions about them, quoting the text it
-relied on. It reads `.pdf`, `.md` and `.txt` files, not Word or PowerPoint files. This part of Larch is called Folio.
+relied on. It reads `.pdf`, `.docx`, `.md` and `.txt` files, not older Word (`.doc`) or PowerPoint files. This part of Larch is called
+Folio.
 This page covers how to use it and what to expect with long files.
 
 ## In the app
@@ -63,6 +64,9 @@ The cache lives in `doc-cache` in your data directory and uses at most 8 GiB, an
 For pages that are pictures, Larch reads the text with the OCR built into your OS: Vision on macOS
 and Windows OCR on Windows. On Linux it uses `tesseract` and poppler's `pdftoppm`, if both are installed. Some PDFs can't be read
 by any of these, even though a viewer opens them; Larch says so instead of guessing.
+
+The app reads a scan when you attach it. `larch-agent chat` reads it when the chat starts: a file you name with `--allow`, or
+the files of a folder that holds only documents, 26 at most. Each page is read once and kept.
 
 ## Limits
 
