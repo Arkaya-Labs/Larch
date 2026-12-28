@@ -67,14 +67,17 @@ by any of these, even though a viewer opens them; Larch says so instead of guess
 With `tables=true`, Larch reads a PDF page's tables as rows and columns from the places of its
 words: poppler's word boxes when poppler is installed, else Vision OCR of the page on a Mac.
 For much better tables, install [Docling](https://github.com/docling-project/docling) (MIT), a
-small table model that runs on your machine, with `scripts/install-docling.sh`. It needs uv or
-Python 3.10 or later; its models take about 670 MB of disk, and its Python packages more. Larch
-then reads tables with Docling, keeps what it read in `agent/extract` in your data directory,
-and falls back to its own reader if Docling fails. On a page where Docling finds no table, a
-table with a "Table N" caption that Larch's own reader finds is still shown. On 52 open-access
-crop-science papers, Docling put 64 to 76% of table cells in the right row and column, against
-25 to 34% for Larch's own reader with poppler. Set `LARCH_DOCLING` to a `docling` program to use
-one installed elsewhere. Larch runs it offline and never downloads its models.
+small table model that runs on your machine, with `scripts/install-table-readers.sh`. It needs uv
+or Python 3.10 or later; its models take about 670 MB of disk, and its Python packages more. The
+script also installs the tiny models of [Indra OCR](https://huggingface.co/datalab-to/indra-tiny)
+(Apache 2.0, about 1 MB), which read each table a second time so that a value both read the same
+can be trusted more. Larch then reads tables with Docling, keeps what it read in `agent/extract`
+in your data directory, and falls back to its own reader if Docling fails. On a page where
+Docling finds no table, a table with a "Table N" caption that Larch's own reader finds is still
+shown. On 52 open-access crop-science papers, Docling put 64 to 76% of table cells in the right
+row and column, against 25 to 34% for Larch's own reader with poppler. Set `LARCH_DOCLING` to a
+`docling` program, or `LARCH_INDRA` to an `indra-ocr` program, to use one installed elsewhere.
+Larch runs both offline and never downloads their models.
 
 ## Limits
 

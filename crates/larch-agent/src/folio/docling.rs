@@ -4,7 +4,7 @@
 //! 64 to 76% of table cells in the right row and column, against 25 to 34% for `table::table`
 //! (28 Dec 2026).
 //!
-//! Larch never installs or downloads it: `scripts/install-docling.sh` puts it and its models in
+//! Larch never installs or downloads it: `scripts/install-table-readers.sh` puts it and its models in
 //! `<data dir>/docling/`. It runs offline (`HF_HUB_OFFLINE=1`), so a missing model is an error,
 //! not a download.
 
@@ -27,7 +27,7 @@ use crate::{skills::read_papers::output_until, tool::no_window};
 /// Linux cores and 8 s on an M5.
 const LIMIT: Duration = Duration::from_secs(20 * 60);
 
-/// How long `docling convert --version` may take: it loads Python and its packages.
+/// How long a table reader may take to say its version: it loads Python and its packages.
 const VERSION_LIMIT: Duration = Duration::from_secs(120);
 
 /// Bumped when what the cache keeps changes, so an older cache is read again.
@@ -43,7 +43,8 @@ pub struct Found {
 }
 
 /// The docling program to run: the one `LARCH_DOCLING` names, else the one
-/// `scripts/install-docling.sh` put in `<data_dir>/docling/venv`; none when that is not a file.
+/// `scripts/install-table-readers.sh` put in `<data_dir>/docling/venv`; none when that is not a
+/// file.
 pub fn program(data_dir: &Path) -> Option<PathBuf> {
     let path = match env::var_os("LARCH_DOCLING") {
         Some(p) => PathBuf::from(p),
@@ -69,22 +70,10 @@ pub fn tables(
     data_dir: &Path,
     stop: &AtomicBool,
 ) -> Result<Vec<Found>, String> {
-    // The hash names a file: anything but hex could name one outside the cache.
-    if sha256.is_empty() || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("not a SHA-256: {sha256:?}"));
-    }
+    // The hash names the cache file: check it before Docling runs.
+    cache_file(data_dir, sha256, "", "")?;
     let version = version(program, stop)?;
-    let tag: String = (version.chars())
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let dir = data_dir.join("agent/extract");
-    let cached = dir.join(format!("{sha256}.docling{CACHE}-{tag}.json"));
+    let (dir, cached) = cache_file(data_dir, sha256, &format!("docling{CACHE}"), &version)?;
     if let Some(found) = (fs::read(&cached).ok()).and_then(|b| serde_json::from_slice(&b).ok()) {
         return Ok(found);
     }
@@ -117,31 +106,81 @@ pub fn tables(
         .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
         .map_err(|e| format!("Docling's output: {e}"))?;
     let found = parse(&doc)?;
-    // A cache that cannot be written only costs the next read another run.
-    if let Ok(text) = serde_json::to_string(&found) {
-        let _ = crate::write_atomic(&cached, &text, true);
-    }
+    keep(&cached, &found);
     Ok(found)
 }
 
-/// What `program convert --version` prints for Docling and its models, as
-/// "2.159.2+4.0.6", asked once a process: it takes seconds.
-fn version(program: &Path, stop: &AtomicBool) -> Result<String, String> {
-    static SEEN: LazyLock<Mutex<HashMap<PathBuf, String>>> = LazyLock::new(Mutex::default);
+/// The folder of the cache of what table readers read in `<data_dir>`, and the file in it for
+/// `reader` (with its cache's form) at `version` on the file whose bytes hash to `sha256`: an
+/// error when `sha256` is not hex, as it names the file.
+pub(super) fn cache_file(
+    data_dir: &Path,
+    sha256: &str,
+    reader: &str,
+    version: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    if sha256.is_empty() || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("not a SHA-256: {sha256:?}"));
+    }
+    let tag: String = (version.chars())
+        .map(|c| match c.is_ascii_alphanumeric() || c == '.' {
+            true => c,
+            false => '_',
+        })
+        .collect();
+    let dir = data_dir.join("agent/extract");
+    let file = dir.join(format!("{sha256}.{reader}-{tag}.json"));
+    Ok((dir, file))
+}
+
+/// Keeps `found` in `cached`. A cache that cannot be written only costs the next read another
+/// run.
+pub(super) fn keep(cached: &Path, found: &[Found]) {
+    if let Ok(text) = serde_json::to_string(found) {
+        let _ = crate::write_atomic(cached, &text, true);
+    }
+}
+
+/// What `program` prints when run with `args`, read by `parse`, asked once a process for each
+/// program and `args`: a Python program takes seconds to start. `name` names it in an error.
+pub(super) fn version_once(
+    program: &Path,
+    args: &[&str],
+    name: &str,
+    parse: fn(&str) -> Option<String>,
+    stop: &AtomicBool,
+) -> Result<String, String> {
+    type Seen = Mutex<HashMap<(PathBuf, Vec<String>), String>>;
+    static SEEN: LazyLock<Seen> = LazyLock::new(Mutex::default);
     let seen = || {
         SEEN.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
-    if let Some(v) = seen().get(program) {
+    let key = (
+        program.to_owned(),
+        args.iter().map(|a| a.to_string()).collect(),
+    );
+    if let Some(v) = seen().get(&key) {
         return Ok(v.clone());
     }
     let mut cmd = Command::new(program);
-    no_window(&mut cmd).args(["convert", "--version"]);
-    let said = output_until(cmd, VERSION_LIMIT, stop).map_err(|e| format!("Docling: {e}"))?;
-    let v = versions(&String::from_utf8_lossy(&said))
-        .ok_or_else(|| "Docling did not say its version".to_owned())?;
-    seen().insert(program.to_owned(), v.clone());
+    no_window(&mut cmd).args(args);
+    let said = output_until(cmd, VERSION_LIMIT, stop).map_err(|e| format!("{name}: {e}"))?;
+    let v = parse(&String::from_utf8_lossy(&said))
+        .ok_or_else(|| format!("{name} did not say its version"))?;
+    seen().insert(key, v.clone());
     Ok(v)
+}
+
+/// What `program convert --version` prints for Docling and its models, as "2.159.2+4.0.6".
+fn version(program: &Path, stop: &AtomicBool) -> Result<String, String> {
+    version_once(
+        program,
+        &["convert", "--version"],
+        "Docling",
+        versions,
+        stop,
+    )
 }
 
 /// "2.159.2+4.0.6" from the "Docling version: 2.159.2" and "Docling IBM Models version: 4.0.6"
