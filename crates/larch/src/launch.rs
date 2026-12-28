@@ -605,7 +605,9 @@ mod tests {
 
     fn env_of(cmd: &Command, key: &str) -> Option<String> {
         let mut envs = cmd.get_envs();
-        let value = envs.find(|(k, _)| *k == key)?.1?;
+        // NO_PROXY and no_proxy are one variable on Windows, listed under its first spelling.
+        let named = |k: &std::ffi::OsStr| k == key || cfg!(windows) && k.eq_ignore_ascii_case(key);
+        let value = envs.find(|(k, _)| named(k))?.1?;
         Some(value.to_string_lossy().into_owned())
     }
 
