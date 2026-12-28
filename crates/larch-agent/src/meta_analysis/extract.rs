@@ -18,7 +18,7 @@ use super::{
 };
 use crate::folio::{
     Doc,
-    cells::{CellId, PdfCell, Second},
+    cells::{PdfCell, Second},
     cite::compared,
 };
 
@@ -653,13 +653,15 @@ fn line(problem: &Problem) -> Option<String> {
     })
 }
 
-/// A cell id as the prompt's table lines print it, "[p7.t0.r2.c1]".
-static CELL_ID: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[p(\d+)\.t(\d+)\.r(\d+)\.c(\d+)\]").expect("a valid pattern"));
+/// A table row's id as the prompt's table lines print it, "[p7.t0.r2]", or a cell's,
+/// "[p7.t0.r2.c1]".
+static CELL_ID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\[p(\d+)\.t(\d+)\.r(\d+)(?:\.c(\d+))?\]").expect("a valid pattern")
+});
 
-/// The soft problems of `row` that two PDF readers show: a value quoted from a table cell (by the
-/// cell id its quote starts with) that holds the value, where the two readers read the cell
-/// differently. A cell both read the same, or only one read, gives none. On 52 crop papers
+/// The soft problems of `row` that two PDF readers show: a value quoted from a table row (by the
+/// row's or cell's id its quote starts with) whose one cell holding the value the two readers
+/// read differently. A cell both read the same, or only one read, gives none. On 52 crop papers
 /// Docling's text was right in 97.7% of the cells the readers read differently, against 98.1%
 /// where they agreed, so this is a note for the person, not a failure. Revisit with a stronger
 /// second reader.
@@ -667,25 +669,28 @@ pub fn two_readers(row: &Row, cells: &[PdfCell]) -> Vec<Problem> {
     let mut out = Vec::new();
     for (field, c) in cited(row) {
         let Some(c) = c else { continue };
-        let Some(id) = CELL_ID.captures(&c.quote).and_then(|m| {
-            let n = |i: usize| m[i].parse::<usize>().ok();
-            Some(CellId {
-                page: n(1)?,
-                table: n(2)?,
-                row: n(3)?,
-                col: n(4)?,
-            })
-        }) else {
+        let Some(m) = CELL_ID.captures(&c.quote) else {
             continue;
         };
-        if let Some(cell) = cells.iter().find(|cell| cell.id == id)
+        let n = |i: usize| m.get(i).and_then(|g| g.as_str().parse::<usize>().ok());
+        let (Some(page), Some(table), Some(r)) = (n(1), n(2), n(3)) else {
+            continue;
+        };
+        let Some(value) = Printed::parse(c.value.trim()) else {
+            continue;
+        };
+        // The one cell of that row (or the cell named) that holds the value.
+        let mut holding = cells.iter().filter(|cell| {
+            (cell.id.page, cell.id.table, cell.id.row) == (page, table, r)
+                && n(4).is_none_or(|col| cell.id.col == col)
+                && printed_in(value, &cell.text)
+        });
+        if let (Some(cell), None) = (holding.next(), holding.next())
             && let Second::Differs(other) = &cell.second
-            && let Some(value) = Printed::parse(c.value.trim())
-            && printed_in(value, &cell.text)
         {
             out.push(Problem::ReadersDiffer {
                 field,
-                cell: id.to_string(),
+                cell: cell.id.to_string(),
                 text: cell.text.clone(),
                 other: other.clone(),
             });
@@ -986,6 +991,7 @@ mod tests {
 
     #[test]
     fn a_value_from_a_cell_two_readers_read_differently_is_flagged_for_the_person() {
+        use crate::folio::cells::CellId;
         let cell = |row: usize, text: &str, second: Second| PdfCell {
             id: CellId {
                 page: 2,
@@ -1006,10 +1012,10 @@ mod tests {
                 Second::Differs("5.47 \u{b1} 0.31 a".into()),
             ),
         ];
-        let line = "[p2.t0.r1.c1] Table 2, page 2 | Kelpak | Grain yield | 5.42 \u{b1} 0.31 a";
+        let line = "[p2.t0.r1] Kelpak | 5.42 \u{b1} 0.31 a";
         let mut r = row();
         r.treatment_mean = c("5.42", 2, line);
-        r.control_mean = c("4.87", 2, "[p2.t0.r0.c1] Table 2, page 2 | Control | 4.87");
+        r.control_mean = c("4.87", 2, "[p2.t0.r0] Control | 4.87 \u{b1} 0.28 b");
         let flagged = two_readers(&r, &cells);
         assert_eq!(
             flagged,
@@ -1022,13 +1028,16 @@ mod tests {
         );
         assert!(!flagged[0].sure());
         assert!(flag(&flagged[0]).contains("two PDF readers"));
+        // A cell's own id names it too.
+        r.treatment_mean = c("5.42", 2, "[p2.t0.r1.c1] 5.42 \u{b1} 0.31 a");
+        assert_eq!(two_readers(&r, &cells), flagged);
         // The same cell, but the value is not in it: the receipt says so, not this check.
         r.treatment_mean = c("6.10", 2, line);
         assert!(two_readers(&r, &cells).is_empty());
         // No cell id in the quote, or no such cell: nothing.
         r.treatment_mean = c("5.42", 2, "Kelpak 5.42 \u{b1} 0.31 a");
         assert!(two_readers(&r, &cells).is_empty());
-        r.treatment_mean = c("5.42", 2, "[p9.t0.r1.c1] Kelpak 5.42");
+        r.treatment_mean = c("5.42", 2, "[p9.t0.r1] Kelpak | 5.42");
         assert!(two_readers(&r, &cells).is_empty());
     }
 }

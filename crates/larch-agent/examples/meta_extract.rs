@@ -20,7 +20,10 @@
 //! usage: meta_extract <manifest.jsonl> --model <gguf> [--out <dir>] [--limit <papers>]
 //!        [--skip <papers>] [--part <name>] [--text pdf|clean] [--max-context <tokens>]
 //!        [--workers <n>] [--gpu] [--thinking <tokens>] [--set <knob=value>]... [--serve <url>]
-//!        [--seed <n>] [--tables]
+//!        [--seed <n>] [--tables] [--prompts-only]
+//!
+//! A run with `--serve` or `--prompts-only` writes what the model reads for each paper to
+//! `<out>/prompts/<paper>.txt`; `--prompts-only` then stops, with no model loaded.
 //!
 //! With `--tables` (PDF text only), each page's tables, as Docling reads them and compared with
 //! Larch's own reader (`folio::cells`), go before the page's text, one cell per line, and a value
@@ -621,7 +624,8 @@ fn main() -> anyhow::Result<()> {
     let usage = "usage: meta_extract <manifest.jsonl> --model <gguf> [--out <dir>] \
                  [--limit <papers>] [--skip <papers>] [--part <name>] [--text pdf|clean] \
                  [--max-context <tokens>] [--workers <n>] [--gpu] [--thinking <tokens>] \
-                 [--set <knob=value>]... [--serve <url>] [--seed <n>] [--tables]";
+                 [--set <knob=value>]... [--serve <url>] [--seed <n>] [--tables] \
+                 [--prompts-only]";
     let manifest = PathBuf::from(args.next().context(usage)?);
     let (mut model, mut out) = (None::<PathBuf>, PathBuf::from("meta-extract-out"));
     let (mut limit, mut skip, mut part) = (usize::MAX, 0, None::<String>);
@@ -632,6 +636,7 @@ fn main() -> anyhow::Result<()> {
     let mut serve = None::<String>;
     let mut seed = 1u64;
     let mut tables = false;
+    let mut prompts_only = false;
     while let Some(a) = args.next() {
         let mut value = || args.next().context(usage);
         match a.as_str() {
@@ -648,6 +653,7 @@ fn main() -> anyhow::Result<()> {
             "--serve" => serve = Some(value()?),
             "--seed" => seed = value()?.parse()?,
             "--tables" => tables = true,
+            "--prompts-only" => prompts_only = true,
             "--text" => {
                 clean = match value()?.as_str() {
                     "pdf" => false,
@@ -712,13 +718,37 @@ fn main() -> anyhow::Result<()> {
         feedback: true,
         thinking,
     };
-    let start = Instant::now();
-    let mut turns: BTreeMap<String, Vec<TurnStat>> = BTreeMap::new();
-    let (extracted, workers) = match &serve {
-        Some(url) => {
+    // Over HTTP (or with no model at all) the GGUF's tokenizer sizes each prompt, as the server's
+    // would; the prompts are the ones `over_http` sends.
+    let tokenizer = match serve.is_some() || prompts_only {
+        true => {
             let file = fs::File::open(&model)?;
             let len = file.metadata()?.len();
-            let tokenizer = Tokenizer::from_gguf(&Gguf::read(BufReader::new(file), len)?)?;
+            Some(Tokenizer::from_gguf(&Gguf::read(
+                BufReader::new(file),
+                len,
+            )?)?)
+        }
+        false => None,
+    };
+    if let Some(tokenizer) = &tokenizer {
+        let count = |text: &str| tokenizer.encode(text, false).len();
+        let dir = out.join("prompts");
+        fs::create_dir_all(&dir)?;
+        let pages = run::page_tokens(max_context, count(run::SYSTEM) as u32, 0);
+        for p in &papers {
+            let (prompt, _) = run::prompt(p, pages, &count);
+            fs::write(dir.join(format!("{}.txt", p.doc.name)), prompt)?;
+        }
+        if prompts_only {
+            eprintln!("wrote {} prompts to {}", papers.len(), dir.display());
+            return Ok(());
+        }
+    }
+    let start = Instant::now();
+    let mut turns: BTreeMap<String, Vec<TurnStat>> = BTreeMap::new();
+    let (extracted, workers) = match (&serve, &tokenizer) {
+        (Some(url), Some(tokenizer)) => {
             let count = |text: &str| tokenizer.encode(text, false).len();
             eprintln!("sending turns to {url} (context {max_context})");
             let mut extracted = Vec::new();
@@ -729,7 +759,7 @@ fn main() -> anyhow::Result<()> {
             }
             (extracted, 1)
         }
-        None => {
+        _ => {
             let device = match gpu {
                 true => 0,
                 false => larch_kernels::CPU,

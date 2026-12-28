@@ -6,7 +6,7 @@
 //! a flag for the person. Nothing here changes a value the model copied: the SDs and effects
 //! after (`converted`) are code's, and say how they were made.
 
-use std::{path::Path, sync::atomic::AtomicBool};
+use std::{collections::BTreeMap, path::Path, sync::atomic::AtomicBool};
 
 use larch::{EngineError, Finish, GenParams, Larch};
 use serde::Serialize;
@@ -24,7 +24,7 @@ use crate::{
     config::Thinking,
     folio::{
         Doc, Rep,
-        cells::{self, PdfCell, PdfTables},
+        cells::{self, PdfCell, PdfTable, PdfTables},
         source,
     },
     parse::Family,
@@ -142,9 +142,47 @@ impl Paper {
 }
 
 /// What heads a page's tables in a prompt: how to read a cell line and how to quote one.
-const TABLES_HEAD: &str = "Tables on this page, one cell per line: [cell id] table, page | row \
-label | column headers | value as printed. To use a value from a line here, quote the line from \
-its [cell id].";
+const TABLES_HEAD: &str = "Tables on this page, as a table reader read them: for each table, a \
+[columns] line gives its column headers, then one line per row gives the row's id, its label and \
+its cells in the columns' order, with | between them. To use a value from a table here, quote \
+its row's line from the [row id].";
+
+/// One table for a prompt, a line per body row so its headers are said once: its label, page and
+/// caption; "[p7.t0 columns] head | head > head"; "[p7.t0.r2] row label | cell | cell"; its notes.
+/// A row's id with the column's place names a cell (`cells::CellId`), as `two_readers` reads it.
+fn table_lines(t: &PdfTable) -> String {
+    let cols = t.cells.iter().map(|c| c.id.col).max().unwrap_or(0);
+    let mut heads = vec![String::new(); cols + 1];
+    let mut rows: BTreeMap<usize, (&str, Vec<&str>)> = BTreeMap::new();
+    for c in &t.cells {
+        if heads[c.id.col].is_empty() {
+            heads[c.id.col] = c.header.join(" > ");
+        }
+        let row = rows
+            .entry(c.id.row)
+            .or_insert_with(|| (c.row_label.as_str(), vec![""; cols + 1]));
+        row.1[c.id.col] = &c.text;
+    }
+    let name = match t.label.is_empty() {
+        true => "Table",
+        false => &t.label,
+    };
+    let caption = t.grid.caption.join(" ");
+    let mut out = vec![match caption.is_empty() {
+        true => format!("{name}, page {}", t.page),
+        false => format!("{name}, page {}: {caption}", t.page),
+    }];
+    let id = format!("p{}.t{}", t.page, t.index);
+    out.push(format!("[{id} columns] {}", heads[1..].join(" | ")));
+    out.extend(
+        rows.iter()
+            .map(|(r, (label, cells))| format!("[{id}.r{r}] {label} | {}", cells[1..].join(" | "))),
+    );
+    if !t.grid.notes.is_empty() {
+        out.push(format!("Notes: {}", t.grid.notes.join(" ")));
+    }
+    out.join("\n")
+}
 
 /// `text` (pages split by form feeds) with each page's `tables` before its own text, so a
 /// page's last line, which holds its printed number, stays last.
@@ -153,7 +191,7 @@ pub fn with_tables(text: &str, tables: &PdfTables) -> String {
     for (i, page) in pages.iter_mut().enumerate() {
         let lines: Vec<String> = (tables.tables.iter())
             .filter(|t| t.page == i + 1 && !t.cells.is_empty())
-            .map(|t| t.lines())
+            .map(table_lines)
             .collect();
         if !lines.is_empty() {
             *page = format!("{TABLES_HEAD}\n{}\n\n{page}", lines.join("\n\n"));
@@ -855,7 +893,10 @@ mod tests {
         let pages: Vec<&str> = text.split('\u{c}').collect();
         assert_eq!(pages[0], "Methods.\n1");
         assert!(pages[1].starts_with(TABLES_HEAD));
-        assert!(pages[1].contains("[p2.t0.r0.c1] Table 2, page 2 | Kelpak | Grain yield | 5.42 a"));
+        assert!(pages[1].contains(
+            "Table 2, page 2: Table 2. Grain yield\n[p2.t0 columns] Grain yield\n\
+             [p2.t0.r0] Kelpak | 5.42 a\n"
+        ));
         // The page's own text, with its printed number last, follows the tables.
         assert!(pages[1].ends_with("\n\nKelpak 5.42 a\n2"));
         let doc = source::doc(0, "t.pdf", "", Rep::Pdf, text.clone());
