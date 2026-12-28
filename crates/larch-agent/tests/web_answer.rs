@@ -2475,6 +2475,31 @@ fn a_reading_prompt_the_engine_finds_too_long_is_answered_by_the_chunks() {
     assert_eq!(read.detail.as_ref().unwrap()["fallback"], error);
 }
 
+#[test]
+fn cards_that_do_not_answer_have_the_best_parts_of_the_pages_read_before_it_gives_up() {
+    // The card holds a part of the page.
+    let page = floors(TOWER_PAGE, 2 * PER_PAGE);
+    let (tower, found) = site(&[(TOWER, MD, page)]);
+    let fake = Fake::new(32768);
+    let ask = |answers: &[&str]| {
+        let tmp = tempfile::tempdir().unwrap();
+        answers.iter().for_each(|a| fake.say(a));
+        let run = read(&fake, tmp.path(), &found, TOWER_QUESTION);
+        assert_eq!(fake.unsaid(), 0, "{answers:?}");
+        run
+    };
+    let height = "The Harbor Tower is 212 metres tall [1].";
+    let run = ask(&[NOT_FOUND, height]);
+    assert_eq!(run.answer, height, "{}", run.markdown);
+    assert!(run.markdown.contains(&tower.url(TOWER)), "{}", run.markdown);
+    assert!(run.markdown.ends_with(TOO_LONG), "{}", run.markdown);
+    // Neither do the best parts, nor the next ones: the refusal, once and with no such note.
+    let run = ask(&[NOT_FOUND, NOT_FOUND, NOT_FOUND]);
+    assert_eq!(run.markdown, NOT_FOUND);
+    // An answer from the cards is the answer.
+    assert_eq!(ask(&[READ_TOWER]).answer, READ_TOWER);
+}
+
 /// A reader that thinks to its budget and then says the pages do not answer reads once more
 /// with thinking off, as the writer does: its thinking stopped before it weighed the pages.
 #[test]

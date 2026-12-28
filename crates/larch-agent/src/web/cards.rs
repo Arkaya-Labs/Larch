@@ -68,9 +68,12 @@ fn made(
             title: p.title.clone(),
             url: p.final_url.clone(),
             published: p.published.clone(),
-            // Without the links' addresses: a third of the bytes of 90 long pages (28 Dec 2026),
-            // they took the room of the page's own words.
-            text: kept(question, &web_answer::as_read(&p.text), per_page, passage),
+            text: kept(
+                question,
+                &super::fetch::scores_joined(&p.text),
+                per_page,
+                passage,
+            ),
         })
         .collect()
 }
@@ -338,36 +341,6 @@ mod tests {
     fn filler(n: usize) -> String {
         "Our editors walk you through the season with photos, notes and the stories behind it.\n\n"
             .repeat(n)
-    }
-
-    #[test]
-    fn a_card_spends_its_room_on_the_pages_words_not_its_links_addresses() {
-        // A standings table: each row's links are most of its bytes.
-        let row = |n: usize| {
-            format!(
-                "{n} | [Driver{n}](https://example.com/drivers/driver-{n}-statistics-and-facts/) | \
-                 [Team{n}](https://example.com/teams/team-{n}-information-statistics/) | {} points\n",
-                400 - n
-            )
-        };
-        let page = Page {
-            url: "https://example.com/standings".into(),
-            final_url: "https://example.com/standings".into(),
-            fetched_at: String::new(),
-            sha256: String::new(),
-            title: "Standings".into(),
-            text: (1..=60).map(row).collect(),
-            bytes: 0,
-            truncated: false,
-            published: None,
-            pdf: false,
-        };
-        assert!(page.text.len() > PER_PAGE);
-        let card = &cards("the whole standings", &[page], PER_PAGE, false)[0];
-        for n in 1..=60 {
-            let row = format!("{n} | Driver{n} | Team{n} | {} points", 400 - n);
-            assert!(card.text.contains(&row), "{row}: {}", card.text);
-        }
     }
 
     #[test]

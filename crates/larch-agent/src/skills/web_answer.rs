@@ -113,7 +113,8 @@ const MIN_PER_PAGE: usize = 1_500;
 /// uneven cards (34 of the replay set's 41 rows) take more than one.
 const RESCALES: usize = 3;
 
-/// The note under the chunks reader's answer when the reading prompt did not fit the context.
+/// The note under the chunks reader's answer when the reading prompt did not fit the context, or
+/// the cards did not answer.
 const TOO_LONG: &str =
     "_The pages were too long to read whole; this answer comes from their best parts._";
 
@@ -624,9 +625,10 @@ impl WebAnswer {
     /// `self.reader` over the search's `hits` and the fetched `pages` on `today` (`YYYY-MM-DD`): a
     /// relative date in `question` names days, which the readers get with the question, and a page
     /// published before them is read only when every page is (`since`). Pages too long for the
-    /// reading turn are answered by the chunks reader, with `TOO_LONG` under its answer unless
-    /// that is `NOT_FOUND`. It reaches no network, so saved pages replay through it
-    /// (`bench::run_replay`). The plain reader's turn is `parked`'s next request when given.
+    /// reading turn, or longer than their cards when those do not answer, are answered by the
+    /// chunks reader, with `TOO_LONG` under its answer unless that is `NOT_FOUND`. It reaches no
+    /// network, so saved pages replay through it (`bench::run_replay`). The plain reader's turn is
+    /// `parked`'s next request when given.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read(
         &self,
@@ -669,9 +671,15 @@ impl WebAnswer {
                     (self.read_thinking, true),
                     parked,
                 )?;
-                if let Some(read) = read {
-                    return Ok(read);
-                }
+                // A card holds a part of a longer page, and the answer is often in the rest: the best
+                // parts of the pages, read whole, had it for 4 of 6 questions the cards did not
+                // answer (m18 on an M5, 28 Dec 2026).
+                let part = pages.iter().any(|(_, p)| p.text.len() > per_page());
+                let refusal = match read {
+                    Some(read) if part && read.0 == NOT_FOUND => Some(read),
+                    Some(read) => return Ok(read),
+                    None => None,
+                };
                 // The chunks reader never reads the parked KV: its turn gets the blocks.
                 if let Some(parked) = parked {
                     parked.lock().expect("the parked session").reset();
@@ -680,8 +688,10 @@ impl WebAnswer {
                     self.answer_pages(larch, ctx, &resolved, today, &pages, older, log, stop)?;
                 // Not under "not found", as `answered` leaves out `older`: the chat's refusal
                 // path shows the notes over the model's own answer.
-                if answer != NOT_FOUND {
-                    markdown = format!("{markdown}\n\n{TOO_LONG}");
+                match refusal {
+                    Some(refusal) if answer == NOT_FOUND => return Ok(refusal),
+                    _ if answer == NOT_FOUND => {}
+                    _ => markdown = format!("{markdown}\n\n{TOO_LONG}"),
                 }
                 Ok((answer, markdown, facts, line, evidence))
             }
