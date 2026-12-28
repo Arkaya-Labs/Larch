@@ -873,6 +873,45 @@ fn the_best_parts_are_read_in_one_turn_with_their_pages_title_and_day() {
     assert!(run.markdown.ends_with(&source), "{}", run.markdown);
 }
 
+#[test]
+fn a_number_no_page_shows_is_written_again_once_and_noted_when_it_stays() {
+    // A small model gave silver a price none of the pages has, from their best parts (28 Dec 2026).
+    let (_tower, found) = site(&[(TOWER, MD, TOWER_PAGE)]);
+    let fake = Fake::uncached(32768);
+    let ask = |answers: &[&str]| {
+        let tmp = tempfile::tempdir().unwrap();
+        answers.iter().for_each(|a| fake.say(a));
+        let run = (WebAnswer::default().run_with(
+            &fake.larch,
+            &ctx(tmp.path()),
+            Workers {
+                max_workers: 1,
+                prefix_cache: false,
+            },
+            TOWER_QUESTION,
+            &registry(&found),
+            Seen::default(),
+            &AtomicBool::default(),
+        ))
+        .unwrap();
+        assert_eq!(fake.unsaid(), 0, "{answers:?}");
+        run.markdown
+    };
+    let right = "The Harbor Tower is 212 metres tall [1].";
+    let wrong = "The Harbor Tower is 215 metres tall [1].";
+    let note = "_215 is not in the pages it cites._";
+    let mended = ask(&[wrong, right]);
+    assert!(mended.starts_with(right), "{mended}");
+    assert!(!mended.contains(note), "{mended}");
+    let kept = ask(&[wrong, wrong]);
+    assert!(kept.starts_with(wrong), "{kept}");
+    assert!(kept.contains(note), "{kept}");
+    // The page's numbers, and today's year, need no second turn.
+    let year = &larch::bench::utc_now()[..4];
+    let dated = format!("As of {year}, the Harbor Tower has 48 floors [1].");
+    assert!(ask(&[&dated]).starts_with(&dated));
+}
+
 /// Asks `question` with the plain reader (`web_reader = "plain"`) on `fake`'s engine, when the
 /// search returns `search`.
 fn read(fake: &Fake, tmp: &Path, search: &str, question: &str) -> SkillRun {

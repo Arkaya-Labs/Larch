@@ -34,7 +34,9 @@ use crate::{
     run, signals,
     skill::{Skill, SkillError, SkillInput, SkillRun, SkillSpec},
     skills::{
-        ask_docs::{self, AskDocs, Asked, Cited, Gathered, Log, citations, cites, ms, squash},
+        ask_docs::{
+            self, AskDocs, Asked, Cited, Facts, Gathered, Log, citations, cites, ms, squash,
+        },
         read_papers::{KV_BLOCK_TOKENS, TEMPLATE_TOKENS, checkable},
         research::{self, Evidence},
     },
@@ -850,8 +852,34 @@ impl WebAnswer {
             web: true,
             once,
         };
+        // What the reader may take a number from: the question, today's date (its month's number
+        // too) and the pages, whole.
+        let day = dates::iso(today).expect("today is YYYY-MM-DD");
+        let (_, month) = dates::year_month(day);
+        let seen: String = [format!("{question} {} {month}\n", dates::written(day))]
+            .into_iter()
+            .chain(pages.iter().map(|(key, p)| {
+                let day = p.published.as_deref().unwrap_or_default();
+                format!("{} {} {day} {}\n", p.title, p.url, gathered.texts[key])
+            }))
+            .collect();
+        let check = |text: &str, facts: &Facts| -> Vec<String> {
+            let cited: Vec<&Cited> = facts.cited.iter().collect();
+            let (text, _) = number(text, &cited, &BTreeMap::new());
+            let off = off_pages(&text, &seen).into_iter();
+            off.map(|n| format!("{n} is on none of the pages"))
+                .collect()
+        };
         let a = (self.docs).answer_pages(
-            larch, ctx, &gathered, question, question, &asked, None, log, stop,
+            larch,
+            ctx,
+            &gathered,
+            question,
+            question,
+            &asked,
+            Some(&check),
+            log,
+            stop,
         )?;
         // The sources the answer cites, once each.
         let mut cited: Vec<&Cited> = Vec::new();
@@ -872,7 +900,8 @@ impl WebAnswer {
             .zip(&sources)
             .map(|(n, c)| format!("[{n}] {}, \"{}\"", named(page(pages, c)), c.quote))
             .collect();
-        let notes = [not_verified(&cited, &unverified), a.notes].concat();
+        let mut notes = [not_verified(&cited, &unverified), a.notes].concat();
+        notes.extend(not_in_pages(&off_pages(&text, &seen)));
         let (text, markdown) = answered(text, older, listed, notes);
         let line = format!(
             "{} sources, {} could not verify",
@@ -1151,13 +1180,7 @@ impl WebAnswer {
                         format!("{} {} {day} {text}\n", c.title, c.url)
                     }))
                     .collect();
-                let held = [numbers(&seen), numbers(&other_forms(&seen))].concat();
-                // The numbers of the citations, ranges too, are not the answer's. A lone digit is a
-                // list's marker, as read_papers reads it.
-                // ponytail: "5%" and "3x" are skipped too, as `numbers` drops the mark; keep it when the
-                // audit log shows an invented one-digit result
-                let mut loose = numbers(&CITATION.replace_all(&text, ""));
-                loose.retain(|n| checkable(n, false) && !held.contains(n));
+                let loose = off_pages(&text, &seen);
                 let off = |n: &String| format!("{n} is on none of the pages or search results");
                 problems.extend(loose.iter().map(off));
                 notes.extend(not_in_pages(&loose));
@@ -3032,6 +3055,18 @@ fn not_in_pages(loose: &[String]) -> Option<String> {
             rest.join(", ")
         ),
     })
+}
+
+/// The numbers of an answer's `text` that nothing in `seen`, what its reader saw, shows. The
+/// numbers of the citations, ranges too, are not the answer's. A lone digit is a list's marker, as
+/// read_papers reads it.
+// ponytail: "5%" and "3x" are skipped too, as `numbers` drops the mark; keep it when the audit log
+// shows an invented one-digit result
+fn off_pages(text: &str, seen: &str) -> Vec<String> {
+    let held = [numbers(seen), numbers(&other_forms(seen))].concat();
+    let mut loose = numbers(&CITATION.replace_all(text, ""));
+    loose.retain(|n| checkable(n, false) && !held.contains(n));
+    loose
 }
 
 /// A citation of page numbers, a range too: "[2]", "[1, 3]", "[1-2]".
