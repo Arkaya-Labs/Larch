@@ -42,6 +42,8 @@ Fixes for 0.1.5, and:
 ### Engine
 - A model file that needs something larch does not run is refused when it loads, with the reason, and
   not at the first message. Split models load for Inkling 2 and repack.
+- Mac: a model loads right after another Larch closed. It was sometimes refused as too big, or ran slowly until
+  the next restart, as the closed one's memory still counted.
 - The same `seed` gives a different text than in 0.1.5.
 - Split models read their saved documents once more.
 
