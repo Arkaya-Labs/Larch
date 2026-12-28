@@ -11,6 +11,8 @@ pub mod folio;
 pub mod ledger;
 pub mod mcp;
 pub mod memory;
+/// Meta-analysis arithmetic and checks: effect sizes, SD conversions, pooling and units.
+pub mod meta_analysis;
 pub mod parse;
 pub mod probe;
 mod retrieve;
