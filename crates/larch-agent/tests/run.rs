@@ -6210,7 +6210,7 @@ fn a_remember_dated_to_a_year_nobody_said_goes_back_once() {
     let year = &today[..4];
     // The model reads why, and the fact it saves next is the one kept.
     fake.say(&save("The user started at the bakery in March 1987."));
-    let right = format!("The user started at the bakery in March {year}.");
+    let right = format!("The user started at the bakery in {year}.");
     fake.say(&save(&right));
     fake.say("Saved.");
     let got = events(agent.turn("remember that I started at the bakery").unwrap());

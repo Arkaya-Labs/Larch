@@ -22,6 +22,8 @@ Fixes for 0.1.5, and:
 ### Agent
 - Answers from documents and web pages check their quotes, numbers and page numbers before they
   show, and are written once more when a check fails.
+- It reads Word files (`.docx`), attached or in a folder.
+- "I start a new job on 5 January", told in December, is remembered for next January, not the one that is long past.
 - Asking not to search holds: "you don't have to look it up" no longer searches.
 - The Dashboard reads its sources once more after this update, as its rules for dates, signs and
   currencies changed. Entries stay until they are read again.
