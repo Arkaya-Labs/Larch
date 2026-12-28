@@ -387,16 +387,19 @@ pub(crate) fn is_docx(file: &Path) -> bool {
 }
 
 /// The text of the Word document `file`: macOS's `textutil` reads it on a Mac; elsewhere, or
-/// when it fails, the body's XML from the archive, through `unzip` or (Windows 10 and later, and
-/// macOS) `tar`, which Rust turns into lines (`docx_lines`). No page breaks: Word sets its pages
-/// when it lays a document out, and the file does not keep them.
+/// when it fails or finds no text (to it, a damaged file is an empty one), the body's XML from the
+/// archive, through `unzip` or (Windows 10 and later, and macOS) `tar`, which Rust turns into
+/// lines (`docx_lines`). No page breaks: Word sets its pages when it lays a document out, and the
+/// file does not keep them.
 // ponytail: the body alone, no headers, footers, footnotes or comments; read those parts too
 // when a question about one misses
 fn docx_text(file: &Path, stop: &AtomicBool) -> Result<String, String> {
     if cfg!(target_os = "macos") {
         let mut cmd = Command::new("textutil");
         cmd.args(["-convert", "txt", "-stdout"]).arg(file);
-        if let Ok(out) = output_until(cmd, PDFTOTEXT_LIMIT, stop) {
+        if let Ok(out) = output_until(cmd, PDFTOTEXT_LIMIT, stop)
+            && !out.trim_ascii().is_empty()
+        {
             return Ok(String::from_utf8_lossy(&out).into_owned());
         }
     }
