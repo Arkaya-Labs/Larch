@@ -27,6 +27,7 @@ Fixes for 0.1.5, and:
   an answer that was there.
 - A scanned PDF too long to read whole is answered from the text read from its pages. It used to be
   "no text". A chat in the terminal reads scans too.
+- Stop ends a turn at once while a linked page still loads. It waited up to 10 seconds for a site that did not answer.
 - A web answer that is not in the first part of its pages is looked for in the rest of them before Larch says
   that the pages do not answer.
 - The note that a number is not in the pages an answer cites shows only when no part of those pages has it.

@@ -340,13 +340,16 @@ impl Default for Race {
 impl Race {
     /// Starts the fetch of `url`, which `next` gives back with `tag`.
     pub fn start(&mut self, tag: usize, url: &str, max_bytes: usize, data_dir: &Path) {
+        self.run(tag, url, Want::page(max_bytes), data_dir);
+    }
+
+    /// `start` for what `want` names.
+    fn run(&mut self, tag: usize, url: &str, want: Want, data_dir: &Path) {
         let (tx, url, data_dir) = (self.tx.clone(), url.to_owned(), data_dir.to_owned());
         self.live += 1;
         thread::spawn(move || {
-            let got = panic::catch_unwind(AssertUnwindSafe(|| {
-                fetch(&url, Want::page(max_bytes), &data_dir)
-            }))
-            .unwrap_or_else(|_| Err(ToolError::Fetch(format!("{url}: the fetch panicked"))));
+            let got = panic::catch_unwind(AssertUnwindSafe(|| fetch(&url, want, &data_dir)))
+                .unwrap_or_else(|_| Err(ToolError::Fetch(format!("{url}: the fetch panicked"))));
             let _ = tx.send((tag, got));
         });
     }
@@ -684,34 +687,6 @@ pub fn fetch_seen_as(
     data_dir: &Path,
     seen: &mut Seen,
     arrival: bool,
-    each: impl FnMut(&Result<Page, ToolError>),
-) -> Vec<Result<Page, ToolError>> {
-    seen_each(urls, Want::page(max_bytes), data_dir, seen, arrival, each)
-}
-
-/// `fetch_seen` for read_papers and Folio, which read each link as a document: any body up to
-/// `PDF_BYTES`, not a web page's `MAX_BYTES` (an EDGAR filing's HTML runs past it), and with
-/// `blobs` (follow-ups on) a PDF's bytes kept as its blob, since the link can change or vanish.
-pub fn fetch_documents(
-    urls: &[&str],
-    data_dir: &Path,
-    seen: &mut Seen,
-    blobs: bool,
-) -> Vec<Result<Page, ToolError>> {
-    let want = Want {
-        bytes: PDF_BYTES,
-        blobs,
-    };
-    seen_each(urls, want, data_dir, seen, false, |_| {})
-}
-
-/// `fetch_seen_as` for what `want` names.
-fn seen_each(
-    urls: &[&str],
-    want: Want,
-    data_dir: &Path,
-    seen: &mut Seen,
-    arrival: bool,
     mut each: impl FnMut(&Result<Page, ToolError>),
 ) -> Vec<Result<Page, ToolError>> {
     let why: Vec<Option<String>> = urls.iter().map(|url| seen.refuses(url)).collect();
@@ -732,7 +707,7 @@ fn seen_each(
         true => (why.iter().flatten()).for_each(|why| each(&Err(ToolError::Fetch(why.clone())))),
         false => refused(&mut left, &mut each),
     }
-    let fetched = fetch_each(&open, want, data_dir, arrival, |got| {
+    let fetched = fetch_each(&open, Want::page(max_bytes), data_dir, arrival, |got| {
         if arrival {
             return each(got);
         }
@@ -747,6 +722,46 @@ fn seen_each(
             None => pages.next().expect("one result per URL fetched"),
         })
         .collect();
+    for page in got.iter().flatten() {
+        seen.read(&page.final_url);
+        seen.read(&page.text);
+    }
+    got
+}
+
+/// `fetch_seen` for read_papers and Folio, which read each link as a document: any body up to
+/// `PDF_BYTES`, not a web page's `MAX_BYTES` (an EDGAR filing's HTML runs past it), and with
+/// `blobs` (follow-ups on) a PDF's bytes kept as its blob, since the link can change or vanish.
+/// Once `stop` is set it waits for none still loading (`Race`): a site that does not answer held
+/// a stopped turn for the rest of `TIMEOUT`.
+pub fn fetch_documents(
+    urls: &[&str],
+    data_dir: &Path,
+    seen: &mut Seen,
+    blobs: bool,
+    stop: &AtomicBool,
+) -> Vec<Result<Page, ToolError>> {
+    let want = Want {
+        bytes: PDF_BYTES,
+        blobs,
+    };
+    let mut race = Race::default();
+    let mut got: Vec<_> = (urls.iter().enumerate())
+        .map(|(i, url)| {
+            Err(ToolError::Fetch(match seen.refuses(url) {
+                Some(why) => why,
+                None => {
+                    race.run(i, url, want, data_dir);
+                    format!("{url}: it was stopped")
+                }
+            }))
+        })
+        .collect();
+    while race.live() > 0 && !stop.load(Ordering::Relaxed) {
+        if let Some((i, page)) = race.next(Duration::from_millis(50)) {
+            got[i] = page;
+        }
+    }
     for page in got.iter().flatten() {
         seen.read(&page.final_url);
         seen.read(&page.text);

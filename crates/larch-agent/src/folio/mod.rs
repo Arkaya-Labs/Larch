@@ -362,7 +362,7 @@ pub fn store_url(
         return Err(SkillError::Engine(EngineError::Cancelled));
     }
     let mut seen = fetch::Seen::default();
-    let page = (fetch::fetch_documents(&[url], data, &mut seen, true)
+    let page = (fetch::fetch_documents(&[url], data, &mut seen, true, stop)
         .into_iter()
         .next())
     .expect("one URL, one result")

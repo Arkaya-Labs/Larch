@@ -7,7 +7,10 @@ use std::{
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -16,6 +19,9 @@ use larch_agent::tool::{Permission, Registry, ToolCtx};
 use larch_agent::web::fetch::{self, MAX_BYTES, Page};
 use serde_json::{Value, json};
 use url::Url;
+
+/// A stop that no test sets.
+static NEVER: AtomicBool = AtomicBool::new(false);
 
 /// A route's status, extra headers and body.
 type Reply = (u16, Vec<(&'static str, String)>, Vec<u8>);
@@ -352,7 +358,7 @@ fn a_document_link_reads_past_a_pages_limit_keeps_its_pdf_and_says_why_it_was_re
         server.url("/paywall"),
     ];
     let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
-    let got = fetch::fetch_documents(&urls, dir.path(), &mut fetch::Seen::default(), true);
+    let got = fetch::fetch_documents(&urls, dir.path(), &mut fetch::Seen::default(), true, &NEVER);
     let pdf = got[0].as_ref().unwrap();
     assert_eq!(pdf.text, "Attention Is Not All You Need");
     let blob = dir.path().join("agent/docs/blobs").join(&pdf.sha256);
@@ -360,7 +366,8 @@ fn a_document_link_reads_past_a_pages_limit_keeps_its_pdf_and_says_why_it_was_re
     // With follow-ups off, no PDF's bytes are kept; a blob that cannot be written fails no read.
     let off = data();
     let read = |data: &Path, blobs: bool| {
-        let got = fetch::fetch_documents(&urls[..1], data, &mut fetch::Seen::default(), blobs);
+        let got =
+            fetch::fetch_documents(&urls[..1], data, &mut fetch::Seen::default(), blobs, &NEVER);
         got.into_iter().next().unwrap().unwrap()
     };
     assert!(read(off.path(), false).pdf);
@@ -383,6 +390,46 @@ fn a_document_link_reads_past_a_pages_limit_keeps_its_pdf_and_says_why_it_was_re
     assert!(page.truncated);
     one(&server.url("/paper"), dir.path()).unwrap();
     assert!(!dir.path().join("agent/docs").exists());
+}
+
+/// A stopped turn waits for no page still loading: a site that did not answer held it for the rest
+/// of the fetch's 10 seconds (7 of them on a Mac, 28 Dec 2026).
+#[test]
+fn a_stop_leaves_the_pages_that_still_load() {
+    let server = Server::new(vec![("/a", html(ARTICLE))]);
+    // The page, then the site that hangs: a host gets one request a second.
+    let urls = [server.url("/a"), server.url("/hang")];
+    let urls = [urls[0].as_str(), urls[1].as_str()];
+    let (dir, stop) = (data(), AtomicBool::new(false));
+    let got = thread::scope(|s| {
+        s.spawn(|| {
+            while !server.paths().contains(&"/hang".into())
+                || !server.paths().contains(&"/a".into())
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            thread::sleep(Duration::from_millis(500));
+            stop.store(true, Ordering::Relaxed);
+        });
+        let mut seen = fetch::Seen::default();
+        fetch::fetch_documents(&urls, dir.path(), &mut seen, true, &stop)
+    });
+    let hung = server
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(p, _)| p == "/hang")
+        .unwrap()
+        .1;
+    assert!(
+        hung.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        hung.elapsed()
+    );
+    assert_eq!(got[0].as_ref().unwrap().title, "A page");
+    let left = got[1].as_ref().unwrap_err().to_string();
+    assert!(left.ends_with("/hang: it was stopped"), "{left}");
 }
 
 #[test]
