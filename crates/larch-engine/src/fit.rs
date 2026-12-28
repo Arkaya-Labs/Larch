@@ -263,9 +263,10 @@ const SETTLE_MOST: u32 = 40;
 /// before each further reading. The driver counts an ended process's memory until it has taken all
 /// of it back, so a load right after another Larch closed would plan around a model that is going, and
 /// keep that plan for as long as the process runs. On the 24 GB M5 it still counted m18's 17.9 GB for
-/// up to half a second after the process was gone, never flat for longer than 0.2 s: of 20 chats started at
-/// once after another, 8 were refused as too big and 3 ran most of the experts on the CPU (14 to 26
-/// tok/s against 35). With this wait, 10 of 10 got the whole plan, as fast to load (28 Dec 2026).
+/// up to half a second after the process was gone, never flat for longer than 0.2 s: of 18 chats
+/// started at once after another, 7 were refused as too big and 2 kept a smaller plan, with experts
+/// on the CPU (16 and 26 tok/s against 35). With this wait, 10 of 10 got the whole plan, as fast to
+/// load (28 Dec 2026).
 #[cfg(any(test, target_os = "macos"))]
 fn settled(mut read: impl FnMut() -> u64, mut pause: impl FnMut()) -> u64 {
     let (mut held, mut still) = (read(), 0);
