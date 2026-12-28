@@ -78,7 +78,8 @@ pub enum Second {
 pub struct PdfCell {
     /// Where it is.
     pub id: CellId,
-    /// The row's label, from column 0; a blank one takes the label above it.
+    /// The row's label, from column 0, where a blank one takes the label above it, and from
+    /// column 1 too when that names rows as well ("Shandaweel, Control").
     pub row_label: String,
     /// The headers over its column, top first, blank ones left out.
     pub header: Vec<String>,
@@ -118,6 +119,10 @@ pub struct PdfTables {
     pub second_reader: Reader,
     /// What was not installed or could not be read, when something was not.
     pub note: Option<String>,
+    /// Each page's text as Docling read it, from page 1, with a mark where each of its tables
+    /// is (`docling::Reading::pages`): `PdfTables::page_texts` writes the tables there. Empty
+    /// when Docling did not read the file.
+    pub pages: Vec<String>,
 }
 
 /// The tables of `pdf`, whose bytes hash to `sha256`: Docling's when it is installed and reads
@@ -134,14 +139,18 @@ pub fn read(
     let bytes = fs::read(pdf).map_err(|e| format!("{}: {e}", pdf.display()))?;
     let fonts = read_papers::unmapped_fonts(&bytes)?;
     let mut notes = Vec::new();
-    let found = match docling::program(data_dir) {
+    let read = match docling::program(data_dir) {
         None => {
             notes.push("Docling is not installed (scripts/install-table-readers.sh)".to_owned());
             None
         }
-        Some(program) => (docling::tables(&program, pdf, sha256, data_dir, stop))
+        Some(program) => (docling::read(&program, pdf, sha256, data_dir, stop))
             .map_err(|e| notes.push(format!("Docling could not read the tables: {e}")))
             .ok(),
+    };
+    let (found, pages) = match read {
+        Some(r) => (Some(r.tables), r.pages),
+        None => (None, Vec::new()),
     };
     // Larch's own tables on every page: to compare with Docling's, and for a table with a
     // caption that Docling did not find (it can miss a plain table set like the text around it).
@@ -233,7 +242,37 @@ pub fn read(
         fonts,
         second_reader,
         note,
+        pages,
     })
+}
+
+impl PdfTables {
+    /// Each page's text as Docling read it, from page 1, with each table it found written once
+    /// by `render` where the table is: no page shows a table twice, as page text and as a table.
+    /// A table on a page where Docling found none (`Reader::Larch`) is not in it: Docling read it
+    /// as text. Empty when Docling did not read the file.
+    pub fn page_texts(&self, render: impl Fn(&PdfTable) -> String) -> Vec<String> {
+        let by_mark: HashMap<String, &PdfTable> = (self.tables.iter())
+            .filter(|t| t.reader == Reader::Docling)
+            .map(|t| (docling::mark(t.page, t.index), t))
+            .collect();
+        (self.pages.iter())
+            .map(|page| {
+                (page.split_inclusive('\n'))
+                    .map(|line| match by_mark.get(line.trim_end_matches('\n')) {
+                        Some(t) => {
+                            let mut table = render(t);
+                            if !table.ends_with('\n') {
+                                table.push('\n');
+                            }
+                            table
+                        }
+                        None => line.to_owned(),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
 }
 
 impl PdfTable {
@@ -266,6 +305,32 @@ impl PdfTable {
     }
 }
 
+/// How many columns from the left of `grid`'s body name its rows: 2 when column 1 is words too,
+/// as a treatment beside its site ("Shandaweel | Control | 5.4"), else 1. Column 1 is words when
+/// at least two of its cells are filled, every one has a letter, and none starts as a number or
+/// is a value's stand-in ("ns", "nd", "na"); a table needs a third column for its values.
+fn label_columns(grid: &Grid) -> usize {
+    let filled: Vec<&str> = (grid.body.iter())
+        .filter_map(|r| r.get(1))
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let number = |t: &str| {
+        let t = t.trim_start_matches(|c: char| "+<>≤≥~(.±".contains(c) || is_dash(c));
+        t.starts_with(|c: char| c.is_ascii_digit())
+    };
+    let stand_in = |t: &str| {
+        let t = t.to_lowercase().replace('.', "");
+        matches!(t.as_str(), "ns" | "nd" | "na" | "nm" | "nr")
+    };
+    let words = |t: &&str| t.chars().any(char::is_alphabetic) && !number(t) && !stand_in(t);
+    let width = grid.body.first().map_or(0, Vec::len);
+    match width > 2 && filled.len() >= 2 && filled.iter().all(words) {
+        true => 2,
+        false => 1,
+    }
+}
+
 /// "Table 2" from a caption that starts "Table 2." or "TABLE S1:", else blank.
 pub(crate) fn label(caption: &[String]) -> String {
     static LABEL: LazyLock<Regex> = LazyLock::new(|| {
@@ -278,7 +343,9 @@ pub(crate) fn label(caption: &[String]) -> String {
         .unwrap_or_default()
 }
 
-/// The cells of `grid`, the `index`th table on `page`, each `Second::Unread`.
+/// The cells of `grid`, the `index`th table on `page`, each `Second::Unread`. A row label is
+/// column 0, the one above when blank, joined with column 1 when that names rows too
+/// (`label_columns`), whose cells are then labels, not values.
 fn cells_of(grid: &Grid, page: usize, index: usize) -> Vec<PdfCell> {
     let width = grid.body.first().map_or(0, Vec::len);
     // The headers over each column, top first.
@@ -295,12 +362,21 @@ fn cells_of(grid: &Grid, page: usize, index: usize) -> Vec<PdfCell> {
         }
     }
     let mut out = Vec::new();
-    let mut row_label = String::new();
+    let labels = label_columns(grid);
+    let mut first_label = String::new();
     for (r, row) in grid.body.iter().enumerate() {
         if let Some(first) = row.first().filter(|l| !l.trim().is_empty()) {
-            row_label = first.clone();
+            first_label = first.clone();
         }
-        for (c, text) in row.iter().enumerate().skip(1) {
+        // A second label column names the row within the first's group: "Shandaweel, Control".
+        let row_label = match (labels, row.get(1).map(|l| l.trim())) {
+            (2, Some(second)) if !second.is_empty() && !first_label.is_empty() => {
+                format!("{first_label}, {second}")
+            }
+            (2, Some(second)) if !second.is_empty() => second.to_owned(),
+            _ => first_label.clone(),
+        };
+        for (c, text) in row.iter().enumerate().skip(labels) {
             if text.trim().is_empty() {
                 continue;
             }
@@ -469,6 +545,50 @@ mod tests {
     }
 
     #[test]
+    fn a_second_label_column_joins_the_row_label_and_a_value_column_does_not() {
+        let g = |rows: &[[&str; 3]]| Grid {
+            caption: Vec::new(),
+            header: vec![
+                (["Site", "Treatment", "Yield"].iter())
+                    .map(|t| table::Cell {
+                        text: (*t).to_owned(),
+                        span: 1,
+                    })
+                    .collect(),
+            ],
+            body: (rows.iter())
+                .map(|r| r.iter().map(|t| (*t).to_owned()).collect())
+                .collect(),
+            notes: Vec::new(),
+        };
+        let sites = g(&[
+            ["Shandaweel", "Control", "5.4"],
+            ["", "LSS", "6.1"],
+            ["Mean", "", "5.8"],
+        ]);
+        let cells = cells_of(&sites, 3, 0);
+        let got: Vec<(&str, usize, &str)> = (cells.iter())
+            .map(|c| (c.row_label.as_str(), c.id.col, c.text.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("Shandaweel, Control", 2, "5.4"),
+                ("Shandaweel, LSS", 2, "6.1"),
+                ("Mean", 2, "5.8")
+            ]
+        );
+        // Values, and "ns" among them, are not labels.
+        let values = g(&[["N0", "5.4 a", "6.1"], ["N1", "ns", "6.3"]]);
+        assert_eq!(label_columns(&values), 1);
+        assert_eq!(cells_of(&values, 3, 0)[0].row_label, "N0");
+        assert_eq!(
+            label_columns(&g(&[["N0", "−2.1", "6.1"], ["N1", "C", "6.3"]])),
+            1
+        );
+    }
+
+    #[test]
     fn a_cell_has_its_id_row_label_and_header_path_and_a_blank_label_takes_the_one_above() {
         let g = grid(
             "Table 2. Grain yield.",
@@ -566,6 +686,7 @@ mod tests {
             assert!((got.tables.iter()).all(|t| t.reader == Reader::Larch));
             let cells = || got.tables.iter().flat_map(|t| &t.cells);
             assert!(cells().all(|c| c.second == Second::Unread));
+            assert!(got.pages.is_empty());
             if table::available() && !note.contains("could not read them") {
                 let t = &got.tables[0];
                 assert_eq!((t.page, t.label.as_str()), (2, "Table 1"));
@@ -583,6 +704,10 @@ mod tests {
                 assert!(note.starts_with("Indra is not installed"), "{note}");
             }
         }
+        // Docling's text of each page, with a table it found once.
+        assert_eq!(got.pages.len(), 3);
+        let texts = got.page_texts(PdfTable::lines);
+        assert_eq!(texts[1].matches("Severe").count(), 1, "{}", texts[1]);
         let t = (got.tables.iter()).find(|t| t.page == 2).unwrap();
         let cell = severe(t).unwrap();
         assert_eq!(cell.text, "1 hour");
@@ -634,6 +759,46 @@ mod tests {
             "Table 2, page 7: Table 2. Grain yield.\n\
              [p7.t0.r0.c1] Table 2, page 7 | Control | Yield | 5.42 a\n\
              Notes: Means ± SE."
+        );
+    }
+
+    #[test]
+    fn each_page_text_shows_each_docling_table_once_where_it_is() {
+        let g = grid(
+            "Table 1. pH.",
+            &[&[("Site", 1), ("pH", 1)]],
+            &[&["A", "6.1"]],
+        );
+        let t = PdfTable {
+            page: 2,
+            index: 0,
+            label: label(&g.caption),
+            reader: Reader::Docling,
+            cells: cells_of(&g, 2, 0),
+            grid: g,
+        };
+        let got = PdfTables {
+            tables: vec![t],
+            fonts: vec![Vec::new(); 2],
+            second_reader: Reader::Indra,
+            note: None,
+            pages: vec![
+                "Intro.\n".into(),
+                format!("Before.\n{}\nAfter.\n", docling::mark(2, 0)),
+            ],
+        };
+        let texts = got.page_texts(|t| format!("<{} on page {}>", t.label, t.page));
+        assert_eq!(
+            texts,
+            ["Intro.\n", "Before.\n<Table 1 on page 2>\nAfter.\n"]
+        );
+        assert!(
+            PdfTables {
+                pages: Vec::new(),
+                ..got
+            }
+            .page_texts(PdfTable::lines)
+            .is_empty()
         );
     }
 }
