@@ -20,7 +20,12 @@
 //! usage: meta_extract <manifest.jsonl> --model <gguf> [--out <dir>] [--limit <papers>]
 //!        [--skip <papers>] [--part <name>] [--text pdf|clean] [--max-context <tokens>]
 //!        [--workers <n>] [--gpu] [--thinking <tokens>] [--set <knob=value>]... [--serve <url>]
-//!        [--seed <n>]
+//!        [--seed <n>] [--tables]
+//!
+//! With `--tables` (PDF text only), each page's tables, as Docling reads them and compared with
+//! Larch's own reader (`folio::cells`), go before the page's text, one cell per line, and a value
+//! quoted from a cell the two readers read differently is flagged. Docling must be installed
+//! (`scripts/install-docling.sh`, or `LARCH_DOCLING`); without it the run stops.
 //!
 //! On the CPU, `--set prefill_chunk_tokens=128` keeps each prompt step under the engine's 60 s
 //! step limit on a small machine.
@@ -616,7 +621,7 @@ fn main() -> anyhow::Result<()> {
     let usage = "usage: meta_extract <manifest.jsonl> --model <gguf> [--out <dir>] \
                  [--limit <papers>] [--skip <papers>] [--part <name>] [--text pdf|clean] \
                  [--max-context <tokens>] [--workers <n>] [--gpu] [--thinking <tokens>] \
-                 [--set <knob=value>]... [--serve <url>] [--seed <n>]";
+                 [--set <knob=value>]... [--serve <url>] [--seed <n>] [--tables]";
     let manifest = PathBuf::from(args.next().context(usage)?);
     let (mut model, mut out) = (None::<PathBuf>, PathBuf::from("meta-extract-out"));
     let (mut limit, mut skip, mut part) = (usize::MAX, 0, None::<String>);
@@ -626,6 +631,7 @@ fn main() -> anyhow::Result<()> {
     let mut thinking = 0u32;
     let mut serve = None::<String>;
     let mut seed = 1u64;
+    let mut tables = false;
     while let Some(a) = args.next() {
         let mut value = || args.next().context(usage);
         match a.as_str() {
@@ -641,6 +647,7 @@ fn main() -> anyhow::Result<()> {
             "--thinking" => thinking = value()?.parse()?,
             "--serve" => serve = Some(value()?),
             "--seed" => seed = value()?.parse()?,
+            "--tables" => tables = true,
             "--text" => {
                 clean = match value()?.as_str() {
                     "pdf" => false,
@@ -652,6 +659,9 @@ fn main() -> anyhow::Result<()> {
         }
     }
     let model = model.context(usage)?;
+    if tables && clean {
+        bail!("--tables reads a PDF's tables, so it needs --text pdf");
+    }
     fs::create_dir_all(&out)?;
     let data_dir = out.join("data");
     fs::create_dir_all(&data_dir)?;
@@ -678,8 +688,15 @@ fn main() -> anyhow::Result<()> {
                 continue;
             }
         };
-        match Paper::read(&data_dir, file, i, &l.question, &stop) {
+        match Paper::read(&data_dir, file, i, &l.question, tables, &stop) {
             Ok(mut p) => {
+                if let Some(note) = &p.tables_note {
+                    // Without Docling the arm would measure Larch's own tables, not the two readers.
+                    if note.contains("not installed") {
+                        bail!("--tables: {note}");
+                    }
+                    eprintln!("{}: {note}", l.paper);
+                }
                 p.doc.name = l.paper.clone();
                 papers.push(p);
                 golds.push((l.part.clone(), l.gold.clone()));

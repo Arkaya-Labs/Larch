@@ -17,11 +17,16 @@ use super::{
     effect::{Arms, log_response_ratio},
     extract::{
         Cited, Problem, Row, SpreadType, arms, check_row, feedback, flag, named, row_schema, sd_of,
+        two_readers,
     },
 };
 use crate::{
     config::Thinking,
-    folio::{Doc, Rep, source},
+    folio::{
+        Doc, Rep,
+        cells::{self, PdfCell, PdfTables},
+        source,
+    },
     parse::Family,
     skills::{ask_docs, read_papers},
     workers::{Answer, Workers},
@@ -84,20 +89,28 @@ pub struct Paper {
     pub cannot_check: Vec<bool>,
     /// What the review extracts from it: the question, the treatment, control and outcomes.
     pub question: String,
+    /// The table cells its prompt shows before each page's text (`with_tables`), when the paper
+    /// was read with its tables; else empty.
+    pub cells: Vec<PdfCell>,
+    /// Why its tables were read by one reader, or not at all (`cells::PdfTables::note`).
+    pub tables_note: Option<String>,
 }
 
 impl Paper {
     /// The file at `file` as paper `index`, read as folio reads a file (through its extract cache
     /// under `data_dir`), with the question it is read for. A PDF's fonts say which pages cannot
     /// be checked; a text file's form feeds, if any, split its pages, and every page can be.
+    /// With `tables`, a PDF's tables (`cells::read`: Docling's, each cell compared with Larch's
+    /// own reader) go before each page's text, one line per cell (`with_tables`).
     pub fn read(
         data_dir: &Path,
         file: &Path,
         index: usize,
         question: &str,
+        tables: bool,
         stop: &AtomicBool,
     ) -> Result<Paper, String> {
-        let read = source::text(data_dir, file, stop, None)?;
+        let mut read = source::text(data_dir, file, stop, None)?;
         let name = file.file_name().map_or_else(
             || file.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
@@ -110,12 +123,51 @@ impl Paper {
                 .collect(),
             _ => Vec::new(),
         };
+        let (mut cells, mut tables_note) = (Vec::new(), None);
+        if tables && read.rep == Rep::Pdf {
+            let found = cells::read(file, &read.sha256, data_dir, stop)
+                .map_err(|e| format!("reading the tables of {name}: {e}"))?;
+            read.text = with_tables(&read.text, &found);
+            cells = found.tables.into_iter().flat_map(|t| t.cells).collect();
+            tables_note = found.note;
+        }
         Ok(Paper {
             doc: source::doc(index, &name, &read.sha256, read.rep, read.text),
             cannot_check,
             question: question.to_owned(),
+            cells,
+            tables_note,
         })
     }
+}
+
+/// What heads a page's tables in a prompt: how to read a cell line and how to quote one.
+const TABLES_HEAD: &str = "Tables on this page, one cell per line: [cell id] table, page | row \
+label | column headers | value as printed. To use a value from a line here, quote the line from \
+its [cell id].";
+
+/// `text` (pages split by form feeds) with each page's `tables` before its own text, so a
+/// page's last line, which holds its printed number, stays last.
+pub fn with_tables(text: &str, tables: &PdfTables) -> String {
+    let mut pages: Vec<String> = text.split('\u{c}').map(str::to_owned).collect();
+    for (i, page) in pages.iter_mut().enumerate() {
+        let lines: Vec<String> = (tables.tables.iter())
+            .filter(|t| t.page == i + 1 && !t.cells.is_empty())
+            .map(|t| t.lines())
+            .collect();
+        if !lines.is_empty() {
+            *page = format!("{TABLES_HEAD}\n{}\n\n{page}", lines.join("\n\n"));
+        }
+    }
+    pages.join("\u{c}")
+}
+
+/// Every check of `row` against `paper`: its receipts and sure checks (`check_row`), then the
+/// soft flag of table cells two readers read differently (`two_readers`).
+pub fn checks(paper: &Paper, row: &Row) -> Vec<Problem> {
+    let mut out = check_row(row, &paper.doc, &paper.cannot_check);
+    out.extend(two_readers(row, &paper.cells));
+    out
 }
 
 /// The numbers with a decimal point in `text`: results and tables have many, an introduction
@@ -248,9 +300,7 @@ pub fn retry_for(paper: &Paper, a: &Answer) -> Option<String> {
              again."
         )),
         Ok(rows) => {
-            let problems: Vec<_> = (rows.iter())
-                .map(|r| check_row(r, &paper.doc, &paper.cannot_check))
-                .collect();
+            let problems: Vec<_> = rows.iter().map(|r| checks(paper, r)).collect();
             feedback(&rows, &problems)
         }
     }
@@ -319,11 +369,8 @@ pub fn judged(
     answers: &[Answer],
     error: Option<EngineError>,
 ) -> Extracted {
-    let check = |rows: &[Row]| -> Vec<Vec<Problem>> {
-        (rows.iter())
-            .map(|r| check_row(r, &paper.doc, &paper.cannot_check))
-            .collect()
-    };
+    let check =
+        |rows: &[Row]| -> Vec<Vec<Problem>> { rows.iter().map(|r| checks(paper, r)).collect() };
     let first = answers.first().map_or_else(
         || Err(error.as_ref().map_or("no answer".into(), |e| e.to_string())),
         rows_of,
@@ -541,6 +588,8 @@ mod tests {
         Paper {
             doc: source::doc(0, "trial.pdf", "", Rep::Pdf, text),
             cannot_check: vec![],
+            cells: vec![],
+            tables_note: None,
             question: "Biostimulant vs untreated control: grain yield.".into(),
         }
     }
@@ -765,5 +814,51 @@ mod tests {
         );
         assert!(line.contains("\"said \"\"5.24\"\"\""), "{line}");
         assert_eq!(lines.next(), None);
+    }
+
+    #[test]
+    fn a_page_shows_its_tables_before_its_own_text() {
+        use crate::folio::{
+            cells::{CellId, PdfTable, Reader, Second},
+            table::Grid,
+        };
+        let cell = PdfCell {
+            id: CellId {
+                page: 2,
+                table: 0,
+                row: 0,
+                col: 1,
+            },
+            row_label: "Kelpak".into(),
+            header: vec!["Grain yield".into()],
+            text: "5.42 a".into(),
+            second: Second::Same,
+        };
+        let tables = PdfTables {
+            tables: vec![PdfTable {
+                page: 2,
+                index: 0,
+                label: "Table 2".into(),
+                reader: Reader::Docling,
+                grid: Grid {
+                    caption: vec!["Table 2. Grain yield".into()],
+                    header: vec![],
+                    body: vec![],
+                    notes: vec![],
+                },
+                cells: vec![cell],
+            }],
+            fonts: vec![vec![], vec![]],
+            note: None,
+        };
+        let text = with_tables("Methods.\n1\u{c}Kelpak 5.42 a\n2", &tables);
+        let pages: Vec<&str> = text.split('\u{c}').collect();
+        assert_eq!(pages[0], "Methods.\n1");
+        assert!(pages[1].starts_with(TABLES_HEAD));
+        assert!(pages[1].contains("[p2.t0.r0.c1] Table 2, page 2 | Kelpak | Grain yield | 5.42 a"));
+        // The page's own text, with its printed number last, follows the tables.
+        assert!(pages[1].ends_with("\n\nKelpak 5.42 a\n2"));
+        let doc = source::doc(0, "t.pdf", "", Rep::Pdf, text.clone());
+        assert_eq!(doc.pages[1].label.as_deref(), Some("2"));
     }
 }

@@ -16,7 +16,11 @@ use super::{
     Printed,
     checks::{PCheck, PrintedArm, ReportedP, SD_RATIO, Spread, TTest, check_arms_p, sd_ratio_flag},
 };
-use crate::folio::{Doc, cite::compared};
+use crate::folio::{
+    Doc,
+    cells::{CellId, PdfCell, Second},
+    cite::compared,
+};
 
 /// What a row's spread values are, as the model reads the paper's words for them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -416,12 +420,27 @@ pub enum Problem {
         /// The field.
         field: &'static str,
     },
+    /// Soft: the value is quoted from a table cell that two PDF readers read differently
+    /// (`folio::cells::Second::Differs`), so a person should look at the cell.
+    ReadersDiffer {
+        /// The field.
+        field: &'static str,
+        /// The cell, as "p7.t0.r2.c1".
+        cell: String,
+        /// The cell's text as the prompt showed it (Docling's).
+        text: String,
+        /// The other reader's text.
+        other: String,
+    },
 }
 
 impl Problem {
     /// Whether the check is sure, so the model gets feedback on it. Soft ones are only shown.
     pub fn sure(&self) -> bool {
-        !matches!(self, Problem::SdRatio | Problem::QuoteLoose { .. })
+        !matches!(
+            self,
+            Problem::SdRatio | Problem::QuoteLoose { .. } | Problem::ReadersDiffer { .. }
+        )
     }
 }
 
@@ -628,8 +647,51 @@ fn line(problem: &Problem) -> Option<String> {
              the paper prints p {printed}. Check that the spread is an SD or an SE as named, \
              that the replicates are per treatment, and that every value is from this row."
         ),
-        Problem::SdRatio | Problem::QuoteLoose { .. } => return None,
+        Problem::SdRatio | Problem::QuoteLoose { .. } | Problem::ReadersDiffer { .. } => {
+            return None;
+        }
     })
+}
+
+/// A cell id as the prompt's table lines print it, "[p7.t0.r2.c1]".
+static CELL_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[p(\d+)\.t(\d+)\.r(\d+)\.c(\d+)\]").expect("a valid pattern"));
+
+/// The soft problems of `row` that two PDF readers show: a value quoted from a table cell (by the
+/// cell id its quote starts with) that holds the value, where the two readers read the cell
+/// differently. A cell both read the same, or only one read, gives none. On 52 crop papers
+/// Docling's text was right in 97.7% of the cells the readers read differently, against 98.1%
+/// where they agreed, so this is a note for the person, not a failure. Revisit with a stronger
+/// second reader.
+pub fn two_readers(row: &Row, cells: &[PdfCell]) -> Vec<Problem> {
+    let mut out = Vec::new();
+    for (field, c) in cited(row) {
+        let Some(c) = c else { continue };
+        let Some(id) = CELL_ID.captures(&c.quote).and_then(|m| {
+            let n = |i: usize| m[i].parse::<usize>().ok();
+            Some(CellId {
+                page: n(1)?,
+                table: n(2)?,
+                row: n(3)?,
+                col: n(4)?,
+            })
+        }) else {
+            continue;
+        };
+        if let Some(cell) = cells.iter().find(|cell| cell.id == id)
+            && let Second::Differs(other) = &cell.second
+            && let Some(value) = Printed::parse(c.value.trim())
+            && printed_in(value, &cell.text)
+        {
+            out.push(Problem::ReadersDiffer {
+                field,
+                cell: id.to_string(),
+                text: cell.text.clone(),
+                other: other.clone(),
+            });
+        }
+    }
+    out
 }
 
 /// The rows, from 0, that feedback names: those with a sure problem it has a line for.
@@ -674,6 +736,14 @@ pub fn soft_note(problem: &Problem) -> Option<String> {
         Problem::QuoteLoose { field } => Some(format!(
             "{field}: the value is on its page, but the quote is not word for word."
         )),
+        Problem::ReadersDiffer {
+            field,
+            cell,
+            text,
+            other,
+        } => Some(format!(
+            "{field}: two PDF readers read table cell {cell} as \"{text}\" and \"{other}\"."
+        )),
         _ => None,
     }
 }
@@ -710,7 +780,9 @@ pub fn flag(problem: &Problem) -> String {
         Problem::PMismatch { computed, printed } => {
             format!("the row's numbers give p = {computed:.3}, the paper prints {printed}")
         }
-        Problem::SdRatio | Problem::QuoteLoose { .. } => soft_note(problem).unwrap_or_default(),
+        Problem::SdRatio | Problem::QuoteLoose { .. } | Problem::ReadersDiffer { .. } => {
+            soft_note(problem).unwrap_or_default()
+        }
     }
 }
 
@@ -910,5 +982,53 @@ mod tests {
         let text = serde_json::to_string(&vec![row()]).unwrap();
         let back: Vec<Row> = crate::skills::ask_docs::parse_list(&text, false).unwrap();
         assert_eq!(back, vec![row()]);
+    }
+
+    #[test]
+    fn a_value_from_a_cell_two_readers_read_differently_is_flagged_for_the_person() {
+        let cell = |row: usize, text: &str, second: Second| PdfCell {
+            id: CellId {
+                page: 2,
+                table: 0,
+                row,
+                col: 1,
+            },
+            row_label: ["Control", "Kelpak"][row].into(),
+            header: vec!["Grain yield".into()],
+            text: text.into(),
+            second,
+        };
+        let cells = [
+            cell(0, "4.87 \u{b1} 0.28 b", Second::Same),
+            cell(
+                1,
+                "5.42 \u{b1} 0.31 a",
+                Second::Differs("5.47 \u{b1} 0.31 a".into()),
+            ),
+        ];
+        let line = "[p2.t0.r1.c1] Table 2, page 2 | Kelpak | Grain yield | 5.42 \u{b1} 0.31 a";
+        let mut r = row();
+        r.treatment_mean = c("5.42", 2, line);
+        r.control_mean = c("4.87", 2, "[p2.t0.r0.c1] Table 2, page 2 | Control | 4.87");
+        let flagged = two_readers(&r, &cells);
+        assert_eq!(
+            flagged,
+            vec![Problem::ReadersDiffer {
+                field: "treatment_mean",
+                cell: "p2.t0.r1.c1".into(),
+                text: "5.42 \u{b1} 0.31 a".into(),
+                other: "5.47 \u{b1} 0.31 a".into(),
+            }]
+        );
+        assert!(!flagged[0].sure());
+        assert!(flag(&flagged[0]).contains("two PDF readers"));
+        // The same cell, but the value is not in it: the receipt says so, not this check.
+        r.treatment_mean = c("6.10", 2, line);
+        assert!(two_readers(&r, &cells).is_empty());
+        // No cell id in the quote, or no such cell: nothing.
+        r.treatment_mean = c("5.42", 2, "Kelpak 5.42 \u{b1} 0.31 a");
+        assert!(two_readers(&r, &cells).is_empty());
+        r.treatment_mean = c("5.42", 2, "[p9.t0.r1.c1] Kelpak 5.42");
+        assert!(two_readers(&r, &cells).is_empty());
     }
 }
