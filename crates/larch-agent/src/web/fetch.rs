@@ -110,6 +110,16 @@ pub fn scores_joined(text: &str) -> Cow<'_, str> {
     })
 }
 
+/// `text` with each Markdown link, `[text](url)`, as its text, which is what a reader of the page
+/// sees. The address may hold one pair of parentheses, as a Wikipedia one does
+/// ("/wiki/Mercury_(planet)").
+pub fn unlinked(text: &str) -> Cow<'_, str> {
+    static LINK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\[([^\]\n]*)\]\((?:[^()\s]|\([^()\s]*\))*\)").expect("a valid pattern")
+    });
+    LINK.replace_all(text, "$1")
+}
+
 static SITES: LazyLock<Mutex<HashMap<String, Arc<Site>>>> = LazyLock::new(Default::default);
 
 // ponytail: our own agents, since larch_fetch::agent follows redirects itself and has no total

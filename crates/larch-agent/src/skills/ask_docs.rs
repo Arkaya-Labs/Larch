@@ -369,12 +369,40 @@ pub(crate) fn request(
     }
 }
 
+/// How the turn that answers from pages is asked: about the user's documents, or about the web's.
+pub(crate) struct Asked<'a> {
+    /// The system prompt, before `not_found`.
+    pub system: &'a str,
+    /// The reply when the pages do not answer.
+    pub not_found: &'a str,
+    /// The day each file was published, `YYYY-MM-DD`, of those that say one (a web page).
+    pub dated: &'a BTreeMap<PathBuf, String>,
+    /// What stands between the pages and the question.
+    pub close: &'a str,
+    /// The question's names must be on a page the answer cites. Not a web page's, which spells a
+    /// name its own way ("Texas" for "UT").
+    pub names: bool,
+}
+
+/// How the user's documents are asked about.
+const DOCUMENTS: Asked = Asked {
+    system: PAGES_SYSTEM,
+    not_found: NOT_FOUND,
+    dated: &BTreeMap::new(),
+    close: "",
+    names: true,
+};
+
 /// The request of the turn that answers `question` from `pages`, numbered from 1 in their order.
-fn pages_request(question: &str, pages: &[Excerpt]) -> AnswerRequest {
+fn pages_request(question: &str, pages: &[Excerpt], asked: &Asked) -> AnswerRequest {
     let mut prompt = String::new();
     for (n, page) in (1..).zip(pages) {
         let from = page.header.trim_start_matches("# ");
-        prompt.push_str(&format!("[{n}] {from}\n"));
+        prompt.push_str(&format!("[{n}] {from}"));
+        if let Some(day) = asked.dated.get(&page.file) {
+            prompt.push_str(&format!(", published {day}"));
+        }
+        prompt.push('\n');
         for line in page.lines.iter().filter(|l| !l.trim().is_empty()) {
             prompt.push_str(line);
             prompt.push('\n');
@@ -382,8 +410,8 @@ fn pages_request(question: &str, pages: &[Excerpt]) -> AnswerRequest {
         prompt.push('\n');
     }
     AnswerRequest {
-        system: format!("{PAGES_SYSTEM}{NOT_FOUND}"),
-        prompt: format!("{prompt}Question: {question}"),
+        system: format!("{}{}", asked.system, asked.not_found),
+        prompt: format!("{prompt}{}Question: {question}", asked.close),
         facts: Vec::new(),
     }
 }
@@ -2518,7 +2546,7 @@ impl AskDocs {
             let check = (!docs.is_empty()).then_some(&check as &Check);
             let question = &input.question;
             self.answer_pages(
-                larch, ctx, &gathered, question, &ranked_by, check, &mut log, stop,
+                larch, ctx, &gathered, question, &ranked_by, &DOCUMENTS, check, &mut log, stop,
             )?
         };
         if gathered.files == 0 {
@@ -2586,13 +2614,14 @@ impl AskDocs {
     /// past the parts read (a tax guide's, 21st of 319, 24 Nov), and a model told "not found" does
     /// not always ask again with better words.
     #[allow(clippy::too_many_arguments)]
-    fn answer_pages(
+    pub(crate) fn answer_pages(
         &self,
         larch: &Larch,
         ctx: &ToolCtx,
         gathered: &Gathered,
         question: &str,
         ranked_by: &str,
+        asked: &Asked,
         check: Option<&Check>,
         log: &mut Log,
         stop: &AtomicBool,
@@ -2604,15 +2633,15 @@ impl AskDocs {
             read.extend(chosen);
             let mut answered = match pages.is_empty() {
                 true => Answered {
-                    answer: NOT_FOUND.into(),
+                    answer: asked.not_found.into(),
                     ..Answered::default()
                 },
-                false => {
-                    self.write_pages(larch, ctx, gathered, question, &pages, check, log, stop)?
-                }
+                false => self.write_pages(
+                    larch, ctx, gathered, question, &pages, asked, check, log, stop,
+                )?,
             };
             let again = first && !pages.is_empty() && read.len() < gathered.chunks.len();
-            if answered.answer != NOT_FOUND || !again {
+            if answered.answer != asked.not_found || !again {
                 answered.chosen = read;
                 return Ok(answered);
             }
@@ -2707,12 +2736,13 @@ impl AskDocs {
         gathered: &Gathered,
         question: &str,
         pages: &[Excerpt],
+        asked: &Asked,
         check: Option<&Check>,
         log: &mut Log,
         stop: &AtomicBool,
     ) -> Result<Answered, SkillError> {
         let start = Instant::now();
-        let request = pages_request(question, pages);
+        let request = pages_request(question, pages, asked);
         // With the app's think block the same pages gave one answer fewer of 20, and took a third
         // longer (m18 on an M5, 28 Dec 2026).
         let thinking = Thinking {
@@ -2789,7 +2819,7 @@ impl AskDocs {
             .filter(|p| cited.iter().any(|c| p.shows(c)))
             .map(Excerpt::render)
             .collect();
-        let missing = match held.is_empty() {
+        let missing = match held.is_empty() || !asked.names {
             true => Vec::new(),
             false => {
                 let files: Vec<&Path> = gathered.texts.keys().map(PathBuf::as_path).collect();
@@ -2825,9 +2855,9 @@ impl AskDocs {
                     ),
                 }
             ));
-            answer = NOT_FOUND.into();
-        } else if cited.is_empty() && answer.starts_with(NOT_FOUND.trim_end_matches('.')) {
-            answer = NOT_FOUND.into();
+            answer = asked.not_found.into();
+        } else if cited.is_empty() && answer.starts_with(asked.not_found.trim_end_matches('.')) {
+            answer = asked.not_found.into();
         }
         let facts = Facts {
             cited,
