@@ -109,6 +109,9 @@ struct Line {
     readings: Vec<Reading>,
     /// Seconds the paper took, both readings.
     seconds: f64,
+    /// When the paper was done (UTC), so a memory log kept beside the app can be matched to it.
+    #[serde(default)]
+    finished: String,
 }
 
 /// One reading of a paper, as the audit keeps it.
@@ -318,6 +321,7 @@ impl Review {
                             })
                             .collect(),
                         seconds: start.elapsed().as_secs_f64(),
+                        finished: larch::bench::utc_now(),
                     };
                     let mut text = serde_json::to_string(&line)
                         .map_err(|e| ToolError::Skill(e.to_string()))?;
@@ -524,6 +528,7 @@ mod tests {
                     extracted: Some(json!({"anything": true})),
                 }],
                 seconds: 3.0,
+                finished: String::new(),
             })
             .unwrap()
         };

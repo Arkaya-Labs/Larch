@@ -5344,6 +5344,10 @@ fn a_meta_analysis_command_reads_each_paper_twice_and_writes_its_files() {
         panic!("{audit}")
     };
     assert_eq!(line["paper"], "trial.txt");
+    assert!(
+        line["finished"].as_str().unwrap().starts_with(&today()),
+        "{audit}"
+    );
     assert_eq!(line["readings"].as_array().unwrap().len(), 2);
     // A short paper in a 32K context thinks, in the room its pages leave, at most 16,000 tokens.
     let thinking = line["readings"][1]["thinking"].as_u64().unwrap();

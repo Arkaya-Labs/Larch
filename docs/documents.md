@@ -101,7 +101,7 @@ The run writes its files to `meta-analysis/<folder>-<id>/` in your data director
 - `report.md`: the pooled effect (log response ratio, random effects), each paper's rows with their
   pages, and the values to check with their quotes.
 - `rows.csv`: one row per comparison, with its flags and receipts.
-- `audit.jsonl`: each paper's two readings, the checks, and its seconds and tokens.
+- `audit.jsonl`: each paper's two readings, the checks, its seconds and tokens, and the time it was done.
 - `runs.jsonl`: the model, quantization, context and device of each run.
 
 A run takes minutes per paper, and on a 16 GB Mac it can take hours. Each paper is saved when it is
