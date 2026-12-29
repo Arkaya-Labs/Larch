@@ -9,7 +9,7 @@
 use std::{collections::BTreeSet, sync::LazyLock};
 
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::{Value, json};
 
 use super::{
@@ -65,10 +65,13 @@ pub struct Row {
     /// The outcome measured ("grain yield").
     pub outcome: String,
     /// The site or location, when the paper has several.
+    #[serde(default, deserialize_with = "text_or_number")]
     pub site: Option<String>,
     /// The year or season.
+    #[serde(default, deserialize_with = "text_or_number")]
     pub year: Option<String>,
     /// The unit as printed ("t ha-1").
+    #[serde(default, deserialize_with = "text_or_number")]
     pub unit: Option<String>,
     /// What the spread values are.
     pub spread_type: SpreadType,
@@ -88,6 +91,19 @@ pub struct Row {
     pub p_value: Option<Cited>,
     /// Why a value stays as it is after feedback, or anything else the reader should know.
     pub note: Option<String>,
+}
+
+/// A label that may come as a number: m18 wrote `"year": 2012` in both turns, and the whole list
+/// could not be read (Mac, arm A, 28 Dec). A number's text is the label; a value keeps its form.
+fn text_or_number<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(Value::Number(n)) => Ok(Some(n.to_string())),
+        Some(other) => Err(D::Error::custom(format!(
+            "invalid type: {other}, expected a string"
+        ))),
+    }
 }
 
 /// The JSON schema of one row: what the model's grammar holds it to, in this key order.

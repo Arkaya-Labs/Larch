@@ -33,7 +33,10 @@ use crate::{
         source,
     },
     parse::Family,
-    skills::{ask_docs, read_papers},
+    skills::{
+        ask_docs::{self, FactsError},
+        read_papers,
+    },
     workers::{Answer, Workers},
 };
 
@@ -57,8 +60,8 @@ its decimals (\"5.40\", not \"5.4\"); page, the N of the [Page N] line before it
 words copied exactly from that page around the number, such as its table row or its sentence.
 
 Use null for anything the paper does not print. Never compute, round or guess a value. \
-spread_type is what the paper calls both arms' spread values: SD, SE, LSD, CV (in percent) or \
-none. \
+spread_type is what the paper calls both arms' spread values: \"SD\", \"SE\", \"LSD\", \"CV\" (in \
+percent) or \"none\", in double quotes. \
 treatment_n and control_n are the replicates, plots or participants behind each mean. p_value is \
 the p value or significance mark the paper prints for this comparison.";
 
@@ -322,24 +325,38 @@ pub fn prompt(paper: &Paper, tokens: u32, count: &dyn Fn(&str) -> usize) -> (Str
     (format!("{question}{pages}"), cut)
 }
 
-/// The rows of an answer, or why it gives none.
+/// The rows of an answer, or why it gives none, in a row's terms. `parse_list`'s own message
+/// asks for a worker's facts (`[{"line", "claim"}]`), and m18, told that, repeated the same broken
+/// list (Mac, arm A2, 28 Dec), so a syntax error names the line of the list it is on.
 fn rows_of(a: &Answer) -> Result<Vec<Row>, String> {
-    ask_docs::parse_list::<Row>(&a.text, matches!(a.finish, Finish::Length))
-        .map_err(|e| e.to_string())
+    ask_docs::parse_list::<Row>(&a.text, matches!(a.finish, Finish::Length)).map_err(|e| match e {
+        FactsError::Cut => "it was cut off at the token limit before the list was complete".into(),
+        FactsError::Json(e) => {
+            let line = (LIST.find(&a.text))
+                .and_then(|m| a.text[m.start()..].lines().nth(e.line().checked_sub(1)?))
+                .map(str::trim)
+                .filter(|l| !l.is_empty());
+            match line {
+                Some(l) => format!("{e}, in the line {l}"),
+                None => e.to_string(),
+            }
+        }
+    })
 }
+
+/// Where a list of rows starts: a `[` before its first object.
+static LIST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\s*\{").expect("a valid pattern"));
 
 /// The whole rows of a list that the token limit cut off, in order, when `a` was cut and its list
 /// cannot be read whole; `None` if it holds no whole row. A field trial's table can need more
 /// rows than one answer holds: m18 found all 24 of a sugarcane paper's rows and ran out after
 /// about half (Mac, arm B, 28 Dec).
 fn whole_rows(a: &Answer) -> Option<Vec<Row>> {
-    static START: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\[\s*\{").expect("a valid pattern"));
     if !matches!(a.finish, Finish::Length) || rows_of(a).is_ok() {
         return None;
     }
     let text = a.text.as_str();
-    let mut at = START.find(text)?.end() - 1;
+    let mut at = LIST.find(text)?.end() - 1;
     let mut rows = Vec::new();
     loop {
         let mut one = serde_json::Deserializer::from_str(&text[at..]).into_iter::<Row>();
@@ -406,8 +423,8 @@ pub fn retry_for(paper: &Paper, a: &Answer) -> Option<String> {
     match rows_of(a) {
         Err(e) => Some(format!(
             "Your answer could not be read as a list of rows: {e}. Give the whole list of rows \
-             again, each row with every key the instructions list, null where the paper prints \
-             nothing."
+             again as JSON, with no words before it: each row with every key the instructions \
+             list, null where the paper prints nothing, and every text in double quotes."
         )),
         Ok(rows) => {
             let problems: Vec<_> = rows.iter().map(|r| checks(paper, r)).collect();
@@ -912,6 +929,29 @@ mod tests {
         let fb = retry_for(&paper(), &answer("[{\"treatment\": 3}]")).expect("feedback");
         assert!(fb.starts_with("Your answer could not be read"), "{fb}");
         assert!(fb.contains("every key the instructions list"), "{fb}");
+        // In a row's terms, never a worker's facts, and naming the broken line.
+        let mut bare = serde_json::to_string_pretty(&json!([row("5.42")])).unwrap();
+        bare = bare.replace("\"spread_type\": \"SE\"", "\"spread_type\": none");
+        let fb = retry_for(
+            &paper(),
+            &answer(&format!("Table 2.\n```json\n{bare}\n```")),
+        )
+        .unwrap();
+        assert!(!fb.contains("claim"), "{fb}");
+        assert!(fb.contains("in the line \"spread_type\": none,"), "{fb}");
+    }
+
+    /// A year given as a number is read as its text.
+    #[test]
+    fn a_year_may_come_as_a_number() {
+        let mut r = row("5.42");
+        r["year"] = json!(2012);
+        let r: Row = serde_json::from_value(r).unwrap();
+        assert_eq!(r.year.as_deref(), Some("2012"));
+        let mut r = row("5.42");
+        r.as_object_mut().unwrap().remove("site");
+        let r: Row = serde_json::from_value(r).unwrap();
+        assert_eq!(r.site, None);
     }
 
     /// A model held to no grammar (thinking on, or a server whose format it cannot follow) knows
