@@ -310,9 +310,10 @@ pub(crate) struct Run {
     /// The model steps this turn has finished.
     steps: u32,
     /// The checked start of a documents answer whose next sentence failed its check (C2), and that
-    /// sentence: the turn's one retry writes the answer on from the start, shown after it. Set, the
-    /// retry is spent.
+    /// sentence, while the turn's one retry writes the answer on from the start (`Turn::mend`).
     fix: Option<(String, String)>,
+    /// That retry was sent.
+    fixed: bool,
     /// What a documents answer may repeat that its documents do not say (`user_said`), read once a
     /// turn.
     said: Option<String>,
@@ -857,10 +858,8 @@ impl<'a> Turn<'a> {
             .flatten();
         let kind = if forced.is_some() { Kind::Retry } else { kind };
         // A held step writes no plain reply, and a step after a call has had a search's chance.
-        a.run.watch = kind == Kind::Chat
-            && a.run.phase == Phase::Chat
-            && a.run.calls == 0
-            && a.run.fix.is_none();
+        a.run.watch =
+            kind == Kind::Chat && a.run.phase == Phase::Chat && a.run.calls == 0 && !a.run.fixed;
         // The gate reads the turn's first chat step; it and a step the router has decided run
         // without thinking.
         let gating = a.run.gate
@@ -870,19 +869,9 @@ impl<'a> Turn<'a> {
             && a.run.images.is_empty();
         // A turn on documents thinks in a block of its own (`folio::thinking`): without one the
         // model reasoned in the answer itself.
-        // So does the retry of a documents answer that failed its check (C2): it fixes named
+        // The retry of a documents answer that failed its check (C2) does not think: it fixes named
         // sentences, and a think block would spend the time the user waits on.
-        let thinking = match (
-            gating || a.run.masked || a.run.fix.is_some(),
-            a.pinned.is_some(),
-        ) {
-            (true, _) => Thinking {
-                budget: 0,
-                ..a.thinking
-            },
-            (false, true) => folio::thinking(a.thinking),
-            (false, false) => a.thinking,
-        };
+        let thinking = a.step_thinking(!(gating || a.run.masked || a.run.fix.is_some()));
         let mut params = run_params(a, kind, thinking);
         if a.run.phase == Phase::Summary {
             params.max_tokens = SUMMARY_TOKENS;
@@ -1017,7 +1006,7 @@ impl<'a> Turn<'a> {
             let first = first_token(&seats, &mut a.gate, &a.opts, before.clone(), text, &params);
             if self.gate(first) {
                 let a = &mut *self.agent;
-                params = run_params(a, kind, a.thinking);
+                params = run_params(a, kind, a.step_thinking(true));
             }
         }
         let a = &mut *self.agent;
@@ -1306,8 +1295,10 @@ impl<'a> Turn<'a> {
                 // A failed step left the history as it was; a cancelled one keeps its partial
                 // answer.
                 let saved = if error == EngineError::Cancelled {
-                    let dropped = dropped(&step.before, &self.agent.session.history());
-                    self.record(Terminal::Cancelled, None, dropped)
+                    self.stopped(step.before)
+                } else if self.agent.run.fix.is_some() {
+                    // `fail` saves the answer the retry was to fix.
+                    Ok(())
                 } else {
                     self.record(Terminal::Error, None, 0)
                 };
@@ -1323,9 +1314,11 @@ impl<'a> Turn<'a> {
     /// How much of `step`'s text, `end` bytes of it showable, shows on a documents chat's answer
     /// (C2): its sentences that are whole and passed their checks against the documents
     /// (`folio::cite::to_fix`: a quote on the place it cites, a cited sentence's numbers on its
-    /// place), so a wrong one never shows; `end` on any other step. A sentence that fails is the
-    /// turn's one retry (`Err`, its problems); once that is spent it shows, and its note follows
-    /// the answer. A sentence is about half a second of the 35B's writing (est.), the wait added.
+    /// place), so a wrong one waits; `end` on any other step. A sentence that fails is the turn's
+    /// one retry (`Err`, its problems); once that is spent it shows, and a notice after the answer
+    /// says what was not found (`folio::cite::not_found`). A retry shows once it cites a place: one
+    /// that never does gives way to the sentence it was to fix (`finished`). A sentence is about
+    /// half a second of the 35B's writing (est.), the wait added.
     fn checked(&mut self, step: &mut Step, end: usize) -> Result<usize, Vec<String>> {
         let a = &mut *self.agent;
         let Some((docs, _)) = a.pinned.as_ref().filter(|_| a.run.phase == Phase::Chat) else {
@@ -1338,6 +1331,9 @@ impl<'a> Turn<'a> {
                 .max(step.text.len() - step.text.trim_start().len());
         }
         let whole = folio::cite::settled(&step.text[..end]);
+        if a.run.fix.is_some() && !folio::cite::cites(&step.text[..whole]) {
+            return Ok(step.shown);
+        }
         if whole > step.checked {
             let answer = format!(
                 "{}{}",
@@ -1347,7 +1343,7 @@ impl<'a> Turn<'a> {
             let sections = (a.run.sections).get_or_insert_with(|| folio::map::labels(docs));
             let said = (a.run.said).get_or_insert_with(|| user_said(&step.before, &a.run.task));
             let problems = folio::cite::to_fix(&answer, docs, said, sections);
-            if !problems.is_empty() && a.run.fix.is_none() {
+            if !problems.is_empty() && !a.run.fixed {
                 return Err(problems);
             }
             step.checked = whole;
@@ -1358,7 +1354,7 @@ impl<'a> Turn<'a> {
     /// Sends the turn's one retry of a documents answer whose sentence failed its check (C2):
     /// the step stops there and its checked start stays shown, and the model, thinking off,
     /// writes the answer on from that sentence, told each problem. The history keeps the try
-    /// until the retry's answer takes its place (`mend`); the transcript never has it.
+    /// until the retry's step ends (`mend`); the transcript never has it.
     fn fix(&mut self, step: Box<Step>, problems: Vec<String>) -> State {
         let Step {
             mut stream,
@@ -1375,7 +1371,9 @@ impl<'a> Turn<'a> {
         let why = format!("documents check: {}", problems.join("; "));
         self.audit_step(None, None, Some(why), None, None);
         self.events.push_back(AgentEvent::Notice(FIXING.into()));
-        self.agent.run.fix = Some((text[..checked].to_owned(), failed.to_owned()));
+        let run = &mut self.agent.run;
+        run.fix = Some((text[..checked].to_owned(), failed.to_owned()));
+        run.fixed = true;
         State::Send(Next::User(format!(
             "A check of your answer against the documents found: {}. Write your answer again \
              from \"{from}\" to its end, and nothing before that: take each quote and number \
@@ -1385,29 +1383,34 @@ impl<'a> Turn<'a> {
         )))
     }
 
-    /// Puts `answer`, a retried documents answer whole (its checked start and the retry's text),
-    /// in the history in place of the try, the check's message and the retry's text, so the next
-    /// turn and a reopened chat read the answer as it showed. History of another shape (the
-    /// retry called a tool) stays as it is. The restore drops the parked KV, once, on this path;
-    /// the documents' own pin stays.
-    fn mend(&mut self, answer: &str) -> Result<(), String> {
+    /// Ends the retry of a documents answer (`fix`), however its step ended: its text goes on from
+    /// the start that showed, and in `before`, the history the retry was sent on, takes the place of
+    /// the try. So what follows (an answer, a call, a stop) reads and saves the user's question and
+    /// one reply to it, as it showed. With no `text` (the retry was not sent, or failed) the sentence
+    /// it was to fix stands, for the check may be wrong. `cut` marks a reply that was stopped. Gives
+    /// the start and that sentence, or `None` when no retry is out. The restore drops the parked KV,
+    /// once, on this path; the documents' own pin stays.
+    fn mend(
+        &mut self,
+        mut before: Vec<ChatMessage>,
+        text: Option<&str>,
+        cut: bool,
+    ) -> Result<Option<(String, String)>, String> {
         let a = &mut *self.agent;
-        let mut history = a.session.history();
-        let n = history.len();
-        let roles: Vec<Role> = history[n.saturating_sub(3)..]
-            .iter()
-            .map(|m| m.role)
-            .collect();
-        if roles != [Role::Assistant, Role::User, Role::Assistant] {
-            return Ok(());
-        }
-        history.truncate(n - 2);
-        history[n - 3] = ChatMessage {
+        let Some((start, failed)) = a.run.fix.take() else {
+            return Ok(None);
+        };
+        let Some(tried) = before.last_mut().filter(|m| m.role == Role::Assistant) else {
+            return Err("the retried answer is not in the chat's history".into());
+        };
+        *tried = ChatMessage {
             role: Role::Assistant,
-            content: answer.to_owned(),
+            content: format!("{start}{}", text.map_or(failed.as_str(), str::trim_start)),
+            truncated: cut,
             ..ChatMessage::default()
         };
-        (a.session.restore(a.opts.clone(), history)).map_err(|e| e.to_string())
+        (a.session.restore(a.opts.clone(), before)).map_err(|e| e.to_string())?;
+        Ok(Some((start, failed)))
     }
 
     /// Takes back a watched step whose reply tripped `hit` (D5): the step is cancelled and the
@@ -1542,18 +1545,37 @@ impl<'a> Turn<'a> {
         if step.stream.looped() {
             self.events.push_back(AgentEvent::Notice(LOOPED.into()));
         }
+        // A retry of a documents answer (C2) is one reply with the start it goes on from.
+        let retry = std::mem::take(&mut step.text);
+        let before = match self.agent.run.fix.is_some() {
+            true => step.before.clone(),
+            false => Vec::new(),
+        };
+        let mended = self.mend(before, Some(&retry), false)?;
+        step.text = match &mended {
+            Some((start, _)) => {
+                let lead = retry.len() - retry.trim_start().len();
+                step.shown = start.len() + step.shown.saturating_sub(lead);
+                format!("{start}{}", &retry[lead..])
+            }
+            None => retry.clone(),
+        };
         let a = &mut *self.agent;
         a.run.timings = timings;
         a.run.steps += 1;
         let forced = (a.run.phase == Phase::Chat)
             .then(|| a.run.force.take())
             .flatten();
-        let parsed = read(
+        // Read by itself: a bare call is a call only as a reply's first words.
+        let mut parsed = read(
             a.family.filter(|_| !a.allow().is_empty()),
-            &step.text,
+            &retry,
             step.stream.open_block().as_deref(),
             terminal == Terminal::Eos,
         );
+        if let Some((start, _)) = &mended {
+            parsed.text_before = format!("{start}{}", parsed.text_before).trim().into();
+        }
         a.run.claimed |= a.run.phase == Phase::Chat && memory::claims_a_save(&parsed.text_before);
         let checked = match check(&parsed, &a.registry, &a.allow()) {
             Checked::Call(call, Permission::Read, more) if a.run.phase == Phase::Chat => {
@@ -1584,7 +1606,11 @@ impl<'a> Turn<'a> {
         });
         self.audit_step(Some(usage), Some(timings), error, thinking, forced);
         let metrics = Some(metrics(usage, timings));
-        let dropped = timings.dropped_exchanges;
+        // `mend` puts the whole history back.
+        let dropped = match mended {
+            Some(_) => 0,
+            None => timings.dropped_exchanges,
+        };
         let reads = match &checked {
             Checked::Call(call, Permission::Read, true) if self.agent.run.calls < MAX_CALLS => {
                 self.agent.reads(call, &parsed)
@@ -1686,33 +1712,37 @@ impl<'a> Turn<'a> {
             }
             // A turn on documents is an ordinary answer, streamed a checked sentence at a time
             // (C2, `checked`); a cut one says so under it. Rust never rewrites it: a failed
-            // sentence is the model's to write again, once. What its quote and number checks
-            // still find goes to the audit log, not under the answer (`folio::notes`).
+            // sentence is the model's to write again, once, and a notice after the answer says what
+            // is still not where it cites. All the quote and number checks find goes to the audit
+            // log, not under the answer (`folio::notes`).
             Checked::Answer if a.pinned.is_some() && a.run.phase == Phase::Chat => {
+                // A retry that wrote nothing, or cites nothing where the sentence it was to fix
+                // did, leaves that sentence: the check may be wrong, "the documents do not show
+                // it" took the place of right answers, and an answer that stops short says nothing.
+                if let Some((start, failed)) = &mended
+                    && (retry.trim().is_empty()
+                        || folio::cite::cites(failed) && !folio::cite::cites(&retry))
+                {
+                    step.text = format!("{start}{failed}");
+                    step.shown = start.len();
+                    self.unsay(&step.text)?;
+                }
+                let a = &mut *self.agent;
                 let docs = &a.pinned.as_ref().expect("pinned").0;
-                let start = a.run.fix.clone();
-                let answer = match &start {
-                    Some((start, failed)) => {
-                        // A retry that wrote nothing: the sentence shows as it was, for the check
-                        // may be wrong, and an answer that stops short says nothing of it.
-                        if step.text.trim().is_empty() {
-                            step.text.clone_from(failed);
-                            step.shown = 0;
-                        }
-                        format!("{start}{}", step.text.trim_start())
-                    }
-                    None => step.text.clone(),
-                };
+                let answer = step.text.clone();
                 let said = (a.run.said).get_or_insert_with(|| user_said(&step.before, &a.run.task));
+                let sections = (a.run.sections).get_or_insert_with(|| folio::map::labels(docs));
                 // The last sentence, which streaming leaves to the end (C2); a cut answer has
                 // none whole.
-                if start.is_none() && !cut {
-                    let sections = (a.run.sections).get_or_insert_with(|| folio::map::labels(docs));
+                if !a.run.fixed && !cut {
                     let problems = folio::cite::to_fix(&answer, docs, said, sections);
                     if !problems.is_empty() {
                         return Ok(self.fix(step, problems));
                     }
                 }
+                let missing = (a.run.fixed)
+                    .then(|| folio::cite::not_found(&answer, docs, said, sections))
+                    .flatten();
                 let notes = folio::notes(&answer, docs, cut);
                 let checks = folio::check_notes(&answer, docs, said);
                 if !checks.is_empty() {
@@ -1726,9 +1756,6 @@ impl<'a> Turn<'a> {
                         (self.events).push_back(AgentEvent::Notice(format!("audit log: {e}")));
                     }
                 }
-                if start.is_some() {
-                    self.mend(&answer)?;
-                }
                 self.record(terminal, metrics.clone(), dropped)?;
                 self.show(&step.text[step.shown..]);
                 let notes = (!notes.is_empty()).then(|| format!("\n\n{}", notes.join("\n\n")));
@@ -1736,6 +1763,7 @@ impl<'a> Turn<'a> {
                 if let Some(notes) = notes {
                     self.show(&notes);
                 }
+                (self.events).extend(missing.map(AgentEvent::Notice));
                 self.end_phase(Some((&shown, terminal, metrics)))
             }
             Checked::Answer => {
@@ -2863,6 +2891,19 @@ impl<'a> Turn<'a> {
         Ok(())
     }
 
+    /// Saves a step that a cancel ended, sent on the history `before`: the session kept the part
+    /// of the answer that was written.
+    fn stopped(&mut self, before: Vec<ChatMessage>) -> Result<(), String> {
+        let after = self.agent.session.history();
+        let part = after.last().map(|m| m.content.as_str());
+        let gone = dropped(&before, &after);
+        match self.mend(before, part, true)? {
+            // Put back whole: nothing is dropped.
+            Some(_) => self.record(Terminal::Cancelled, None, 0),
+            None => self.record(Terminal::Cancelled, None, gone),
+        }
+    }
+
     /// Puts `user`, a message no step was sent for, after `before` in the chat and the transcript
     /// with an empty answer cut short, as a stop before an answer's first token leaves one.
     fn keep_unanswered(
@@ -2929,6 +2970,16 @@ impl<'a> Turn<'a> {
     }
 
     fn fail(&mut self, error: String) -> State {
+        // A retry that could not run leaves the answer as it was, saved and shown (C2).
+        match self.mend(self.agent.session.history(), None, true) {
+            Ok(None) => {}
+            Ok(Some((_, failed))) => {
+                self.show(&failed);
+                let saved = self.record(Terminal::Cancelled, None, 0);
+                (self.events).extend(saved.err().map(AgentEvent::Notice));
+            }
+            Err(e) => self.events.push_back(AgentEvent::Notice(e)),
+        }
         self.events.push_back(AgentEvent::Notice(error));
         State::End
     }
@@ -3027,24 +3078,27 @@ impl Drop for Turn<'_> {
             } = *step;
             stream.cancel();
             // A cancel after the answer's last piece keeps the answer whole, and its Done is
-            // still there to read.
+            // still there to read. A retry's (C2) is saved as stopped, for not all of it showed.
             let saved = match stream.next() {
                 Some(TextEvent::Done {
                     finish,
                     usage,
                     timings,
                     ..
-                }) => self.record(
+                }) if self.agent.run.fix.is_none() => self.record(
                     finish.into(),
                     Some(metrics(usage, timings)),
                     timings.dropped_exchanges,
                 ),
-                _ => {
-                    let dropped = dropped(&before, &self.agent.session.history());
-                    self.record(Terminal::Cancelled, None, dropped)
-                }
+                _ => self.stopped(before),
             };
             // No one reads events after a drop; the next turn says them.
+            self.agent.notices.extend(saved.err());
+        } else if self.agent.run.fix.is_some() {
+            // Dropped before the retry was sent: the start that showed is the answer (C2).
+            let history = self.agent.session.history();
+            let saved = (self.mend(history, Some(""), true))
+                .and_then(|_| self.record(Terminal::Cancelled, None, 0));
             self.agent.notices.extend(saved.err());
         }
         // However the turn ended; a parked turn goes on in `confirm`.
@@ -3372,6 +3426,24 @@ impl Agent {
                 || (any && self.run.named.is_some() && !named(t))
         };
         all.iter().copied().filter(|t| !skip(t)).collect()
+    }
+
+    /// The thinking and the reply's cap of a chat's step that `thinks`, or does not. With or without
+    /// thinking, a step on documents answers within the room they leave (`folio::thinking`): one
+    /// with no cap asks for an eighth of the context, which a set that fills it does not have.
+    fn step_thinking(&self, thinks: bool) -> Thinking {
+        let budget = match thinks {
+            true => self.thinking.budget,
+            false => 0,
+        };
+        let thinking = Thinking {
+            budget,
+            ..self.thinking
+        };
+        match self.pinned.is_some() {
+            true => folio::thinking(thinking),
+            false => thinking,
+        }
     }
 
     /// The tools the model is shown: the whole list or none, never part of it, so a chat has at

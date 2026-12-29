@@ -7245,6 +7245,169 @@ fn a_documents_answer_whose_sentence_fails_its_check_is_written_again_from_there
     assert_eq!(fake.unsaid(), 0);
 }
 
+/// The transcript of `id`, reopened, as each message's role and text, without the system prompt and
+/// what Larch adds to the user's words.
+fn reopened(fake: &Fake, id: &str) -> Vec<(&'static str, String)> {
+    let agent = Agent::open(&fake.larch, id, fake.opts()).unwrap();
+    (agent.history().iter().skip(1))
+        .map(|m| match m.role {
+            Role::User => ("user", larch_agent::user_text(&m.content).to_owned()),
+            role => (role.as_str(), m.content.clone()),
+        })
+        .collect()
+}
+
+/// `lines` lines more in the document of a chat that holds the rent and the lease's end.
+fn long_lease(lines: usize) -> Vec<larch_agent::folio::Doc> {
+    use larch_agent::folio::{Rep, source};
+    let line = "Pets are fine in the garden and in the hall at any time of the day.\n";
+    let text = format!(
+        "Rent is $1,200 a month.\nThe lease ends 3 March 2027.\n{}",
+        line.repeat(lines)
+    );
+    vec![source::doc(0, "lease.md", "sha", Rep::Text, text)]
+}
+
+/// The length of the prompt every turn of a new chat on `docs` starts with, the tools' list included.
+fn pinned_prompt(fake: &Fake, docs: Vec<larch_agent::folio::Doc>) -> usize {
+    let mut agent = fake.agent();
+    agent.pin_documents(Some(docs)).unwrap();
+    fake.say("Pets are fine.");
+    match events(agent.turn("Pets?").unwrap()).last() {
+        Some(AgentEvent::Done(timings)) => timings.cached_tokens as usize,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The document of `long_lease` that leaves about `room` tokens of the context.
+fn lease_with_room(fake: &Fake, context: usize, room: usize) -> Vec<larch_agent::folio::Doc> {
+    let (few, some) = (
+        pinned_prompt(fake, long_lease(100)),
+        pinned_prompt(fake, long_lease(200)),
+    );
+    long_lease(200 + (context - room - some) * 100 / (some - few))
+}
+
+/// However the retry of a documents answer ends, the saved chat holds the user's question and one
+/// reply to it, never the check's own message: stopped before it was sent, stopped as it wrote,
+/// turned into a call, or refused by the engine.
+#[test]
+fn a_documents_answers_retry_that_does_not_finish_keeps_the_question() {
+    let question = "When does the lease end, and what is the rent?";
+    let start = "The lease ends 3 March 2027 [p. 1]. ";
+    let failed = "Rent is $1,500 a month [p. 1].";
+    let fixing = AgentEvent::Notice(larch_agent::FIXING.into());
+    let open = |fake: &Fake, docs| {
+        let mut agent = fake.agent();
+        agent.pin_documents(Some(docs)).unwrap();
+        fake.say(&format!("{start}{failed}"));
+        agent
+    };
+    // Stopped as the check's notice shows, and once the retry has written a sentence.
+    for (written, said) in [(false, ""), (true, "Rent is $1,200 a month [p. 1]. ")] {
+        let fake = Fake::new(32768);
+        let mut agent = open(&fake, pinned_docs());
+        let id = agent.chat_id().to_owned();
+        if written {
+            fake.say(&format!("{said}It is due on the first [p. 1]."));
+            fake.pace_last(20, Duration::from_millis(50));
+        }
+        let mut turn = agent.turn(question).unwrap();
+        while next(&mut turn).unwrap() != fixing {}
+        if written {
+            let mut shown = String::new();
+            while !shown.contains("$1,200") {
+                if let Some(AgentEvent::Text(t)) = next(&mut turn) {
+                    shown.push_str(&t);
+                }
+            }
+        }
+        drop(turn);
+        drop(agent);
+        let saved = reopened(&fake, &id);
+        assert_eq!(saved.len(), 2, "{saved:?}");
+        assert_eq!(saved[0], ("user", question.to_owned()));
+        assert!(
+            saved[1].0 == "assistant" && saved[1].1.starts_with(&format!("{start}{said}")),
+            "{saved:?}"
+        );
+    }
+    // The retry reads a file instead: its call goes on from the start, and the answer after it.
+    let fake = Fake::new(32768);
+    fs::write(fake.files().join("a.txt"), "Rent: $1,200.\n").unwrap();
+    let mut agent = open(&fake, pinned_docs());
+    let id = agent.chat_id().to_owned();
+    fake.say(&call("read_file", json!({"path": "a.txt"})));
+    fake.say("Rent is $1,200 a month [p. 1].");
+    let got = events(agent.turn(question).unwrap());
+    assert_eq!(names(&got).last(), Some(&"done"), "{got:?}");
+    assert_eq!(
+        roles(&agent),
+        ["system", "user", "assistant", "tool", "assistant"],
+        "{got:?}"
+    );
+    drop(agent);
+    let saved_call = reopened(&fake, &id);
+    assert_eq!(saved_call[0], ("user", question.to_owned()));
+    assert_eq!(saved_call[1], ("assistant", start.trim_end().to_owned()));
+    assert_eq!(saved_call[3].1, "Rent is $1,200 a month [p. 1].");
+    // No room for the retry's own message: the answer stands as it was, shown and saved.
+    let fake = Fake::new(32768);
+    let docs = lease_with_room(&fake, 32768, 4096 + 130);
+    let mut agent = open(&fake, docs);
+    let id = agent.chat_id().to_owned();
+    let got = events(agent.turn(question).unwrap());
+    assert_eq!(got[1], fixing, "{got:?}");
+    assert_eq!(self::text(&got), format!("{start}{failed}"), "{got:?}");
+    drop(agent);
+    assert_eq!(
+        reopened(&fake, &id),
+        [
+            ("user", question.to_owned()),
+            ("assistant", format!("{start}{failed}"))
+        ]
+    );
+}
+
+/// The retry fits after documents that nearly fill the context: with no cap it asked for an eighth
+/// of the context, and every such turn ended with no answer.
+#[test]
+fn a_retry_fits_after_documents_that_fill_the_context() {
+    let fake = Fake::new(65_536);
+    // Less than an eighth of the context is left, and more than an answer's room.
+    let docs = lease_with_room(&fake, 65_536, 65_536 / 8 - 1_000);
+    let mut agent = fake.agent();
+    agent.pin_documents(Some(docs)).unwrap();
+    fake.say("Rent is $1,500 a month [p. 1].");
+    fake.say("Rent is $1,200 a month [p. 1].");
+    let got = events(agent.turn("What is the rent?").unwrap());
+    assert_eq!(
+        self::text(&got),
+        "Rent is $1,200 a month [p. 1].",
+        "{got:?}"
+    );
+    assert_eq!(names(&got).last(), Some(&"done"), "{got:?}");
+}
+
+/// A retry that gives up ("the documents do not show it") does not take the place of a sentence that
+/// cites its page: the check may be wrong. The sentence shows, and a line after the answer says what
+/// the check did not find.
+#[test]
+fn a_retry_that_cites_nothing_leaves_the_sentence_and_says_what_was_not_found() {
+    let fake = Fake::new(32768);
+    let mut agent = fake.agent();
+    agent.pin_documents(Some(pinned_docs())).unwrap();
+    let wrong = "Rent is $1,500 a month [p. 1].";
+    fake.say(wrong);
+    fake.say("The documents do not show it. Please ask the landlord. They will know.");
+    let got = events(agent.turn("What is the rent?").unwrap());
+    assert_eq!(text(&got), wrong, "{got:?}");
+    let note = "Larch could not find 1,500 on the page the answer cites.";
+    assert!(got.contains(&AgentEvent::Notice(note.into())), "{got:?}");
+    assert_eq!(agent.history()[2].content, wrong);
+    assert_eq!(fake.unsaid(), 0);
+}
+
 /// A retry that writes nothing leaves the answer that was written, not an empty reply.
 #[test]
 fn a_documents_answer_whose_retry_says_nothing_still_shows() {

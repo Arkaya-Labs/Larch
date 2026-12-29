@@ -2825,12 +2825,18 @@ impl AskDocs {
                 );
                 // The answer stays as it was unless the retry mends it: one that fails (its prompt
                 // is longer), is empty or cut, or has as many problems is no better, and the check
-                // may be the one that is wrong.
+                // may be the one that is wrong. Nor is one that cites nothing where the answer did:
+                // "the documents do not show it" has no quote or number to be wrong.
+                let founded = |a: &Answer| {
+                    let text = cite(a.text.trim(), &request.facts).0;
+                    facts.cited.iter().any(|c| cites(&text, &c.source()))
+                };
                 match write(thinking, Some((a.text.trim(), &fix)), log) {
                     Ok(again)
                         if again.finish != Finish::Length
                             && !again.text.trim().is_empty()
-                            && problems_of(&again).len() < problems.len() =>
+                            && problems_of(&again).len() < problems.len()
+                            && (founded(&again) || !founded(&a)) =>
                     {
                         a = again;
                     }
