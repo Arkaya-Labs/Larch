@@ -199,7 +199,9 @@ fn marks(gold: &Gold, row: &Row) -> Vec<(&'static str, Mark)> {
 }
 
 /// The words of `text` worth matching on: lower case, letters and digits, all but a few small
-/// words, so "B cells" and "NK cells" differ.
+/// words, so "B cells" and "NK cells" differ, and a plural as its singular, so a gold "sugar
+/// quiz" shares two words with a model's "sugars quiz" and one with its "sodium quiz" (Mac, arm
+/// C2a, 29 Dec).
 fn words(text: &str) -> Vec<String> {
     const SMALL: [&str; 14] = [
         "a", "an", "and", "at", "by", "for", "in", "of", "on", "or", "per", "the", "to", "vs",
@@ -207,51 +209,58 @@ fn words(text: &str) -> Vec<String> {
     text.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty() && !SMALL.contains(w))
-        .map(str::to_owned)
+        .map(
+            |w| match w.len() > 3 && w.ends_with('s') && !w.ends_with("ss") {
+                true => w[..w.len() - 1].to_owned(),
+                false => w.to_owned(),
+            },
+        )
         .collect()
 }
 
-/// For each gold row, the model row it is scored against (each used once): the one whose outcome
-/// shares the most words with the gold's, then the most shared words of treatment and control,
-/// then the most right values, then the most right counts. A gold row with no right field
-/// and no shared word has none. Outcome words go first because counts and even values repeat
-/// across a paper's rows: matched by right fields first, a paper's gold "B cells" row took the
-/// model's tocopherol row, which shared only n = 30, and its values counted as wrong (Mac, 28
-/// Dec). A crop gold row's generic labels ("biostimulant 1", "fresh yield") leave the values to
-/// decide.
+/// For each gold row, the model row it is scored against (each used once). Each pair is ranked
+/// by the words its outcomes share, then the shared words of treatment and control, then the
+/// right values, then the right counts, and the best pairs are taken first, so an early gold row
+/// cannot take a later one's better match. A pair with no right field and no shared word is never
+/// taken. Outcome words go first because counts and even values repeat across a paper's rows:
+/// matched by right fields first, a paper's gold "B cells" row took the model's tocopherol row,
+/// which shared only n = 30, and its values counted as wrong (Mac, 28 Dec). A crop gold row's
+/// generic labels ("biostimulant 1", "fresh yield") leave the values to decide.
 fn matched(gold: &[Gold], rows: &[Row]) -> Vec<Option<usize>> {
     let shared = |a: &str, b: &str| {
         let have = words(b);
         words(a).iter().filter(|w| have.contains(w)).count()
     };
-    let mut used = vec![false; rows.len()];
-    gold.iter()
-        .map(|g| {
-            let best = (0..rows.len())
-                .filter(|&i| !used[i])
-                .map(|i| {
-                    let r = &rows[i];
-                    let marks = marks(g, r);
-                    let right = |counts: bool| {
-                        (marks.iter())
-                            .filter(|(f, m)| *m == Mark::Right && f.ends_with("_n") == counts)
-                            .count()
-                    };
-                    let outcome = shared(&g.outcome, &r.outcome);
-                    let arms = shared(
-                        &format!("{} {}", g.treatment, g.control),
-                        &format!("{} {}", r.treatment, r.control),
-                    );
-                    (outcome, arms, right(false), right(true), i)
-                })
-                .filter(|&(outcome, arms, values, counts, _)| outcome + arms + values + counts > 0)
-                .max_by_key(|&(o, a, v, c, i)| (o, a, v, c, std::cmp::Reverse(i)));
-            best.map(|(.., i)| {
-                used[i] = true;
-                i
-            })
-        })
-        .collect()
+    let mut pairs = Vec::new();
+    for (k, g) in gold.iter().enumerate() {
+        for (i, r) in rows.iter().enumerate() {
+            let marks = marks(g, r);
+            let right = |counts: bool| {
+                (marks.iter())
+                    .filter(|(f, m)| *m == Mark::Right && f.ends_with("_n") == counts)
+                    .count()
+            };
+            let outcome = shared(&g.outcome, &r.outcome);
+            let arms = shared(
+                &format!("{} {}", g.treatment, g.control),
+                &format!("{} {}", r.treatment, r.control),
+            );
+            let rank = (outcome, arms, right(false), right(true));
+            if rank != (0, 0, 0, 0) {
+                pairs.push((rank, k, i));
+            }
+        }
+    }
+    // Best rank first; between equals, the earlier gold row, then the earlier model row.
+    pairs.sort_by(|p, q| q.0.cmp(&p.0).then((p.1, p.2).cmp(&(q.1, q.2))));
+    let (mut out, mut used) = (vec![None; gold.len()], vec![false; rows.len()]);
+    for (_, k, i) in pairs {
+        if out[k].is_none() && !used[i] {
+            out[k] = Some(i);
+            used[i] = true;
+        }
+    }
+    out
 }
 
 /// Counts over fields, for one paper or a whole run.
@@ -1049,4 +1058,80 @@ fn report(
     fs::write(out.join("score.txt"), &report)?;
     print!("{report}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gold(outcome: &str, t: f64, c: f64) -> Gold {
+        Gold {
+            treatment: "Traffic light label".into(),
+            control: "No label".into(),
+            outcome: outcome.into(),
+            compare: Compare::Values,
+            t_mean: Some(t),
+            t_sd: None,
+            t_n: None,
+            c_mean: Some(c),
+            c_sd: None,
+            c_n: None,
+        }
+    }
+
+    fn row(outcome: &str, treatment: &str, t: &str, c: &str) -> Row {
+        let cited = |v: &str| serde_json::json!({"value": v, "page": 3, "quote": v});
+        serde_json::from_value(serde_json::json!({
+            "treatment": treatment, "control": "No label", "outcome": outcome,
+            "site": null, "year": null, "unit": "points", "spread_type": "none",
+            "treatment_mean": cited(t), "treatment_spread": null, "treatment_n": null,
+            "control_mean": cited(c), "control_spread": null, "control_n": null,
+            "p_value": null, "note": null
+        }))
+        .unwrap()
+    }
+
+    /// A gold row is scored against the model row of its own outcome, though an earlier gold row
+    /// shares a word with it and a plural differs: in a food label trial, the gold "sugar quiz"
+    /// took the model's "Sodium quiz" row and the sodium values counted as wrong (Mac, 29 Dec).
+    #[test]
+    fn gold_rows_match_their_own_outcome_first() {
+        let gold = [
+            gold("Scores on sugar quiz", 81.2, 40.1),
+            gold("Scores on sodium quiz", 93.5, 42.6),
+        ];
+        // The sodium row's arms share more words with the gold's than the sugars row's do.
+        let rows = [
+            row("Sodium quiz score", "Traffic light label", "93.5", "42.6"),
+            row("Sugars quiz score", "Front-of-pack label", "81.2", "40.1"),
+        ];
+        assert_eq!(matched(&gold, &rows), vec![Some(1), Some(0)]);
+    }
+
+    /// The best pairs are taken first: a gold row that shares two words with a row does not
+    /// take it from a later gold row that shares three.
+    #[test]
+    fn the_best_pairs_are_taken_first() {
+        let gold = [
+            gold("Pain score", 5.0, 6.0),
+            gold("Pain score at rest", 2.0, 3.0),
+        ];
+        let rows = [
+            row(
+                "Pain at rest, VAS score",
+                "Traffic light label",
+                "2.0",
+                "3.0",
+            ),
+            row("Pain on walking", "Traffic light label", "5.0", "6.0"),
+        ];
+        assert_eq!(matched(&gold, &rows), vec![Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn plurals_match_their_singular() {
+        assert_eq!(words("Sugars quiz scores"), words("sugar quiz score"));
+        assert_eq!(words("B cells"), vec!["b", "cell"]);
+        assert_eq!(words("grass mass"), vec!["grass", "mass"]);
+    }
 }
