@@ -72,11 +72,11 @@ For much better tables, add the PDF table readers: [Docling](https://github.com/
 second time so that a value both read the same can be trusted more. On a Mac with Apple silicon,
 tick **PDF table readers** in the installer, or answer yes when `larch-setup` asks, or run
 `larch-setup tables get` later. Setup downloads them from the signed release, each with its own
-Python, and checks every file; they need no Python or developer tools on the Mac, and they take
-a 1 GB download and about 2.5 GB of disk in your data directory. `larch-setup tables get` also puts back a reader whose
-files changed, and an update of Larch leaves them as they are until you run it. Elsewhere, or to
-build them yourself, `scripts/install-table-readers.sh` installs the same versions with uv or
-Python 3.11 or later. Larch then reads tables with Docling, keeps what it read in `agent/extract`
+Python, and checks every file; they need no Python or developer tools on the Mac. They are a 1 GB
+download and take about 2.5 GB of disk in your data directory. `larch-setup tables get` also puts
+back a reader whose files changed, and an update of Larch leaves them as they are until you run it.
+Elsewhere, or to build them yourself, `scripts/install-table-readers.sh` installs the same versions
+with uv or Python 3.11 or later. Larch then reads tables with Docling, keeps what it read in `agent/extract`
 in your data directory, and falls back to its own reader if Docling fails. On a page where
 Docling finds no table, a table with a "Table N" caption that Larch's own reader finds is still
 shown. On 52 open-access crop-science papers, Docling put 64 to 76% of table cells in the right

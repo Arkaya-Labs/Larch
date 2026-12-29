@@ -47,6 +47,11 @@ before 1.0, a minor version can change interfaces and file formats.
   the tiny models of Indra OCR. On the same papers, 63% to 76% of table cells are right, and so are
   98% of the cells that both readers read the same. Larch runs both offline, and reads tables
   itself without them. See [Documents](docs/documents.md#tables).
+- `larch-agent dashboard-bench` scores the Dashboard's reader on an invented paperwork set with an
+  answer key (`bench/agent/dashboard`).
+- Memory recall also searches the Dashboard's entries, each with the line it came from, and links a
+  payee to the role a fact gives it, so a chat answers "how much does my employer pay me?" from
+  the pay slips read (`bench/agent/ledger-recall`).
 
 ### Install
 - On a Mac with Apple silicon, setup offers the PDF table readers, Docling and the tiny models of
@@ -55,11 +60,6 @@ before 1.0, a minor version can change interfaces and file formats.
   Python, so a Mac with only the app needs nothing else, and setup checks each file against the
   release. The release builds them from hash-pinned packages and models and stops on a license it
   does not allow.
-- `larch-agent dashboard-bench` scores the Dashboard's reader on an invented paperwork set with an
-  answer key (`bench/agent/dashboard`).
-- Memory recall also searches the Dashboard's entries, each with the line it came from, and links a
-  payee to the role a fact gives it, so a chat answers "how much does my employer pay me?" from
-  the pay slips read (`bench/agent/ledger-recall`).
 
 ### Engine
 - On a Mac, when other apps hold more of the GPU than a desktop does (about 1 GB), a load keeps
