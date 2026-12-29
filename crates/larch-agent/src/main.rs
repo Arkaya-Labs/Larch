@@ -1767,6 +1767,16 @@ fn run() -> Result<ExitCode> {
             agent.set_xml_body(xml_body);
             agent.set_model_sha256(model_sha256(&alias(&model.model)));
             eprintln!("chat {}", agent.chat_id());
+            // As the app reads what is attached to its chats. A failure costs only the scans: each
+            // question reads the documents again, and says what it cannot read.
+            match agent.read_ahead(&AtomicBool::new(false), &|line| eprintln!("{line}")) {
+                Ok(left_out) => {
+                    for (name, why) in left_out {
+                        eprintln!("{name} is left out of the documents: {why}.");
+                    }
+                }
+                Err(e) => eprintln!("the documents could not be read ahead: {e}"),
+            }
             repl(
                 &larch,
                 &mut agent,

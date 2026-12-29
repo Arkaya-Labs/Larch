@@ -25,6 +25,8 @@ Fixes for 0.1.5, and:
 - It reads Word files (`.docx`), attached or in a folder.
 - Two attached files of the same name show with their folders, so an answer says which one it used.
 - "I start a new job on 5 January", told in December, is remembered for next January, not the one that is long past.
+- A scanned PDF too long to read whole is answered from the text read from its pages. It used to be
+  "no text". A chat in the terminal reads scans too.
 - Asking not to search holds: "you don't have to look it up" no longer searches.
 - The Dashboard reads its sources once more after this update, as its rules for dates, signs and
   currencies changed. Entries stay until they are read again.
