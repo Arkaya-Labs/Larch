@@ -70,7 +70,7 @@ With `tables=true`, Larch reads a PDF page's tables as rows and columns from the
 words: poppler's word boxes when poppler is installed, else Vision OCR of the page on a Mac.
 For much better tables, install [Docling](https://github.com/docling-project/docling) (MIT), a
 small table model that runs on your machine, with `scripts/install-table-readers.sh`. It needs uv
-or Python 3.10 or later; its models take about 670 MB of disk, and its Python packages more. The
+or Python 3.11 or later; its models take about 670 MB of disk, and its Python packages more. The
 script also installs the tiny models of [Indra OCR](https://huggingface.co/datalab-to/indra-tiny)
 (Apache 2.0, about 1 MB), which read each table a second time so that a value both read the same
 can be trusted more. Larch then reads tables with Docling, keeps what it read in `agent/extract`
