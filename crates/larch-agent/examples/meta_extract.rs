@@ -198,18 +198,22 @@ fn marks(gold: &Gold, row: &Row) -> Vec<(&'static str, Mark)> {
     out
 }
 
-/// The words of `text` worth matching on: lower case, letters and digits, three or more long.
+/// The words of `text` worth matching on: lower case, letters and digits, all but a few small
+/// words, so "B cells" and "NK cells" differ.
 fn words(text: &str) -> Vec<String> {
+    const SMALL: [&str; 14] = [
+        "a", "an", "and", "at", "by", "for", "in", "of", "on", "or", "per", "the", "to", "vs",
+    ];
     text.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.len() >= 3)
+        .filter(|w| !w.is_empty() && !SMALL.contains(w))
         .map(str::to_owned)
         .collect()
 }
 
 /// For each gold row, the model row it is scored against (each used once): the one whose outcome
-/// shares the most words with the gold's, then with the most right values, then the most shared
-/// words of treatment and control, then the most right counts. A gold row with no right field
+/// shares the most words with the gold's, then the most shared words of treatment and control,
+/// then the most right values, then the most right counts. A gold row with no right field
 /// and no shared word has none. Outcome words go first because counts and even values repeat
 /// across a paper's rows: matched by right fields first, a paper's gold "B cells" row took the
 /// model's tocopherol row, which shared only n = 30, and its values counted as wrong (Mac, 28
@@ -238,10 +242,10 @@ fn matched(gold: &[Gold], rows: &[Row]) -> Vec<Option<usize>> {
                         &format!("{} {}", g.treatment, g.control),
                         &format!("{} {}", r.treatment, r.control),
                     );
-                    (outcome, right(false), arms, right(true), i)
+                    (outcome, arms, right(false), right(true), i)
                 })
-                .filter(|&(outcome, values, arms, counts, _)| outcome + values + arms + counts > 0)
-                .max_by_key(|&(o, v, a, c, i)| (o, v, a, c, std::cmp::Reverse(i)));
+                .filter(|&(outcome, arms, values, counts, _)| outcome + arms + values + counts > 0)
+                .max_by_key(|&(o, a, v, c, i)| (o, a, v, c, std::cmp::Reverse(i)));
             best.map(|(.., i)| {
                 used[i] = true;
                 i
