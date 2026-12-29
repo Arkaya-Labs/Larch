@@ -409,6 +409,19 @@ pub(crate) fn research(user: &str) -> Option<(Effort, &str)> {
     })
 }
 
+/// `/meta-analysis <question>`: the review's question, which may be empty. Only these words start
+/// the skill, which reads every paper of the attached folder twice and can run for hours, so the
+/// model is never shown it (`CHAT_TOOLS`).
+pub(crate) fn meta_analysis(user: &str) -> Option<&str> {
+    const COMMAND: &str = "/meta-analysis";
+    let user = user.trim_start();
+    (user.get(..COMMAND.len()))
+        .filter(|c| c.eq_ignore_ascii_case(COMMAND))
+        .map(|_| &user[COMMAND.len()..])
+        .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+        .map(str::trim)
+}
+
 /// The words of `user` as written, less the quotes and punctuation around them.
 pub(crate) fn words(user: &str) -> impl Iterator<Item = &str> {
     user.split_whitespace().map(|w| {
@@ -839,6 +852,29 @@ mod tests {
         ];
         for (user, want) in cases {
             assert_eq!(research(user), want, "{user:?}");
+        }
+    }
+
+    #[test]
+    fn a_meta_analysis_command_gives_its_question() {
+        let cases = [
+            (
+                "/meta-analysis Biostimulant vs untreated control: yield",
+                Some("Biostimulant vs untreated control: yield"),
+            ),
+            (
+                "  /META-ANALYSIS  yield\n\nand protein ",
+                Some("yield\n\nand protein"),
+            ),
+            ("/meta-analysis", Some("")),
+            ("/meta-analysis   ", Some("")),
+            ("/meta-analyses yield", None),
+            ("/meta-analysisyield", None),
+            ("please /meta-analysis yield", None),
+            ("meta-analysis of yield", None),
+        ];
+        for (user, want) in cases {
+            assert_eq!(meta_analysis(user), want, "{user:?}");
         }
     }
 

@@ -642,6 +642,11 @@ impl Registry {
             show: None,
             followup: None,
         }));
+        tools.push(Box::new(crate::skills::meta_analysis::MetaTool {
+            engine: None,
+            stop: Default::default(),
+            progress: None,
+        }));
         tools.push(Box::new(crate::skills::research::ResearchTool {
             engine: None,
             seen: Default::default(),

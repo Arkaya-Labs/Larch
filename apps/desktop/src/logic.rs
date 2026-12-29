@@ -948,6 +948,10 @@ pub fn describe(name: &str, a: &Value) -> (String, String) {
             "Researching your question".into(),
             "Researched your question".into(),
         ),
+        "meta_analysis" => r(
+            "Extracting the data for your meta-analysis".into(),
+            "Extracted the data for your meta-analysis".into(),
+        ),
         "web_answer" => r(
             "Finding an answer with sources".into(),
             "Found an answer with sources".into(),

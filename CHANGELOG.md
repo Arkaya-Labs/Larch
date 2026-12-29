@@ -10,6 +10,11 @@ before 1.0, a minor version can change interfaces and file formats.
   `install.sh`, the same command as on a Mac.
 
 ### App and agent
+- **Data for a meta-analysis**: in a chat with a folder of trial papers attached,
+  `/meta-analysis <question>` reads each paper two times with thinking on and writes a report with
+  the pooled effect, a CSV and an audit. Every value has its page and a quote, code checks it
+  against the paper, and values that fail a check or differ between the two readings are flagged.
+  See [Ask about your documents](docs/documents.md#data-for-a-meta-analysis).
 - Memory recall finds people by the roles other lines give them: "when is my sister's birthday?"
   finds "Ines was born on 14 March 1991" when another line says "my sister Ines". "Tell me
   everything about my sister" lists her lines, and "how do I contact whoever repaired the boiler?"

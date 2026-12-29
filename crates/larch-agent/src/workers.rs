@@ -256,6 +256,24 @@ impl Workers {
         tasks: &[String],
         p: &GenParams,
         retry: impl Fn(&Answer) -> Option<String>,
+        live: impl FnMut(usize, &TextEvent),
+        stop: &AtomicBool,
+    ) -> Vec<(Vec<Answer>, Option<EngineError>)> {
+        let retry = |_: usize, a: &Answer| retry(a);
+        self.run_helpers_indexed(larch, system, prompts, tasks, p, retry, live, stop)
+    }
+
+    /// `run_helpers`, where `retry` also gets the prompt's index: for feedback that checks an
+    /// answer against what its own prompt was given.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_helpers_indexed(
+        &self,
+        larch: &Larch,
+        system: &str,
+        prompts: &[String],
+        tasks: &[String],
+        p: &GenParams,
+        retry: impl Fn(usize, &Answer) -> Option<String>,
         mut live: impl FnMut(usize, &TextEvent),
         stop: &AtomicBool,
     ) -> Vec<(Vec<Answer>, Option<EngineError>)> {
@@ -334,8 +352,8 @@ impl Workers {
             // Every retry of the group is sent before any is read, so they batch too; the firsts
             // are read, so their seats are free for them. A retry holds its first turn, its answer
             // and the feedback beside its own answer.
-            let feedback: Vec<_> = (firsts.iter())
-                .map(|first| retry(first.as_ref().ok()?))
+            let feedback: Vec<_> = (firsts.iter().enumerate())
+                .map(|(j, first)| retry(done + j, first.as_ref().ok()?))
                 .collect();
             let sizes: Vec<u64> = (firsts.iter().zip(&feedback).zip(&blocks[done..end]))
                 .filter_map(|((first, feedback), &first_blocks)| {
