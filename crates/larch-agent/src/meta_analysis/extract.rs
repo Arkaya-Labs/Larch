@@ -470,6 +470,18 @@ pub enum Problem {
         /// The other reader's text.
         other: String,
     },
+    /// Soft: a second reading of the paper gave this value otherwise (`other`, "none" when it gave
+    /// none), so a person should look: on the Mac (28 Dec), of the values two readings of a paper
+    /// gave differently, 21 of 22 (same text twice) and 37 of 41 (PDF and publisher text) held a
+    /// wrong one, while 91 to 95% of the values they agreed on were right.
+    ReadingsDiffer {
+        /// The field ("treatment_mean", or "spread_type").
+        field: &'static str,
+        /// What the other reading gave.
+        other: String,
+    },
+    /// Soft: only one of two readings of the paper gave this row.
+    OneReading,
 }
 
 impl Problem {
@@ -481,6 +493,8 @@ impl Problem {
                 | Problem::PMismatch { .. }
                 | Problem::QuoteLoose { .. }
                 | Problem::ReadersDiffer { .. }
+                | Problem::ReadingsDiffer { .. }
+                | Problem::OneReading
         )
     }
 }
@@ -686,7 +700,9 @@ fn line(problem: &Problem) -> Option<String> {
         Problem::SdRatio
         | Problem::PMismatch { .. }
         | Problem::QuoteLoose { .. }
-        | Problem::ReadersDiffer { .. } => {
+        | Problem::ReadersDiffer { .. }
+        | Problem::ReadingsDiffer { .. }
+        | Problem::OneReading => {
             return None;
         }
     })
@@ -738,6 +754,103 @@ pub fn two_readers(row: &Row, cells: &[PdfCell]) -> Vec<Problem> {
     out
 }
 
+/// Words of two letters or more and numbers of `text`, lower case: what two readings of one label
+/// share.
+fn tokens(text: &str) -> BTreeSet<String> {
+    static TOKEN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[a-z]{2,}|\d+(?:\.\d+)?").expect("a valid pattern"));
+    let text = text.to_lowercase();
+    (TOKEN.find_iter(&text))
+        .map(|m| m.as_str().to_owned())
+        .collect()
+}
+
+/// How alike two labels are, from 0 to 1: the share of the shorter one's words in the other, so
+/// "CZP 200" and "CZP 200 mg" are alike. Two empty labels are alike, and an empty one is half
+/// like any other (one reading may leave a site out).
+fn alike(a: &str, b: &str) -> f64 {
+    let (a, b) = (tokens(a), tokens(b));
+    match a.len().min(b.len()) {
+        0 if a.len() == b.len() => 1.0,
+        0 => 0.5,
+        n => a.intersection(&b).count() as f64 / n as f64,
+    }
+}
+
+/// How alike two rows' labels are: treatment, control, outcome, and site with year, each from 0
+/// to 1; `None` unless their treatments and outcomes are more than half alike ("grain yield" and
+/// "straw yield" are not).
+fn rows_alike(a: &Row, b: &Row) -> Option<f64> {
+    let place = |r: &Row| {
+        format!(
+            "{} {}",
+            r.site.as_deref().unwrap_or(""),
+            r.year.as_deref().unwrap_or("")
+        )
+    };
+    let (treatment, outcome) = (
+        alike(&a.treatment, &b.treatment),
+        alike(&a.outcome, &b.outcome),
+    );
+    (treatment > 0.5 && outcome > 0.5)
+        .then(|| treatment + outcome + alike(&a.control, &b.control) + alike(&place(a), &place(b)))
+}
+
+/// For each row of `first`, the row of `second` that reads the same comparison, each used once:
+/// pairs go best first by how alike their labels are (`rows_alike`), then by nearness in the
+/// lists. Values play no part, so a value two readings gave differently still pairs its rows.
+pub fn pair_rows(first: &[Row], second: &[Row]) -> Vec<Option<usize>> {
+    let mut pairs = Vec::new();
+    for (i, a) in first.iter().enumerate() {
+        for (j, b) in second.iter().enumerate() {
+            if let Some(score) = rows_alike(a, b) {
+                pairs.push((score, i.abs_diff(j), i, j));
+            }
+        }
+    }
+    pairs.sort_by(|p, q| {
+        q.0.total_cmp(&p.0)
+            .then((p.1, p.2, p.3).cmp(&(q.1, q.2, q.3)))
+    });
+    let (mut out, mut used) = (vec![None; first.len()], vec![false; second.len()]);
+    for (_, _, i, j) in pairs {
+        if out[i].is_none() && !used[j] {
+            out[i] = Some(j);
+            used[j] = true;
+        }
+    }
+    out
+}
+
+/// A cited value for comparing two readings: its number, or its text when it is none.
+fn reading_of(c: Option<&Cited>) -> Option<Result<f64, String>> {
+    c.map(|c| {
+        let v = c.value.trim().replace('\u{2212}', "-");
+        Printed::parse(&v).map(|p| p.value).ok_or(v)
+    })
+}
+
+/// The values a second reading `other` of `row` gives otherwise: each cited field whose number
+/// (or text) differs, or that only one gives, and the spreads' name.
+pub fn readings_differ(row: &Row, other: &Row) -> Vec<Problem> {
+    let mut out = Vec::new();
+    for ((field, a), (_, b)) in cited(row).into_iter().zip(cited(other)) {
+        if reading_of(a) != reading_of(b) {
+            out.push(Problem::ReadingsDiffer {
+                field,
+                other: b.map_or("none".into(), |c| format!("\"{}\"", c.value)),
+            });
+        }
+    }
+    if row.spread_type != other.spread_type {
+        out.push(Problem::ReadingsDiffer {
+            field: "spread_type",
+            other: format!("\"{}\"", name(other.spread_type)),
+        });
+    }
+    out
+}
+
 /// A problem's check and the field it is on, if any: two problems with the same key are the same
 /// check failing on the same value, whatever they found.
 fn key(problem: &Problem) -> (&'static str, Option<&'static str>) {
@@ -749,6 +862,8 @@ fn key(problem: &Problem) -> (&'static str, Option<&'static str>) {
         Problem::SdRatio => ("sd_ratio", None),
         Problem::QuoteLoose { field } => ("quote_loose", Some(*field)),
         Problem::ReadersDiffer { field, .. } => ("readers_differ", Some(*field)),
+        Problem::ReadingsDiffer { field, .. } => ("readings_differ", Some(*field)),
+        Problem::OneReading => ("one_reading", None),
     }
 }
 
@@ -818,6 +933,10 @@ pub fn soft_note(problem: &Problem) -> Option<String> {
         } => Some(format!(
             "{field}: two PDF readers read table cell {cell} as \"{text}\" and \"{other}\"."
         )),
+        Problem::ReadingsDiffer { field, other } => Some(format!(
+            "{field}: a second reading of the paper gave {other}."
+        )),
+        Problem::OneReading => Some("Only one of two readings of the paper gave this row.".into()),
         _ => None,
     }
 }
@@ -854,7 +973,9 @@ pub fn flag(problem: &Problem) -> String {
         Problem::SdRatio
         | Problem::PMismatch { .. }
         | Problem::QuoteLoose { .. }
-        | Problem::ReadersDiffer { .. } => soft_note(problem).unwrap_or_default(),
+        | Problem::ReadersDiffer { .. }
+        | Problem::ReadingsDiffer { .. }
+        | Problem::OneReading => soft_note(problem).unwrap_or_default(),
     }
 }
 
@@ -1022,6 +1143,29 @@ mod tests {
             receipt(&quoted("0.3", quote), &doc, &[]),
             Receipt::NotInQuote
         );
+    }
+
+    /// Rows pair by label, not by value: the same dose with other words, never another dose or
+    /// another outcome when the right one is there.
+    #[test]
+    fn rows_pair_by_their_labels() {
+        let with = |treatment: &str, outcome: &str| Row {
+            treatment: treatment.into(),
+            outcome: outcome.into(),
+            ..row()
+        };
+        let first = [
+            with("Kelpak 2 L/ha", "grain yield"),
+            with("Kelpak 4 L/ha", "grain yield"),
+            with("Kelpak 2 L/ha", "straw yield"),
+        ];
+        let second = [
+            with("Kelpak SL 4 L/ha", "Grain yield, t/ha"),
+            with("Kelpak SL 2 L/ha", "Grain yield, t/ha"),
+            with("Terra Sorb 1 L/ha", "Grain yield, t/ha"),
+        ];
+        assert_eq!(pair_rows(&first, &second), [Some(1), Some(0), None]);
+        assert_eq!(pair_rows(&first, &[]), [None, None, None]);
     }
 
     /// A retried row takes the first's place only when it fails fewer sure checks and none new.

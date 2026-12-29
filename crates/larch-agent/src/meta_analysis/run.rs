@@ -22,7 +22,7 @@ use super::{
     effect::{Arms, log_response_ratio},
     extract::{
         Cited, Problem, Row, SpreadType, arms, better, check_row, feedback, flag, label, named,
-        row_schema, sd_of, two_readers,
+        pair_rows, readings_differ, row_schema, sd_of, two_readers,
     },
 };
 use crate::{
@@ -233,6 +233,34 @@ pub fn checks(paper: &Paper, row: &Row) -> Vec<Problem> {
     let mut out = check_row(row, &paper.doc, &paper.cannot_check);
     out.extend(two_readers(row, &paper.cells));
     out
+}
+
+/// Two readings of `paper` as one list, as two people extract a paper and compare: the first
+/// reading's rows, each value the second gave otherwise flagged (`Problem::ReadingsDiffer`), then
+/// the second's rows the first lacks, flagged (`Problem::OneReading`), each row with its checks
+/// too. No value changes: a person decides each flagged one.
+pub fn two_readings(paper: &Paper, first: &[Row], second: &[Row]) -> (Vec<Row>, Vec<Vec<Problem>>) {
+    let pairs = pair_rows(first, second);
+    let mut rows = first.to_vec();
+    let mut problems: Vec<Vec<Problem>> = (first.iter().zip(&pairs))
+        .map(|(row, pair)| {
+            let mut out = checks(paper, row);
+            match pair {
+                Some(j) => out.extend(readings_differ(row, &second[*j])),
+                None => out.push(Problem::OneReading),
+            }
+            out
+        })
+        .collect();
+    for (j, row) in second.iter().enumerate() {
+        if !pairs.contains(&Some(j)) {
+            let mut out = checks(paper, row);
+            out.push(Problem::OneReading);
+            rows.push(row.clone());
+            problems.push(out);
+        }
+    }
+    (rows, problems)
 }
 
 /// The numbers with a decimal point in `text`: results and tables have many, an introduction
@@ -939,6 +967,30 @@ mod tests {
         .unwrap();
         assert!(!fb.contains("claim"), "{fb}");
         assert!(fb.contains("in the line \"spread_type\": none,"), "{fb}");
+    }
+
+    /// Two readings pair their rows by label, flag each value they give otherwise, and keep the
+    /// rows only one gave, flagged.
+    #[test]
+    fn two_readings_flag_what_they_give_otherwise() {
+        let p = paper();
+        let a: Row = serde_json::from_value(row("5.42")).unwrap();
+        let mut other = a.clone();
+        other.treatment_mean.as_mut().unwrap().value = "5.24".into();
+        other.treatment = "Kelpak (1 L/ha)".into();
+        let mut straw = a.clone();
+        straw.outcome = "straw yield".into();
+        let (rows, problems) = two_readings(&p, std::slice::from_ref(&a), &[straw, other]);
+        assert_eq!(rows.len(), 2);
+        assert!(problems[0].contains(&Problem::ReadingsDiffer {
+            field: "treatment_mean",
+            other: "\"5.24\"".into()
+        }));
+        assert_eq!(rows[1].outcome, "straw yield");
+        assert!(problems[1].contains(&Problem::OneReading));
+        // Readings that agree add no flag.
+        let (_, problems) = two_readings(&p, std::slice::from_ref(&a), std::slice::from_ref(&a));
+        assert_eq!(problems, [checks(&p, &a)]);
     }
 
     /// A year given as a number is read as its text.

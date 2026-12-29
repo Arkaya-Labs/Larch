@@ -22,6 +22,11 @@
 //!        [--workers <n>] [--gpu] [--thinking <tokens>] [--set <knob=value>]... [--serve <url>]
 //!        [--seed <n>] [--tables] [--prompts-only] [--no-format]
 //!
+//! `--pair <audit.jsonl> <audit.jsonl>` loads no model: it takes the final rows of two finished
+//! runs as two readings of each paper (`run::two_readings`) and scores the first run's rows
+//! alone (checks off) against both together, each value they give otherwise and each row only
+//! one gives flagged (checks on). The manifest and `--text` give the pages the checks read.
+//!
 //! `--no-format` sends a thinking-off turn with no `response_format`, so the model writes its
 //! JSON list freely and the reply is read as a thinking turn's is. Qwen 4 needs it: it opens a
 //! JSON answer with a ```` ```json ```` fence, the server's `response_format` holds the reply to
@@ -238,17 +243,17 @@ struct Tally {
     right_off: usize,
     /// Wrong in the first answer: every one reaches the person unflagged with checks off.
     wrong_off: usize,
-    /// Of those, on a row a sure check failed on: the errors the checks saw.
+    /// Of those, with a sure problem bearing on it: the errors the checks saw.
     wrong_off_caught: usize,
-    /// Right in the first answer, on a row a sure check failed on: false alarms.
+    /// Right in the first answer, with a sure problem bearing on it: false alarms.
     right_off_alarmed: usize,
     /// Right after feedback (checks on).
     right_on: usize,
     /// Wrong after feedback.
     wrong_on: usize,
-    /// Of those, on a row with no flag: what the person would trust and is wrong.
+    /// Of those, with no flag bearing on it: what the person would trust and is wrong.
     wrong_on_unflagged: usize,
-    /// Right after feedback, on a flagged row: what flags cost the person.
+    /// Right after feedback, with a flag bearing on it: what flags cost the person.
     right_on_flagged: usize,
     /// Rows the model gave, first answer and final.
     rows_first: usize,
@@ -285,14 +290,45 @@ struct Scored {
     row: Option<usize>,
     field: &'static str,
     mark: Mark,
-    /// The row had a sure problem.
+    /// A sure problem of its row bears on it (`bears_on`).
     sure: bool,
-    /// The row had any flag.
+    /// A flag of its row bears on it.
     flagged: bool,
 }
 
+/// The row fields a gold field is made from: an SD from its spread, the spreads' name and, for an
+/// SE, the count.
+fn sources(field: &str) -> &'static [&'static str] {
+    match field {
+        "t_mean" => &["treatment_mean"],
+        "c_mean" => &["control_mean"],
+        "t_sd" => &["treatment_spread", "treatment_n", "spread_type"],
+        "c_sd" => &["control_spread", "control_n", "spread_type"],
+        "t_n" => &["treatment_n"],
+        "c_n" => &["control_n"],
+        "lnrr" => &["treatment_mean", "control_mean"],
+        _ => &[],
+    }
+}
+
+/// Whether `problem` bears on gold field `field`: one on a value bears on the fields made from it,
+/// one on the spreads on the SDs, and one on the whole row on every field. So a flag on a row's p
+/// value does not count as a flag on its means.
+fn bears_on(problem: &Problem, field: &str) -> bool {
+    let from = sources(field);
+    match problem {
+        Problem::Receipt { field: f, .. }
+        | Problem::NotACount { field: f, .. }
+        | Problem::QuoteLoose { field: f }
+        | Problem::ReadersDiffer { field: f, .. }
+        | Problem::ReadingsDiffer { field: f, .. } => from.contains(f),
+        Problem::SpreadNamed { .. } | Problem::SdRatio => from.contains(&"spread_type"),
+        Problem::PMismatch { .. } | Problem::OneReading => true,
+    }
+}
+
 /// The scored fields of `gold` against `rows` and their problems: for each gold field, its mark
-/// and whether its row had a sure problem (`sure`) or any flag (`flagged`).
+/// and whether a sure problem (`sure`) or any flag (`flagged`) of its row bears on it.
 fn scored(gold: &[Gold], rows: &[Row], problems: &[Vec<Problem>]) -> Vec<Scored> {
     let blank = Row {
         treatment: String::new(),
@@ -313,21 +349,17 @@ fn scored(gold: &[Gold], rows: &[Row], problems: &[Vec<Problem>]) -> Vec<Scored>
     };
     let mut out = Vec::new();
     for (j, (g, at)) in gold.iter().zip(matched(gold, rows)).enumerate() {
-        let (row, sure, flagged) = match at {
-            Some(i) => (
-                &rows[i],
-                problems[i].iter().any(Problem::sure),
-                !problems[i].is_empty(),
-            ),
-            None => (&blank, false, false),
+        let (row, found) = match at {
+            Some(i) => (&rows[i], &problems[i][..]),
+            None => (&blank, &[][..]),
         };
         out.extend(marks(g, row).into_iter().map(|(field, mark)| Scored {
             gold: j,
             row: at,
             field,
             mark,
-            sure,
-            flagged,
+            sure: found.iter().any(|p| p.sure() && bears_on(p, field)),
+            flagged: found.iter().any(|p| bears_on(p, field)),
         }));
     }
     out
@@ -640,6 +672,22 @@ fn over_http(
     Ok((x, stats))
 }
 
+/// Each paper's final rows in a finished run's audit, by paper.
+fn final_rows(audit: &Path) -> anyhow::Result<BTreeMap<String, Vec<Row>>> {
+    let text = fs::read_to_string(audit).with_context(|| format!("reading {}", audit.display()))?;
+    let mut out = BTreeMap::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let line: serde_json::Value = serde_json::from_str(line)?;
+        let x = &line["extracted"];
+        let paper = x["paper"]
+            .as_str()
+            .context("an audit line without its paper")?;
+        let rows: Vec<Row> = serde_json::from_value(x["rows"].clone())?;
+        out.insert(paper.to_owned(), rows);
+    }
+    Ok(out)
+}
+
 /// The model's architecture name, from its GGUF header.
 fn arch_of(model: &Path) -> anyhow::Result<String> {
     let file = fs::File::open(model).with_context(|| format!("opening {}", model.display()))?;
@@ -657,7 +705,7 @@ fn main() -> anyhow::Result<()> {
                  [--limit <papers>] [--skip <papers>] [--part <name>] [--text pdf|clean] \
                  [--max-context <tokens>] [--workers <n>] [--gpu] [--thinking <tokens>] \
                  [--set <knob=value>]... [--serve <url>] [--seed <n>] [--tables] \
-                 [--prompts-only] [--no-format]";
+                 [--prompts-only] [--no-format] [--pair <audit.jsonl> <audit.jsonl>]";
     let manifest = PathBuf::from(args.next().context(usage)?);
     let (mut model, mut out) = (None::<PathBuf>, PathBuf::from("meta-extract-out"));
     let (mut limit, mut skip, mut part) = (usize::MAX, 0, None::<String>);
@@ -670,6 +718,7 @@ fn main() -> anyhow::Result<()> {
     let mut tables = false;
     let mut prompts_only = false;
     let mut format = true;
+    let mut pair = None::<(PathBuf, PathBuf)>;
     while let Some(a) = args.next() {
         let mut value = || args.next().context(usage);
         match a.as_str() {
@@ -688,6 +737,10 @@ fn main() -> anyhow::Result<()> {
             "--tables" => tables = true,
             "--prompts-only" => prompts_only = true,
             "--no-format" => format = false,
+            "--pair" => {
+                let first = PathBuf::from(value()?);
+                pair = Some((first, PathBuf::from(value()?)));
+            }
             "--text" => {
                 clean = match value()?.as_str() {
                     "pdf" => false,
@@ -745,6 +798,41 @@ fn main() -> anyhow::Result<()> {
         }
     }
     eprintln!("{} papers read", papers.len());
+
+    if let Some((a, b)) = &pair {
+        let (a, b) = (final_rows(a)?, final_rows(b)?);
+        let start = Instant::now();
+        let extracted: Vec<Extracted> = (papers.iter())
+            .map(|p| {
+                let none = Vec::new();
+                let first = a.get(&p.doc.name).unwrap_or(&none);
+                let second = b.get(&p.doc.name).unwrap_or(&none);
+                let (rows, problems) = run::two_readings(p, first, second);
+                Extracted {
+                    paper: p.doc.name.clone(),
+                    cut: false,
+                    first: Ok(first.clone()),
+                    first_problems: first.iter().map(|r| run::checks(p, r)).collect(),
+                    feedback: None,
+                    rows,
+                    kept_first: Vec::new(),
+                    problems,
+                    error: None,
+                    prompt_tokens: 0,
+                    generated_tokens: 0,
+                }
+            })
+            .collect();
+        let seconds = start.elapsed().as_secs_f64();
+        return report(
+            &out,
+            &extracted,
+            &golds,
+            &BTreeMap::new(),
+            (&model, "two readings", clean, thinking),
+            (seconds, 0),
+        );
+    }
 
     let arch = arch_of(&model)?;
     let family = larch_agent::parse::family_for(&arch, None);
@@ -814,7 +902,28 @@ fn main() -> anyhow::Result<()> {
         }
     };
     let seconds = start.elapsed().as_secs_f64();
+    report(
+        &out,
+        &extracted,
+        &golds,
+        &turns,
+        (&model, &arch, clean, thinking),
+        (seconds, workers),
+    )
+}
 
+/// Scores `extracted` against `golds` (each paper's part and gold rows, in order) and writes the
+/// audit, the table and the score to `out`: `turns` are each paper's HTTP turns, if any, and the
+/// last line names the model, its architecture, the text, the thinking budget, the time and the
+/// workers.
+fn report(
+    out: &Path,
+    extracted: &[Extracted],
+    golds: &[(String, Vec<Gold>)],
+    turns: &BTreeMap<String, Vec<TurnStat>>,
+    (model, arch, clean, thinking): (&Path, &str, bool, u32),
+    (seconds, workers): (f64, usize),
+) -> anyhow::Result<()> {
     let mut audit = String::new();
     let mut by_part: BTreeMap<String, Tally> = BTreeMap::new();
     let mut all = Tally::default();
@@ -822,7 +931,7 @@ fn main() -> anyhow::Result<()> {
     // For each part that compares log ratios: the gold's effects, and the effects of every row
     // the model gave, checks off and on.
     let mut pools: BTreeMap<String, [Vec<Effect>; 3]> = BTreeMap::new();
-    for (x, (part, gold)) in extracted.iter().zip(&golds) {
+    for (x, (part, gold)) in extracted.iter().zip(golds) {
         let first = x.first.as_deref().unwrap_or(&[]);
         let off = scored(gold, first, &x.first_problems);
         let on = scored(gold, &x.rows, &x.problems);
@@ -907,12 +1016,12 @@ fn main() -> anyhow::Result<()> {
             .file_name()
             .map_or(String::new(), |n| n.to_string_lossy().into_owned()),
         if clean { "clean" } else { "PDF" },
-        papers.len(),
-        seconds / papers.len().max(1) as f64,
+        extracted.len(),
+        seconds / extracted.len().max(1) as f64,
         workers,
     ));
     fs::write(out.join("audit.jsonl"), audit)?;
-    fs::write(out.join("table.csv"), run::csv(&extracted))?;
+    fs::write(out.join("table.csv"), run::csv(extracted))?;
     fs::write(out.join("score.txt"), &report)?;
     print!("{report}");
     Ok(())
