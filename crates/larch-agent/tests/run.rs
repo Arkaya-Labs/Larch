@@ -5349,7 +5349,9 @@ fn a_meta_analysis_command_reads_each_paper_twice_and_writes_its_files() {
         "{audit}"
     );
     assert_eq!(line["readings"].as_array().unwrap().len(), 2);
-    // A short paper in a 32K context thinks, in the room its pages leave, at most 16,000 tokens.
+    // The first reading thinks not. In the second, a short paper in a 32K context thinks, in the
+    // room its pages leave, at most 16,000 tokens.
+    assert_eq!(line["readings"][0]["thinking"], 0, "{audit}");
     let thinking = line["readings"][1]["thinking"].as_u64().unwrap();
     assert!((1_024..=16_000).contains(&thinking), "{thinking}");
     let csv = fs::read_to_string(out.join("rows.csv")).unwrap();

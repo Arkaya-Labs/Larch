@@ -93,8 +93,8 @@ For each comparison of a treatment with its control, the model gives the means, 
 each with its page and a quote. Code then checks every value against the page, the spread's name
 against the paper's words, the counts, and the p value that the numbers give against the printed
 one. A value that is not on its page or not in its quote goes back to the model once, with what
-failed. Larch reads each paper two times with thinking on, and it flags each value where the two
-readings differ. What still fails is flagged, never changed.
+failed. Larch reads each paper two times, first with thinking off and then with thinking on, and
+it flags each value where the two readings differ. What still fails is flagged, never changed.
 
 The run writes its files to `meta-analysis/<folder>-<id>/` in your data directory:
 

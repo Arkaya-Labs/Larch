@@ -4,13 +4,16 @@
 //! folder, as research keeps its reports, under `meta-analysis/`: the run writes nothing into
 //! the user's folders.
 //!
-//! Each paper is read twice, with thinking on and two seeds, and the values where the readings
-//! differ are flagged (`run::paired`). On the 16 GB setup this was the most accurate way measured
-//! (Mac, 28 to 29 Dec): thinking cut the wrong values the model gave from 8.4% to 2.5%, and a
-//! second reading cut the wrong values with no flag from about 5% of the people's values to 0.7 to
-//! 1.8%. It is slow, minutes per paper, so each paper's readings go to the audit as it finishes,
-//! and a run asked again for the same question and folder goes on from where it stopped. Each
-//! run's start, with the model and context it ran on, goes to runs.jsonl beside the audit.
+//! Each paper is read twice, first with thinking off and then with thinking on, and the values
+//! where the readings differ are flagged (`run::paired`). On the 16 GB setup this was the most
+//! accurate way measured (Mac, 28 to 29 Dec, 558 values people extracted from 16 papers): one
+//! reading left 3.9% to 5.4% of them wrong with no flag; two readings with thinking on, seeds 1
+//! and 2, left 3.6%, because both readings chose the same wrong measure; a reading with thinking
+//! off paired with one with thinking on left 0.7%, as did PDF text paired with clean text. Thinking
+//! also cut the wrong values the model gave from 8.4% to 2.5%. It is slow, minutes per paper, so
+//! each paper's readings go to the audit as it finishes, and a run asked again for the same
+//! question and folder goes on from where it stopped. Each run's start, with the model and context
+//! it ran on, goes to runs.jsonl beside the audit.
 
 use std::{
     fs,
@@ -82,7 +85,7 @@ pub struct Review {
     pub family: Option<Family>,
     /// Readings of each paper: 1, or 2 to flag where they differ.
     pub readings: u8,
-    /// Tokens each turn may think; 0 turns thinking off.
+    /// Tokens each turn may think; 0 turns thinking off. With 2 readings only the second thinks.
     pub thinking: u32,
 }
 
@@ -273,15 +276,18 @@ impl Review {
                     let mut readings = Vec::new();
                     for n in 1..=self.readings {
                         progress(&format!("{at}: reading {n} of {}", self.readings));
-                        // Thinking samples both readings, as measured; thinking off, the first is
-                        // greedy and the second sampled.
-                        let seed = match (self.thinking, n) {
-                            (0, 1) => None,
-                            _ => Some(u64::from(n)),
+                        // Of 2 readings, the first is greedy with thinking off and the second
+                        // thinks, sampled: readings that differ this way catch the wrong measure
+                        // that two thinking readings both chose. Thinking off, the second samples.
+                        let (thinking, seed) = match (self.thinking, n) {
+                            (0, 1) => (0, None),
+                            (0, n) => (0, Some(u64::from(n))),
+                            (_, 1) if self.readings > 1 => (0, None),
+                            (t, n) => (t, Some(u64::from(n.max(2) - 1))),
                         };
                         let options = Options {
                             feedback: true,
-                            thinking: self.thinking,
+                            thinking,
                             seed,
                         };
                         let x = run::extract(
