@@ -62,7 +62,7 @@ pub struct Options {
 /// it, however this process ends: the server is tied to it as `larch supervise` ties its child.
 pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
     // Before the load, which can take minutes.
-    let (own, args) = match opts.agent.as_str() {
+    let (own, mut args) = match opts.agent.as_str() {
         "claude" => own_settings(&opts.args)?,
         "codex" => (None, overrides_first(&opts.args)),
         _ => (None, opts.args.clone()),
@@ -119,13 +119,17 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
         )?;
     }
     let mut agent = agent_command(&opts.agent, &base, &name, context, key.as_deref());
-    let settings = match opts.agent.as_str() {
-        "claude" => Some(ClaudeSettings::write(&agent, own)?),
+    // Deleted when the agent has ended.
+    let _settings = match opts.agent.as_str() {
+        "claude" => {
+            let (own, at) = own.unzip();
+            let settings = ClaudeSettings::write(&agent, own)?;
+            let ours = ["--settings".into(), settings.path.clone().into()];
+            args.splice(at.map_or(0..0, |at| at..at), ours);
+            Some(settings)
+        }
         _ => None,
     };
-    if let Some(settings) = &settings {
-        agent.arg("--settings").arg(&settings.0);
-    }
     agent.args(args);
     let spawned = agent.spawn();
     // npm installs Windows command shims rather than native executables. Try the explicit .cmd
@@ -479,7 +483,12 @@ const CLAUDE_PROVIDERS: [&str; 6] = [
 /// own ~/.claude/settings.json, where gateways have people put their address and key, beats the
 /// process environment; the command line's beats both. A file rather than the JSON itself: other
 /// users of this machine can read a command line, and the server's key is in it.
-struct ClaudeSettings(PathBuf);
+struct ClaudeSettings {
+    path: PathBuf,
+    /// Locked while the agent runs, shared so that it can read the file: one that nobody holds was
+    /// left by a launch that was killed, or whose terminal was closed.
+    held: File,
+}
 
 impl ClaudeSettings {
     fn write(cmd: &Command, own: Option<Settings>) -> Result<Self> {
@@ -487,23 +496,43 @@ impl ClaudeSettings {
             .unwrap_or_else(|_| env::temp_dir())
             .join("launch");
         fs::create_dir_all(&dir)?;
+        remove_left(&dir);
         let path = dir.join(format!("claude-{}.json", process::id()));
-        // Left by a launch that was killed, under the same process id.
+        // An empty one stays there, and may have had this process id.
         let _ = fs::remove_file(&path);
         let mut options = File::options();
         options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = (options.open(&path)).with_context(|| path.display().to_string())?;
-        let settings = Self(path);
-        file.write_all(claude_settings(cmd, own).to_string().as_bytes())?;
+        let file = (options.open(&path)).with_context(|| path.display().to_string())?;
+        let mut settings = Self { path, held: file };
+        // A disk without locks only keeps what a killed launch leaves.
+        let _ = settings.held.lock_shared();
+        (settings.held).write_all(claude_settings(cmd, own).to_string().as_bytes())?;
         Ok(settings)
     }
 }
 
 impl Drop for ClaudeSettings {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Deletes the settings files in `dir` that no launch holds: the server's key and the user's own
+/// settings are in them. An empty one may be another launch's, not locked yet.
+fn remove_left(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let ours =
+            (name.to_str()).is_some_and(|n| n.starts_with("claude-") && n.ends_with(".json"));
+        if ours
+            && let Ok(file) = File::open(entry.path())
+            && file.metadata().is_ok_and(|m| m.len() > 0)
+            && file.try_lock().is_ok()
+        {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -530,11 +559,12 @@ fn claude_settings(cmd: &Command, own: Option<Settings>) -> Value {
 /// A Claude Code settings file, or `--settings`, as read.
 type Settings = serde_json::Map<String, Value>;
 
-/// The user's own `--settings` among their Claude Code arguments, read, and the other arguments.
-/// Claude Code takes a file or the JSON itself, and only the last `--settings` it is given: theirs
+/// The user's own `--settings` among their Claude Code arguments, read, and the other arguments,
+/// with where it stood among them: it may end the list of another option before the prompt
+/// (`--allowedTools Read --settings mine.json "say hi"`), so larch's goes there. Claude Code takes a file or the JSON itself, and only the last `--settings` it is given: theirs
 /// after larch's dropped the server's address, whatever it set, and prompts went to the gateway of
 /// `~/.claude/settings.json`.
-fn own_settings(args: &[OsString]) -> Result<(Option<Settings>, Vec<OsString>)> {
+fn own_settings(args: &[OsString]) -> Result<(Option<(Settings, usize)>, Vec<OsString>)> {
     let (mut own, mut rest) = (None, Vec::new());
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -545,21 +575,23 @@ fn own_settings(args: &[OsString]) -> Result<(Option<Settings>, Vec<OsString>)> 
         }
         if text == "--settings" {
             let value = args.next().context("--settings needs a file or JSON")?;
-            own = Some(value.to_string_lossy().into_owned());
+            own = Some((value.to_string_lossy().into_owned(), rest.len()));
         } else if let Some(value) = text.strip_prefix("--settings=") {
-            own = Some(value.to_owned());
+            own = Some((value.to_owned(), rest.len()));
         } else {
             rest.push(arg.clone());
         }
     }
     rest.extend(args.cloned());
-    let own = own.map(|own| {
+    let own = own.map(|(own, at)| {
         let what = || format!("reading Claude Code's --settings {own}");
         let json = match own.trim_start().starts_with('{') {
             true => own.clone().into_bytes(),
             false => fs::read(&own).with_context(what)?,
         };
-        serde_json::from_slice(&json).with_context(what)
+        // Windows editors write a byte order mark, which Claude Code reads past.
+        let json = json.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&json);
+        Ok::<_, anyhow::Error>((serde_json::from_slice(json).with_context(what)?, at))
     });
     Ok((own.transpose()?, rest))
 }
@@ -589,27 +621,52 @@ const CLAUDE_PROMPT: u32 = 20_000;
 
 /// The user's Codex arguments with their `-c key=value` overrides first. Codex up to 0.155 (0.165 is
 /// fixed) drops every `-c` before a subcommand once one follows it, so `codex exec -c ...` lost
-/// larch's provider and sent the prompt to OpenAI.
+/// larch's provider and sent the prompt to OpenAI. A key is dotted, with any character in a part
+/// in quotes (`projects."/home/me/app".trust_level`) and spaces round it. What follows `sandbox`
+/// or `debug` is another program's command line (`bash -c "FOO=1 make"`) and stays.
 fn overrides_first(args: &[OsString]) -> Vec<OsString> {
     let is_override = |v: &str| {
-        let plain = |c: char| c.is_ascii_alphanumeric() || "_-.\"'".contains(c);
-        (v.split_once('=')).is_some_and(|(key, _)| !key.is_empty() && key.chars().all(plain))
+        let Some((key, _)) = v.split_once('=') else {
+            return false;
+        };
+        let mut quote = None;
+        let plain = |c: char| match quote {
+            Some(q) => {
+                quote = Some(q).filter(|&q| q != c);
+                true
+            }
+            None if "\"'".contains(c) => {
+                quote = Some(c);
+                true
+            }
+            None => c.is_ascii_alphanumeric() || "_-.".contains(c),
+        };
+        !key.trim().is_empty() && key.trim().chars().all(plain)
     };
     let (mut first, mut rest) = (Vec::new(), Vec::new());
     let mut args = args.iter().peekable();
+    // A word that no option stands before, whose value it may be, is the subcommand or its own.
+    let (mut option, mut word) = (false, false);
     while let Some(arg) = args.next() {
         let text = arg.to_string_lossy();
-        if text == "--" {
+        if text == "--" || !word && matches!(&*text, "sandbox" | "debug") {
             rest.push(arg.clone());
             break;
         }
+        word |= !option && !text.starts_with('-');
+        option = text.starts_with('-');
         let next = args
             .peek()
             .is_some_and(|v| is_override(&v.to_string_lossy()));
         if (text == "-c" || text == "--config") && next {
             first.push(arg.clone());
             first.extend(args.next().cloned());
-        } else if (text.strip_prefix("--config=").or(text.strip_prefix("-c")))
+            option = false;
+        } else if (text.strip_prefix("--config="))
+            .or_else(|| {
+                text.strip_prefix("-c")
+                    .map(|v| v.strip_prefix('=').unwrap_or(v))
+            })
             .is_some_and(is_override)
         {
             first.push(arg.clone());
@@ -744,7 +801,7 @@ mod tests {
     fn claude_keeps_the_users_other_provider_out() {
         let cmd = agent_command("claude", "http://127.0.0.1:9", "m", 32_768, Some("k"));
         let file = ClaudeSettings::write(&cmd, None).unwrap();
-        let path = file.0.clone();
+        let path = file.path.clone();
         let settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         for off in [&["ANTHROPIC_API_KEY"][..], &CLAUDE_PROVIDERS].concat() {
             let removed = cmd.get_envs().any(|(k, v)| k == off && v.is_none());
@@ -795,24 +852,31 @@ mod tests {
             })
         };
         let rest = ["-p".to_owned(), "hi".to_owned()];
-        for args in [
-            &["--settings", file, "-p", "hi"][..],
-            &["-p", "hi", "--settings", &inline],
-            &["-p", &format!("--settings={file}"), "hi"],
+        let marked = dir.join("marked.json");
+        fs::write(&marked, format!("\u{feff}{inline}")).unwrap();
+        // With where it stood, which larch's takes: `hi` is no value of an option before it.
+        for (args, place) in [
+            (&["--settings", file, "-p", "hi"][..], 0),
+            (&["-p", "hi", "--settings", &inline], 2),
+            (&["-p", &format!("--settings={file}"), "hi"], 1),
+            (&["-p", "--settings", marked.to_str().unwrap(), "hi"], 1),
             // As in Claude Code, the last one counts.
-            &[
-                "--settings",
-                "{\"env\": {}}",
-                "-p",
-                "hi",
-                "--settings",
-                file,
-            ],
+            (
+                &[
+                    "--settings",
+                    "{\"env\": {}}",
+                    "-p",
+                    "hi",
+                    "--settings",
+                    file,
+                ],
+                2,
+            ),
         ] {
             let (own, left) = split(args).unwrap();
             assert_eq!(
-                (own.as_ref(), &left[..]),
-                (Some(&mine), &rest[..]),
+                (own, &left[..]),
+                (Some((mine.clone(), place)), &rest[..]),
                 "{args:?}"
             );
         }
@@ -840,6 +904,30 @@ mod tests {
         assert_eq!(settings["env"]["ANTHROPIC_MODEL"], "theirs");
         assert_eq!(settings["env"]["FOO"], "1");
         assert_eq!(settings["permissions"]["deny"], json!(["Bash"]));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The settings file holds the server's key, so one that a killed launch left goes at the next
+    /// start, and one in use stays.
+    #[test]
+    fn a_killed_launchs_settings_are_deleted() {
+        let dir = env::temp_dir().join(format!("larch-left-settings-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, text: &str| {
+            let path = dir.join(name);
+            fs::write(&path, text).unwrap();
+            path
+        };
+        let (left, held) = (file("claude-1.json", "{}"), file("claude-2.json", "{}"));
+        let (new, other) = (file("claude-3.json", ""), file("notes.json", "{}"));
+        let lock = File::open(&held).unwrap();
+        lock.lock_shared().unwrap();
+        remove_left(&dir);
+        assert!(!left.exists());
+        assert!(held.exists() && new.exists() && other.exists());
+        drop(lock);
+        remove_left(&dir);
+        assert!(!held.exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -877,13 +965,26 @@ mod tests {
             ["-c", "a.b=1", "--config", "c=2", "exec", "--json", "say hi"]
         );
         assert_eq!(
-            moved(&["exec", "--config=a=1", "-cb=2", "hi"]),
-            ["--config=a=1", "-cb=2", "exec", "hi"]
+            moved(&["exec", "--config=a=1", "-cb=2", "-c=d=3", "hi"]),
+            ["--config=a=1", "-cb=2", "-c=d=3", "exec", "hi"]
         );
+        // Spaces round the `=`, a path in the key, and a prompt that is a subcommand's name.
+        for (name, set) in [
+            ("exec", "model_reasoning_effort = \"high\""),
+            (
+                "exec",
+                "projects.\"/home/me/my app\".trust_level=\"trusted\"",
+            ),
+            ("sandbox", "a=1"),
+        ] {
+            assert_eq!(moved(&["exec", name, "-c", set]), ["-c", set, "exec", name]);
+        }
         let as_is = [
             &["exec", "hi"][..],
             &["exec", "--", "-c", "a=1"],
             &["sandbox", "bash", "-c", "ls -l"],
+            &["sandbox", "bash", "-c", "FOO=1 make"],
+            &["-m", "gpt", "debug", "landlock", "bash", "-c", "FOO=1 make"],
             &["exec", "-c"],
         ];
         for args in as_is {
