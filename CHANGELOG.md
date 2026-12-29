@@ -38,6 +38,10 @@ before 1.0, a minor version can change interfaces and file formats.
   opens its sign-in, starting with Notion.
 
 ### Agent
+- Larch's own PDF table reader reads each table on a page apart from the running text, caption and
+  notes around it, so its cells land in their rows and columns. On open-access crop and plant
+  science papers with poppler installed, 25% to 34% of table cells are now in the right row and
+  column, up from 3% to 9%; on a Mac without poppler, 16% to 19%.
 - `larch-agent dashboard-bench` scores the Dashboard's reader on an invented paperwork set with an
   answer key (`bench/agent/dashboard`).
 - Memory recall also searches the Dashboard's entries, each with the line it came from, and links a
