@@ -5,12 +5,13 @@
 //! readers work alone, and no model step merges them.
 
 use std::{
+    collections::HashSet,
     fs,
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -18,6 +19,7 @@ use std::{
 };
 
 use larch::{Finish, GenParams, Larch, TextEvent};
+use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::{
@@ -1210,80 +1212,163 @@ pub fn arxiv(url: &str) -> Option<String> {
     (!id.is_empty()).then(|| id.to_owned())
 }
 
-/// The numbers `summary` gives, as written, that `text` does not have: each run of digits with
-/// its decimal point, at least two characters, with a point, or one digit before "%" or "x" (a
-/// result, where a lone digit is mostly a list's "1." or a "Table 3"); a number is found only
-/// whole, give or take trailing zeros: "93.4" in "93.40" and "93.4%", "95" in "95.0", never "95"
-/// in "950" or "193.4".
-pub fn unchecked(summary: &str, text: &str) -> Vec<String> {
-    let squash = |s: &str| s.replace([',', '\u{202f}', '\u{a0}'], "");
-    let text = squash(text);
-    let summary = squash(summary);
-    let mut out: Vec<String> = Vec::new();
-    for number in numbers(&summary) {
-        let found = text.match_indices(&number).any(|(i, _)| {
-            let before = text[..i].chars().next_back();
-            let after: String = (text[i + number.len()..].chars())
-                .take_while(|c| c.is_ascii_digit() || *c == '.')
-                .collect();
-            // A point that ends a sentence is not part of the number.
-            let after = after.strip_suffix('.').unwrap_or(&after);
-            let zeros = match number.contains('.') {
-                true => after.bytes().all(|b| b == b'0'),
-                false => {
-                    after.is_empty()
-                        || after
-                            .strip_prefix('.')
-                            .is_some_and(|z| z.bytes().all(|b| b == b'0'))
-                }
-            };
-            !before.is_some_and(|c| c.is_ascii_digit() || c == '.') && zeros
-        });
-        if !found && !out.contains(&number) {
-            out.push(number);
+/// A number as a text writes it: digits, with the commas and points between them.
+static NUMBER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[0-9]+(?:[.,][0-9]+)*").expect("a valid pattern"));
+
+/// Digits grouped by a plain space, "12 500", which two numbers side by side look like too.
+static SPACED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b[0-9]{1,3}(?: [0-9]{3})+\b").expect("a valid pattern"));
+
+/// Units written right after their number, "250ms": other letters there name a thing ("GPT4", "3B").
+const UNITS: [&str; 21] = [
+    "ms", "kg", "mg", "km", "cm", "mm", "gb", "mb", "kb", "tb", "hz", "khz", "mhz", "ghz", "kw",
+    "kwh", "mah", "mph", "lbs", "px", "fps",
+];
+
+/// `text` with each number in one piece: without the thin or no-break space or the apostrophe that
+/// groups its digits or stands before its "%", and with the zero a decimal point may lack (".038").
+fn joined(text: &str) -> String {
+    static GROUPS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"([0-9])(?:[\u{a0}\u{202f}\u{2009}]([0-9%])|['\u{2019}]([0-9]{3})\b)")
+            .expect("a valid pattern")
+    });
+    static POINT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(^|[^0-9A-Za-z.,)\]])\.([0-9])").expect("a valid pattern"));
+    let text = GROUPS.replace_all(text, "$1$2$3");
+    POINT.replace_all(&text, "${1}0.$2").into_owned()
+}
+
+/// What `run`, a match of `NUMBER`, may say, the likeliest first, each as the numbers it gives: a
+/// comma or point before each three digits groups them ("1,200", "1.234,56"), a comma before others
+/// is a decimal one ("3,5"), and other commas part a list ("10,50,100").
+fn readings(run: &str) -> Vec<Vec<String>> {
+    static FORMS: LazyLock<[Regex; 5]> = LazyLock::new(|| {
+        [
+            r"^[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?$",
+            r"^[0-9]{1,3}(?:\.[0-9]{3})+,[0-9]+$",
+            r"^[0-9]+,[0-9]+$",
+            // India's groups: "12,34,567".
+            r"^[0-9]{1,2}(?:,[0-9]{2})+,[0-9]{3}(?:\.[0-9]+)?$",
+            r"^[0-9]{1,3}(?:\.[0-9]{3})+$",
+        ]
+        .map(|p| Regex::new(p).expect("a valid pattern"))
+    });
+    let [grouped, european, decimal, indian, points] = &*FORMS;
+    let without = |c: char| vec![run.replace(c, "")];
+    let parts = |c: char| run.split(c).map(str::to_owned).collect::<Vec<_>>();
+    let mut out = Vec::new();
+    if grouped.is_match(run) {
+        out.push(without(','));
+    } else if european.is_match(run) {
+        out.push(vec![run.replace('.', "").replace(',', ".")]);
+    }
+    if decimal.is_match(run) {
+        out.push(vec![run.replace(',', ".")]);
+        if !grouped.is_match(run) {
+            out.push(parts(','));
+        }
+    } else if indian.is_match(run) {
+        out.extend([without(','), parts(',')]);
+    } else if out.is_empty() && run.contains(',') {
+        out.push(parts(','));
+    } else if !run.contains(',') {
+        out.push(vec![run.to_owned()]);
+        if points.is_match(run) {
+            out.push(without('.'));
+        }
+        // A date ("3.3.2027").
+        if run.matches('.').count() > 1 {
+            out.push(parts('.'));
         }
     }
     out
+}
+
+/// `number` as `Held` keeps it: "93.40" is "93.4".
+fn plain(number: &str) -> &str {
+    match number.matches('.').count() {
+        1 => number.trim_end_matches('0').trim_end_matches('.'),
+        _ => number,
+    }
+}
+
+/// The numbers of a text, in each way it may write them (`readings`), to look an answer's up in.
+pub(crate) struct Held(HashSet<String>);
+
+impl Held {
+    pub(crate) fn of(text: &str) -> Held {
+        let text = joined(text);
+        let runs = NUMBER.find_iter(&text).map(|m| m.as_str());
+        let mut held: HashSet<String> = (runs.flat_map(readings).flatten())
+            .map(|n| plain(&n).to_owned())
+            .collect();
+        held.extend((SPACED.find_iter(&text)).map(|m| m.as_str().replace(' ', "")));
+        Held(held)
+    }
+
+    /// Whether the text gives `number`, as [`unchecked`] writes it: whole, give or take trailing
+    /// zeros after the point.
+    pub(crate) fn has(&self, number: &str) -> bool {
+        self.0.contains(plain(number))
+    }
+}
+
+/// The numbers `summary` gives that `text` does not have (`missing`).
+pub fn unchecked(summary: &str, text: &str) -> Vec<String> {
+    missing(summary, &Held::of(text))
+}
+
+/// The numbers `summary` gives that `held` lacks, without the commas that group their digits: each
+/// of two characters or more, with a point, or one digit before "%" or "x" (a result, where a lone
+/// digit is mostly a list's "1." or a "Table 3"); a number is found only whole, give or take trailing
+/// zeros: "93.4" in "93.40" and "93.4%", "95" in "95.0", never "95" in "950" or "193.4". One that may
+/// be read in more than one way ("3,5") is held in any.
+pub(crate) fn missing(summary: &str, held: &Held) -> Vec<String> {
+    let summary = joined(summary);
+    let mut out: Vec<String> = Vec::new();
+    for m in NUMBER.find_iter(&summary) {
+        let before = summary[..m.start()].chars().next_back();
+        if before.is_some_and(|c| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let after = &summary[m.end()..];
+        let letters = after.len()
+            - after
+                .trim_start_matches(|c: char| c.is_ascii_alphanumeric())
+                .len();
+        let word = &after[..letters];
+        // "3x" and "2.5x" are results; "x" then a letter is a word.
+        let times = word == "x" || after.starts_with('\u{d7}');
+        // A number glued to letters ("GPT4", "3B") names a thing, not a result; a unit is none.
+        let unit = UNITS.iter().any(|u| word.eq_ignore_ascii_case(u));
+        if word.starts_with(|c: char| c.is_ascii_alphabetic()) && !times && !unit {
+            continue;
+        }
+        let result = times || after.starts_with('%');
+        let ways = readings(m.as_str());
+        if ways.iter().any(|way| way.iter().all(|n| held.has(n))) {
+            continue;
+        }
+        for n in &ways[0] {
+            if checkable(n, result) && !held.has(n) && !out.contains(n) {
+                out.push(n.clone());
+            }
+        }
+    }
+    out
+}
+
+/// `number`, one that `missing` found in `text`, as the text writes it ("1,500" for "1500").
+pub(crate) fn as_written<'a>(number: &str, text: &'a str) -> Option<&'a str> {
+    (NUMBER.find_iter(text).map(|m| m.as_str()))
+        .find(|run| (readings(run).iter().flatten()).any(|n| plain(n) == plain(number)))
 }
 
 /// Whether a summary's `number` is checked: two characters or more, or a `result` ("3x", "5%"); a
 /// lone digit is mostly a list's "1." or a "Table 3".
 pub(crate) fn checkable(number: &str, result: bool) -> bool {
     number.len() >= 2 || result
-}
-
-fn numbers(text: &str) -> Vec<String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if !bytes[i].is_ascii_digit() || (i > 0 && (bytes[i - 1].is_ascii_alphanumeric())) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-        }
-        let number = &text[start..i];
-        // "3x" and "2.5x" are results; "x" then a letter is a word.
-        let times = bytes.get(i) == Some(&b'x')
-            && !bytes.get(i + 1).is_some_and(u8::is_ascii_alphanumeric)
-            || text[i..].starts_with('\u{d7}');
-        // A digit run glued to letters ("GPT4", "3B") names a thing, not a result.
-        let glued = bytes.get(i).is_some_and(u8::is_ascii_alphabetic) && !times;
-        let result = times || bytes.get(i) == Some(&b'%');
-        if checkable(number, result) && !glued {
-            out.push(number.to_owned());
-        }
-    }
-    out
 }
 
 /// Cuts `paper` again when its extract, `real` tokens long, runs past `tokens`: the extract
