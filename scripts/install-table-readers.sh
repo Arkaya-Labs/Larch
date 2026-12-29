@@ -46,13 +46,14 @@ venv() {
   else
     local py
     py=$(command -v python3 || true)
-    [ -n "$py" ] || fail 'needs uv (https://docs.astral.sh/uv/) or Python 3.10 or later'
+    [ -n "$py" ] || fail 'needs uv (https://docs.astral.sh/uv/) or Python 3.11 or later'
     # On a Mac without developer tools /usr/bin/python3 is a stub that stops to install them.
     if [ "$(uname -s)" = Darwin ] && [ "$py" = /usr/bin/python3 ] && ! xcode-select -p >/dev/null 2>&1; then
-      fail 'needs uv (https://docs.astral.sh/uv/) or a Python 3.10 or later, such as Homebrew'"'"'s'
+      fail 'needs uv (https://docs.astral.sh/uv/) or a Python 3.11 or later, such as Homebrew'"'"'s'
     fi
-    "$py" -c 'import sys; sys.exit(sys.version_info < (3, 10))' \
-      || fail "needs Python 3.10 or later, and $py is older: install uv, or a newer Python"
+    # onnxruntime, which Indra runs on, has wheels for Python 3.11 and later only.
+    "$py" -c 'import sys; sys.exit(sys.version_info < (3, 11))' \
+      || fail "needs Python 3.11 or later, and $py is older: install uv, or a newer Python"
     "$py" -m venv "$dir/venv"
     "$dir/venv/bin/python" -m pip install --quiet "$@"
   fi
