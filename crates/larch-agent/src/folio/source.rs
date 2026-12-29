@@ -132,7 +132,14 @@ fn cached_at(data_dir: &Path, file: &Path, stamp: Stamp) -> PathBuf {
 /// The cached text of `file` with `stamp`, as its extractor gave it (a form feed after each PDF
 /// page); empty for a PDF that every reader failed on, which ask_docs caches so it is tried once.
 pub fn cached(data_dir: &Path, file: &Path, stamp: Stamp) -> Option<String> {
-    fs::read_to_string(cached_at(data_dir, file, stamp)).ok()
+    let text = fs::read_to_string(cached_at(data_dir, file, stamp)).ok()?;
+    // Larch 0.1.5 kept a Word or UTF-16 file's bytes as its text: such a file is read again. A new
+    // `EXTRACTOR` would also drop the text of each PDF whose file is gone since.
+    let bytes = text.starts_with("PK\x03\x04")
+        || text.starts_with("\u{fffd}\u{fffd}")
+        || text.chars().take(8000).any(|c| c == '\0');
+    let pdf = (file.extension()).is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    (pdf || !bytes).then_some(text)
 }
 
 /// Keeps `text`, the text of `file` with `stamp`, in the extract cache, whole or not at all.
@@ -966,6 +973,30 @@ pub(crate) mod tests {
         assert_eq!(labels[1].label.as_deref(), Some("12"));
         // Nothing but failures is the file's failure, not a page of notes.
         assert!(read(&"b2".repeat(32), "\u{c}").is_err());
+    }
+
+    /// Larch 0.1.5 kept the bytes of a Word or UTF-16 file as its text, under the key it has now.
+    #[test]
+    fn a_file_whose_bytes_were_kept_as_its_text_is_read_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        for said in ["Rent is $1,200.\n", "家賃は月額十二万円です。\n"] {
+            let file = tmp.path().join("lease.txt");
+            let units: Vec<u16> = std::iter::once(0xfeff).chain(said.encode_utf16()).collect();
+            let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+            fs::write(&file, &bytes).unwrap();
+            let stamp = Stamp::of(&fs::metadata(&file).unwrap()).unwrap();
+            save(&data, &file, stamp, &String::from_utf8_lossy(&bytes)).unwrap();
+            assert_eq!(text(&data, &file, &no_stop(), None).unwrap().text, said);
+            assert_eq!(cached(&data, &file, stamp).as_deref(), Some(said));
+        }
+        // A Word file that does not read says so.
+        let file = tmp.path().join("lease.docx");
+        let zipped = "PK\x03\x04 word/document.xml";
+        fs::write(&file, zipped).unwrap();
+        let stamp = Stamp::of(&fs::metadata(&file).unwrap()).unwrap();
+        save(&data, &file, stamp, zipped).unwrap();
+        assert!(text(&data, &file, &no_stop(), None).is_err());
     }
 
     #[test]

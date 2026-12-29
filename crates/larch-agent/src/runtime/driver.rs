@@ -1286,14 +1286,14 @@ fn step_tail(payload: &serde_json::Value) -> String {
         |t| serde_json::Value::from(t).to_string(),
     );
     format!(
-        "\n\nNow do the step given as `activity` above ({quoted}). Write its result as plain text \
+        "\n\nNow do the step given as `step` above ({quoted}). Write its result as plain text \
          or Markdown, not JSON, and do not repeat the fields above."
     )
 }
 
 /// Whether `text` is the step's packet echoed back rather than its result: a JSON object, fenced
-/// or not, whose `activity` is this step's own (`payload`, or its instruction text). A result that
-/// is other JSON, even one with its own `activity` key (an itinerary), is kept.
+/// or not, whose `step` is this step's own (`payload`, or its instruction text), as `fitted` writes
+/// it. A result that is other JSON, even one with its own `step` key (a recipe), is kept.
 fn echoed(text: &str, payload: &serde_json::Value) -> bool {
     let text = text.trim();
     let text = (text
@@ -1304,11 +1304,11 @@ fn echoed(text: &str, payload: &serde_json::Value) -> bool {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim()) else {
         return false;
     };
-    let Some(activity) = value.get("activity") else {
+    let Some(step) = value.get("step") else {
         return false;
     };
-    activity == payload
-        || (step_text(activity).zip(step_text(payload))).is_some_and(|(a, p)| a.trim() == p.trim())
+    step == payload
+        || (step_text(step).zip(step_text(payload))).is_some_and(|(s, p)| s.trim() == p.trim())
 }
 
 /// The fitted packet of a step's activity and inputs, and a note for its result when inputs were
@@ -3269,34 +3269,44 @@ mod tests {
 
     #[test]
     fn a_step_answer_that_echoes_its_packet_is_not_a_result() {
-        // NJ's 19 Dec Qwen3 1.7B step answer, word for word.
-        let echo = r#"{"activity":"think about previous times unemployment is high","inputs":{"unemployment_data": [{"year":2020,"unemployment_rate":14.7}]},"outputs":{"reasons": ["economic downturns"]}}"#;
         let step = "think about previous times unemployment is high";
+        let inputs = std::collections::BTreeMap::from([(
+            "unemployment_data".to_owned(),
+            r#"[{"year":2020,"unemployment_rate":14.7}]"#.to_owned(),
+        )]);
+        // The packet a step is sent, and one with a part of its own after it, as a small model's
+        // answer of 19 Dec had.
+        let packet = |payload: &serde_json::Value| {
+            super::fitted(payload, &inputs, |packet| Ok(Some(packet)))
+                .unwrap()
+                .0
+        };
+        let more = r#","outputs":{"reasons": ["economic downturns"]}}"#;
         for payload in [
             serde_json::json!(step),
             serde_json::json!({"instruction": step}),
         ] {
-            assert!(echoed(echo, &payload));
+            let echo = packet(&payload);
+            assert!(echoed(&echo, &payload));
             assert!(echoed(&format!("```json\n{echo}\n```"), &payload));
+            let longer = format!("{}{more}", echo.strip_suffix('}').unwrap());
+            assert!(echoed(&longer, &payload));
+            // The instruction alone in the payload's place.
+            assert!(echoed(&packet(&serde_json::json!(step)), &payload));
             assert!(!echoed(
                 "Unemployment rose in 2020 because of the pandemic.",
                 &payload
             ));
             assert!(!echoed(r#"{"reasons":["economic downturns"]}"#, &payload));
-            assert!(!echoed("Steps: {\"activity\": 1}", &payload));
+            assert!(!echoed("Steps: {\"step\": 1}", &payload));
         }
-        let whole = serde_json::json!({"instruction": step});
-        assert!(echoed(
-            &format!(r#"{{"activity":{whole},"inputs":{{}}}}"#),
-            &whole
-        ));
     }
 
     #[test]
-    fn a_step_result_that_is_json_with_its_own_activity_is_kept() {
+    fn a_step_result_that_is_json_with_its_own_step_is_kept() {
         let payload = serde_json::json!({"instruction": "plan a day in Austin as JSON"});
-        let plan = r#"[{"activity":"breakfast","time":"8:00"}]"#;
-        let one = r#"{"activity":"breakfast","time":"8:00"}"#;
+        let plan = r#"[{"step":"breakfast","time":"8:00"}]"#;
+        let one = r#"{"step":"breakfast","time":"8:00"}"#;
         assert!(!echoed(plan, &payload));
         assert!(!echoed(one, &payload));
     }
@@ -3305,9 +3315,7 @@ mod tests {
     fn a_step_packet_ends_with_the_step_quoted_in_plain_words() {
         let tail = step_tail(&serde_json::json!({"instruction": "list three causes"}));
         assert!(
-            tail.starts_with(
-                "\n\nNow do the step given as `activity` above (\"list three causes\")."
-            )
+            tail.starts_with("\n\nNow do the step given as `step` above (\"list three causes\").")
         );
         assert!(tail.contains("not JSON"));
         // An instruction that tries to end the line stays inside its quotes.
