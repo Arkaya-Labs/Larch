@@ -508,6 +508,9 @@ struct TurnStat {
     max_tokens: u32,
     /// The reply's text as the server sent it (its thinking left out).
     reply: String,
+    /// The thinking the server sent beside the reply, to tell long thinking from a loop when a
+    /// turn thinks to its limit.
+    thinking: String,
 }
 
 /// One model turn over HTTP: `messages` to `url`'s /v1/chat/completions, as an `Answer`.
@@ -590,6 +593,7 @@ fn turn(
         finish_reason: finish.clone(),
         max_tokens,
         reply: text.clone(),
+        thinking: reasoning.to_owned(),
     };
     let answer = Answer {
         session: 0,

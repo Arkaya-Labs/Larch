@@ -386,8 +386,28 @@ fn whole_rows(a: &Answer) -> Option<Vec<Row>> {
         return None;
     }
     let text = a.text.as_str();
-    let mut at = LIST.find(text)?.end() - 1;
-    let mut rows = Vec::new();
+    let (rows, _) = objects(text, LIST.find(text)?.end() - 1);
+    (!rows.is_empty()).then_some(rows)
+}
+
+/// The rest of a cut list when it does not open with `[`: m18 may go on from the list's next
+/// object (8 rows of an apple trial were lost that way, Mac, arm C, 29 Dec). Its whole rows from
+/// its first object on, and whether nothing but the list's end follows them; `None` if it opens
+/// a list of its own or holds no whole row.
+fn bare_rows(a: &Answer) -> Option<(Vec<Row>, bool)> {
+    let text = a.text.as_str();
+    if LIST.is_match(text) {
+        return None;
+    }
+    let (rows, end) = objects(text, text.find('{')?);
+    let all = text[end..].trim_matches(|c: char| c.is_whitespace() || c == ']' || c == '`');
+    (!rows.is_empty()).then_some((rows, all.is_empty()))
+}
+
+/// The rows of `text` from byte `at`, one object after another with commas between, as far as
+/// they are whole, and the byte after the last.
+fn objects(text: &str, mut at: usize) -> (Vec<Row>, usize) {
+    let (mut rows, mut end) = (Vec::new(), at);
     loop {
         let mut one = serde_json::Deserializer::from_str(&text[at..]).into_iter::<Row>();
         match one.next() {
@@ -395,12 +415,13 @@ fn whole_rows(a: &Answer) -> Option<Vec<Row>> {
             _ => break,
         }
         at += one.byte_offset();
+        end = at;
         let Some(next) = text[at..].trim_start().strip_prefix(',') else {
             break;
         };
         at = text.len() - next.trim_start().len();
     }
-    (!rows.is_empty()).then_some(rows)
+    (rows, end)
 }
 
 /// The turn that asks for the rest of a list cut off after `rows`.
@@ -444,11 +465,22 @@ pub struct Extracted {
 }
 
 /// The feedback for an answer to `paper`: a list the token limit cut off is asked for its rest
-/// (`whole_rows`), a reply that cannot be read gets its parse error, and rows get their sure
-/// failures (`extract::feedback`); `None` when nothing failed.
+/// (`whole_rows`), a turn that thought to the limit is asked to think for less, a reply that
+/// cannot be read gets its parse error, and rows get their sure failures (`extract::feedback`);
+/// `None` when nothing failed.
 pub fn retry_for(paper: &Paper, a: &Answer) -> Option<String> {
     if let Some(rows) = whole_rows(a) {
         return Some(continue_for(&rows));
+    }
+    // The server sends no thinking back, so the model cannot see that it ran out while thinking:
+    // 5 of 16 papers spent the whole turn thinking and wrote nothing (Mac, arm C, 29 Dec).
+    if matches!(a.finish, Finish::Length) && a.text.trim().is_empty() {
+        return Some(
+            "Your thinking reached the token limit before you wrote the list, so your reply held \
+             no rows. Answer again, thinking for less, with the whole JSON list of rows and no \
+             words before it: each row with every key the instructions list."
+                .into(),
+        );
     }
     match rows_of(a) {
         Err(e) => Some(format!(
@@ -547,7 +579,21 @@ pub fn judged(
                     rows.extend(rest);
                     Some("the rest of the list was cut off at the token limit too".into())
                 }
-                (Err(e), None) => Some(format!("the rest of the list could not be read: {e}")),
+                (Err(e), None) => match bare_rows(a) {
+                    Some((rest, all)) => {
+                        rows.extend(rest);
+                        match (a.finish, all) {
+                            (Finish::Length, _) => Some(
+                                "the rest of the list was cut off at the token limit too".into(),
+                            ),
+                            (_, true) => error.map(|e| e.to_string()),
+                            (_, false) => Some(format!(
+                                "the rest of the list could be read only in part: {e}"
+                            )),
+                        }
+                    }
+                    None => Some(format!("the rest of the list could not be read: {e}")),
+                },
             },
         };
         let problems = check(&rows);
@@ -575,11 +621,24 @@ pub fn judged(
         .then(|| answers.first().and_then(|a| retry_for(paper, a)))
         .flatten();
     let mut kept_first = Vec::new();
-    let (rows, error) = match (answers.get(1).map(rows_of), &first) {
+    // The whole list after an unreadable first answer, when the token limit cut it too: m18 gave
+    // 29 whole rows of an arthritis trial that way, and all were dropped (Mac, arm C, 29 Dec).
+    let cut_whole = match &first {
+        Err(_) => answers.get(1).and_then(whole_rows),
+        Ok(_) => None,
+    };
+    let (rows, error) = match (answers.get(1).map(rows_of), &first, cut_whole) {
         // The first answer could not be read, so the second is the whole list.
-        (Some(Ok(rows)), Err(_)) => (rows, error.map(|e| e.to_string())),
+        (Some(Ok(rows)), Err(_), _) => (rows, error.map(|e| e.to_string())),
+        (Some(Err(_)), Err(_), Some(rows)) => {
+            let n = rows.len();
+            let why = format!(
+                "the list after feedback was cut off at the token limit after {n} whole rows"
+            );
+            (rows, Some(why))
+        }
         // The named rows alone, in their order: each takes its row's place.
-        (Some(Ok(again)), Ok(_)) => {
+        (Some(Ok(again)), Ok(_), _) => {
             let named = named(&first_problems);
             match again.len() == named.len() {
                 true => {
@@ -603,11 +662,11 @@ pub fn judged(
                 ),
             }
         }
-        (Some(Err(e)), _) => (
+        (Some(Err(e)), ..) => (
             first_rows.to_vec(),
             Some(format!("the answer after feedback could not be read: {e}")),
         ),
-        (None, _) => (first_rows.to_vec(), error.map(|e| e.to_string())),
+        (None, ..) => (first_rows.to_vec(), error.map(|e| e.to_string())),
     };
     let problems = check(&rows);
     Extracted {
@@ -945,6 +1004,32 @@ mod tests {
             x.error
                 .is_some_and(|e| e.contains("cut off at the token limit too"))
         );
+        // A rest that goes on with the next object and leaves out the list's `[` is joined too.
+        let bare = format!("```json\n  {whole},\n  {whole}\n]\n```");
+        let x = judged(&p, false, &[cut(2), answer(&bare)], None);
+        assert_eq!(x.rows.len(), 4);
+        assert!(x.error.is_none(), "{:?}", x.error);
+        // A broken object in it keeps the rows before it, and says the rest was read in part.
+        let broken = format!("  {whole},\n  {{\"treatment\": Kelpak}},\n  {whole}\n]");
+        let x = judged(&p, false, &[cut(2), answer(&broken)], None);
+        assert_eq!(x.rows.len(), 3);
+        assert!(
+            x.error
+                .as_deref()
+                .is_some_and(|e| e.contains("only in part")),
+            "{:?}",
+            x.error
+        );
+        let bare_cut = Answer {
+            finish: Finish::Length,
+            ..answer(&format!("  {whole},\n  {}", &whole[..whole.len() / 2]))
+        };
+        let x = judged(&p, false, &[cut(2), bare_cut], None);
+        assert_eq!(x.rows.len(), 3);
+        assert!(
+            x.error
+                .is_some_and(|e| e.contains("cut off at the token limit too"))
+        );
         // A cut reply with no whole row is still asked for the whole list.
         let none = Answer {
             finish: Finish::Length,
@@ -952,6 +1037,43 @@ mod tests {
         };
         let fb = retry_for(&p, &none).expect("feedback");
         assert!(fb.starts_with("Your answer could not be read"), "{fb}");
+    }
+
+    /// A turn that spent its whole limit thinking is told so, and when the whole list it then
+    /// gives is cut too, its whole rows are kept.
+    #[test]
+    fn a_turn_that_thought_to_the_limit_is_asked_again_and_its_cut_list_kept() {
+        let p = paper();
+        let thought = Answer {
+            finish: Finish::Length,
+            thinking: Some("Table 2 has ...".into()),
+            ..answer("")
+        };
+        let fb = retry_for(&p, &thought).expect("feedback");
+        assert!(
+            fb.starts_with("Your thinking reached the token limit"),
+            "{fb}"
+        );
+        let whole = serde_json::to_string_pretty(&row("5.42")).unwrap();
+        let cut = Answer {
+            finish: Finish::Length,
+            ..answer(&format!("[\n{whole},\n{whole},\n{}", &whole[..20]))
+        };
+        let x = judged(&p, false, &[thought.clone(), cut], None);
+        assert!(x.first.is_err());
+        assert_eq!(x.rows.len(), 2);
+        assert!(
+            x.error
+                .as_deref()
+                .is_some_and(|e| e.contains("after 2 whole rows")),
+            "{:?}",
+            x.error
+        );
+        // A whole list after it is used as it is.
+        let list = serde_json::to_string(&json!([row("5.42")])).unwrap();
+        let x = judged(&p, false, &[thought, answer(&list)], None);
+        assert_eq!(x.rows.len(), 1);
+        assert!(x.error.is_none(), "{:?}", x.error);
     }
 
     #[test]
