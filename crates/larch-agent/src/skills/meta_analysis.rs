@@ -1,0 +1,576 @@
+//! meta_analysis as a chat tool: a folder of trial papers and a review's question in; for each
+//! paper the rows the question asks for, each value with its page and quote, checked against the
+//! paper, and a CSV, a report with the pooled effect, and an audit written into Larch's data
+//! folder, as research keeps its reports, under `meta-analysis/`: the run writes nothing into
+//! the user's folders.
+//!
+//! Each paper is read twice, with thinking on and two seeds, and the values where the readings
+//! differ are flagged (`run::paired`). On the 16 GB setup this was the most accurate way measured
+//! (Mac, 28 to 29 Dec): thinking cut the wrong values the model gave from 8.4% to 2.5%, and a
+//! second reading cut the wrong values with no flag from about 5% of the people's values to 0.7 to
+//! 1.8%. It is slow, minutes per paper, so each paper's readings go to the audit as it finishes,
+//! and a run asked again for the same question and folder goes on from where it stopped. Each
+//! run's start, with the model and context it ran on, goes to runs.jsonl beside the audit.
+
+use std::{
+    fs,
+    io::Write as _,
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::AtomicBool, atomic::Ordering, mpsc},
+    time::Instant,
+};
+
+use larch::Larch;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{
+    meta_analysis::{
+        extract::Row,
+        report,
+        run::{self, Extracted, Options, Paper},
+    },
+    parse::Family,
+    tool::{Permission, ToolCtx, ToolError, ToolSpec},
+    workers::Workers,
+};
+
+/// The skill's name as a chat tool.
+pub const TOOL: &str = "meta_analysis";
+
+/// The tool's description. Slow and writes files, so the model should take it only when asked.
+const TOOL_DESCRIPTION: &str = "Extracts the data for a meta-analysis from the trial papers \
+(.pdf, .txt, .md) in a folder: for each comparison of a treatment with its control that the \
+question asks for, the means, spreads and counts, each with its page and quote, checked against \
+the paper. Saves a CSV, a report with the pooled effect and an audit, and gives their paths. It \
+takes minutes per paper: use it only when the user asks for a meta-analysis or a data \
+extraction table.";
+
+/// The `question` argument's description: the review's question names what to extract.
+const QUESTION: &str = "The review's question, in the user's words: the treatment, its control \
+and the outcomes to extract, such as \"Biostimulant vs untreated control: harvested yield\"";
+
+/// The folder of the runs, inside the data folder.
+pub const OUT: &str = "meta-analysis";
+
+/// Where the run for `question` over `folder` keeps its files: `<data_dir>/meta-analysis/
+/// <folder name>-<hash of the folder's path and the question>`, so the same ask finds its audit
+/// again and goes on from it.
+pub fn out_dir(data_dir: &Path, folder: &Path, question: &str) -> PathBuf {
+    let name: String = (folder.file_name())
+        .map_or_else(|| "papers".into(), |n| n.to_string_lossy().into_owned())
+        .chars()
+        .map(|c| match c.is_alphanumeric() || c == '-' || c == '_' {
+            true => c,
+            false => '-',
+        })
+        .take(40)
+        .collect();
+    let key = format!("{}\n{}", folder.display(), question.trim());
+    let hash = larch::bench::sha256(key.as_bytes());
+    let short: String = hash[..6].iter().map(|b| format!("{b:02x}")).collect();
+    data_dir.join(OUT).join(format!("{name}-{short}"))
+}
+
+/// Tokens each turn may think: the 16 GB setup's room (`serve::THINK_TURN_TOKENS`).
+pub const THINKING: u32 = crate::meta_analysis::serve::THINK_TURN_TOKENS;
+
+/// How a run reads its papers.
+#[derive(Clone, Copy, Debug)]
+pub struct Review {
+    /// The model's family, for its parameters.
+    pub family: Option<Family>,
+    /// Readings of each paper: 1, or 2 to flag where they differ.
+    pub readings: u8,
+    /// Tokens each turn may think; 0 turns thinking off.
+    pub thinking: u32,
+}
+
+impl Default for Review {
+    fn default() -> Self {
+        Review {
+            family: None,
+            readings: 2,
+            thinking: THINKING,
+        }
+    }
+}
+
+/// One paper's line in the audit: what the run needs to go on from it, and what it measured.
+#[derive(Debug, Deserialize, Serialize)]
+struct Line {
+    /// The question the paper was read for: a line for another question is not reused.
+    question: String,
+    /// The file's name.
+    paper: String,
+    /// Its SHA-256, so a changed file is read again.
+    sha256: String,
+    /// Each reading's final rows, or why it gave none.
+    readings: Vec<Reading>,
+    /// Seconds the paper took, both readings.
+    seconds: f64,
+}
+
+/// One reading of a paper, as the audit keeps it.
+#[derive(Debug, Deserialize, Serialize)]
+struct Reading {
+    rows: Vec<Row>,
+    error: Option<String>,
+    prompt_tokens: u32,
+    generated_tokens: u32,
+    /// The whole reading as the run judged it (first answer, feedback, checks), for a person;
+    /// not read back.
+    #[serde(default, skip_deserializing)]
+    extracted: Option<Value>,
+}
+
+/// What a run made.
+#[derive(Debug)]
+pub struct Outcome {
+    /// The folder it wrote: report.md, rows.csv and audit.jsonl.
+    pub out: PathBuf,
+    /// The papers with rows or a reason in the report, and of them those read by an earlier run.
+    pub papers: usize,
+    pub resumed: usize,
+    /// Papers that could not be read, with why.
+    pub skipped: Vec<(String, String)>,
+    /// Whether the run was stopped before every paper was read.
+    pub stopped: bool,
+    /// The report, as report.md has it.
+    pub markdown: String,
+}
+
+/// The papers in `folder`: its .pdf, .txt and .md files, by name, not those of its subfolders.
+pub fn papers_in(folder: &Path) -> Result<Vec<PathBuf>, ToolError> {
+    let entries =
+        fs::read_dir(folder).map_err(|e| ToolError::Io(folder.display().to_string(), e))?;
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .filter(|p| {
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_lowercase);
+            matches!(ext.as_deref(), Some("pdf" | "txt" | "md"))
+        })
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
+/// The audit's lines for `question`, by file name, as an earlier run wrote them. A line that
+/// cannot be read is left out, so its paper is read again.
+fn earlier(audit: &Path, question: &str) -> Vec<Line> {
+    let Ok(text) = fs::read_to_string(audit) else {
+        return Vec::new();
+    };
+    (text.lines())
+        .filter_map(|l| serde_json::from_str::<Line>(l).ok())
+        .filter(|l| l.question == question)
+        .collect()
+}
+
+impl Review {
+    /// Reads every paper in `folder` for `question` on `larch` and writes `<folder>/meta-analysis`.
+    /// A paper an earlier run read for the same question, and that has not changed, is taken from
+    /// its audit. `stop` ends the run between turns; what it read stays in the audit.
+    pub fn run(
+        &self,
+        larch: &Larch,
+        workers: &Workers,
+        ctx: &ToolCtx,
+        (folder, question): (&Path, &str),
+        stop: &AtomicBool,
+        progress: &mut dyn FnMut(&str),
+    ) -> Result<Outcome, ToolError> {
+        let question = question.trim();
+        if question.is_empty() {
+            return Err(ToolError::Invalid("the question is empty".into()));
+        }
+        let files = papers_in(folder)?;
+        if files.is_empty() {
+            return Err(ToolError::Invalid(format!(
+                "{} has no .pdf, .txt or .md papers",
+                folder.display()
+            )));
+        }
+        let out = out_dir(&ctx.data_dir, folder, question);
+        fs::create_dir_all(&out).map_err(|e| ToolError::Io(out.display().to_string(), e))?;
+        // What ran it, for a person comparing runs: the audit's lines give each paper's seconds
+        // and tokens.
+        let d = larch.deployment();
+        let started = json!({
+            "started": larch::bench::utc_now(),
+            "question": question,
+            "papers": files.len(),
+            "readings": self.readings,
+            "thinking": self.thinking,
+            "model": d.model.as_str(),
+            "arch": d.arch.as_str(),
+            "quant": d.quant.as_str(),
+            "params_b": d.params_b,
+            "weights_bytes": d.weights_bytes,
+            "ctx_max": d.ctx_max,
+            "device": d.device_name.as_str(),
+            "larch_agent": env!("CARGO_PKG_VERSION"),
+        });
+        let runs = out.join("runs.jsonl");
+        (fs::OpenOptions::new().create(true).append(true).open(&runs))
+            .and_then(|mut f| {
+                writeln!(f, "{started}")?;
+                f.sync_data()
+            })
+            .map_err(|e| ToolError::Io(runs.display().to_string(), e))?;
+        let audit_path = out.join("audit.jsonl");
+        let before = earlier(&audit_path, question);
+        let mut audit = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&audit_path)
+            .map_err(|e| ToolError::Io(audit_path.display().to_string(), e))?;
+        let namespace = crate::namespace(&ctx.data_dir);
+        let (mut done, mut skipped, mut resumed, mut stopped) = (Vec::new(), Vec::new(), 0, false);
+        for (i, file) in files.iter().enumerate() {
+            if stop.load(Ordering::Relaxed) {
+                stopped = true;
+                break;
+            }
+            let paper = match Paper::read(&ctx.data_dir, file, i, question, false, stop) {
+                Ok(p) => p,
+                Err(e) => {
+                    let name = file.file_name().map_or_else(
+                        || file.display().to_string(),
+                        |n| n.to_string_lossy().into_owned(),
+                    );
+                    skipped.push((name, e));
+                    continue;
+                }
+            };
+            let at = format!("Paper {} of {}, {}", i + 1, files.len(), paper.doc.name);
+            let kept = (before.iter()).rev().find(|l| {
+                l.paper == paper.doc.name
+                    && l.sha256 == paper.doc.sha256
+                    && l.readings.len() == usize::from(self.readings)
+            });
+            let readings: Vec<Extracted> = match kept {
+                Some(line) => {
+                    progress(&format!("{at}: kept from the earlier run"));
+                    resumed += 1;
+                    (line.readings.iter())
+                        .map(|r| reading_of(&paper, r))
+                        .collect()
+                }
+                None => {
+                    let start = Instant::now();
+                    let mut readings = Vec::new();
+                    for n in 1..=self.readings {
+                        progress(&format!("{at}: reading {n} of {}", self.readings));
+                        // Thinking samples both readings, as measured; thinking off, the first is
+                        // greedy and the second sampled.
+                        let seed = match (self.thinking, n) {
+                            (0, 1) => None,
+                            _ => Some(u64::from(n)),
+                        };
+                        let options = Options {
+                            feedback: true,
+                            thinking: self.thinking,
+                            seed,
+                        };
+                        let x = run::extract(
+                            larch,
+                            workers,
+                            (self.family, namespace),
+                            std::slice::from_ref(&paper),
+                            options,
+                            stop,
+                        )
+                        .map_err(|e| ToolError::Skill(e.to_string()))?
+                        .pop()
+                        .ok_or_else(|| ToolError::Skill("the run returned no paper".into()))?;
+                        // A reading the stop cut short is not kept.
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        readings.push(x);
+                    }
+                    if readings.len() < usize::from(self.readings) {
+                        // A paper stopped between its readings is read again next time.
+                        stopped = true;
+                        break;
+                    }
+                    let line = Line {
+                        question: question.into(),
+                        paper: paper.doc.name.clone(),
+                        sha256: paper.doc.sha256.clone(),
+                        readings: (readings.iter())
+                            .map(|x| Reading {
+                                rows: x.rows.clone(),
+                                error: x.error.clone(),
+                                prompt_tokens: x.prompt_tokens,
+                                generated_tokens: x.generated_tokens,
+                                extracted: serde_json::to_value(x).ok(),
+                            })
+                            .collect(),
+                        seconds: start.elapsed().as_secs_f64(),
+                    };
+                    let mut text = serde_json::to_string(&line)
+                        .map_err(|e| ToolError::Skill(e.to_string()))?;
+                    text.push('\n');
+                    (audit.write_all(text.as_bytes()))
+                        .and_then(|()| audit.sync_data())
+                        .map_err(|e| ToolError::Io(audit_path.display().to_string(), e))?;
+                    readings
+                }
+            };
+            done.push(run::paired(&paper, &readings[0], readings.get(1)));
+            // What is read so far, so a long run shows its rows before it ends.
+            write(&out, question, &done, &skipped)?;
+        }
+        let markdown = write(&out, question, &done, &skipped)?;
+        Ok(Outcome {
+            out,
+            papers: done.len(),
+            resumed,
+            skipped,
+            stopped,
+            markdown,
+        })
+    }
+}
+
+/// A reading an earlier run kept, judged again on `paper`: its rows, with their checks.
+fn reading_of(paper: &Paper, r: &Reading) -> Extracted {
+    let problems = r.rows.iter().map(|row| run::checks(paper, row)).collect();
+    Extracted {
+        paper: paper.doc.name.clone(),
+        cut: false,
+        first: Ok(r.rows.clone()),
+        first_problems: Vec::new(),
+        feedback: None,
+        rows: r.rows.clone(),
+        kept_first: Vec::new(),
+        problems,
+        error: r.error.clone(),
+        prompt_tokens: r.prompt_tokens,
+        generated_tokens: r.generated_tokens,
+    }
+}
+
+/// Writes report.md and rows.csv for `done` into `out`, and returns the report.
+fn write(
+    out: &Path,
+    question: &str,
+    done: &[Extracted],
+    skipped: &[(String, String)],
+) -> Result<String, ToolError> {
+    let mut markdown = report::markdown(question, done);
+    if !skipped.is_empty() {
+        markdown.push_str("## Papers not read\n\n");
+        for (name, why) in skipped {
+            markdown.push_str(&format!("- {name}: {why}\n"));
+        }
+        markdown.push('\n');
+    }
+    for (name, text) in [("report.md", &markdown), ("rows.csv", &run::csv(done))] {
+        let path = out.join(name);
+        fs::write(&path, text).map_err(|e| ToolError::Io(path.display().to_string(), e))?;
+    }
+    Ok(markdown)
+}
+
+/// meta_analysis as a chat tool: the skill on the chat's engine, inside the chat's allowed
+/// folders.
+pub(crate) struct MetaTool {
+    /// The engine, its workers and the run's settings; `None` in `Registry::builtin`, whose specs
+    /// the step parameters and the bench read, and which runs no model.
+    pub(crate) engine: Option<(Larch, Workers, Review)>,
+    /// Ends the run between turns when set: a chat sets it when its turn is dropped.
+    pub(crate) stop: Arc<AtomicBool>,
+    /// Gets a line as each paper's reading starts, for the chat to show.
+    pub(crate) progress: Option<mpsc::Sender<String>>,
+}
+
+impl crate::tool::Tool for MetaTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: TOOL.into(),
+            description: TOOL_DESCRIPTION.into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": QUESTION},
+                    "folder": {"type": "string",
+                               "description": "The folder of papers; the first allowed one if left out"}
+                },
+                "required": ["question"],
+                "additionalProperties": false
+            }),
+            // It reads the papers and writes only its own files, in the data folder.
+            permission: Permission::Read,
+            untrusted_results: false,
+            // Never cut: a few lines and the files' paths, which bound it.
+            max_result_tokens: u32::MAX,
+            max_args_tokens: crate::tool::ARGS_TOKENS,
+        }
+    }
+
+    /// What the run made, in a few lines, and where its files are: the report itself is in the
+    /// folder, too long for a chat.
+    fn call(&self, args: &Value, ctx: &ToolCtx) -> Result<String, ToolError> {
+        let Some((larch, workers, review)) = &self.engine else {
+            return Err(ToolError::Invalid(format!(
+                "{TOOL} runs only in a chat, which has the model's engine"
+            )));
+        };
+        let question = crate::tool::str_arg(args, "question")?;
+        let first = ctx
+            .allowed
+            .first()
+            .map(|a| a.display().to_string())
+            .ok_or_else(|| ToolError::Invalid("no folder is attached".into()))?;
+        let folder = args["folder"].as_str().unwrap_or(&first);
+        let folder = crate::tool::plain(ctx.resolve(folder, false)?);
+        let mut tell = |line: &str| {
+            if let Some(p) = &self.progress {
+                // A chat that is gone has no one to show it to.
+                let _ = p.send(line.to_owned());
+            }
+        };
+        let o = review.run(
+            larch,
+            workers,
+            ctx,
+            (&folder, question),
+            &self.stop,
+            &mut tell,
+        )?;
+        Ok(summary(&o))
+    }
+}
+
+/// The chat's result for a run: its head lines and the files it wrote.
+fn summary(o: &Outcome) -> String {
+    // The report's first lines say the papers, rows and the pooled effect.
+    let head: Vec<&str> = (o.markdown.lines())
+        .filter(|l| !l.trim().is_empty())
+        .take(3)
+        .collect();
+    let mut out = head.join("\n\n");
+    if o.resumed > 0 {
+        out.push_str(&format!(
+            "\n\n{} of the {} papers were read by an earlier run for this question.",
+            o.resumed, o.papers
+        ));
+    }
+    if !o.skipped.is_empty() {
+        out.push_str(&format!(
+            "\n\n{} papers could not be read; the report lists why.",
+            o.skipped.len()
+        ));
+    }
+    if o.stopped {
+        out.push_str("\n\nThe run was stopped. Ask again to go on from where it stopped.");
+    }
+    out.push_str(&format!(
+        "\n\nFiles: {0}/report.md (each paper's rows and the values to check, with their quotes), \
+         {0}/rows.csv and {0}/audit.jsonl.",
+        o.out.display()
+    ));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_gives_its_papers_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["b.pdf", "a.PDF", "notes.md", "image.png", "c.txt"] {
+            fs::write(dir.path().join(name), "x").unwrap();
+        }
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join("sub").join("d.pdf"), "x").unwrap();
+        let names: Vec<String> = (papers_in(dir.path()).unwrap().iter())
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["a.PDF", "b.pdf", "c.txt", "notes.md"]);
+    }
+
+    /// The audit is read back for the same question only, and a line it cannot read is left
+    /// out, so its paper is read again.
+    #[test]
+    fn an_earlier_run_is_reused_for_its_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit = dir.path().join("audit.jsonl");
+        let line = |q: &str| {
+            serde_json::to_string(&Line {
+                question: q.into(),
+                paper: "a.pdf".into(),
+                sha256: "abc".into(),
+                readings: vec![Reading {
+                    rows: Vec::new(),
+                    error: Some("no rows".into()),
+                    prompt_tokens: 1,
+                    generated_tokens: 2,
+                    extracted: Some(json!({"anything": true})),
+                }],
+                seconds: 3.0,
+            })
+            .unwrap()
+        };
+        fs::write(
+            &audit,
+            format!("{}\n{{broken\n{}\n", line("yield"), line("height")),
+        )
+        .unwrap();
+        let kept = earlier(&audit, "yield");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].readings[0].error.as_deref(), Some("no rows"));
+        assert!(earlier(&dir.path().join("none.jsonl"), "yield").is_empty());
+    }
+
+    /// The same folder and question find the same folder of files; another question does not.
+    #[test]
+    fn a_run_keeps_its_files_by_folder_and_question() {
+        let data = Path::new("/data");
+        let a = out_dir(data, Path::new("/papers/Crop trials"), "yield");
+        let shown = a.display().to_string();
+        assert!(
+            shown.starts_with("/data/meta-analysis/Crop-trials-"),
+            "{shown}"
+        );
+        assert_eq!(
+            a,
+            out_dir(data, Path::new("/papers/Crop trials"), " yield ")
+        );
+        assert_ne!(a, out_dir(data, Path::new("/papers/Crop trials"), "height"));
+    }
+
+    #[test]
+    fn the_summary_names_the_files_and_a_stop() {
+        let o = Outcome {
+            out: "/papers/meta-analysis".into(),
+            papers: 3,
+            resumed: 1,
+            skipped: vec![("bad.pdf".into(), "no text".into())],
+            stopped: true,
+            markdown: "# Meta-analysis: q\n\n3 papers, 9 rows.\n\nPooled log response ratio ...\n\n## a.pdf\n".into(),
+        };
+        let s = summary(&o);
+        assert!(
+            s.starts_with("# Meta-analysis: q\n\n3 papers, 9 rows.\n\nPooled"),
+            "{s}"
+        );
+        assert!(!s.contains("## a.pdf"), "{s}");
+        assert!(
+            s.contains("1 of the 3 papers were read by an earlier run"),
+            "{s}"
+        );
+        assert!(s.contains("1 papers could not be read"), "{s}");
+        assert!(s.contains("Ask again to go on"), "{s}");
+        assert!(s.contains("/papers/meta-analysis/rows.csv"), "{s}");
+    }
+}

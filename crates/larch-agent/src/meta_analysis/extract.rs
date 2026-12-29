@@ -170,6 +170,9 @@ pub enum Receipt {
     NotANumber,
     /// The page's text cannot show the value: its fonts may print ± or a minus sign as a digit.
     CannotCheck,
+    /// The quote is on the page and prints the number, but after the other sign: "<0.05" quoted
+    /// from "p > 0.05". For a threshold the sign is the result.
+    OtherSign,
 }
 
 impl Receipt {
@@ -281,6 +284,43 @@ pub fn reported_p(value: &str) -> Option<ReportedP> {
     })
 }
 
+/// The direction of a sign before a number: below ("<", "≤", "⩽") or above (">", "≥", "⩾").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Direction {
+    Below,
+    Above,
+}
+
+/// The direction `c` gives, if it is one of those signs.
+fn direction(c: char) -> Option<Direction> {
+    match c {
+        '<' | '\u{2264}' | '\u{2a7d}' => Some(Direction::Below),
+        '>' | '\u{2265}' | '\u{2a7e}' => Some(Direction::Above),
+        _ => None,
+    }
+}
+
+/// Whether `quote` prints `value` only after a sign of the other direction than `wants`: the sign
+/// right before each place it prints the number, past spaces. A quote that prints it with no sign,
+/// or with the same one too, passes, so a threshold named in words ("the 0.05 level") is no alarm.
+fn other_sign(value: Printed, wants: Direction, quote: &str) -> bool {
+    let signs: Vec<Option<Direction>> = (NUMBER.find_iter(quote))
+        .filter(|m| {
+            Printed::parse(m.as_str()).is_some_and(|n| {
+                n.decimals == value.decimals && (n.value == value.value || n.value == -value.value)
+            })
+        })
+        .map(|m| {
+            quote[..m.start()]
+                .trim_end()
+                .chars()
+                .next_back()
+                .and_then(direction)
+        })
+        .collect();
+    signs.iter().any(|&s| s.is_some_and(|s| s != wants)) && !signs.contains(&Some(wants))
+}
+
 /// The receipt of one cited value in `doc`. `cannot_check` marks the pages (from 0) whose text
 /// cannot show numbers right; a value cited there is not checked. A p value may carry its sign
 /// ("<0.05"): the number after it is the value checked.
@@ -303,8 +343,17 @@ pub fn receipt(c: &Cited, doc: &Doc, cannot_check: &[bool]) -> Receipt {
     }
     let page = compared(page_text(doc, index), false).0;
     let quote = compared(&c.quote, false).0;
+    // The sign the value carries, if any ("<0.05", "P ≥ 0.1").
+    let wants = (c
+        .value
+        .trim()
+        .trim_start_matches(['p', 'P', ' '])
+        .chars()
+        .next())
+    .and_then(direction);
     if !quote.is_empty() && page.contains(&quote) {
         return match printed_in(value, &quote) {
+            true if wants.is_some_and(|w| other_sign(value, w, &quote)) => Receipt::OtherSign,
             true => Receipt::Holds,
             false if minus_as_two(value, &quote) => Receipt::CannotCheck,
             false => Receipt::NotInQuote,
@@ -500,7 +549,7 @@ impl Problem {
 }
 
 /// Every cited value of `row`, by field.
-fn cited(row: &Row) -> [(&'static str, Option<&Cited>); 7] {
+pub(crate) fn cited(row: &Row) -> [(&'static str, Option<&Cited>); 7] {
     [
         ("treatment_mean", row.treatment_mean.as_ref()),
         ("treatment_spread", row.treatment_spread.as_ref()),
@@ -680,6 +729,10 @@ fn line(problem: &Problem) -> Option<String> {
             Receipt::NotANumber => format!(
                 "{field} \"{value}\" is not a number as printed. Give the number alone, as the \
                  paper prints it."
+            ),
+            Receipt::OtherSign => format!(
+                "{field} \"{value}\": your quote on page {page} prints this number after the other \
+                 sign. Give the sign as the paper prints it."
             ),
             Receipt::Holds | Receipt::OnPage | Receipt::CannotCheck => return None,
         },
@@ -956,6 +1009,7 @@ pub fn flag(problem: &Problem) -> String {
                 Receipt::NotOnPage => "is not on its page".to_owned(),
                 Receipt::NoSuchPage => "cites a page the paper does not have".to_owned(),
                 Receipt::NotANumber => "is not a number".to_owned(),
+                Receipt::OtherSign => "has the other sign than its quote".to_owned(),
                 Receipt::Holds | Receipt::OnPage | Receipt::CannotCheck => "passed".to_owned(),
             };
             format!("{field} {value} (page {page}) {what}")
@@ -1009,6 +1063,28 @@ mod tests {
             ],
             text,
         }
+    }
+
+    /// A threshold's sign is the result: the other one fails even when the number is in the
+    /// quote; no sign, or the same one, holds (the PR 115 review, 29 Dec).
+    #[test]
+    fn a_threshold_needs_the_sign_its_quote_prints() {
+        let mut d = doc();
+        d.text
+            .push_str("Protein did not differ (p > 0.05); yield did (p<0.05) at the 0.05 level.\n");
+        d.pages[1].end = d.text.len();
+        let r = |v: &str, q: &str| receipt(&c(v, 2, q).unwrap(), &d, &[]);
+        assert_eq!(r("<0.05", "did not differ (p > 0.05)"), Receipt::OtherSign);
+        assert_eq!(
+            r("P \u{2265} 0.05", "yield did (p<0.05)"),
+            Receipt::OtherSign
+        );
+        assert_eq!(r("<0.05", "yield did (p<0.05)"), Receipt::Holds);
+        assert_eq!(r("\u{2264}0.05", "yield did (p<0.05)"), Receipt::Holds);
+        assert_eq!(r(">0.05", "did not differ (p > 0.05)"), Receipt::Holds);
+        assert_eq!(r("<0.05", "at the 0.05 level"), Receipt::Holds);
+        assert_eq!(r("0.23", "p = 0.23"), Receipt::Holds);
+        assert!(!Receipt::OtherSign.passes());
     }
 
     fn c(value: &str, page: u32, quote: &str) -> Option<Cited> {

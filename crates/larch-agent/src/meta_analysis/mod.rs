@@ -16,7 +16,9 @@ pub mod dist;
 pub mod effect;
 pub mod extract;
 pub mod pool;
+pub mod report;
 pub mod run;
+pub mod serve;
 pub mod units;
 
 /// Why a computation cannot run on the values it was given.

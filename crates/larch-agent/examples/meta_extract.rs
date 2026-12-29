@@ -60,20 +60,20 @@ use std::{
     io::BufReader,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use anyhow::{Context, bail};
-use larch::{Finish, Timings, Usage};
 use larch_agent::{
     meta_analysis::{
         Printed,
         effect::{Arms, Effect, log_response_ratio},
-        extract::{Problem, Row, row_schema},
+        extract::{Problem, Row},
         pool::{Pooled, Tau2, Test, random_effects},
         run::{self, Extracted, Paper},
+        serve::{self, Sampling, TurnStat},
     },
-    workers::{Answer, Workers},
+    workers::Workers,
 };
 use larch_model::{
     Tokenizer,
@@ -506,205 +506,6 @@ fn pooled_line(name: &str, effects: &[Effect]) -> String {
 }
 
 /// What one HTTP turn took, for the audit.
-#[derive(Clone, Debug, Default, Serialize)]
-struct TurnStat {
-    seconds: f64,
-    prompt_tokens: u32,
-    completion_tokens: u32,
-    /// Tokens of `reasoning_content`, as the tokenizer counts them.
-    thinking_tokens: usize,
-    finish_reason: String,
-    max_tokens: u32,
-    /// The reply's text as the server sent it (its thinking left out).
-    reply: String,
-    /// The thinking the server sent beside the reply, to tell long thinking from a loop when a
-    /// turn thinks to its limit.
-    thinking: String,
-}
-
-/// One model turn over HTTP: `messages` to `url`'s /v1/chat/completions, as an `Answer`.
-/// Thinking off, it is greedy, and with `format` `response_format` holds the reply to a list of
-/// rows. Thinking on, it samples as the model card says for thinking (seeded with `seed`), with
-/// no `response_format`, because the server renders a JSON answer with thinking off.
-fn turn(
-    url: &str,
-    messages: &[serde_json::Value],
-    (thinking, format): (bool, bool),
-    (max_tokens, seed): (u32, u64),
-    count: &dyn Fn(&str) -> usize,
-) -> anyhow::Result<(Answer, TurnStat)> {
-    let mut body = serde_json::json!({
-        "model": "local",
-        "messages": messages,
-        "stream": false,
-        "max_tokens": max_tokens,
-    });
-    match thinking {
-        false => {
-            body["reasoning_effort"] = "none".into();
-            body["temperature"] = 0.into();
-            body["seed"] = 0.into();
-            if format {
-                body["response_format"] = serde_json::json!({
-                    "type": "json_schema",
-                    "json_schema": {"name": "rows", "schema": {"type": "array", "items": row_schema()}},
-                });
-            }
-        }
-        true => {
-            body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": true});
-            for (k, v) in [
-                ("temperature", 1.0),
-                ("top_p", 0.95),
-                ("min_p", 0.0),
-                ("presence_penalty", 0.0),
-            ] {
-                body[k] = v.into();
-            }
-            // An integer: the server refuses top_k 20.0 (Mac, arm C, 28 Dec).
-            body["top_k"] = 20.into();
-            body["seed"] = seed.into();
-        }
-    }
-    let agent = ureq::AgentBuilder::new()
-        .timeout_read(Duration::from_secs(4 * 3600))
-        .build();
-    let url = format!("{}/v1/chat/completions", url.trim_end_matches('/'));
-    let start = Instant::now();
-    // A refusal's reason is in its body, which ureq's error leaves out: keep it in the error.
-    let reply = match (agent.post(&url))
-        .set("Content-Type", "application/json")
-        .send_string(&serde_json::to_string(&body)?)
-    {
-        Ok(r) => r.into_string()?,
-        Err(ureq::Error::Status(code, r)) => {
-            let why = r.into_string().unwrap_or_default();
-            anyhow::bail!("{url}: status code {code}: {}", why.trim());
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let reply: serde_json::Value = serde_json::from_str(&reply)?;
-    let choice = &reply["choices"][0];
-    let text = choice["message"]["content"]
-        .as_str()
-        .unwrap_or("")
-        .to_owned();
-    let reasoning = choice["message"]["reasoning_content"]
-        .as_str()
-        .unwrap_or("");
-    let tokens = |k: &str| reply["usage"][k].as_u64().unwrap_or(0) as u32;
-    let finish = choice["finish_reason"].as_str().unwrap_or("").to_owned();
-    let stat = TurnStat {
-        seconds: start.elapsed().as_secs_f64(),
-        prompt_tokens: tokens("prompt_tokens"),
-        completion_tokens: tokens("completion_tokens"),
-        thinking_tokens: count(reasoning),
-        finish_reason: finish.clone(),
-        max_tokens,
-        reply: text.clone(),
-        thinking: reasoning.to_owned(),
-    };
-    let answer = Answer {
-        session: 0,
-        text,
-        finish: match finish.as_str() {
-            "length" => Finish::Length,
-            _ => Finish::Eos,
-        },
-        usage: Usage {
-            prompt_tokens: stat.prompt_tokens,
-            completion_tokens: stat.completion_tokens,
-            cached_tokens: 0,
-        },
-        timings: Timings::default(),
-        thinking: (!reasoning.is_empty()).then(|| reasoning.to_owned()),
-    };
-    Ok((answer, stat))
-}
-
-/// The most tokens a thinking turn may take: what `ctx` leaves after `used`, less 512 for the
-/// template, and at most 16,000 (the 16 GB setup's room for thinking and answer).
-const THINK_TURN_TOKENS: u32 = 16_000;
-
-/// `paper` read over HTTP as `run::extract` reads it in process: one turn, and one feedback turn
-/// on its sure failures. Its pages are sized as a thinking-off run sizes them, so both arms read
-/// the same text; the server sends no thinking back in the history, so a thinking turn has what
-/// is left of `ctx`.
-fn over_http(
-    url: &str,
-    paper: &Paper,
-    ctx: u32,
-    (options, seed, format): (run::Options, u64, bool),
-    count: &dyn Fn(&str) -> usize,
-) -> anyhow::Result<(Extracted, Vec<TurnStat>)> {
-    let answer = run::answer_tokens(ctx);
-    let pages = run::page_tokens(ctx, count(run::SYSTEM) as u32, 0);
-    let (prompt, cut) = run::prompt(paper, pages, count);
-    let mut messages = vec![
-        serde_json::json!({"role": "system", "content": run::SYSTEM}),
-        serde_json::json!({"role": "user", "content": prompt}),
-    ];
-    let thinking = options.thinking > 0;
-    let max = |messages: &[serde_json::Value]| -> u32 {
-        if !thinking {
-            return answer;
-        }
-        let used: usize = (messages.iter())
-            .map(|m| count(m["content"].as_str().unwrap_or("")) + 8)
-            .sum();
-        THINK_TURN_TOKENS.min(ctx.saturating_sub(used as u32 + 512))
-    };
-    let (mut answers, mut stats, mut error) = (Vec::new(), Vec::new(), None);
-    match turn(
-        url,
-        &messages,
-        (thinking, format),
-        (max(&messages), seed),
-        count,
-    ) {
-        Ok((first, stat)) => {
-            let feedback = options
-                .feedback
-                .then(|| run::retry_for(paper, &first))
-                .flatten();
-            messages.push(serde_json::json!({"role": "assistant", "content": first.text}));
-            answers.push(first);
-            stats.push(stat);
-            if let Some(feedback) = feedback {
-                messages.push(serde_json::json!({"role": "user", "content": feedback}));
-                match turn(
-                    url,
-                    &messages,
-                    (thinking, format),
-                    (max(&messages), seed),
-                    count,
-                ) {
-                    Ok((again, stat)) => {
-                        answers.push(again);
-                        stats.push(stat);
-                    }
-                    Err(e) => error = Some(e.to_string()),
-                }
-            }
-        }
-        Err(e) => error = Some(e.to_string()),
-    }
-    let mut x = run::judged(paper, cut, &answers, None);
-    if let Some(e) = error {
-        eprintln!("{}: {e}", x.paper);
-        x.error.get_or_insert(e);
-    }
-    let secs: f64 = stats.iter().map(|s| s.seconds).sum();
-    eprintln!(
-        "{}: {} rows, {} turns, {secs:.0} s, {} tokens out",
-        x.paper,
-        x.rows.len(),
-        stats.len(),
-        x.generated_tokens
-    );
-    Ok((x, stats))
-}
-
 /// Each paper's final rows in a finished run's audit, by paper.
 fn final_rows(audit: &Path) -> anyhow::Result<BTreeMap<String, Vec<Row>>> {
     let text = fs::read_to_string(audit).with_context(|| format!("reading {}", audit.display()))?;
@@ -872,6 +673,7 @@ fn main() -> anyhow::Result<()> {
     let options = run::Options {
         feedback: true,
         thinking,
+        seed: None,
     };
     // Over HTTP (or with no model at all) the GGUF's tokenizer sizes each prompt, as the server's
     // would; the prompts are the ones `over_http` sends.
@@ -907,8 +709,24 @@ fn main() -> anyhow::Result<()> {
             let count = |text: &str| tokenizer.encode(text, false).len();
             eprintln!("sending turns to {url} (context {max_context})");
             let mut extracted = Vec::new();
+            let sampling = match thinking {
+                0 => Sampling::Greedy,
+                _ => Sampling::Thinking(seed),
+            };
             for p in &papers {
-                let (x, stats) = over_http(url, p, max_context, (options, seed, format), &count)?;
+                let (x, stats) =
+                    serve::extract(url, p, max_context, (sampling, format, true), &count);
+                if let Some(e) = &x.error {
+                    eprintln!("{}: {e}", x.paper);
+                }
+                eprintln!(
+                    "{}: {} rows, {} turns, {:.0} s, {} tokens out",
+                    x.paper,
+                    x.rows.len(),
+                    stats.len(),
+                    stats.iter().map(|s| s.seconds).sum::<f64>(),
+                    x.generated_tokens
+                );
                 turns.insert(x.paper.clone(), stats);
                 extracted.push(x);
             }

@@ -86,15 +86,42 @@ pub fn page_tokens(ctx: u32, system: u32, thinking: u32) -> u32 {
     ctx.saturating_sub(system + 2 * (answer_tokens(ctx) + thinking) + FEEDBACK_TOKENS)
 }
 
+/// The fewest tokens worth thinking: with less room a paper is read with thinking off.
+pub const MIN_THINKING: u32 = 1_024;
+
+/// Tokens kept for the sentence and the block's end the facade feeds when a budget cuts the
+/// thinking (`larch::text::THINKING_CLOSE`, about 30).
+const CLOSE_TOKENS: u32 = 64;
+
+/// Tokens each turn may think on a prompt of `prompt` tokens in a context of `ctx`, at most
+/// `most`. The pages are sized as with thinking off (`page_tokens(ctx, system, 0)`), as in the
+/// measured runs (Mac, 28 to 29 Dec): thinking takes the room that the paper's pages leave beside
+/// two answers and the feedback, as the session keeps only an answer's text, not its thinking.
+/// Below `MIN_THINKING` it is 0: a long paper in a small context is read with thinking off rather
+/// than with fewer of its pages. Revisit if a run shows long papers read with thinking off too often:
+/// the second turn's room could then be sized from the first answer.
+pub fn thinking_tokens(ctx: u32, system: u32, prompt: u32, most: u32) -> u32 {
+    let used = system + prompt + 2 * answer_tokens(ctx) + FEEDBACK_TOKENS + CLOSE_TOKENS;
+    match ctx.saturating_sub(used).min(most) {
+        t if t < MIN_THINKING => 0,
+        t => t,
+    }
+}
+
 /// How a run reads its papers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     /// Send each paper's sure failures back once (`retry_for`). Off, a run shows the checks off.
     pub feedback: bool,
-    /// Tokens each answer may think before it fills the form; 0 turns thinking off. Inkling 2
+    /// The most tokens each answer may think before it fills the form, which the room the
+    /// pages leave may lower (`thinking_tokens`); 0 turns thinking off. Inkling 2
     /// thinks in a message of its own, which the form's grammar cannot follow, so it never thinks
     /// here.
     pub thinking: u32,
+    /// `None` decodes greedily; a seed samples as Qwen 4's card says for the mode (thinking:
+    /// temperature 1.0, top_p 0.95; otherwise 0.7 and 0.8; top_k 20), so a second reading of a
+    /// paper is not the first one again.
+    pub seed: Option<u64>,
 }
 
 /// One paper to extract from.
@@ -509,9 +536,16 @@ pub fn extract(
     let ctx = larch.deployment().ctx_max;
     let answer = answer_tokens(ctx);
     let mut grammar = ask_docs::list_grammar(&row_schema())?;
+    let count = |text: &str| larch.token_ids(text).len();
+    let system = count(SYSTEM) as u32;
+    let (prompts, cuts): (Vec<_>, Vec<_>) = (papers.iter())
+        .map(|x| prompt(x, page_tokens(ctx, system, 0), &count))
+        .unzip();
+    // One budget for every paper of the call: the room the longest prompt leaves.
+    let longest = (prompts.iter()).map(|x| count(x) as u32).max().unwrap_or(0);
     let thinking = match family {
         Some(Family::Inkling) => 0,
-        _ => options.thinking,
+        _ => thinking_tokens(ctx, system, longest, options.thinking),
     };
     let p = match thinking {
         0 => GenParams {
@@ -528,13 +562,17 @@ pub fn extract(
             ask_docs::answer_params(family, thinking, namespace)
         }
     };
-    let p = GenParams {
+    let mut p = GenParams {
         grammar: Some(grammar),
         ..p
     };
-    let count = |text: &str| larch.token_ids(text).len();
-    let pages = page_tokens(ctx, count(SYSTEM) as u32, thinking);
-    let (prompts, cuts): (Vec<_>, Vec<_>) = papers.iter().map(|x| prompt(x, pages, &count)).unzip();
+    if let Some(seed) = options.seed {
+        let (t, top_p) = match thinking {
+            0 => (0.7, 0.8),
+            _ => (1.0, 0.95),
+        };
+        (p.temperature, p.top_p, p.top_k, p.seed) = (Some(t), Some(top_p), Some(20), Some(seed));
+    }
     let tasks: Vec<_> = (papers.iter())
         .map(|x| format!("Extracting data from {}", x.doc.name))
         .collect();
@@ -684,6 +722,49 @@ pub fn judged(
     }
 }
 
+/// Where each of `row`'s values was read: "treatment_mean 5.42, page 7: \"Kelpak 5.42 ± 0.31
+/// a\"", one value after another, so a person can find each number in the paper.
+pub fn receipts(row: &Row) -> String {
+    (super::extract::cited(row).into_iter())
+        .filter_map(|(field, c)| {
+            let c = c?;
+            Some(format!(
+                "{field} {}, page {}: \"{}\"",
+                c.value, c.page, c.quote
+            ))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// One paper as two readings give it (`two_readings`): `first`'s rows with their checks, each
+/// value `second` gives otherwise and each row only one gives flagged, beside `first`'s own first
+/// answer. Without `second`, `first` as it is. The errors of both readings are kept.
+pub fn paired(paper: &Paper, first: &Extracted, second: Option<&Extracted>) -> Extracted {
+    let Some(second) = second else {
+        return first.clone();
+    };
+    let (rows, problems) = two_readings(paper, &first.rows, &second.rows);
+    let error = match (&first.error, &second.error) {
+        (None, None) => None,
+        (a, b) => Some(
+            [("first reading", a), ("second reading", b)]
+                .iter()
+                .filter_map(|(n, e)| e.as_ref().map(|e| format!("{n}: {e}")))
+                .collect::<Vec<_>>()
+                .join("; "),
+        ),
+    };
+    Extracted {
+        rows,
+        problems,
+        error,
+        prompt_tokens: first.prompt_tokens + second.prompt_tokens,
+        generated_tokens: first.generated_tokens + second.generated_tokens,
+        ..first.clone()
+    }
+}
+
 /// A row's numbers as code makes them for pooling: the means, SDs and replicates, how each SD was
 /// made, and the log response ratio with its variance when both means are positive.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -768,7 +849,7 @@ pub fn csv(papers: &[Extracted]) -> String {
     let mut out = String::from(
         "paper,treatment,control,outcome,site,year,unit,spread_type,treatment_mean,\
          treatment_spread,treatment_n,control_mean,control_spread,control_n,p_value,treatment_sd,\
-         control_sd,sd_from,lnrr,lnrr_variance,flags,note\n",
+         control_sd,sd_from,lnrr,lnrr_variance,flags,note,receipts\n",
     );
     for x in papers {
         for (row, problems) in x.rows.iter().zip(&x.problems) {
@@ -817,6 +898,7 @@ pub fn csv(papers: &[Extracted]) -> String {
                 vi,
                 flags.join("; "),
                 row.note.clone().unwrap_or_default(),
+                receipts(row),
             ];
             let line: Vec<_> = fields.iter().map(|f| quote(f)).collect();
             out.push_str(&line.join(","));
@@ -948,6 +1030,23 @@ mod tests {
         );
         assert_eq!(answer_tokens(131_072), ANSWER_TOKENS);
         assert_eq!(page_tokens(4_096, 300, 4_096), 0);
+    }
+
+    /// Thinking takes what the pages leave and never shrinks them: a short paper thinks up to the
+    /// most, a long one less, and one that leaves too little reads with thinking off.
+    #[test]
+    fn thinking_takes_the_room_the_pages_leave() {
+        let (ctx, system) = (32_768, 300);
+        let pages = page_tokens(ctx, system, 0);
+        let left = |prompt: u32| pages - prompt - CLOSE_TOKENS;
+        assert_eq!(thinking_tokens(ctx, system, 1_000, 16_000), 16_000);
+        assert_eq!(thinking_tokens(ctx, system, 7_000, 16_000), left(7_000));
+        assert_eq!(thinking_tokens(ctx, system, pages - 2_000, 16_000), 1_936);
+        assert_eq!(thinking_tokens(ctx, system, pages - 1_000, 16_000), 0);
+        assert_eq!(thinking_tokens(ctx, system, pages, 16_000), 0);
+        assert_eq!(thinking_tokens(ctx, system, 1_000, 0), 0);
+        // A context that holds the most beside full pages gives it whole.
+        assert_eq!(thinking_tokens(131_072, system, 60_000, 16_000), 16_000);
     }
 
     #[test]

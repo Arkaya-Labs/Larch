@@ -38,6 +38,7 @@ pub mod workers;
 pub mod skills {
     pub mod ask_docs;
     pub mod doc;
+    pub mod meta_analysis;
     pub mod read_papers;
     pub mod research;
     pub mod web_answer;
@@ -79,7 +80,8 @@ use crate::{
 };
 
 /// The tools every chat offers: the files and memory tools, ask_docs, web_answer, read_papers and
-/// research.
+/// research. meta_analysis is not one: it runs for hours, so only the user's `/meta-analysis`
+/// starts it (`signals::meta_analysis`), and the model is never shown it.
 pub const CHAT_TOOLS: [&str; 12] = [
     "list_dir",
     "read_file",
