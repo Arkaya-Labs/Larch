@@ -16,8 +16,8 @@ use super::{
     convert::sd_from_cv,
     effect::{Arms, log_response_ratio},
     extract::{
-        Cited, Problem, Row, SpreadType, arms, check_row, feedback, flag, named, row_schema, sd_of,
-        two_readers,
+        Cited, Problem, Row, SpreadType, arms, better, check_row, feedback, flag, named,
+        row_schema, sd_of, two_readers,
     },
 };
 use crate::{
@@ -336,8 +336,12 @@ pub struct Extracted {
     pub first_problems: Vec<Vec<Problem>>,
     /// What went back to the model after the first answer, if anything did.
     pub feedback: Option<String>,
-    /// The final rows: the second answer's when it was read, else the first's.
+    /// The final rows: the first answer's, with each row named in the feedback replaced by its
+    /// answer after feedback when that answer passes more checks (`extract::better`).
     pub rows: Vec<Row>,
+    /// The rows, from 0, whose answer after feedback was not better by the checks, so their first
+    /// answer stands.
+    pub kept_first: Vec<usize>,
     /// Each final row's problems, sure and soft: what the person sees flagged.
     pub problems: Vec<Vec<Problem>>,
     /// Why the second answer was not used, or why the paper has no answer.
@@ -438,6 +442,7 @@ pub fn judged(
     let sent = (answers.len() > 1)
         .then(|| answers.first().and_then(|a| retry_for(paper, a)))
         .flatten();
+    let mut kept_first = Vec::new();
     let (rows, error) = match (answers.get(1).map(rows_of), &first) {
         // The first answer could not be read, so the second is the whole list.
         (Some(Ok(rows)), Err(_)) => (rows, error.map(|e| e.to_string())),
@@ -448,7 +453,10 @@ pub fn judged(
                 true => {
                     let mut rows = first_rows.to_vec();
                     for (i, row) in named.into_iter().zip(again) {
-                        rows[i] = row;
+                        match better(&first_problems[i], &checks(paper, &row)) {
+                            true => rows[i] = row,
+                            false => kept_first.push(i),
+                        }
                     }
                     (rows, error.map(|e| e.to_string()))
                 }
@@ -478,6 +486,7 @@ pub fn judged(
         first_problems,
         feedback: sent,
         rows,
+        kept_first,
         problems,
         error,
         prompt_tokens: sum(|a| a.usage.prompt_tokens),
@@ -812,6 +821,11 @@ mod tests {
         assert_eq!(x.rows[0].outcome, "straw yield");
         assert_eq!(x.rows[1].treatment_mean.as_ref().unwrap().value, "5.42");
         assert_eq!((x.prompt_tokens, x.generated_tokens), (200, 100));
+        // A second answer that fails the same check keeps the first's row.
+        let same = serde_json::to_string(&json!([row("5.25")])).unwrap();
+        let x = judged(&p, false, &[answer(&wrong), answer(&same)], None);
+        assert_eq!(x.rows[1].treatment_mean.as_ref().unwrap().value, "5.24");
+        assert_eq!(x.kept_first, [1]);
         // A second answer of another length keeps the first's rows, and says so.
         let two = serde_json::to_string(&json!([row("5.42"), row("5.42")])).unwrap();
         let x = judged(&p, false, &[answer(&wrong), answer(&two)], None);

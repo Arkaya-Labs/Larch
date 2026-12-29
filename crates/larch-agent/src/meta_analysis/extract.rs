@@ -6,7 +6,7 @@
 //! the check found and what would pass; the model fixes the value or keeps it with a reason.
 //! Nothing here changes a value.
 
-use std::sync::LazyLock;
+use std::{collections::BTreeSet, sync::LazyLock};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -221,6 +221,20 @@ fn printed_in(value: Printed, text: &str) -> bool {
     digits || spelled
 }
 
+/// Whether `text` prints the negative `value` with its minus sign read as a "2" ("-0.1" as "20.1"):
+/// a font whose minus and ± glyphs come out of the PDF as "2" and "6" ("20.1 6 0.6" for
+/// "−0.1 ± 0.6") though the font has a Unicode map, so `unmapped_fonts` misses it. A right value
+/// was flagged, and feedback then made it wrong (Mac, arm A, 28 Dec).
+fn minus_as_two(value: Printed, text: &str) -> bool {
+    let twin = format!("2{:.*}", value.decimals as usize, -value.value);
+    value.value < 0.0
+        && Printed::parse(&twin).is_some_and(|t| {
+            numbers_in(text)
+                .iter()
+                .any(|n| n.decimals == t.decimals && n.value == t.value)
+        })
+}
+
 /// The text of page `index` (from 0) of `doc`.
 fn page_text(doc: &Doc, index: usize) -> &str {
     let p = &doc.pages[index];
@@ -276,11 +290,15 @@ pub fn receipt(c: &Cited, doc: &Doc, cannot_check: &[bool]) -> Receipt {
     if !quote.is_empty() && page.contains(&quote) {
         return match printed_in(value, &quote) {
             true => Receipt::Holds,
+            false if minus_as_two(value, &quote) => Receipt::CannotCheck,
             false => Receipt::NotInQuote,
         };
     }
     if printed_in(value, &page) {
         return Receipt::OnPage;
+    }
+    if minus_as_two(value, &page) {
+        return Receipt::CannotCheck;
     }
     let elsewhere = (!quote.is_empty())
         .then(|| {
@@ -406,7 +424,11 @@ pub enum Problem {
         /// The value as given.
         value: String,
     },
-    /// The row's means, spreads and replicates cannot give the p value the paper prints.
+    /// Soft: a t test on the row's means, spreads and replicates disagrees on significance (at
+    /// 0.05) with the p value the paper prints. Papers often test otherwise (adjusted, change
+    /// scores, rank tests): on the Mac (arm A, 28 Dec) the 19 medicine rows that any p mismatch
+    /// flagged held 104 right fields and 4 wrong ones, so a mismatch is only shown, and only when
+    /// significance differs. Revisit when a row can say which test its p is from.
     PMismatch {
         /// The p a t test gives on the row's values.
         computed: f64,
@@ -439,7 +461,10 @@ impl Problem {
     pub fn sure(&self) -> bool {
         !matches!(
             self,
-            Problem::SdRatio | Problem::QuoteLoose { .. } | Problem::ReadersDiffer { .. }
+            Problem::SdRatio
+                | Problem::PMismatch { .. }
+                | Problem::QuoteLoose { .. }
+                | Problem::ReadersDiffer { .. }
         )
     }
 }
@@ -524,9 +549,9 @@ pub fn check_row(row: &Row, doc: &Doc, cannot_check: &[bool]) -> Vec<Problem> {
         if let Some(p) = row.p_value.as_ref()
             && let Some(reported) = reported_p(&p.value)
             && let Ok(check) = check_arms_p(&a, &b, TTest::Either, reported, 0.05)
-            && let PCheck::Inconsistent { computed } | PCheck::DecisionError { computed } = check
+            && let PCheck::DecisionError { computed } = check
         {
-            out.push(Problem::PMismatch {
+            loose.push(Problem::PMismatch {
                 computed,
                 printed: p.value.clone(),
             });
@@ -642,12 +667,10 @@ fn line(problem: &Problem) -> Option<String> {
             "{field} \"{value}\" is not a whole count. Give the number of replicates (plots, \
              plants) behind each mean."
         ),
-        Problem::PMismatch { computed, printed } => format!(
-            "with these means, spreads and replicates, a t test gives p = {computed:.3}, but \
-             the paper prints p {printed}. Check that the spread is an SD or an SE as named, \
-             that the replicates are per treatment, and that every value is from this row."
-        ),
-        Problem::SdRatio | Problem::QuoteLoose { .. } | Problem::ReadersDiffer { .. } => {
+        Problem::SdRatio
+        | Problem::PMismatch { .. }
+        | Problem::QuoteLoose { .. }
+        | Problem::ReadersDiffer { .. } => {
             return None;
         }
     })
@@ -699,6 +722,32 @@ pub fn two_readers(row: &Row, cells: &[PdfCell]) -> Vec<Problem> {
     out
 }
 
+/// A problem's check and the field it is on, if any: two problems with the same key are the same
+/// check failing on the same value, whatever they found.
+fn key(problem: &Problem) -> (&'static str, Option<&'static str>) {
+    match problem {
+        Problem::Receipt { field, .. } => ("receipt", Some(*field)),
+        Problem::SpreadNamed { .. } => ("spread_named", None),
+        Problem::NotACount { field, .. } => ("not_a_count", Some(*field)),
+        Problem::PMismatch { .. } => ("p_mismatch", None),
+        Problem::SdRatio => ("sd_ratio", None),
+        Problem::QuoteLoose { field } => ("quote_loose", Some(*field)),
+        Problem::ReadersDiffer { field, .. } => ("readers_differ", Some(*field)),
+    }
+}
+
+/// Whether a row's answer after feedback, with problems `new`, may take the place of the first
+/// answer's row, with problems `old`: it fails no sure check the first row passed, and passes at
+/// least one that it failed. Else the first row stands, so feedback never makes a row worse by
+/// the checks. On the Mac (arm A, 28 Dec), rows taken as they came back fixed none of 41 wrong
+/// values and made 3 right ones wrong.
+pub fn better(old: &[Problem], new: &[Problem]) -> bool {
+    let sure =
+        |ps: &[Problem]| -> BTreeSet<_> { ps.iter().filter(|p| p.sure()).map(key).collect() };
+    let (old, new) = (sure(old), sure(new));
+    new.is_subset(&old) && new.len() < old.len()
+}
+
 /// The rows, from 0, that feedback names: those with a sure problem it has a line for.
 pub fn named(problems: &[Vec<Problem>]) -> Vec<usize> {
     (problems.iter().enumerate())
@@ -737,6 +786,10 @@ pub fn soft_note(problem: &Problem) -> Option<String> {
     match problem {
         Problem::SdRatio => Some(format!(
             "The two arms' SDs differ more than {SD_RATIO:.0}-fold."
+        )),
+        Problem::PMismatch { computed, printed } => Some(format!(
+            "A t test on the row's numbers gives p = {computed:.3}, but the paper prints p \
+             {printed}: check the test the paper used and the row's values."
         )),
         Problem::QuoteLoose { field } => Some(format!(
             "{field}: the value is on its page, but the quote is not word for word."
@@ -782,12 +835,10 @@ pub fn flag(problem: &Problem) -> String {
             name(*page_says)
         ),
         Problem::NotACount { field, value } => format!("{field} {value} is not a count"),
-        Problem::PMismatch { computed, printed } => {
-            format!("the row's numbers give p = {computed:.3}, the paper prints {printed}")
-        }
-        Problem::SdRatio | Problem::QuoteLoose { .. } | Problem::ReadersDiffer { .. } => {
-            soft_note(problem).unwrap_or_default()
-        }
+        Problem::SdRatio
+        | Problem::PMismatch { .. }
+        | Problem::QuoteLoose { .. }
+        | Problem::ReadersDiffer { .. } => soft_note(problem).unwrap_or_default(),
     }
 }
 
@@ -914,6 +965,70 @@ mod tests {
         let text = feedback(std::slice::from_ref(&bad), &[problems]).unwrap();
         assert!(text.contains("Row 1 (Kelpak vs Control)"), "{text}");
         assert!(text.contains("page 2 names only SE"), "{text}");
+    }
+
+    /// "−0.1 ± 0.6" as one font's text reads it: the minus as "2", the ± as "6".
+    #[test]
+    fn a_minus_printed_as_a_two_cannot_be_checked() {
+        let page = "Change from baseline to 26 weeks 20.1 6 0.6 20.1 6 0.6\n";
+        let doc = Doc {
+            index: 0,
+            name: "trial.pdf".into(),
+            sha256: String::new(),
+            rep: Rep::Pdf,
+            pages: vec![Page {
+                start: 0,
+                end: page.len(),
+                label: None,
+            }],
+            text: page.into(),
+        };
+        let quoted = |value: &str, quote: &str| Cited {
+            value: value.into(),
+            page: 1,
+            quote: quote.into(),
+        };
+        let quote = "Change from baseline to 26 weeks 20.1 6 0.6";
+        assert_eq!(
+            receipt(&quoted("-0.1", quote), &doc, &[]),
+            Receipt::CannotCheck
+        );
+        assert_eq!(
+            receipt(&quoted("-0.1", "26 weeks -0.1"), &doc, &[]),
+            Receipt::CannotCheck
+        );
+        // Another negative value is still caught, and so is a positive one.
+        assert_eq!(
+            receipt(&quoted("-0.2", quote), &doc, &[]),
+            Receipt::NotInQuote
+        );
+        assert_eq!(
+            receipt(&quoted("0.3", quote), &doc, &[]),
+            Receipt::NotInQuote
+        );
+    }
+
+    /// A retried row takes the first's place only when it fails fewer sure checks and none new.
+    #[test]
+    fn a_retried_row_must_pass_more_checks() {
+        let receipt = |field| Problem::Receipt {
+            field,
+            value: "1".into(),
+            page: 1,
+            receipt: Receipt::NotOnPage,
+        };
+        let old = [receipt("treatment_mean"), Problem::SdRatio];
+        assert!(better(&old, &[]));
+        assert!(better(&old, &[Problem::SdRatio]));
+        assert!(!better(&old, &[receipt("treatment_mean")]));
+        assert!(!better(&old, &[receipt("control_mean")]));
+        assert!(!better(&[], &[]));
+        let two = [receipt("treatment_mean"), receipt("control_mean")];
+        assert!(better(&two, &[receipt("control_mean")]));
+        assert!(!better(
+            &two,
+            &[receipt("control_mean"), receipt("treatment_n")]
+        ));
     }
 
     #[test]

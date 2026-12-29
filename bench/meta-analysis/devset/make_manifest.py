@@ -86,7 +86,8 @@ def crop(devset):
         products = sorted({f"{name(g)} ({g['method'].lower()})" for g in rows})
         # "Fresh yield" is the meta-analysis's word; a paper says "yield", "grain yield" or
         # "marketable yield", and a literal reading of "fresh yield" finds none.
-        question = (f"Biostimulant treatments ({', '.join(products)}) vs the untreated control: "
+        question = (f"Biostimulant treatments ({', '.join(products)}) vs the control without "
+                    "biostimulant (untreated, or given water only): "
                     f"yield of {rows[0]['crop']}, the harvested yield the paper reports (such as "
                     "grain, fruit, bulb, root or cane yield, in the paper's own unit). Give one row "
                     "for each product, dose, site and year the paper reports.")
