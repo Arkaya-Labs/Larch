@@ -134,6 +134,14 @@ Use `X.Y.Z` for the version. Run the local steps from a checkout of the tagged c
 
 - One archive per component and flavour, the `larch-setup` bootstrap for each target, and the CUDA
   and HIP runtimes.
+- On macOS, the PDF table readers setup offers (`tables-aarch64-apple-darwin-cpu-X.Y.Z.tar.zst`),
+  which the `tables` job builds from `crates/larch-setup/release/tables/readers.toml`: a
+  python-build-standalone CPython per reader, its packages from the hash-pinned lock beside it, and
+  its models pinned by revision and SHA-256, each Mach-O file signed ad hoc. The build stops when a
+  package's license is not in the allow list there, and the audit runs each reader from where it
+  unpacks with no developer tools on `PATH`. To move a version, regenerate the lock with the
+  command in its header, update the pins, and review each new license; the build names the ones it
+  cannot read.
 - `manifest.json` and `manifest.json.minisig`: the signed list of every file, hash and size. Setup
   checks this signature with the compiled-in key before it installs anything.
 - `SHA256SUMS` and `SHA256SUMS.minisig`: the sums of the manifest, the install scripts, the setup

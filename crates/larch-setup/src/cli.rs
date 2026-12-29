@@ -2,6 +2,7 @@
 pub(crate) mod files;
 mod models;
 mod running;
+mod tables;
 mod window;
 use crate::{
     detect::{self, Os},
@@ -98,11 +99,21 @@ enum Command {
         #[command(subcommand)]
         command: ModelCommand,
     },
+    /// The PDF table readers, Docling and Indra OCR's tiny models: an optional download.
+    Tables {
+        #[command(subcommand)]
+        command: TablesCommand,
+    },
 }
 #[derive(Subcommand)]
 enum ModelCommand {
     List,
     Get { file: String },
+}
+#[derive(Subcommand)]
+enum TablesCommand {
+    /// Install the saved release's table readers in the data directory, or check the ones there.
+    Get,
 }
 /// One line for the installer window under --json, whose stdout carries nothing else.
 fn emit(json: bool, value: serde_json::Value) {
@@ -357,13 +368,13 @@ fn cleanup_install(t: &Transaction, old: &Receipt, roots: &Roots) -> Result<()> 
     Ok(())
 }
 /// Prints the plan `mutate` would run and, under --json, one line with its sizes, the hardware
-/// choice and the models that fit: the installer window's review screen.
+/// choice, the models that fit and the table readers on offer: the installer window's review screen.
 fn dry_run(
     args: &Args,
     plan: &plan::Plan,
     choice: &detect::Choice,
     manifest: &Manifest,
-    memory: u64,
+    machine: &detect::Machine,
     roots: &Roots,
     root: &Path,
 ) -> Result<()> {
@@ -395,7 +406,11 @@ fn dry_run(
             "root": root,
             "data": roots.data_dir(),
             "data_size": models::data_size(roots)?,
-            "models": models::fitting(manifest, memory),
+            "models": models::fitting(manifest, machine.memory),
+            "tables": match tables::offered(manifest, &machine.target) {
+                Some(a) => serde_json::json!({"download": a.size, "installed": tables::installed(roots, a)?}),
+                None => serde_json::Value::Null,
+            },
         }),
     );
     Ok(())
@@ -536,7 +551,7 @@ fn mutate(
             }
         );
         if args.dry_run {
-            dry_run(args, &plan, &choice, &manifest, machine.memory, roots, root)?;
+            dry_run(args, &plan, &choice, &manifest, &machine, roots, root)?;
             // The purge lines are the plan's too: text on stderr, so --json is unchanged.
             if purge {
                 models::plan_purge(roots, old.as_ref(), args.yes)?;
@@ -604,6 +619,14 @@ fn mutate(
         } else {
             None
         };
+        let readers = interactive
+            && match tables::offered(&manifest, &machine.target) {
+                Some(a) if !tables::installed(roots, a)? => ask(&format!(
+                    "Also download the PDF table readers (Docling and Indra OCR, {:.1} GB), which read the tables in PDFs?",
+                    a.size as f64 / 1e9
+                ))?,
+                _ => false,
+            };
         if plan.required_space()? > detect::free_space(t.root())? {
             return Err(Error::Refused(
                 "not enough free space including the ten percent safety margin".into(),
@@ -695,6 +718,14 @@ fn mutate(
                     "components committed; model download failed: {e}; retry model get"
                 )));
             }
+            if readers
+                && let Err(e) =
+                    tables::get(&mut client, roots, &manifest, &machine.target, args.json)
+            {
+                return Err(Error::Refused(format!(
+                    "components committed; table reader download failed: {e}; retry tables get"
+                )));
+            }
             if args.json {
                 println!("{}", serde_json::to_string(&t.receipt()?)?);
             } else {
@@ -767,6 +798,9 @@ pub fn run() -> Result<()> {
             Ok(())
         }
         Command::Model { command } => models::command(command, &roots, &root, &args),
+        Command::Tables {
+            command: TablesCommand::Get,
+        } => tables::command(&roots, &root, &args),
         Command::Window { channel } => window::open(&args, channel, &roots),
         Command::Install { flavour, .. } => mutate(
             &args,

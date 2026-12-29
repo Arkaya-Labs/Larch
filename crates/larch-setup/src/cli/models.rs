@@ -177,7 +177,8 @@ pub(super) fn ask_purge(roots: &Roots) -> Result<bool> {
         roots.data_dir().display()
     ))
 }
-fn known_tree(path: &Path) -> Result<()> {
+/// Deletes a file or a whole folder, if it is there.
+pub(super) fn known_tree(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() => {
             fs::remove_dir_all(path)?;
@@ -213,7 +214,7 @@ fn unknown(dir: &Path, known: &BTreeSet<PathBuf>, out: &mut Vec<PathBuf>) -> Res
 /// What Larch writes in the data directory (the CLI, agent, app and task service), which a purge
 /// deletes whole without naming its files. Not `dashboard`: docs/dashboard.md promises its files are
 /// named in the plan and deleted only on a yes, so they are unrecognized here.
-const TREES: [&str; 15] = [
+const TREES: [&str; 19] = [
     "chat",
     "agent",
     "memory",
@@ -231,6 +232,12 @@ const TREES: [&str; 15] = [
     "mcp.json.bad",
     "desktop.json.bad",
     "faster",
+    // The PDF table readers setup installs (tables.rs), its record of them, and a download of
+    // them that has not moved into place.
+    "docling",
+    "indra",
+    tables::RECORD,
+    tables::STAGING,
 ];
 /// The index entries, and every recorded model file: the index's and the receipt's.
 fn recorded(

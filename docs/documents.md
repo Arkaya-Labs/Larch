@@ -66,12 +66,17 @@ by any of these, even though a viewer opens them; Larch says so instead of guess
 
 With `tables=true`, Larch reads a PDF page's tables as rows and columns from the places of its
 words: poppler's word boxes when poppler is installed, else Vision OCR of the page on a Mac.
-For much better tables, install [Docling](https://github.com/docling-project/docling) (MIT), a
-small table model that runs on your machine, with `scripts/install-table-readers.sh`. It needs uv
-or Python 3.11 or later; its models take about 670 MB of disk, and its Python packages more. The
-script also installs the tiny models of [Indra OCR](https://huggingface.co/datalab-to/indra-tiny)
-(Apache 2.0, about 1 MB), which read each table a second time so that a value both read the same
-can be trusted more. Larch then reads tables with Docling, keeps what it read in `agent/extract`
+For much better tables, add the PDF table readers: [Docling](https://github.com/docling-project/docling)
+(MIT), a small table model that runs on your machine, and the tiny models of
+[Indra OCR](https://huggingface.co/datalab-to/indra-tiny) (Apache 2.0), which read each table a
+second time so that a value both read the same can be trusted more. On a Mac with Apple silicon,
+tick **PDF table readers** in the installer, or answer yes when `larch-setup` asks, or run
+`larch-setup tables get` later. Setup downloads them from the signed release, each with its own
+Python, and checks every file; they need no Python or developer tools on the Mac, and they take
+about 2 GB of disk in your data directory. `larch-setup tables get` also puts back a reader whose
+files changed, and an update of Larch leaves them as they are until you run it. Elsewhere, or to
+build them yourself, `scripts/install-table-readers.sh` installs the same versions with uv or
+Python 3.11 or later. Larch then reads tables with Docling, keeps what it read in `agent/extract`
 in your data directory, and falls back to its own reader if Docling fails. On a page where
 Docling finds no table, a table with a "Table N" caption that Larch's own reader finds is still
 shown. On 52 open-access crop-science papers, Docling put 64 to 76% of table cells in the right

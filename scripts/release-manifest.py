@@ -2,6 +2,7 @@
 """Build, audit and inventory release packages using the standard library and native tools."""
 import argparse
 import contextlib
+import email
 import hashlib
 import http.client
 import json
@@ -27,10 +28,14 @@ CUDA_VERSION = "13.4.2"
 ROCM = "rocm/dev-ubuntu-24.04:10.0.0-full@sha256:a90cf047f615abe70fbef83c64def0a2d549ef37a39c8ea545430aba4981b374"
 TARGETS = ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin")
 VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
-ARCHIVE = re.compile(r"^(cli|app|setup|cuda|rocm-gfx[0-9]+)-(" + "|".join(TARGETS) + r")-(cpu|cuda|hip|metal)-(" + VERSION + r")\.tar\.zst$")
+ARCHIVE = re.compile(r"^(cli|app|setup|tables|cuda|rocm-gfx[0-9]+)-(" + "|".join(TARGETS) + r")-(cpu|cuda|hip|metal)-(" + VERSION + r")\.tar\.zst$")
 # Linux libraries the user's system provides, so no runtime package ships them: glibc, the GPU driver's, and
 # the X11 keyboard stack the app and the installer window link (the packages .github/actions/release-tools
 # installs; Wayland, Vulkan and fontconfig are loaded at run time, not linked).
+# The PDF table readers' pins: Python, hash-locked packages, model files and the license gate (readers.toml).
+TABLES = ROOT / "crates/larch-setup/release/tables"
+# The SPDX identifiers of the license classifiers the readers' packages state instead of an expression.
+CLASSIFIERS = {"MIT License":"MIT", "BSD License":"BSD-3-Clause", "Apache Software License":"Apache-2.0", "Mozilla Public License 2.0 (MPL 2.0)":"MPL-2.0", "Python Software Foundation License":"PSF-2.0", "ISC License (ISCL)":"ISC"}
 SYSTEM_LIBS = re.compile(r"(?:lib(?:c|m|pthread|dl|rt|gcc_s|stdc\+\+|cuda|drm|drm_amdgpu|numa|tinfo|z|elf|atomic|xcb|xcb-xkb|xkbcommon|xkbcommon-x11|Xau|Xdmcp|bsd|md)\.so(?:\.[0-9]+)*|ld-linux-x86-64\.so\.2)")
 
 
@@ -198,10 +203,10 @@ def notices(folder):
 
 
 def missing_notices(group):
-    """Name each licence file missing from the cli, app and setup packages unpacked in `group`,
+    """Name each licence file missing from the cli, app, setup and tables packages unpacked in `group`,
     including the Resources folder of every macOS bundle in them."""
     missing = []
-    for component in ("cli", "app", "setup"):
+    for component in ("cli", "app", "setup", "tables"):
         folder = group / component
         if not folder.is_dir():
             continue
@@ -212,8 +217,8 @@ def missing_notices(group):
     return missing
 
 
-def pack(source, dest):
-    """Write a canonical component archive and verify its inventory."""
+def pack(source, dest, options=("-19",)):
+    """Write a canonical component archive and return its verified inventory."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as temp:
         tar = Path(temp) / "payload.tar"
@@ -221,8 +226,8 @@ def pack(source, dest):
             for path in sorted(source.rglob("*")):
                 if not path.is_dir() or path.is_symlink():
                     archive.add(path, arcname=path.relative_to(source).as_posix(), recursive=False)
-        run("zstd", "-q", "-f", "-19", "--long=27", tar, "-o", dest)
-    inventory(dest)
+        run("zstd", "-q", "-f", *options, "--long=27", tar, "-o", dest)
+    return inventory(dest)
 
 
 def prepare(version):
@@ -599,11 +604,185 @@ def blas_libraries(lib, gfx):
     return chosen
 
 
-def emit_runtime(args, name, stage, provenance):
+def emit_runtime(args, name, stage, provenance, flavour=None, options=("-19",)):
     """Keep runtime provenance beside its compressed package."""
-    stem = f"{name}-{args.target}-{args.runtimes}-{args.version}"
-    pack(stage, args.archives / (stem + ".tar.zst"))
+    stem = f"{name}-{args.target}-{flavour or args.runtimes}-{args.version}"
+    pack(stage, args.archives / (stem + ".tar.zst"), options)
     (args.archives / (stem + ".provenance.json")).write_text(json.dumps(provenance, indent=2) + "\n")
+
+
+def native_binary(path):
+    """Whether a file is a Mach-O (thin or universal) or ELF binary: the files macOS signs and loads."""
+    with open(path, "rb") as stream:
+        return stream.read(4) in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\x7fELF")
+
+
+def pinned(url, digest, cache):
+    """Download a pinned upstream file once into `cache`, refusing bytes whose SHA-256 differs."""
+    path = cache / digest
+    if path.is_file() and sha(path) == digest:
+        return path
+    cache.mkdir(parents=True, exist_ok=True)
+    part = cache / (digest + ".part")
+    def call():
+        with request(url, accept="application/octet-stream") as response, part.open("wb") as out:
+            shutil.copyfileobj(response, out)
+    retried(call)
+    if sha(part) != digest:
+        part.unlink()
+        raise ValueError("upstream SHA-256 mismatch: " + url)
+    part.replace(path)
+    return path
+
+
+def declared(meta, reviewed):
+    """A package's license as an SPDX expression: its reviewed entry, else what its metadata states."""
+    key = meta["Name"] + "==" + meta["Version"]
+    if key in reviewed:
+        return reviewed[key]
+    if meta.get("License-Expression"):
+        return meta["License-Expression"].strip()
+    prefix = "License :: OSI Approved :: "
+    found = [CLASSIFIERS.get(c.removeprefix(prefix)) for c in meta.get_all("Classifier") or [] if c.startswith(prefix)]
+    if found and None not in found:
+        return " AND ".join(dict.fromkeys(found))
+    text = (meta.get("License") or "").strip()
+    if re.fullmatch(r"[A-Za-z0-9.+-]+(?: (?:AND|OR|WITH) [A-Za-z0-9.+-]+)*", text):
+        return text
+    return None
+
+
+def unlicensed(expression, allow):
+    """The identifiers in an SPDX expression that the allow list does not name."""
+    return sorted({t for t in re.split(r"[\s()]+", expression or "") if t and t not in ("AND", "OR", "WITH") and t not in allow})
+
+
+def license_gate(site, cpython, models, spec):
+    """Every package, CPython component and model with its license, or a failure naming each one the
+    allow list does not cover: the rows of a reader's NOTICES.txt."""
+    allow, reviewed, refused, rows = set(spec["allow"]), spec.get("reviewed", {}), [], []
+    expression = " AND ".join(dict.fromkeys(cpython["licenses"] + sorted({l for variants in cpython["build_info"]["extensions"].values() for v in variants for l in v.get("licenses") or []})))
+    rows.append(("CPython " + cpython["python_version"] + " (python-build-standalone)", expression))
+    for path in sorted(site.glob("*.dist-info/METADATA")):
+        meta = email.message_from_bytes(path.read_bytes())
+        rows.append((meta["Name"] + " " + meta["Version"], declared(meta, reviewed)))
+    for repo, revision in models:
+        rows.append((repo + " at " + revision, spec["models"].get(repo)))
+    for name, expression in rows:
+        if expression is None:
+            refused.append(name + ": no license stated; review it and add it to readers.toml")
+        elif unlicensed(expression, allow):
+            refused.append(name + ": " + ", ".join(unlicensed(expression, allow)))
+    if refused:
+        raise ValueError("table reader licenses outside the allow list: " + "; ".join(refused))
+    return rows
+
+
+def table_reader(name, reader, target, home, cache, pins):
+    """Install one reader in `home`: its own Python, its locked packages, compiled once, its launcher and its
+    models; returns its provenance and its NOTICES.txt rows."""
+    python, licenses = pins["python"], pins["licenses"]
+    source = python["targets"][target]
+    version = ".".join(python["version"].split(".")[:2])
+    archive = pinned(source["url"], source["sha256"], cache)
+    full = pinned(source["full_url"], source["full_sha256"], cache)
+    with tempfile.TemporaryDirectory() as temp:
+        with tarfile.open(archive) as stream:
+            stream.extractall(temp, filter="data")
+        home.mkdir(parents=True)
+        shutil.move(Path(temp) / "python", home / "venv")
+        with unpacked(full) as stream, tarfile.open(fileobj=stream, mode="r|") as tar:
+            for entry in tar:
+                if entry.name == "python/PYTHON.json" or entry.name.startswith("python/licenses/") and entry.isfile():
+                    tar.extract(entry, temp, filter="data")
+        cpython = json.loads((Path(temp) / "python/PYTHON.json").read_text())
+        shutil.copytree(Path(temp) / "python/licenses", home / "venv/licenses")
+    bin_dir = home / "venv/bin"
+    exe = bin_dir / ("python" + version)
+    lock = TABLES / f"{name}-{target}.txt"
+    run(exe, "-I", "-m", "pip", "install", "--no-deps", "--require-hashes", "--only-binary=:all:", "--no-compile", "--disable-pip-version-check", "--no-warn-script-location", "--quiet", "-r", lock)
+    # pip's scripts start with this build's absolute path, and so do CPython's own: keep only the
+    # interpreter and the links to it, and add one launcher that finds the interpreter beside itself,
+    # isolated from the user's Python settings (-I) and writing nothing into the folder (-B).
+    for path in sorted(bin_dir.iterdir()):
+        if not (path.resolve().parent == bin_dir.resolve() and path.resolve().is_file() and native_binary(path.resolve())):
+            path.unlink()
+    module, _, function = reader["entry"].partition(":")
+    launcher = bin_dir / reader["command"]
+    launcher.write_text(f"""#!/bin/sh
+# Larch's launcher for {reader["command"]}: this folder's own Python, which reads no Python settings of the
+# user's and writes nothing here. setup installs it (larch-setup tables get); Larch runs it.
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+exec "$here/python{version}" -I -B -c 'import sys; from {module} import {function}; sys.argv[0] = "{reader["command"]}"; sys.exit({function}())' "$@"
+""")
+    launcher.chmod(0o755)
+    # Compiled once here, with hashes Python does not check against the files, so a first run compiles
+    # nothing and no run writes into the installed folder.
+    exclude = ["-x", reader["uncompiled"]] if reader.get("uncompiled") else []
+    run(exe, "-I", "-m", "compileall", "-q", "-j", "0", "--invalidation-mode", "unchecked-hash", *exclude, home / "venv/lib" / ("python" + version))
+    provenance = [{"url":source["url"], "sha256":source["sha256"]}, {"url":source["full_url"], "sha256":source["full_sha256"]}, {"lock":lock.relative_to(ROOT).as_posix(), "sha256":sha(lock)}]
+    models = []
+    for model in reader["models"]:
+        url = f"https://huggingface.co/{model['repo']}/resolve/{model['revision']}/{model['file']}"
+        path = pinned(url, model["sha256"], cache)
+        if path.stat().st_size != model["size"]:
+            raise ValueError("model file size differs from its pin: " + url)
+        dest = home / "models" / relative(model["dest"])
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, dest)
+        provenance.append({"url":url, "sha256":model["sha256"]})
+        if (model["repo"], model["revision"]) not in models:
+            models.append((model["repo"], model["revision"]))
+    rows = license_gate(home / "venv/lib" / ("python" + version) / "site-packages", cpython, models, licenses)
+    (home / "NOTICES.txt").write_text(f"""{name} for Larch's PDF table reading, as Larch's release packages it ({TABLES.relative_to(ROOT).as_posix()}).
+Each package's own license is in venv/lib/python{version}/site-packages/<package>.dist-info, CPython's and
+those of what it links in are in venv/licenses, and each model's is in its model card under models.
+opencv-python-headless's wheel includes FFmpeg libraries under the LGPL 2.1 or later, as dynamic libraries
+in cv2/.dylibs that can be replaced; its LICENSE-3RD-PARTY.txt names them, and their source is at
+https://ffmpeg.org and https://github.com/opencv/opencv-python.
+
+""" + "".join(f"{row}: {expression}\n" for row, expression in rows))
+    return provenance
+
+
+def tables(args):
+    """Package the PDF table readers (Docling and the tiny models of Indra OCR) as the `tables` runtime
+    setup offers: one archive holding the license files, the readers as a nested archive (payload.tar.zst),
+    whose tens of thousands of files would outgrow the signed manifest's size limit, and that archive's
+    inventory (payload.json), which setup checks each file against."""
+    pins = tomllib.loads((TABLES / "readers.toml").read_text())
+    if args.target not in pins["python"]["targets"]:
+        raise ValueError("no table reader pins for " + args.target)
+    macos = "apple" in args.target
+    if macos != (sys.platform == "darwin"):
+        raise ValueError("build the table readers on their own platform: macOS signs and loads them there")
+    cache = args.archives.parent / (args.archives.name + "-tables-cache")
+    with tempfile.TemporaryDirectory() as temp:
+        temp = Path(temp)
+        payload = temp / "payload"
+        provenance = []
+        for name, reader in pins["readers"].items():
+            provenance += table_reader(name, reader, args.target, payload / name, cache, pins)
+        if macos:
+            # Ad-hoc, as the app is: every Mach-O file, which arm64 macOS refuses to load unsigned.
+            binaries = [p for p in sorted(payload.rglob("*")) if p.is_file() and not p.is_symlink() and native_binary(p)]
+            for start in range(0, len(binaries), 200):
+                run("codesign", "--force", "--sign", "-", *binaries[start:start + 200])
+        outer = temp / "tables"
+        files = pack(payload, outer / "payload.tar.zst", ("-19", "-T0"))
+        (outer / "payload.json").write_text(json.dumps([list(f) for f in files]) + "\n")
+        notices(outer)
+        # The payload is compressed already: a fast level costs nothing in size.
+        emit_runtime(args, "tables", outer, provenance, "cpu", ("-3",))
+
+
+def table_payload(stage):
+    """Check a tables package's nested archive against the inventory beside it, then unpack it in
+    `stage`/payload for the audit."""
+    if [list(f) for f in inventory(stage / "payload.tar.zst")] != json.loads((stage / "payload.json").read_text()):
+        raise ValueError("tables payload differs from its inventory")
+    extract_package(stage / "payload.tar.zst", stage / "payload")
+    return stage / "payload"
 
 
 def audit(args, manifest):
@@ -620,15 +799,27 @@ def audit(args, manifest):
             native = ("windows" in target) == (os.name == "nt") and ("apple" in target) == (sys.platform == "darwin")
             if not native:
                 continue
+            if component == "tables" and "apple" not in target:
+                raise ValueError("only the macOS table readers have audit rules")
             audited[path.name] = sha(path)
             stage = temp / (target + "-" + flavour) / component
             extract_package(path, stage)
+            if component == "tables":
+                table_payload(stage)
         for group in temp.iterdir():
             missing = missing_notices(group)
             if missing:
                 raise ValueError("package is missing licence files: " + ", ".join(missing))
             if sys.platform == "darwin" and (group / "app/Contents").is_dir():
                 run("codesign", "-v", group / "app")
+            readers = group / "tables/payload"
+            if readers.is_dir():
+                # Each reader starts from where it was unpacked, not where it was built, with no Python
+                # or developer tools on PATH, as on a Mac that has only the app.
+                for name, reader in tomllib.loads((TABLES / "readers.toml").read_text())["readers"].items():
+                    env = {"PATH":"/usr/bin:/bin", "HOME":str(group), "TMPDIR":str(group), "HF_HUB_OFFLINE":"1"}
+                    if not output(readers / name / "venv/bin" / reader["command"], *reader["version"], env=env).strip():
+                        raise ValueError("table reader printed no version: " + name)
             windows = "windows" in group.name
             for path in group.rglob("*"):
                 if not path.is_file() or path.is_symlink():
@@ -637,7 +828,9 @@ def audit(args, manifest):
                     deps = dependencies(path, True)
                     if any(re.match(r"(?i)(vcruntime140|msvcp140)", d) for d in deps):
                         raise ValueError("dynamic MSVC CRT import: " + path.name)
-                elif sys.platform == "darwin" and os.access(path, os.X_OK):
+                elif sys.platform == "darwin" and (native_binary(path) if path.relative_to(group).parts[0] == "tables" else os.access(path, os.X_OK)):
+                    # The table readers hold executable scripts (their launchers, some packages' files)
+                    # and libraries without the execute bit: what macOS checks there is every Mach-O file.
                     run("codesign", "-v", path)
                     if path.name == "larch-setup":
                         load = output("otool", "-l", path)
@@ -798,6 +991,7 @@ def main():
     parser.add_argument("--flavour", choices=("cpu", "cuda", "hip", "metal"), default="cpu")
     parser.add_argument("--setup-only", action="store_true")
     parser.add_argument("--runtimes", choices=("cuda", "hip"))
+    parser.add_argument("--tables", action="store_true", help="package the PDF table readers for --target")
     parser.add_argument("--cuda-tools", type=Path)
     parser.add_argument("--target", choices=TARGETS, default=TARGETS[0])
     parser.add_argument("--image")
@@ -819,6 +1013,8 @@ def main():
         build(args)
     elif args.runtimes:
         runtimes(args)
+    elif args.tables:
+        tables(args)
     elif args.open_draft:
         open_draft(args.version, os.environ["RELEASES_WRITE"], fresh=True)
     elif args.stage:

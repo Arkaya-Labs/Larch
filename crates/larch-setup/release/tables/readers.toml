@@ -1,0 +1,313 @@
+# The PDF table readers a release packages for setup to offer (docs/documents.md#tables, RELEASING.md).
+# `release-manifest.py --tables` builds them into one `tables` runtime per target: each reader is its own
+# python-build-standalone CPython with the packages its lock file (<reader>-<target>.txt) pins by hash,
+# its model files pinned below by revision, size and SHA-256, and a launcher where Larch looks for it
+# (<data dir>/<reader>/venv/bin/<command>).
+#
+# Only aarch64-apple-darwin has locks. A Linux lock needs PyTorch's CPU wheel index: PyPI's Linux torch
+# pulls NVIDIA's CUDA libraries, which the license gate below refuses. Revisit when a Linux or Windows
+# release offers the readers.
+
+[python]
+version = "3.12.13"
+release = "20260718"
+
+[python.targets.aarch64-apple-darwin]
+# The relocatable install each reader runs on.
+url = "https://github.com/astral-sh/python-build-standalone/releases/download/20260718/cpython-3.12.13%2B20260718-aarch64-apple-darwin-install_only_stripped.tar.gz"
+sha256 = "9a1e9e06175c10efd8378b904b07fa21bd791ab3345d7cdffeb4a76c9ff55903"
+# The same build's full archive, read only for python/PYTHON.json and python/licenses: the licenses of
+# what CPython links in (OpenSSL, SQLite, libffi and more), which the install archive leaves out.
+full_url = "https://github.com/astral-sh/python-build-standalone/releases/download/20260718/cpython-3.12.13%2B20260718-aarch64-apple-darwin-pgo%2Blto-full.tar.zst"
+full_sha256 = "eb708da972070ef4917d051ffbfed1a719ec2cffa66758885f6876e39f177f38"
+
+[readers.docling]
+# Docling 2.159.2 (MIT), its layout model and TableFormer, as scripts/install-table-readers.sh installs them.
+command = "docling"
+entry = "docling.cli.main:app"
+# What Larch runs to read its version (folio::docling), which the release audit runs too.
+version = ["convert", "--version"]
+# Files a package ships but Python 3 never imports, which do not compile (olefile's Python 2 module).
+uncompiled = 'olefile/olefile2\.py$'
+
+[readers.indra]
+# Indra OCR 1.3.1 (Apache 2.0) with its tiny models only (datalab-to/indra-tiny, tag v1, Apache 2.0): never
+# Indra's default models, whose license forbids use in a product that competes with their maker.
+command = "indra-ocr"
+entry = "indra_ocr.cli:main"
+version = ["--version"]
+
+[licenses]
+# Every package, CPython component and model must resolve to these SPDX identifiers, or the build fails.
+# MPL-2.0 (certifi, tqdm) is file-level copyleft: the unmodified files ship with their license, and their
+# source is on PyPI.
+allow = [
+    "0BSD", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "CDLA-Permissive-2.0",
+    "CNRI-Python", "ISC", "LLVM-exception", "MIT", "MIT-CMU", "MPL-2.0", "OpenSSL", "PSF-2.0", "Python-2.0",
+    "TCL", "X11", "Zlib", "bzip2-1.0.6",
+    # PDFium's dependencies in pypdfium2's wheel (FreeType, ICU, libjpeg-turbo, libpng, OpenJPEG and more),
+    # all permissive; their texts are in the wheel's BUILD_LICENSES folder.
+    "LicenseRef-pdfium-dependencies",
+    # The FFmpeg libraries in opencv-python-headless's wheel, LGPL-2.1-or-later as dynamic libraries a user
+    # can replace; the wheel's LICENSE-3RD-PARTY.txt names them and NOTICES.txt says where their source is.
+    "LicenseRef-opencv-ffmpeg-lgpl",
+]
+
+[licenses.models]
+# Each model repository's license, from its model card.
+"docling-project/docling-layout-heron" = "Apache-2.0"
+"docling-project/docling-layout-heron-onnx" = "Apache-2.0"
+"docling-project/docling-models" = "CDLA-Permissive-2.0"
+"datalab-to/indra-tiny" = "Apache-2.0"
+
+[licenses.reviewed]
+# Packages whose metadata states no SPDX expression or classifier, read from their license files. The key
+# carries the version so that a lock that moves one fails the gate until someone reads it again.
+"pypdfium2==5.16.1" = "BSD-3-Clause AND Apache-2.0 AND LicenseRef-pdfium-dependencies"
+"torchvision==0.29.2" = "BSD-3-Clause"
+"transformers==5.27.1" = "Apache-2.0"
+"flatbuffers==26.12.11" = "Apache-2.0"
+"opencv-python-headless==5.1.0.95" = "Apache-2.0 AND LicenseRef-opencv-ffmpeg-lgpl"
+
+# The model files, as a fresh install downloads them (the files of each Hugging Face repository at one
+# commit, without its .cache bookkeeping). `dest` is the path under <reader>/models.
+
+[[readers.docling.models]]
+repo = "docling-project/docling-layout-heron"
+revision = "8f39ad3c0b4c58e9c2d2c84a38465abf757272d8"
+file = ".gitattributes"
+dest = "docling-project--docling-layout-heron/.gitattributes"
+size = 1519
+sha256 = "11ad7efa24975ee4b0c3c3a38ed18737f0658a5f75a0a96787b576a78a023361"
+
+[[readers.docling.models]]
+repo = "docling-project/docling-layout-heron"
+revision = "8f39ad3c0b4c58e9c2d2c84a38465abf757272d8"
+file = "README.md"
+dest = "docling-project--docling-layout-heron/README.md"
+size = 3219
+sha256 = "175700839bc7808eac6af1d0c23e4f483606ab2276fe01122f4093e61a1a65b6"
+
+[[readers.docling.models]]
+repo = "docling-project/docling-layout-heron"
+revision = "8f39ad3c0b4c58e9c2d2c84a38465abf757272d8"
+file = "config.json"
+dest = "docling-project--docling-layout-heron/config.json"
+size = 3268
+sha256 = "fdea30805ce2f5666b147fca941dcdd27ad468e27d6ed21902207d3da056a97d"
+
+[[readers.docling.models]]
+repo = "docling-project/docling-layout-heron"
+revision = "8f39ad3c0b4c58e9c2d2c84a38465abf757272d8"
+file = "docling_heron_400.png"
+dest = "docling-project--docling-layout-heron/docling_heron_400.png"
+size = 96925
+sha256 = "e7f78610372b32a7938e480d2c7fa1c3037ee170bd82282a5bd026232f6e6f9e"
+
+[[readers.docling.models]]
+repo = "docling-project/docling-layout-heron"
+revision = "8f39ad3c0b4c58e9c2d2c84a38465abf757272d8"
+file = "model.safetensors"
+dest = "docling-project--docling-layout-heron/model.safetensors"
+size = 171658996
+sha256 = "00333a43451945aaf89db8ca9c0a17e75d1537c17db60fdb91aa95f4c7929e0c"
+
+[[readers.docling.models]]
+repo = "docling-project/docling-layout-heron"
+revision = "8f39ad3c0b4c58e9c2d2c84a38465abf757272d8"
+file = "preprocessor_config.json"
+dest = "docling-project--docling-layout-heron/preprocessor_config.json"
+size = 444
+sha256 = "cd38cd59999e7a95d68e487fbe5132df3d4e5c32a0836add57e6126ba0c4eaf1"
+
+[[readers.docling.models]]
+repo = "docling-project/docling-layout-heron-onnx"
+revision = "40bde044036bb181c130ddf6c51792187268748f"
+file = ".gitattributes"
+dest = "docling-project--docling-layout-heron-onnx/.gitattributes"
+size = 1519
+sha256 = "11ad7efa24975ee4b0c3c3a38ed18737f0658a5f75a0a96787b576a78a023361"
+
+[[readers.docling.models]]
+repo = "docling-project/docling-layout-heron-onnx"
+revision = "40bde044036bb181c130ddf6c51792187268748f"
+file = "README.md"
+dest = "docling-project--docling-layout-heron-onnx/README.md"
+size = 294
+sha256 = "48de0f07390f6823a225ce8aab348e7b57408534b56b71f1433ed6280456597f"
+
+[[readers.docling.models]]
+repo = "docling-project/docling-layout-heron-onnx"
+revision = "40bde044036bb181c130ddf6c51792187268748f"
+file = "config.json"
+dest = "docling-project--docling-layout-heron-onnx/config.json"
+size = 878
+sha256 = "c6e67b6cdf64fa245779d0409bb994aa96e8c1790e15ec07a65843628e232180"
+
+[[readers.docling.models]]
+repo = "docling-project/docling-layout-heron-onnx"
+revision = "40bde044036bb181c130ddf6c51792187268748f"
+file = "model.onnx"
+dest = "docling-project--docling-layout-heron-onnx/model.onnx"
+size = 171220471
+sha256 = "59c81a3a2923042d85034ffc487f8f47e4854117e879aef89b2b9f728fb4922a"
+
+[[readers.docling.models]]
+repo = "docling-project/docling-layout-heron-onnx"
+revision = "40bde044036bb181c130ddf6c51792187268748f"
+file = "preprocessor_config.json"
+dest = "docling-project--docling-layout-heron-onnx/preprocessor_config.json"
+size = 445
+sha256 = "54d086cf0d7d371f7fac36e5d3a0dae31e211298affc816106cc376506799d58"
+
+[[readers.docling.models]]
+repo = "docling-project/docling-models"
+revision = "fc0f2d45e2218ea24bce5045f58a389aed16dc23"
+file = ".gitattributes"
+dest = "docling-project--docling-models/.gitattributes"
+size = 1905
+sha256 = "360aba3ff7ce75396f13f0a77925fe9e79997e8d4bac064595ebb00c82700386"
+
+[[readers.docling.models]]
+repo = "docling-project/docling-models"
+revision = "fc0f2d45e2218ea24bce5045f58a389aed16dc23"
+file = ".gitignore"
+dest = "docling-project--docling-models/.gitignore"
+size = 5180
+sha256 = "b44b404189eaff3631c470946e7350c2e88cead304d332a8ad50325e6f56e95d"
+
+[[readers.docling.models]]
+repo = "docling-project/docling-models"
+revision = "fc0f2d45e2218ea24bce5045f58a389aed16dc23"
+file = "README.md"
+dest = "docling-project--docling-models/README.md"
+size = 3413
+sha256 = "d17f233378eff1240b623b36da76ee8b40afcca05d505949713bf03f7e00822a"
+
+[[readers.docling.models]]
+repo = "docling-project/docling-models"
+revision = "fc0f2d45e2218ea24bce5045f58a389aed16dc23"
+file = "config.json"
+dest = "docling-project--docling-models/config.json"
+size = 41
+sha256 = "9c34024dc28ff47b75818f415e769809798c29bf9bde6f2ccc63a4acb62396d9"
+
+[[readers.docling.models]]
+repo = "docling-project/docling-models"
+revision = "fc0f2d45e2218ea24bce5045f58a389aed16dc23"
+file = "model_artifacts/tableformer/fast/tableformer_fast.safetensors"
+dest = "docling-project--docling-models/model_artifacts/tableformer/fast/tableformer_fast.safetensors"
+size = 145453276
+sha256 = "3119563aab5a7c96fda4d621119b63fd8806272b86c30936d15507616422f718"
+
+[[readers.docling.models]]
+repo = "docling-project/docling-models"
+revision = "fc0f2d45e2218ea24bce5045f58a389aed16dc23"
+file = "model_artifacts/tableformer/fast/tm_config.json"
+dest = "docling-project--docling-models/model_artifacts/tableformer/fast/tm_config.json"
+size = 7060
+sha256 = "dca6762508dddfae6d57d6cb4ef822c6000119dff0f3b6489db7413118c2622a"
+
+[[readers.docling.models]]
+repo = "docling-project/docling-models"
+revision = "fc0f2d45e2218ea24bce5045f58a389aed16dc23"
+file = "model_artifacts/tableformer/accurate/tableformer_accurate.safetensors"
+dest = "docling-project--docling-models/model_artifacts/tableformer/accurate/tableformer_accurate.safetensors"
+size = 212758388
+sha256 = "2a7d6c924b3cd12fb99a09280ca9c33a89c5d60b93253617d2e088c1a40374d9"
+
+[[readers.docling.models]]
+repo = "docling-project/docling-models"
+revision = "fc0f2d45e2218ea24bce5045f58a389aed16dc23"
+file = "model_artifacts/tableformer/accurate/tm_config.json"
+dest = "docling-project--docling-models/model_artifacts/tableformer/accurate/tm_config.json"
+size = 7060
+sha256 = "984e122ceb8ccf84d84c9d2882f6f2302a44b4f1e577babd6289892c36f3cffd"
+
+[[readers.indra.models]]
+repo = "datalab-to/indra-tiny"
+revision = "3ad0f39b22b21028792139f257a80986b51ea51b"
+file = ".gitattributes"
+dest = ".gitattributes"
+size = 2464
+sha256 = "48ec4489c878626aead9b5592cfee6d3f60375e356619c51bfb33f1882e5f9a0"
+
+[[readers.indra.models]]
+repo = "datalab-to/indra-tiny"
+revision = "3ad0f39b22b21028792139f257a80986b51ea51b"
+file = "LICENSE"
+dest = "LICENSE"
+size = 11358
+sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+
+[[readers.indra.models]]
+repo = "datalab-to/indra-tiny"
+revision = "3ad0f39b22b21028792139f257a80986b51ea51b"
+file = "README.md"
+dest = "README.md"
+size = 4419
+sha256 = "91133a1ce639206edb89a191be5df410f1e70f7c7d261f52f03a75c880253fd0"
+
+[[readers.indra.models]]
+repo = "datalab-to/indra-tiny"
+revision = "3ad0f39b22b21028792139f257a80986b51ea51b"
+file = "det.onnx"
+dest = "det.onnx"
+size = 114083
+sha256 = "3b7af3238a3fdc7edb042a169b977bcc9fa24675ba89d580e0603c4ba4132c82"
+
+[[readers.indra.models]]
+repo = "datalab-to/indra-tiny"
+revision = "3ad0f39b22b21028792139f257a80986b51ea51b"
+file = "meta.json"
+dest = "meta.json"
+size = 20799
+sha256 = "269982c8d877324427ab90c2a99b3d07995a168e8f3873e5ef8cedcb6886e3bd"
+
+[[readers.indra.models]]
+repo = "datalab-to/indra-tiny"
+revision = "3ad0f39b22b21028792139f257a80986b51ea51b"
+file = "order.onnx"
+dest = "order.onnx"
+size = 279738
+sha256 = "bed19d0e6d1fdc4b536d920765efdcd68362c9a81033c1e793b39720d88b064c"
+
+[[readers.indra.models]]
+repo = "datalab-to/indra-tiny"
+revision = "3ad0f39b22b21028792139f257a80986b51ea51b"
+file = "orient.onnx"
+dest = "orient.onnx"
+size = 60475
+sha256 = "1d3b50d64ac37774475db48511ae2c0e8819e0728df3af43bde4dd5138773592"
+
+[[readers.indra.models]]
+repo = "datalab-to/indra-tiny"
+revision = "3ad0f39b22b21028792139f257a80986b51ea51b"
+file = "rec.onnx"
+dest = "rec.onnx"
+size = 298242
+sha256 = "b8606c991c411b4f7c95dbe0b87d4de952bcb1fe418190ddfbc53a5080d17019"
+
+[[readers.indra.models]]
+repo = "datalab-to/indra-tiny"
+revision = "3ad0f39b22b21028792139f257a80986b51ea51b"
+file = "table_verify.json"
+dest = "table_verify.json"
+size = 6407
+sha256 = "3aa1e21044109c17d46842f8306b68c4919e506840fa3a76ba071ca2c850edd9"
+
+[[readers.indra.models]]
+repo = "datalab-to/indra-tiny"
+revision = "3ad0f39b22b21028792139f257a80986b51ea51b"
+file = "tsr_rel.onnx"
+dest = "tsr_rel.onnx"
+size = 143693
+sha256 = "587225948bd8dd39be9cdb41d932084dd35a33f16258cba2cc2609059899a0a1"
+
+[[readers.indra.models]]
+repo = "datalab-to/indra-tiny"
+revision = "3ad0f39b22b21028792139f257a80986b51ea51b"
+file = "tsr_split.onnx"
+dest = "tsr_split.onnx"
+size = 78808
+sha256 = "644528ba4c613967dad4ad2b3d7c71e59b7a193b7f785b23858d14bff9425371"

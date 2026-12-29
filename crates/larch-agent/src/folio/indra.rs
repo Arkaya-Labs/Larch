@@ -8,8 +8,8 @@
 //!
 //! Only the tiny models: Indra's default ones (`datalab-to/indra-ocr`) are under a modified
 //! OpenRAIL-M license that forbids use in a product that competes with Datalab's, so Larch always
-//! asks for `--variant tiny`. Larch never installs or downloads them:
-//! `scripts/install-table-readers.sh` puts the program and the models in `<data dir>/indra/`. It
+//! asks for `--variant tiny`. Larch never installs or downloads them: setup (`larch-setup tables
+//! get`) or `scripts/install-table-readers.sh` puts the program and the models in `<data dir>/indra/`. It
 //! runs offline (`HF_HUB_OFFLINE=1`), so a missing model is an error, not a download.
 
 use std::{
@@ -37,7 +37,7 @@ const CACHE: u32 = 1;
 /// The most places (rows times columns) of one table: more is a broken table, not a paper's.
 const MAX_PLACES: usize = 1 << 20;
 
-/// The indra-ocr program to run: the one `LARCH_INDRA` names, else the one
+/// The indra-ocr program to run: the one `LARCH_INDRA` names, else the one setup or
 /// `scripts/install-table-readers.sh` put in `<data_dir>/indra/venv`; none when that is not a
 /// file.
 pub fn program(data_dir: &Path) -> Option<PathBuf> {
