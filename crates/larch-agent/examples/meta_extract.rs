@@ -207,26 +207,42 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// For each gold row, the model row it is scored against (each used once): the one with the
-/// most right fields, then the most shared words of outcome, treatment and control. A gold row
-/// with no right field and no shared word has none.
+/// For each gold row, the model row it is scored against (each used once): the one whose outcome
+/// shares the most words with the gold's, then with the most right values, then the most shared
+/// words of treatment and control, then the most right counts. A gold row with no right field
+/// and no shared word has none. Outcome words go first because counts and even values repeat
+/// across a paper's rows: matched by right fields first, a paper's gold "B cells" row took the
+/// model's tocopherol row, which shared only n = 30, and its values counted as wrong (Mac, 28
+/// Dec). A crop gold row's generic labels ("biostimulant 1", "fresh yield") leave the values to
+/// decide.
 fn matched(gold: &[Gold], rows: &[Row]) -> Vec<Option<usize>> {
+    let shared = |a: &str, b: &str| {
+        let have = words(b);
+        words(a).iter().filter(|w| have.contains(w)).count()
+    };
     let mut used = vec![false; rows.len()];
     gold.iter()
         .map(|g| {
-            let want = words(&format!("{} {} {}", g.outcome, g.treatment, g.control));
             let best = (0..rows.len())
                 .filter(|&i| !used[i])
                 .map(|i| {
                     let r = &rows[i];
-                    let right = marks(g, r).iter().filter(|m| m.1 == Mark::Right).count();
-                    let have = words(&format!("{} {} {}", r.outcome, r.treatment, r.control));
-                    let shared = want.iter().filter(|w| have.contains(w)).count();
-                    (right, shared, i)
+                    let marks = marks(g, r);
+                    let right = |counts: bool| {
+                        (marks.iter())
+                            .filter(|(f, m)| *m == Mark::Right && f.ends_with("_n") == counts)
+                            .count()
+                    };
+                    let outcome = shared(&g.outcome, &r.outcome);
+                    let arms = shared(
+                        &format!("{} {}", g.treatment, g.control),
+                        &format!("{} {}", r.treatment, r.control),
+                    );
+                    (outcome, right(false), arms, right(true), i)
                 })
-                .filter(|&(right, shared, _)| right > 0 || shared > 0)
-                .max_by_key(|&(right, shared, i)| (right, shared, std::cmp::Reverse(i)));
-            best.map(|(_, _, i)| {
+                .filter(|&(outcome, values, arms, counts, _)| outcome + values + arms + counts > 0)
+                .max_by_key(|&(o, v, a, c, i)| (o, v, a, c, std::cmp::Reverse(i)));
+            best.map(|(.., i)| {
                 used[i] = true;
                 i
             })
