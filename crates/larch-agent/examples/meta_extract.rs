@@ -23,7 +23,10 @@
 //!        [--seed <n>] [--tables] [--prompts-only] [--no-format]
 //!
 //! `--no-format` sends a thinking-off turn with no `response_format`, so the model writes its
-//! JSON list freely and the reply is read as a thinking turn's is.
+//! JSON list freely and the reply is read as a thinking turn's is. Qwen 4 needs it: it opens a
+//! JSON answer with a ```` ```json ```` fence, the server's `response_format` holds the reply to
+//! `[` first, and m18 then answered `[]` for every crop paper (Mac, 28 Dec). The in-process
+//! grammar (`ask_docs::list_grammar`) allows the fence; revisit when the server's does.
 //!
 //! A run with `--serve` or `--prompts-only` writes what the model reads for each paper to
 //! `<out>/prompts/<paper>.txt`; `--prompts-only` then stops, with no model loaded.

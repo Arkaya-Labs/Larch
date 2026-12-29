@@ -40,12 +40,20 @@ Answer with a JSON list of rows, one row for each comparison of a treatment with
 the question asks for. Give a separate row for each outcome, site, year, dose and time point that \
 the paper reports separately. Answer [] when the paper reports none.
 
+Each row is a JSON object with all of these keys, in this order: treatment, control, outcome, site, \
+year, unit, spread_type, treatment_mean, treatment_spread, treatment_n, control_mean, \
+control_spread, control_n, p_value, note. treatment is the product with its dose and method, \
+control what it is compared with and outcome what was measured, as the paper names them; site, \
+year, unit and note are text or null. Each of the seven keys from treatment_mean to p_value is \
+null or an object {\"value\": \"5.40\", \"page\": 7, \"quote\": \"...\"}.
+
 For each number, give three things: value, the number exactly as the paper prints it, with all \
 its decimals (\"5.40\", not \"5.4\"); page, the N of the [Page N] line before it; and quote, a few \
 words copied exactly from that page around the number, such as its table row or its sentence.
 
 Use null for anything the paper does not print. Never compute, round or guess a value. \
-spread_type is what the paper calls its spread values: SD, SE, LSD, CV (in percent) or none. \
+spread_type is what the paper calls both arms' spread values: SD, SE, LSD, CV (in percent) or \
+none. \
 treatment_n and control_n are the replicates, plots or participants behind each mean. p_value is \
 the p value or significance mark the paper prints for this comparison.";
 
@@ -346,7 +354,8 @@ pub fn retry_for(paper: &Paper, a: &Answer) -> Option<String> {
     match rows_of(a) {
         Err(e) => Some(format!(
             "Your answer could not be read as a list of rows: {e}. Give the whole list of rows \
-             again."
+             again, each row with every key the instructions list, null where the paper prints \
+             nothing."
         )),
         Ok(rows) => {
             let problems: Vec<_> = rows.iter().map(|r| checks(paper, r)).collect();
@@ -763,6 +772,20 @@ mod tests {
     fn an_unreadable_answer_gets_its_parse_error() {
         let fb = retry_for(&paper(), &answer("[{\"treatment\": 3}]")).expect("feedback");
         assert!(fb.starts_with("Your answer could not be read"), "{fb}");
+        assert!(fb.contains("every key the instructions list"), "{fb}");
+    }
+
+    /// A model held to no grammar (thinking on, or a server whose format it cannot follow) knows
+    /// a row's keys only from the instructions: without them m18 wrote its own (dose,
+    /// treatment_spread_type, no control) and no row could be read (Mac, 28 Dec).
+    #[test]
+    fn the_instructions_list_every_key_of_a_row_in_its_order() {
+        let schema = row_schema();
+        let keys: Vec<&str> = (schema["required"].as_array().unwrap().iter())
+            .map(|k| k.as_str().unwrap())
+            .collect();
+        let listed = SYSTEM.replace('\n', " ");
+        assert!(listed.contains(&keys.join(", ")), "{listed}");
     }
 
     #[test]
