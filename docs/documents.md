@@ -73,7 +73,7 @@ second time so that a value both read the same can be trusted more. On a Mac wit
 tick **PDF table readers** in the installer, or answer yes when `larch-setup` asks, or run
 `larch-setup tables get` later. Setup downloads them from the signed release, each with its own
 Python, and checks every file; they need no Python or developer tools on the Mac, and they take
-about 2 GB of disk in your data directory. `larch-setup tables get` also puts back a reader whose
+a 1 GB download and about 2.5 GB of disk in your data directory. `larch-setup tables get` also puts back a reader whose
 files changed, and an update of Larch leaves them as they are until you run it. Elsewhere, or to
 build them yourself, `scripts/install-table-readers.sh` installs the same versions with uv or
 Python 3.11 or later. Larch then reads tables with Docling, keeps what it read in `agent/extract`
