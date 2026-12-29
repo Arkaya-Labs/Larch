@@ -3689,8 +3689,14 @@ mod catalog_tests {
         // Unknown, and a 4 GB GPU: the small models only.
         assert_eq!(names(None), by(&["m10", "m11"]));
         assert_eq!(names(Some(4_294_967_296)), by(&["m10", "m11"]));
-        // A 16 GB Mac: macOS gives its GPU about two thirds of the memory.
-        assert_eq!(names(Some(11_453_246_122)), by(&["m12", "m10", "m11"]));
+        // A 16 GB Mac: macOS gives its GPU about two thirds of the memory. Qwen 4 35B leads there
+        // too, with most of its experts read from the SSD.
+        assert_eq!(
+            names(Some(11_453_246_122)),
+            by(&["m18", "m12", "m10", "m11"])
+        );
+        // A GPU just under a 16 GB Mac's does not get it.
+        assert_eq!(names(Some(10_900_000_000)), by(&["m12", "m10", "m11"]));
         // A 24 GB Mac: an M5 gives its GPU about 19 GB. Qwen 4 35B, not Qwen3.5 35B.
         assert_eq!(
             names(Some(19_070_000_000)),
