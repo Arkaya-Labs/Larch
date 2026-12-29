@@ -23,6 +23,7 @@ Fixes for 0.1.5, and:
 - Answers from documents and web pages check their quotes, numbers and page numbers before they
   show, and are written once more when a check fails.
 - It reads Word files (`.docx`), attached or in a folder.
+- Two attached files of the same name show with their folders, so an answer says which one it used.
 - "I start a new job on 5 January", told in December, is remembered for next January, not the one that is long past.
 - Asking not to search holds: "you don't have to look it up" no longer searches.
 - The Dashboard reads its sources once more after this update, as its rules for dates, signs and
@@ -36,8 +37,8 @@ Fixes for 0.1.5, and:
 - Codex: the tools of MCP servers reach the model, and your own `-c` settings after `exec` no longer send an older
   Codex to OpenAI in place of Larch.
 - `larch launch claude` keeps its session on this machine: it sets aside another gateway, cloud provider or
-  key in Claude Code's settings for that session. `larch launch opencode` offers only Larch's model. `larch launch`
-  connects only to `larch serve`.
+  key in Claude Code's settings for that session, also when you pass a `--settings` of your own. `larch launch opencode`
+  offers only Larch's model. `larch launch` connects only to `larch serve`.
 - A tool call's arguments can come in any order, and a file that holds call markup is written whole.
 - `larch bench` carries its prompts, so it runs from an installed copy.
 

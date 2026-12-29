@@ -61,6 +61,12 @@ pub struct Options {
 /// Runs the agent to its end and returns its exit code. A server this command started stops with
 /// it, however this process ends: the server is tied to it as `larch supervise` ties its child.
 pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
+    // Before the load, which can take minutes.
+    let (own, args) = match opts.agent.as_str() {
+        "claude" => own_settings(&opts.args)?,
+        "codex" => (None, overrides_first(&opts.args)),
+        _ => (None, opts.args.clone()),
+    };
     let key = env::var("LARCH_API_KEY").ok().filter(|k| !k.is_empty());
     let mut started = None;
     let running = served(opts.port, key.as_deref(), PROBE_TIMEOUT, err)?;
@@ -114,16 +120,13 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
     }
     let mut agent = agent_command(&opts.agent, &base, &name, context, key.as_deref());
     let settings = match opts.agent.as_str() {
-        "claude" => Some(ClaudeSettings::write(&agent)?),
+        "claude" => Some(ClaudeSettings::write(&agent, own)?),
         _ => None,
     };
     if let Some(settings) = &settings {
         agent.arg("--settings").arg(&settings.0);
     }
-    match opts.agent.as_str() {
-        "codex" => agent.args(overrides_first(&opts.args)),
-        _ => agent.args(&opts.args),
-    };
+    agent.args(args);
     let spawned = agent.spawn();
     // npm installs Windows command shims rather than native executables. Try the explicit .cmd
     // name only if the native program was not found, and retain std's batch-file argument escaping.
@@ -479,7 +482,7 @@ const CLAUDE_PROVIDERS: [&str; 6] = [
 struct ClaudeSettings(PathBuf);
 
 impl ClaudeSettings {
-    fn write(cmd: &Command) -> Result<Self> {
+    fn write(cmd: &Command, own: Option<Settings>) -> Result<Self> {
         let dir = larch_fetch::data_dir()
             .unwrap_or_else(|_| env::temp_dir())
             .join("launch");
@@ -493,7 +496,7 @@ impl ClaudeSettings {
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut file = (options.open(&path)).with_context(|| path.display().to_string())?;
         let settings = Self(path);
-        file.write_all(claude_settings(cmd).to_string().as_bytes())?;
+        file.write_all(claude_settings(cmd, own).to_string().as_bytes())?;
         Ok(settings)
     }
 }
@@ -504,18 +507,61 @@ impl Drop for ClaudeSettings {
     }
 }
 
-/// The settings that repeat what `cmd`'s environment says about the server and its model. A
-/// variable `cmd` removes is set empty, which turns it off. The answer cap and `NO_PROXY` stay out:
-/// the user's own win.
-fn claude_settings(cmd: &Command) -> Value {
-    let env: serde_json::Map<_, _> = (cmd.get_envs())
+/// The settings that repeat what `cmd`'s environment says about the server and its model, with the
+/// user's `own` (`own_settings`) on top. A variable `cmd` removes is set empty, which turns it off.
+/// The answer cap and `NO_PROXY` stay out: the user's own win.
+fn claude_settings(cmd: &Command, own: Option<Settings>) -> Value {
+    let mut env: serde_json::Map<_, _> = (cmd.get_envs())
         .filter(|(k, _)| *k != CLAUDE_OUTPUT && !k.eq_ignore_ascii_case("NO_PROXY"))
         .map(|(k, v)| {
             let value = v.unwrap_or_default().to_string_lossy();
             (k.to_string_lossy().into_owned(), json!(value))
         })
         .collect();
-    json!({ "env": env, "apiKeyHelper": "" })
+    let mut own = own.unwrap_or_default();
+    if let Some(Value::Object(theirs)) = own.remove("env") {
+        env.extend(theirs);
+    }
+    let mut settings = json!({ "env": env, "apiKeyHelper": "" });
+    settings.as_object_mut().expect("an object").extend(own);
+    settings
+}
+
+/// A Claude Code settings file, or `--settings`, as read.
+type Settings = serde_json::Map<String, Value>;
+
+/// The user's own `--settings` among their Claude Code arguments, read, and the other arguments.
+/// Claude Code takes a file or the JSON itself, and only the last `--settings` it is given: theirs
+/// after larch's dropped the server's address, whatever it set, and prompts went to the gateway of
+/// `~/.claude/settings.json`.
+fn own_settings(args: &[OsString]) -> Result<(Option<Settings>, Vec<OsString>)> {
+    let (mut own, mut rest) = (None, Vec::new());
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let text = arg.to_string_lossy();
+        if text == "--" {
+            rest.push(arg.clone());
+            break;
+        }
+        if text == "--settings" {
+            let value = args.next().context("--settings needs a file or JSON")?;
+            own = Some(value.to_string_lossy().into_owned());
+        } else if let Some(value) = text.strip_prefix("--settings=") {
+            own = Some(value.to_owned());
+        } else {
+            rest.push(arg.clone());
+        }
+    }
+    rest.extend(args.cloned());
+    let own = own.map(|own| {
+        let what = || format!("reading Claude Code's --settings {own}");
+        let json = match own.trim_start().starts_with('{') {
+            true => own.clone().into_bytes(),
+            false => fs::read(&own).with_context(what)?,
+        };
+        serde_json::from_slice(&json).with_context(what)
+    });
+    Ok((own.transpose()?, rest))
 }
 
 /// Claude Code's cap on one answer (code.claude.com/docs/en/env-vars).
@@ -697,7 +743,7 @@ mod tests {
     #[test]
     fn claude_keeps_the_users_other_provider_out() {
         let cmd = agent_command("claude", "http://127.0.0.1:9", "m", 32_768, Some("k"));
-        let file = ClaudeSettings::write(&cmd).unwrap();
+        let file = ClaudeSettings::write(&cmd, None).unwrap();
         let path = file.0.clone();
         let settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         for off in [&["ANTHROPIC_API_KEY"][..], &CLAUDE_PROVIDERS].concat() {
@@ -724,6 +770,77 @@ mod tests {
         }
         drop(file);
         assert!(!path.exists());
+    }
+
+    /// Claude Code reads only the last `--settings`, so the user's own and larch's go in one file:
+    /// what theirs does not set, such as the server's address, stays larch's.
+    #[test]
+    fn claude_keeps_the_users_own_settings_argument() {
+        let dir = env::temp_dir().join(format!("larch-own-settings-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mine.json");
+        let mine = json!({"permissions": {"deny": ["Bash"]},
+            "env": {"ANTHROPIC_MODEL": "theirs", "FOO": "1"}});
+        let inline = mine.to_string();
+        fs::write(&file, &inline).unwrap();
+        let file = file.to_str().unwrap();
+        let mine = mine.as_object().unwrap().clone();
+        let split = |args: &[&str]| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            own_settings(&args).map(|(own, rest)| {
+                let rest: Vec<_> = (rest.iter())
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                (own, rest)
+            })
+        };
+        let rest = ["-p".to_owned(), "hi".to_owned()];
+        for args in [
+            &["--settings", file, "-p", "hi"][..],
+            &["-p", "hi", "--settings", &inline],
+            &["-p", &format!("--settings={file}"), "hi"],
+            // As in Claude Code, the last one counts.
+            &[
+                "--settings",
+                "{\"env\": {}}",
+                "-p",
+                "hi",
+                "--settings",
+                file,
+            ],
+        ] {
+            let (own, left) = split(args).unwrap();
+            assert_eq!(
+                (own.as_ref(), &left[..]),
+                (Some(&mine), &rest[..]),
+                "{args:?}"
+            );
+        }
+        // None, and one that is the prompt's text.
+        for args in [&["-p", "hi"][..], &["-p", "--", "--settings", file]] {
+            let args_owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            assert_eq!(split(args).unwrap(), (None, args_owned));
+        }
+        // What cannot be read is said, never passed on to take the session elsewhere.
+        for args in [
+            &["--settings", "nowhere.json"][..],
+            &["--settings", "{\"env\""],
+            &["--settings", "[]"],
+            &["--settings"],
+        ] {
+            let e = split(args).unwrap_err();
+            assert!(format!("{e:#}").contains("--settings"), "{e:#}");
+        }
+
+        let cmd = agent_command("claude", "http://127.0.0.1:9", "m", 32_768, Some("k"));
+        let settings = claude_settings(&cmd, Some(mine));
+        assert_eq!(settings["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:9");
+        assert_eq!(settings["apiKeyHelper"], "");
+        // What they pass themselves wins.
+        assert_eq!(settings["env"]["ANTHROPIC_MODEL"], "theirs");
+        assert_eq!(settings["env"]["FOO"], "1");
+        assert_eq!(settings["permissions"]["deny"], json!(["Bash"]));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
