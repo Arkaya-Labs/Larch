@@ -612,7 +612,7 @@ fn name(t: SpreadType) -> &'static str {
 }
 
 /// How the feedback names a row: its number from 1 and what it compares.
-fn label(i: usize, row: &Row) -> String {
+pub fn label(i: usize, row: &Row) -> String {
     let mut out = format!("Row {} ({} vs {}", i + 1, row.treatment, row.control);
     for part in [&row.site, &row.year].into_iter().flatten() {
         out.push_str(", ");

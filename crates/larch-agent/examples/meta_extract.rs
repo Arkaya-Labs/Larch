@@ -492,12 +492,13 @@ fn turn(
             for (k, v) in [
                 ("temperature", 1.0),
                 ("top_p", 0.95),
-                ("top_k", 20.0),
                 ("min_p", 0.0),
                 ("presence_penalty", 0.0),
             ] {
                 body[k] = v.into();
             }
+            // An integer: the server refuses top_k 20.0 (Mac, arm C, 28 Dec).
+            body["top_k"] = 20.into();
             body["seed"] = seed.into();
         }
     }
@@ -506,10 +507,18 @@ fn turn(
         .build();
     let url = format!("{}/v1/chat/completions", url.trim_end_matches('/'));
     let start = Instant::now();
-    let reply = (agent.post(&url))
+    // A refusal's reason is in its body, which ureq's error leaves out: keep it in the error.
+    let reply = match (agent.post(&url))
         .set("Content-Type", "application/json")
-        .send_string(&serde_json::to_string(&body)?)?
-        .into_string()?;
+        .send_string(&serde_json::to_string(&body)?)
+    {
+        Ok(r) => r.into_string()?,
+        Err(ureq::Error::Status(code, r)) => {
+            let why = r.into_string().unwrap_or_default();
+            anyhow::bail!("{url}: status code {code}: {}", why.trim());
+        }
+        Err(e) => return Err(e.into()),
+    };
     let reply: serde_json::Value = serde_json::from_str(&reply)?;
     let choice = &reply["choices"][0];
     let text = choice["message"]["content"]
