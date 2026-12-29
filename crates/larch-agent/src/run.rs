@@ -397,6 +397,19 @@ struct Calling {
     confirmed: Option<bool>,
     /// Once it runs.
     running: Option<OnThread>,
+    /// The reply's other reads.
+    reads: Reads,
+}
+
+/// Several reads of one reply, which run one after another.
+#[derive(Default)]
+struct Reads {
+    /// The results so far, each by its call's ID.
+    done: Vec<(String, String)>,
+    /// Those to run yet, in order.
+    rest: VecDeque<(ToolCall, String)>,
+    /// The model wrote more calls, which do not run.
+    left_out: bool,
 }
 
 /// A tool call on a thread of its own: its result to come, and its stop.
@@ -810,6 +823,7 @@ impl<'a> Turn<'a> {
                         more: parked.more,
                         confirmed: Some(true),
                         running: None,
+                        reads: Reads::default(),
                     }));
                     return turn;
                 }
@@ -1633,30 +1647,11 @@ impl<'a> Turn<'a> {
             self.record(terminal, metrics, dropped)?;
             let shown = step.text[..step.shown].trim_start();
             self.show(parsed.text_before.strip_prefix(shown).unwrap_or_default());
-            // ponytail: the reads run one after another; they are local and quick. Run them on
-            // threads when a slow read tool joins them.
-            let mut results = Vec::with_capacity(reads.len());
-            for (call, id) in reads.iter().zip(ids) {
-                self.events.push_back(AgentEvent::ToolCall {
-                    name: call.name.clone(),
-                    args: call.args.clone(),
-                });
-                // An outside read runs as prepared, as a single call does: sent raw, a bare
-                // repository name failed at the server and the audit held what was not sent.
-                let content =
-                    (self.repeated(call)).unwrap_or_else(|| match crate::is_outside(&call.name) {
-                        true => match self.agent.prepare(call) {
-                            Ok(call) => self.call_tool(&call, None),
-                            Err(e) => self.not_run(call, None, Some(&e)),
-                        },
-                        false => self.call_tool(call, None),
-                    });
-                results.push((id, content));
-            }
-            if left_out && let Some((_, last)) = results.last_mut() {
-                *last = format!("{last}\n{LEFT_OUT}");
-            }
-            return Ok(self.send(Next::Tools(results)));
+            return Ok(self.read(Reads {
+                done: Vec::with_capacity(reads.len()),
+                rest: reads.into_iter().zip(ids).collect(),
+                left_out,
+            }));
         }
         // Several web searches in one reply run at once, and their answers show as one: a
         // comparison of three makers' phones searched for the first maker alone (a demo, 24 Nov).
@@ -1887,6 +1882,7 @@ impl<'a> Turn<'a> {
                                         more,
                                         confirmed: None,
                                         running: None,
+                                        reads: Reads::default(),
                                     })));
                                 }
                                 Err(e) => self.not_run(&call, None, Some(&e)),
@@ -1918,8 +1914,48 @@ impl<'a> Turn<'a> {
         }
     }
 
+    /// Runs the rest of a reply's several reads, up to the next one of an outside server, which
+    /// `calling` runs; then all the results go back to the model.
+    // ponytail: one after another. Run them at once when a reply of several slow reads shows the
+    // wait.
+    fn read(&mut self, mut reads: Reads) -> State {
+        while let Some((call, id)) = reads.rest.pop_front() {
+            self.events.push_back(AgentEvent::ToolCall {
+                name: call.name.clone(),
+                args: call.args.clone(),
+            });
+            let content = match self.repeated(&call) {
+                Some(content) => content,
+                // An outside read runs as prepared, as a single call does: sent raw, a bare
+                // repository name failed at the server and the audit held what was not sent.
+                None if crate::is_outside(&call.name) => match self.agent.prepare(&call) {
+                    Ok(call) => {
+                        return State::Call(Box::new(Calling {
+                            call,
+                            id,
+                            more: false,
+                            confirmed: None,
+                            running: None,
+                            reads,
+                        }));
+                    }
+                    Err(e) => self.not_run(&call, None, Some(&e)),
+                },
+                None => self.call_tool(&call, None),
+            };
+            reads.done.push((id, content));
+        }
+        if reads.left_out
+            && let Some((_, last)) = reads.done.last_mut()
+        {
+            *last = format!("{last}\n{LEFT_OUT}");
+        }
+        self.send(Next::Tools(reads.done))
+    }
+
     /// Runs an outside server's call on a thread of its own, one step per read as `ask` does, so the
-    /// caller can stop a server that takes its time; then its result goes back to the model.
+    /// caller can stop a server that takes its time; then its result goes back to the model, after
+    /// the reply's other reads (`read`).
     fn calling(&mut self, mut calling: Box<Calling>) -> State {
         let a = &*self.agent;
         let Some((done, _)) = &calling.running else {
@@ -1954,7 +1990,8 @@ impl<'a> Turn<'a> {
         if calling.more {
             content = format!("{content}\n{}", ParseError::MultipleCalls);
         }
-        self.send(Next::Tools(vec![(calling.id, content)]))
+        calling.reads.done.push((calling.id, content));
+        self.read(calling.reads)
     }
 
     /// Runs an ask_docs call, one step per read: it starts the skill, then hands out an empty
@@ -2505,7 +2542,20 @@ impl<'a> Turn<'a> {
         answer: &str,
         truncated: bool,
     ) -> Result<(), String> {
-        let results: Vec<(&str, &str)> = ids.iter().map(|id| (id.as_str(), result)).collect();
+        let results = ids.into_iter().map(|id| (id, result.to_owned())).collect();
+        self.close_calls(results, answer, truncated)
+    }
+
+    /// `close_call` with each call's own result.
+    fn close_calls(
+        &mut self,
+        results: Vec<(String, String)>,
+        answer: &str,
+        truncated: bool,
+    ) -> Result<(), String> {
+        let results: Vec<(&str, &str)> = (results.iter())
+            .map(|(id, result)| (id.as_str(), result.as_str()))
+            .collect();
         (self.agent.session)
             .answer_tool_calls(&results, answer, truncated)
             .map_err(|e| e.to_string())
@@ -3035,7 +3085,8 @@ impl Drop for Turn<'_> {
         }
         // An outside call is told to stop and not waited for: a remote server's answer cannot be cut
         // short.
-        if let State::Call(calling) = &state {
+        let mut state = state;
+        if let State::Call(calling) = &mut state {
             if let Some((_, stop)) = &calling.running {
                 stop.store(true, Ordering::Relaxed);
             }
@@ -3044,8 +3095,13 @@ impl Drop for Turn<'_> {
                 Some(_) => &format!("{STOPPED} The server may still have done it."),
                 None => STOPPED,
             };
+            // The reply's other reads keep what they gave, and those to come did not run.
+            let reads = std::mem::take(&mut calling.reads);
+            let mut results = self.clipped(reads.done, None);
+            results.push((calling.id.clone(), said.to_owned()));
+            results.extend((reads.rest.into_iter()).map(|(_, id)| (id, STOPPED.to_owned())));
             let stopped = self
-                .close_call(vec![calling.id.clone()], said, "", true)
+                .close_calls(results, "", true)
                 .and_then(|()| self.record(Terminal::Cancelled, None, 0));
             self.agent.notices.extend(stopped.err());
         }

@@ -8176,8 +8176,9 @@ fn a_full_path_read_from_the_folders_own_tree_says_so() {
     assert!(result.content.starts_with(&want), "{}", result.content);
 }
 
-/// An outside server whose answer takes a minute, unless it is stopped.
-struct Slow(Arc<Mutex<bool>>);
+/// An outside server whose answer takes a minute, unless it is stopped; one for the note `quick`
+/// comes at once.
+struct Slow(Arc<Mutex<bool>>, larch_agent::tool::Permission);
 
 impl larch_agent::tool::Tool for Slow {
     fn spec(&self) -> larch_agent::tool::ToolSpec {
@@ -8185,7 +8186,7 @@ impl larch_agent::tool::Tool for Slow {
             name: "notes__fetch".into(),
             description: "Fetch a note".into(),
             schema: json!({"type": "object", "properties": {"id": {"type": "string"}}}),
-            permission: larch_agent::tool::Permission::WriteExternal,
+            permission: self.1,
             untrusted_results: true,
             max_result_tokens: 512,
             max_args_tokens: larch_agent::tool::ARGS_TOKENS,
@@ -8200,10 +8201,13 @@ impl larch_agent::tool::Tool for Slow {
     }
     fn call_or_stop(
         &self,
-        _: &Value,
+        args: &Value,
         _: &larch_agent::tool::ToolCtx,
         stop: &AtomicBool,
     ) -> Result<String, larch_agent::tool::ToolError> {
+        if args["id"] == "quick" {
+            return Ok("a quick note".into());
+        }
         for _ in 0..6000 {
             if stop.load(std::sync::atomic::Ordering::Relaxed) {
                 *self.0.lock().unwrap() = true;
@@ -8215,12 +8219,58 @@ impl larch_agent::tool::Tool for Slow {
     }
 }
 
+/// Several reads in one reply stop as one does: each ran to its end on the caller's thread. What
+/// the first gave stays, and those after the stopped one say they did not run.
+#[test]
+fn the_caller_can_stop_one_of_several_outside_reads() {
+    let fake = Fake::qwen3(32768);
+    config(&fake, "tool_grammar = false\n");
+    let stopped = Arc::new(Mutex::new(false));
+    let slow = Slow(Arc::clone(&stopped), larch_agent::tool::Permission::Read);
+    let qwen3 = AgentOptions {
+        arch: "qwen3".into(),
+        ..fake.opts()
+    };
+    let mut agent = Agent::new_with(&fake.larch, qwen3, vec![Box::new(slow)]).unwrap();
+    let reads = ["quick", "a", "b"].map(|id| qwen_call("notes__fetch", json!({ "id": id })));
+    fake.say(&reads.join("\n"));
+    let started = Instant::now();
+    let mut turn = agent.turn("fetch the notes quick, a and b").unwrap();
+    // The second call shows before it runs, and an empty text each tick while it does.
+    let mut shown = 0;
+    while shown < 2 {
+        let event = turn.next().expect("both calls run");
+        shown += usize::from(matches!(event, AgentEvent::ToolCall { .. }));
+    }
+    assert_eq!(turn.next(), Some(AgentEvent::Text(String::new())));
+    drop(turn);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let results: Vec<String> = (agent.history().into_iter())
+        .filter(|m| m.role == Role::Tool)
+        .map(|m| m.content)
+        .collect();
+    assert_eq!(results.len(), 3, "{results:?}");
+    assert!(results[0].contains("a quick note"), "{results:?}");
+    assert!(
+        results[1..].iter().all(|r| !r.contains("note")),
+        "{results:?}"
+    );
+    let end = Instant::now() + Duration::from_secs(5);
+    while !*stopped.lock().unwrap() {
+        assert!(Instant::now() < end, "the call still runs");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fake.say("Hello.");
+    assert_eq!(text(&events(agent.turn("hi").unwrap())), "Hello.");
+}
+
 /// A turn dropped while an outside server works stops the call, and the chat goes on after it.
 #[test]
 fn the_caller_can_stop_a_slow_outside_call() {
     let fake = Fake::new(32768);
     let stopped = Arc::new(Mutex::new(false));
-    let slow = Box::new(Slow(Arc::clone(&stopped)));
+    let external = larch_agent::tool::Permission::WriteExternal;
+    let slow = Box::new(Slow(Arc::clone(&stopped), external));
     let mut agent = Agent::new_with(&fake.larch, fake.opts(), vec![slow]).unwrap();
     fake.say(&call("notes__fetch", json!({"id": "a"})));
     let got = events(agent.turn("fetch note a").unwrap());
