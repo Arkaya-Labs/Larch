@@ -63,7 +63,9 @@ Use null for anything the paper does not print. Never compute, round or guess a 
 spread_type is what the paper calls both arms' spread values: \"SD\", \"SE\", \"LSD\", \"CV\" (in \
 percent) or \"none\", in double quotes. \
 treatment_n and control_n are the replicates, plots or participants behind each mean. p_value is \
-the p value or significance mark the paper prints for this comparison.";
+the p value the paper prints for this comparison (such as \"0.03\" or \"<0.05\"), or its stars or \
+\"ns\". Letters after means (a, b, ab) mark each arm, not a p value: keep them in the means' \
+quotes, and give null for p_value when the paper prints no p, stars or ns for the comparison.";
 
 /// The most tokens one answer takes: a row with its quotes is about 300 to 400, and a field
 /// trial can have two dozen. A smaller context gives a fifth of itself (`answer_tokens`).
@@ -1017,6 +1019,17 @@ mod tests {
             .collect();
         let listed = SYSTEM.replace('\n', " ");
         assert!(listed.contains(&keys.join(", ")), "{listed}");
+    }
+
+    /// Field trials mark each arm's mean with letters (a, b, ab). Told only "p value or
+    /// significance mark", m18 thinking put them in p_value on all 32 such rows of two crop papers
+    /// ("a", "SE1 = b, CK = ba (...)"), so each failed as not a number and cost a feedback turn
+    /// (Mac, arm C, 29 Dec). The letters stay in the means' quotes, where code can read them.
+    #[test]
+    fn the_instructions_keep_letters_out_of_p_value() {
+        let listed = SYSTEM.replace('\n', " ");
+        assert!(listed.contains("Letters after means (a, b, ab) mark each arm, not a p value"));
+        assert!(listed.contains("give null for p_value when the paper prints no p"));
     }
 
     #[test]
