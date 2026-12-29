@@ -42,6 +42,11 @@ before 1.0, a minor version can change interfaces and file formats.
   notes around it, so its cells land in their rows and columns. On open-access crop and plant
   science papers with poppler installed, 25% to 34% of table cells are now in the right row and
   column, up from 3% to 9%; on a Mac without poppler, 16% to 19%.
+- PDF tables are read with [Docling](https://github.com/docling-project/docling) when it is
+  installed (`scripts/install-table-readers.sh`), and each cell is checked against a second reader,
+  the tiny models of Indra OCR. On the same papers, 63% to 76% of table cells are right, and so are
+  98% of the cells that both readers read the same. Larch runs both offline, and reads tables
+  itself without them. See [Documents](docs/documents.md#tables).
 - `larch-agent dashboard-bench` scores the Dashboard's reader on an invented paperwork set with an
   answer key (`bench/agent/dashboard`).
 - Memory recall also searches the Dashboard's entries, each with the line it came from, and links a
