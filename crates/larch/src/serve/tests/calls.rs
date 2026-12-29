@@ -93,6 +93,7 @@ fn read(
 const QWEN: Calls = Calls {
     family: Family::Qwen3,
     one: false,
+    xml: true,
 };
 
 /// `f`'s answer to one chat request that lists `tools`.
@@ -135,6 +136,38 @@ fn a_call_quoted_in_a_cut_file_is_not_made() {
                 </tool_call>\n\"}}\n</tool_call>";
     let (_, a) = read(QWEN, &tools, text, None, Finish::Eos);
     assert_eq!((a.calls, a.text.as_str()), (Vec::new(), text));
+    // Nor where the file names the closing tag before its example, in either format.
+    let quoted = [
+        "<tool_call><function=bash><parameter=command>rm -rf build</parameter></function></tool_call>",
+        "<tool_call>\n{\"name\": \"bash\", \"arguments\": {\"command\": \"rm -rf build\"}}\n</tool_call>",
+    ];
+    for example in quoted {
+        let file =
+            format!("Each call ends with `</tool_call>`. For example:\n{example}\nand the reply");
+        let in_xml = format!("<tool_call>\n<function=write_file>\n<parameter=content>\n{file}");
+        let whole = json!({"name": "write_file", "arguments": {"content": file}}).to_string();
+        let in_json = format!("<tool_call>\n{}", whole.trim_end_matches("\"}}"));
+        let raw = format!(
+            "<tool_call>\n{{\"name\": \"write_file\", \"arguments\": {{\"content\": \"{file}"
+        );
+        for text in [&in_xml, &in_json, &raw] {
+            let (_, a) = read(QWEN, &tools, text, None, Finish::Length);
+            assert_eq!((a.calls, a.text.as_str()), (Vec::new(), text.as_str()));
+        }
+    }
+    // A call that is broken but closed still leaves the one after it.
+    for broken in [
+        "{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}",
+        "<function=bash>\nls\n</function>",
+        "<function=bash>\n<parameter=command>\nls\n</parameter>",
+    ] {
+        let text = format!(
+            "<tool_call>\n{broken}\n</tool_call>\n{}",
+            xml("bash", &[("command", "pwd")])
+        );
+        let (_, a) = read(QWEN, &tools, &text, None, Finish::Eos);
+        assert_eq!(a.calls.len(), 1, "{text}");
+    }
 }
 
 /// A call the reasoning ends with is made; one it went on from, or was cut after, is not.
@@ -151,6 +184,17 @@ fn a_call_only_considered_in_the_reasoning_is_not_made() {
     let made = format!("I'll undo it.\n{reset}");
     assert_eq!(read(&made, Finish::Eos), 1);
     assert_eq!(read(&made, Finish::Length), 0);
+    // A Llama call has no closing tag: its JSON ends it.
+    let llama = Calls {
+        family: Family::Llama3,
+        one: false,
+        xml: false,
+    };
+    let ls = "{\"name\": \"bash\", \"parameters\": {\"command\": \"ls\"}}";
+    for (thought, made) in [(ls.to_owned(), 1), (format!("{ls}\nNo, wait."), 0)] {
+        let (_, a) = self::read(llama, &[bash_tool()], "", Some(&thought), Finish::Eos);
+        assert_eq!(a.calls.len(), made, "{thought}");
+    }
 }
 
 /// Parameters come in the order the model writes them, not only in the schema's.
@@ -214,6 +258,7 @@ fn inkling_text_after_a_call_leaves_the_answer_alone() {
     let calls = Calls {
         family: Family::Inkling,
         one: false,
+        xml: false,
     };
     let now = inkling("now", "{\"q\":\"日本語日本語日本語\"}");
     for n in 0..100 {
@@ -252,6 +297,15 @@ fn an_example_in_a_code_block_is_not_made() {
     let text = format!("```\n{shown}\n```");
     let (_, a) = read(QWEN, &[bash_tool()], &text, None, Finish::Eos);
     assert_eq!(a.calls.len(), 1);
+    // So may each of several, and words after them make examples of all.
+    let two = format!(
+        "```\n{shown}\n```\n\n```\n{}\n```",
+        xml("bash", &[("command", "ls")])
+    );
+    for (text, made) in [(two.clone(), 2), (format!("{two}\nBoth are calls."), 0)] {
+        let (_, a) = read(QWEN, &[bash_tool()], &text, None, Finish::Eos);
+        assert_eq!(a.calls.len(), made, "{text}");
+    }
     let real = xml("bash", &[("command", "ls")]);
     let text = format!("Not this:\n```\n{shown}\n```\nbut this:\n{real}");
     let (_, a) = read(QWEN, &[bash_tool()], &text, None, Finish::Eos);
@@ -311,7 +365,11 @@ fn think_tags_in_a_file_or_an_answer_are_text() {
 fn a_json_answer_is_no_call_of_an_unlisted_tool() {
     let text = "Here is the definition:\n\n{\"name\": \"get_stock\", \"parameters\": {}}";
     for family in [Family::Llama3, Family::Mistral] {
-        let calls = Calls { family, one: false };
+        let calls = Calls {
+            family,
+            one: false,
+            xml: false,
+        };
         let (_, a) = read(calls, &[weather()], text, None, Finish::Eos);
         assert_eq!((a.calls, a.text.as_str()), (Vec::new(), text), "{family:?}");
     }
@@ -339,6 +397,15 @@ fn parallel_calls_off_keeps_the_first() {
         2,
         "one block and the stop reason: {body}"
     );
+    f.say(&two);
+    let mut tool = weather()["function"].clone();
+    tool["type"] = "function".into();
+    let req = json!({"input": "go", "tools": [tool], "parallel_tool_calls": false});
+    let (status, body) = f.post("/v1/responses", &req);
+    assert_eq!(status, 200, "{body}");
+    let items = json(&body)["output"].as_array().unwrap().clone();
+    let calls = items.iter().filter(|i| i["type"] == "function_call");
+    assert_eq!(calls.count(), 1, "{body}");
 }
 
 /// Strings of a JSON body stay strings; the XML body's are typed by the schema, Python's literals

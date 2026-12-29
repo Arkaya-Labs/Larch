@@ -476,6 +476,8 @@ struct Calls {
     /// The client takes one call a turn (OpenAI's `parallel_tool_calls: false`, Anthropic's
     /// `disable_parallel_tool_use`): the first is kept.
     one: bool,
+    /// [`Server::xml`]: a value may be one of Python's literals.
+    xml: bool,
 }
 
 /// What every connection reads: the engine, the name `/v1/models` lists and the key requests need.
@@ -643,7 +645,8 @@ impl Server {
             }
             g
         });
-        let calls = (family.filter(|_| schema.is_none())).map(|family| Calls { family, one });
+        let xml = self.xml;
+        let calls = (family.filter(|_| schema.is_none())).map(|family| Calls { family, one, xml });
         Ok((tools, calls, grammar, auto))
     }
 
@@ -1609,7 +1612,12 @@ fn result_of(
         .map(|p| match (p["type"].as_str(), p["text"].as_str()) {
             (Some("text" | "input_text" | "output_text"), Some(text)) => text.to_owned(),
             (Some("image_url" | "input_image" | "image"), _) if history.sees => {
-                match inline_image(p) {
+                // Its pixels too: a file that was cut short has a whole header.
+                let image = inline_image(p).and_then(|image| match image.decode() {
+                    Ok(_) => Ok(image),
+                    Err(e) => Err(bad(format!("image: {e}"))),
+                });
+                match image {
                     Ok(image) => {
                         images.push(image);
                         IMAGE_MARK.to_string()
@@ -2549,6 +2557,8 @@ struct ResponsesIn {
     #[serde(default, deserialize_with = "or_default")]
     tools: Vec<Value>,
     tool_choice: Option<Value>,
+    /// `false`: one call a turn.
+    parallel_tool_calls: Option<bool>,
     max_output_tokens: Option<u32>,
     temperature: Option<f32>,
     top_p: Option<f32>,
@@ -2761,8 +2771,9 @@ fn responses(
     let asked = effort.map(|e| e != "none").or(server.thinking);
     let thinking = server.thinking_for(asked, schema.is_some());
     let shows = server.shows(thinking);
+    let one = req.parallel_tool_calls == Some(false);
     let (tools, calls, grammar, auto) =
-        server.tools(tools, mode, schema.as_ref(), thinking, false)?;
+        server.tools(tools, mode, schema.as_ref(), thinking, one)?;
     let (grammar, auto) = eos_grammar(req.ignore_eos, grammar, auto)?;
     let mut images = Vec::new();
     let messages = responses_input(
@@ -3152,7 +3163,12 @@ fn answer(
                     && text.trim().is_empty()
                     && finish == Finish::Eos
                     && let (Some(c), Some(thought)) = (read, &mut thinking)
-                    && let Some((at, found)) = toolcall::terminal_calls(c.family, thought)
+                    && let Some((at, found)) = match c.family {
+                        Family::Qwen3 => toolcall::terminal_calls(c.family, thought),
+                        // The others' calls have no closing tag: one ends with its JSON.
+                        _ if !thought.trim_end().ends_with(['}', ']']) => None,
+                        _ => Some(split(c.family, tools, thought)).filter(|(_, c)| !c.is_empty()),
+                    }
                 {
                     thought.truncate(at);
                     calls = found;
@@ -3161,7 +3177,7 @@ fn answer(
                     calls.truncate(1);
                 }
                 for c in &mut calls {
-                    toolcall::coerce(c, tools);
+                    toolcall::coerce(c, tools, read.is_some_and(|r| r.xml));
                 }
                 let end = end.max(sent);
                 piece(Piece::Text(&text[sent..end])).map_err(Cut::Client)?;
