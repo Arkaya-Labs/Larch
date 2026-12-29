@@ -84,9 +84,12 @@ def crop(devset):
             continue
         name = lambda g: g["product"] if g["product"] not in (None, "None", "") else "biostimulant"
         products = sorted({f"{name(g)} ({g['method'].lower()})" for g in rows})
+        # "Fresh yield" is the meta-analysis's word; a paper says "yield", "grain yield" or
+        # "marketable yield", and a literal reading of "fresh yield" finds none.
         question = (f"Biostimulant treatments ({', '.join(products)}) vs the untreated control: "
-                    f"fresh yield of {rows[0]['crop']}. Give one row for each product, dose, site "
-                    "and year the paper reports.")
+                    f"yield of {rows[0]['crop']}, the harvested yield the paper reports (such as "
+                    "grain, fruit, bulb, root or cane yield, in the paper's own unit). Give one row "
+                    "for each product, dose, site and year the paper reports.")
         yield {"part": "crop", "paper": pmc, "pdf": str(pdf), "clean": clean(pdf),
                "question": question, "gold": [{
             "treatment": f"{name(g)} {g['dose']}", "control": "untreated control",

@@ -20,7 +20,10 @@
 //! usage: meta_extract <manifest.jsonl> --model <gguf> [--out <dir>] [--limit <papers>]
 //!        [--skip <papers>] [--part <name>] [--text pdf|clean] [--max-context <tokens>]
 //!        [--workers <n>] [--gpu] [--thinking <tokens>] [--set <knob=value>]... [--serve <url>]
-//!        [--seed <n>] [--tables] [--prompts-only]
+//!        [--seed <n>] [--tables] [--prompts-only] [--no-format]
+//!
+//! `--no-format` sends a thinking-off turn with no `response_format`, so the model writes its
+//! JSON list freely and the reply is read as a thinking turn's is.
 //!
 //! A run with `--serve` or `--prompts-only` writes what the model reads for each paper to
 //! `<out>/prompts/<paper>.txt`; `--prompts-only` then stops, with no model loaded.
@@ -448,16 +451,18 @@ struct TurnStat {
     thinking_tokens: usize,
     finish_reason: String,
     max_tokens: u32,
+    /// The reply's text as the server sent it (its thinking left out).
+    reply: String,
 }
 
 /// One model turn over HTTP: `messages` to `url`'s /v1/chat/completions, as an `Answer`.
-/// Thinking off, it is greedy and `response_format` holds the reply to a list of rows. Thinking
-/// on, it samples as the model card says for thinking (seeded with `seed`), with no
-/// `response_format`, because the server renders a JSON answer with thinking off.
+/// Thinking off, it is greedy, and with `format` `response_format` holds the reply to a list of
+/// rows. Thinking on, it samples as the model card says for thinking (seeded with `seed`), with
+/// no `response_format`, because the server renders a JSON answer with thinking off.
 fn turn(
     url: &str,
     messages: &[serde_json::Value],
-    thinking: bool,
+    (thinking, format): (bool, bool),
     (max_tokens, seed): (u32, u64),
     count: &dyn Fn(&str) -> usize,
 ) -> anyhow::Result<(Answer, TurnStat)> {
@@ -472,10 +477,12 @@ fn turn(
             body["reasoning_effort"] = "none".into();
             body["temperature"] = 0.into();
             body["seed"] = 0.into();
-            body["response_format"] = serde_json::json!({
-                "type": "json_schema",
-                "json_schema": {"name": "rows", "schema": {"type": "array", "items": row_schema()}},
-            });
+            if format {
+                body["response_format"] = serde_json::json!({
+                    "type": "json_schema",
+                    "json_schema": {"name": "rows", "schema": {"type": "array", "items": row_schema()}},
+                });
+            }
         }
         true => {
             body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": true});
@@ -518,6 +525,7 @@ fn turn(
         thinking_tokens: count(reasoning),
         finish_reason: finish.clone(),
         max_tokens,
+        reply: text.clone(),
     };
     let answer = Answer {
         session: 0,
@@ -549,7 +557,7 @@ fn over_http(
     url: &str,
     paper: &Paper,
     ctx: u32,
-    (options, seed): (run::Options, u64),
+    (options, seed, format): (run::Options, u64, bool),
     count: &dyn Fn(&str) -> usize,
 ) -> anyhow::Result<(Extracted, Vec<TurnStat>)> {
     let answer = run::answer_tokens(ctx);
@@ -570,7 +578,13 @@ fn over_http(
         THINK_TURN_TOKENS.min(ctx.saturating_sub(used as u32 + 512))
     };
     let (mut answers, mut stats, mut error) = (Vec::new(), Vec::new(), None);
-    match turn(url, &messages, thinking, (max(&messages), seed), count) {
+    match turn(
+        url,
+        &messages,
+        (thinking, format),
+        (max(&messages), seed),
+        count,
+    ) {
         Ok((first, stat)) => {
             let feedback = options
                 .feedback
@@ -581,7 +595,13 @@ fn over_http(
             stats.push(stat);
             if let Some(feedback) = feedback {
                 messages.push(serde_json::json!({"role": "user", "content": feedback}));
-                match turn(url, &messages, thinking, (max(&messages), seed), count) {
+                match turn(
+                    url,
+                    &messages,
+                    (thinking, format),
+                    (max(&messages), seed),
+                    count,
+                ) {
                     Ok((again, stat)) => {
                         answers.push(again);
                         stats.push(stat);
@@ -625,7 +645,7 @@ fn main() -> anyhow::Result<()> {
                  [--limit <papers>] [--skip <papers>] [--part <name>] [--text pdf|clean] \
                  [--max-context <tokens>] [--workers <n>] [--gpu] [--thinking <tokens>] \
                  [--set <knob=value>]... [--serve <url>] [--seed <n>] [--tables] \
-                 [--prompts-only]";
+                 [--prompts-only] [--no-format]";
     let manifest = PathBuf::from(args.next().context(usage)?);
     let (mut model, mut out) = (None::<PathBuf>, PathBuf::from("meta-extract-out"));
     let (mut limit, mut skip, mut part) = (usize::MAX, 0, None::<String>);
@@ -637,6 +657,7 @@ fn main() -> anyhow::Result<()> {
     let mut seed = 1u64;
     let mut tables = false;
     let mut prompts_only = false;
+    let mut format = true;
     while let Some(a) = args.next() {
         let mut value = || args.next().context(usage);
         match a.as_str() {
@@ -654,6 +675,7 @@ fn main() -> anyhow::Result<()> {
             "--seed" => seed = value()?.parse()?,
             "--tables" => tables = true,
             "--prompts-only" => prompts_only = true,
+            "--no-format" => format = false,
             "--text" => {
                 clean = match value()?.as_str() {
                     "pdf" => false,
@@ -753,7 +775,7 @@ fn main() -> anyhow::Result<()> {
             eprintln!("sending turns to {url} (context {max_context})");
             let mut extracted = Vec::new();
             for p in &papers {
-                let (x, stats) = over_http(url, p, max_context, (options, seed), &count)?;
+                let (x, stats) = over_http(url, p, max_context, (options, seed, format), &count)?;
                 turns.insert(x.paper.clone(), stats);
                 extracted.push(x);
             }
