@@ -971,8 +971,8 @@ fn free_value() -> String {
 }
 
 /// The JSON types `schema` admits, from its `type`, `enum` or `const` values, or the members of
-/// its `anyOf`/`oneOf`/`allOf`, with local `$ref`s resolved in `root`. None takes any value: the schema
-/// names no type, or its references nest past eight.
+/// its `anyOf`/`oneOf`, or of its `allOf` when it names none itself, with local `$ref`s resolved in
+/// `root`. None takes any value: the schema names no type, or its references nest past eight.
 fn types<'a>(schema: &'a Value, root: &'a Value, depth: u8) -> Option<Vec<&'a str>> {
     if depth > 8 {
         return None;
@@ -980,10 +980,6 @@ fn types<'a>(schema: &'a Value, root: &'a Value, depth: u8) -> Option<Vec<&'a st
     if let Some(r) = schema["$ref"].as_str() {
         let target = r.strip_prefix('#').and_then(|p| root.pointer(p))?;
         return types(target, root, depth + 1);
-    }
-    if let Some(Value::Array(members)) = schema.get("allOf") {
-        // Each member narrows the last, so the first that names types bounds them.
-        return (members.iter()).find_map(|m| types(m, root, depth + 1));
     }
     if let Some(Value::Array(members)) = schema.get("anyOf").or(schema.get("oneOf")) {
         let each = members.iter().map(|m| types(m, root, depth + 1));
@@ -994,7 +990,8 @@ fn types<'a>(schema: &'a Value, root: &'a Value, depth: u8) -> Option<Vec<&'a st
         (Value::Array(ts), ..) => Some(ts.iter().filter_map(Value::as_str).collect()),
         (_, Value::Array(e), _) => Some(e.iter().map(json_type).collect()),
         (_, _, Some(c)) => Some(vec![json_type(c)]),
-        _ => None,
+        // Each member of an `allOf` narrows the last, so the first that names types bounds them.
+        _ => (schema["allOf"].as_array()?.iter()).find_map(|m| types(m, root, depth + 1)),
     }
 }
 
@@ -1307,17 +1304,20 @@ mod tests {
             "type": "object", "properties": {
                 "zip": {"type": ["string", "null"]},
                 "opt": {"anyOf": [{"type": "string"}, {"type": "null"}]},
-                "ref": {"$ref": "#/$defs/n"}, "rs": {"$ref": "#/$defs/s"}},
+                "ref": {"$ref": "#/$defs/n"}, "rs": {"$ref": "#/$defs/s"},
+                // A type beside an `allOf` is the argument's, and one inside it bounds the rest.
+                "name": {"type": "string", "allOf": [{"minLength": 1}]},
+                "all": {"allOf": [{"minLength": 1}, {"type": "string"}]}},
             "$defs": {"n": {"type": "integer"}, "s": {"type": "string"}}}}}),
         ];
         let mut c = call(
             "f",
-            json!({"zip": "12345", "opt": "123", "ref": "4", "rs": "5"}),
+            json!({"zip": "12345", "opt": "123", "ref": "4", "rs": "5", "name": "42", "all": "7"}),
         );
         coerce(&mut c, &tools);
         assert_eq!(
             c.args,
-            json!({"zip": "12345", "opt": "123", "ref": 4, "rs": "5"})
+            json!({"zip": "12345", "opt": "123", "ref": 4, "rs": "5", "name": "42", "all": "7"})
         );
         let mut c = call("f", json!({"zip": "null", "opt": "null"}));
         coerce(&mut c, &tools);
