@@ -928,6 +928,21 @@ const SLIP_WORDS: [&str; 3] = ["a", "an", "the"];
 /// Signs a loose match keeps as words of their own: they change what a number means.
 const SIGN_WORDS: [char; 6] = ['$', '\u{20ac}', '\u{a3}', '\u{a5}', '\u{20b9}', '%'];
 
+/// The comparison sign that `rest` starts with, as a loose match compares it, and its bytes: "p >
+/// 0.05" and "p < 0.05" are opposite claims. "<=" and the other forms fonts give "≤" are one sign.
+fn comparison(rest: &str) -> Option<(char, usize)> {
+    let sign = rest.chars().next()?;
+    let or_equal = rest[sign.len_utf8()..].starts_with('=');
+    Some(match sign {
+        '<' if or_equal => ('\u{2264}', 2),
+        '>' if or_equal => ('\u{2265}', 2),
+        '<' | '>' => (sign, 1),
+        '\u{2264}' | '\u{2266}' | '\u{2a7d}' => ('\u{2264}', 3),
+        '\u{2265}' | '\u{2267}' | '\u{2a7e}' => ('\u{2265}', 3),
+        _ => return None,
+    })
+}
+
 /// Whether `doc`'s stars and underscores may be Markdown emphasis or a redaction ("*****") and
 /// not its words: in a text or web page, yes; in a PDF, scan or LaTeX source they are kept, as
 /// the exact match keeps them ("*b*", "x_i").
@@ -937,9 +952,9 @@ fn marked(doc: &Doc) -> bool {
 
 /// The words of `text` as `loose_hits` compares them: runs of letters and digits in lower case,
 /// a ligature as its letters; a number with its decimal point, without its thousands commas,
-/// and with its minus sign ("-4,210.5" is "-4210.5"); each currency sign, "%", formula sign
-/// (`FORMULA`) and star as a word, less the stars and underscores of a `marked` text. The
-/// articles are left out, and the rest of the punctuation is not words.
+/// and with its minus sign ("-4,210.5" is "-4210.5"); each currency sign, "%", comparison, formula
+/// sign (`FORMULA`) and star as a word, less the stars, underscores and quoted lines' ">" of a
+/// `marked` text. The articles are left out, and the rest of the punctuation is not words.
 fn loose_words(text: &str, marked: bool) -> Vec<Word> {
     let sign = |c: char| {
         SIGN_WORDS.contains(&c)
@@ -957,8 +972,18 @@ fn loose_words(text: &str, marked: bool) -> Vec<Word> {
         let minus = matches!(c, '-' | '\u{2212}')
             && chars.peek().is_some_and(|&(_, d)| d.is_ascii_digit())
             && !text[..i].ends_with(char::is_alphanumeric);
+        // ">" at the start of a line after the first marks a quoted line, as in Markdown and mail.
+        let quoted =
+            marked && c == '>' && (text[..i].trim_end_matches([' ', '\t', '>'])).ends_with('\n');
         if minus {
             word.push('-');
+        } else if let Some((s, len)) = comparison(&text[i..]).filter(|_| !quoted) {
+            word.push(s);
+            // The "=" of "<=" is the sign's.
+            if len > c.len_utf8() {
+                last = i + 1;
+                chars.next();
+            }
         } else if sign(c) {
             word.push(c);
         } else if c.is_alphanumeric() {
@@ -1644,8 +1669,8 @@ mod tests {
     }
 
     /// A quote a slip off the page (case, a comma, an article, emphasis, a thousands comma) is
-    /// matched on it; a changed number, sign or formula is not, nor is a quote of the right
-    /// words on another page.
+    /// matched on it; a changed number, sign, comparison or formula is not, nor is a quote of the
+    /// right words on another page.
     #[test]
     fn a_quote_a_slip_off_its_page_matches_and_a_changed_fact_does_not() {
         let mut a = doc(
@@ -1678,6 +1703,31 @@ mod tests {
                 "_Quote \"licensee must pay a fee of $4210.50 within 30 days\": found on p. 1, not on p. 2._"
             ]
         );
+        // A comparison turned round, or left out, is another claim; "<=" and a font's own form of
+        // the sign are the same one.
+        let c = [doc(
+            0,
+            &["Yield did not differ (p > 0.05) at doses \u{2a7d} 5 mg, and n <= 12 per arm."],
+        )];
+        let same = |quote: &str| notes(&format!("\"{quote}\" [p. 1]"), &c).is_empty();
+        assert!(same("yield did not differ (p>0.05) at doses \u{2264} 5 mg"));
+        assert!(same("at doses <= 5 mg, and n \u{2264} 12 per arm"));
+        for turned in [
+            "yield did not differ (p < 0.05)",
+            "yield did not differ (p 0.05)",
+            "yield did not differ (p \u{2265} 0.05)",
+            "at doses \u{2265} 5 mg",
+            "at doses < 5 mg",
+            "and n < 12 per arm",
+        ] {
+            assert!(!same(turned), "{turned}");
+        }
+        // The mark of a quoted line in a text file is not a sign, and one inside a line is.
+        let mut d = doc(0, &["> The dose was > 5 mg\n> in every trial."]);
+        d.rep = crate::folio::Rep::Text;
+        let d = [d];
+        assert!(notes(r#""the dose was > 5 mg in every trial" [p. 1]"#, &d).is_empty());
+        assert!(!notes(r#""the dose was < 5 mg in every trial" [p. 1]"#, &d).is_empty());
         // A redacted amount in a text file, quoted with its stars.
         let b = [{
             let mut b = doc(0, &["The fee is $***** per month for the term."]);
