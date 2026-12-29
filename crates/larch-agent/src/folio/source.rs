@@ -381,11 +381,31 @@ pub fn add(data_dir: &Path, chat_id: &str, mut entry: Entry) -> io::Result<usize
         Some(old) => *old = entry,
         None => docs.push(entry),
     }
+    write(data_dir, chat_id, &docs)?;
+    Ok(index)
+}
+
+/// Gives the entry of chat `chat_id`'s source record with the source `source` the name `name`: a
+/// file is shown under its folder once another of its name is attached. The rest of the entry stays
+/// as the record has it now.
+pub fn rename(data_dir: &Path, chat_id: &str, source: &str, name: &str) -> io::Result<()> {
+    let _held = RECORD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut docs = load(data_dir, chat_id)?;
+    if let Some(entry) = docs.iter_mut().find(|d| d.source == source) {
+        entry.name = name.into();
+        write(data_dir, chat_id, &docs)?;
+    }
+    Ok(())
+}
+
+/// Writes chat `chat_id`'s source record, for a caller that holds `RECORD`.
+fn write(data_dir: &Path, chat_id: &str, docs: &[Entry]) -> io::Result<()> {
     let path = record_at(data_dir, chat_id);
     fs::create_dir_all(path.parent().expect("a file in agent/docs"))?;
-    let json = serde_json::to_string_pretty(&docs).map_err(io::Error::other)?;
-    crate::write_atomic(&path, &json, true)?;
-    Ok(index)
+    let json = serde_json::to_string_pretty(docs).map_err(io::Error::other)?;
+    crate::write_atomic(&path, &json, true)
 }
 
 /// Every entry of every chat's source record.

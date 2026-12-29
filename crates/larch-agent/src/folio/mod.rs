@@ -306,7 +306,14 @@ pub fn store(
         && !unscanned(entry)
         && let Ok(opened) = source::open(data, index, entry, stop)
     {
-        return Ok(Some(opened.doc));
+        // Read alone at attach, it was named without the folder that tells it from another file.
+        if entry.name != name {
+            source::rename(data, chat, &here, name).map_err(io)?;
+        }
+        return Ok(Some(Doc {
+            name: name.into(),
+            ..opened.doc
+        }));
     }
     // Touched, or copied back, with the same bytes: the pictures' text it was read with is still
     // its own, and the OCR cache gives it again by the hash.
@@ -1371,6 +1378,45 @@ mod tests {
         assert_eq!(at("c2", "b.md", &b).letter(), "A");
         // The text is in the extract cache, with no form feed in it.
         assert_eq!(at("c1", "a.md", &a).text, "alpha\n");
+    }
+
+    /// The app reads each file at attach by itself, under its bare name; two of one name are shown
+    /// under their folders once both are attached, and the record, which later turns open, says so.
+    #[test]
+    fn two_files_of_one_name_read_alone_at_attach_get_their_own_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ["2024", "2025"].map(|year| {
+            let folder = dir.path().join(year);
+            fs::create_dir(&folder).unwrap();
+            let file = folder.join("lease.md");
+            fs::write(&file, format!("The rent of {year}.\n")).unwrap();
+            fs::canonicalize(file).unwrap()
+        });
+        let ctx = |allowed: &[PathBuf]| ToolCtx {
+            allowed: allowed.to_vec(),
+            data_dir: dir.path().join("data"),
+            source: String::new(),
+        };
+        let stop = AtomicBool::new(false);
+        for file in &files {
+            prepare(&ctx(std::slice::from_ref(file)), "c", &stop, &|_| {}).unwrap();
+        }
+        let named = |allowed: &[PathBuf]| {
+            let docs = load(&ctx(allowed), "c", &stop).unwrap().0.unwrap();
+            (docs.into_iter())
+                .map(|d| (d.letter(), d.name))
+                .collect::<Vec<_>>()
+        };
+        let both = [
+            ("A".to_owned(), "2024/lease.md".to_owned()),
+            ("B".to_owned(), "2025/lease.md".to_owned()),
+        ];
+        assert_eq!(named(&files), both);
+        let record = source::load(&dir.path().join("data"), "c").unwrap();
+        let recorded: Vec<_> = record.into_iter().map(|e| (e.letter, e.name)).collect();
+        assert_eq!(recorded, both);
+        // Alone again, it needs no folder.
+        assert_eq!(named(&files[1..]), [("B".into(), "lease.md".into())]);
     }
 
     #[test]
