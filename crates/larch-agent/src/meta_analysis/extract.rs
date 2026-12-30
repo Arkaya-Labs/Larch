@@ -38,7 +38,9 @@ pub enum SpreadType {
     #[serde(rename = "CV")]
     Cv,
     /// A confidence interval of each arm's own mean, as printed ("0.60–0.94"); code makes the SD
-    /// (`convert::sd_from_ci`). Asked for only with `run::ci_spreads`.
+    /// (`convert::sd_from_ci`). Asked for only with `run::ci_spreads`; a model may still write it
+    /// unasked (no answer format), and without the switch such a row gets no SD
+    /// (`run::converted` refuses it), so off is as before.
     #[serde(rename = "CI")]
     Ci,
     /// The paper prints no spread.
@@ -451,33 +453,45 @@ pub fn interval(value: &str) -> Option<(&str, &str)> {
         let num = r"[-\u{2212}+]?(?:\d+(?:\.\d+)?|\.\d+)";
         let dash = r"\u{2013}|\u{2014}|\u{2012}|\bto\b|,|;|-";
         Regex::new(&format!(
-            r"^\s*[(\[]?\s*({num})\s*(?:{dash})\s*({num})\s*[)\]]?\s*$"
+            r"^\s*[(\[]?\s*({num})\s*({dash})\s*({num})\s*[)\]]?\s*$"
         ))
         .expect("a valid pattern")
     });
+    static THOUSANDS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\d{3}(?:\.\d+)?$").expect("a valid pattern"));
     let c = RANGE.captures(value)?;
-    Some((c.get(1)?.as_str(), c.get(2)?.as_str()))
+    let upper = c.get(3)?.as_str();
+    // "1,234" and "4,520.5" are one number with a thousands comma, not two ends.
+    if &c[2] == "," && THOUSANDS.is_match(upper) {
+        return None;
+    }
+    Some((c.get(1)?.as_str(), upper))
+}
+
+/// The receipt of a confidence interval ("0.60–0.94"): it holds when both its ends do, and the
+/// first end that fails says why. A value that is no interval is checked as one number.
+pub fn interval_receipt(c: &Cited, doc: &Doc, cannot_check: &[bool]) -> Receipt {
+    let Some((lower, upper)) = interval(&c.value) else {
+        return receipt(c, doc, cannot_check);
+    };
+    let end = |v: &str| {
+        let one = Cited {
+            value: v.to_owned(),
+            ..c.clone()
+        };
+        receipt(&one, doc, cannot_check)
+    };
+    let (a, b) = (end(lower), end(upper));
+    match a.passes() {
+        true => b,
+        false => a,
+    }
 }
 
 /// The receipt of one cited value in `doc`. `cannot_check` marks the pages (from 0) whose text
 /// cannot show numbers right; a value cited there is not checked. A p value may carry its sign
 /// ("<0.05"): the number after it is the value checked.
 pub fn receipt(c: &Cited, doc: &Doc, cannot_check: &[bool]) -> Receipt {
-    // An interval holds when both its ends do; the first end that fails says why.
-    if let Some((lower, upper)) = interval(&c.value) {
-        let end = |v: &str| {
-            let one = Cited {
-                value: v.to_owned(),
-                ..c.clone()
-            };
-            receipt(&one, doc, cannot_check)
-        };
-        let (a, b) = (end(lower), end(upper));
-        return match a.passes() {
-            true => b,
-            false => a,
-        };
-    }
     let number = c
         .value
         .trim()
@@ -794,6 +808,9 @@ pub fn check_row(row: &Row, doc: &Doc, cannot_check: &[bool]) -> Vec<Problem> {
         let Some(c) = c else { continue };
         let r = match (field, mark(&c.value)) {
             ("p_value", Some(m)) => mark_receipt(c, m, doc, cannot_check),
+            ("treatment_spread" | "control_spread", _) if row.spread_type == SpreadType::Ci => {
+                interval_receipt(c, doc, cannot_check)
+            }
             _ => receipt(c, doc, cannot_check),
         };
         match r {

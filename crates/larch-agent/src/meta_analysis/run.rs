@@ -971,6 +971,11 @@ pub struct Converted {
 // ponytail: LSD rows need the error df and no-spread rows a pooled CV (convert.rs has both); add
 // them when the crop dev set shows how many rows lack an SD
 pub fn converted(row: &Row) -> Result<Converted, &'static str> {
+    converted_as(row, ci_spreads())
+}
+
+/// [`converted`], with intervals read as spreads only when `ci` (`ci_spreads`).
+fn converted_as(row: &Row, ci: bool) -> Result<Converted, &'static str> {
     let (m1, sd1, n1, m2, sd2, n2, sd_from) = match row.spread_type {
         SpreadType::Sd | SpreadType::Se => {
             let (t, c) = arms(row).ok_or("a mean, spread or count is missing or not a number")?;
@@ -1006,6 +1011,9 @@ pub fn converted(row: &Row) -> Result<Converted, &'static str> {
                 .zip(c)
                 .ok_or("a mean, CV or count is missing or not a number")?;
             (m1, sd1, n1, m2, sd2, n2, "CV x mean")
+        }
+        SpreadType::Ci if !ci => {
+            return Err("intervals are read only with LARCH_META_CI=1");
         }
         SpreadType::Ci => {
             let num = |c: &Option<Cited>| {
@@ -1819,6 +1827,42 @@ mod tests {
         .unwrap()
     }
 
+    /// A thousands comma is no interval, and only a CI row's spreads are split into two ends.
+    #[test]
+    fn a_number_with_a_thousands_comma_is_one_value() {
+        use super::super::extract::{Receipt, interval, receipt};
+        assert_eq!(interval("1,234"), None);
+        assert_eq!(interval("4,520.5"), None);
+        assert_eq!(interval("1.2, 3.4"), Some(("1.2", "3.4")));
+        let doc = source::doc(
+            0,
+            "y.pdf",
+            "",
+            Rep::Pdf,
+            "Table 3. Yield\nNPK 1,234 kg/ha\n".into(),
+        );
+        let c = cited("1,234", 1, "NPK 1,234 kg/ha");
+        let c: Cited = serde_json::from_value(c).unwrap();
+        assert_eq!(receipt(&c, &doc, &[]), Receipt::Holds);
+        let p = Paper {
+            doc,
+            ..ci_paper("")
+        };
+        let mut row: Row = serde_json::from_value(row("1,234")).unwrap();
+        row.treatment_mean = Some(c.clone());
+        assert!(
+            !checks(&p, &row).iter().any(|x| matches!(
+                x,
+                Problem::Receipt {
+                    field: "treatment_mean",
+                    ..
+                }
+            )),
+            "{:?}",
+            checks(&p, &row)
+        );
+    }
+
     #[test]
     fn intervals_are_read_with_their_signs() {
         use super::super::extract::interval;
@@ -1845,13 +1889,15 @@ mod tests {
         let row = ci_row(None);
         let problems = checks(&p, &row);
         assert!(problems.is_empty(), "{problems:?}");
-        let c = converted(&row).unwrap();
+        let c = converted_as(&row, true).unwrap();
         assert!((c.treatment.1 - 1.367).abs() < 0.001, "{}", c.treatment.1);
         assert!((c.control.1 - 1.274).abs() < 0.001, "{}", c.control.1);
         assert_eq!(c.sd_from, "CI: sqrt(n) x width / 2t");
         // A 90% interval, as the note says, is narrower for the same SD.
-        let ninety = converted(&ci_row(Some("90% CI"))).unwrap();
+        let ninety = converted_as(&ci_row(Some("90% CI")), true).unwrap();
         assert!(ninety.treatment.1 > c.treatment.1);
+        // Without the switch a row the model calls "CI" unasked gets no SD.
+        assert!(converted_as(&row, false).is_err());
     }
 
     #[test]
