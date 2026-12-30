@@ -289,11 +289,16 @@ impl Receipt {
     }
 }
 
-/// Numbers as a page prints them: an optional minus sign, digits with optional thousands commas,
-/// and an optional decimal part (".05" counts).
+/// Numbers as a page prints them: an optional minus sign (a hyphen, the Unicode minus or an en
+/// dash, as `Printed::parse` reads them), digits with optional thousands commas, and an optional
+/// decimal part (".05" counts). An en dash between two numbers is a range ("0.60–0.94"); its
+/// second number then reads as negative, and `printed_in` matches a positive value to it, as it
+/// does a hyphen's.
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[-\u{2212}]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|[-\u{2212}]?\.\d+")
-        .expect("a valid pattern")
+    Regex::new(
+        r"[-\u{2212}\u{2013}]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|[-\u{2212}\u{2013}]?\.\d+",
+    )
+    .expect("a valid pattern")
 });
 
 /// The numbers in `text`, as printed.
@@ -1296,6 +1301,19 @@ mod tests {
         assert_eq!(r("5.42", 3, "Kelpak 5.42"), Receipt::NoSuchPage);
         assert_eq!(r("high", 2, "Kelpak"), Receipt::NotANumber);
         assert_eq!(r("<0.05", 2, "p = 0.23"), Receipt::NotInQuote);
+        // A minus set as an en dash, copied as printed or typed as a hyphen, holds, and the end
+        // of a range with an en dash still holds a positive value.
+        let mut d = doc();
+        d.text
+            .push_str("Subsidence \u{2013}0.38 (0.37) mm; CI 0.60\u{2013}0.94.\n");
+        d.pages[1].end = d.text.len();
+        let r = |v: &str, q: &str| receipt(&c(v, 2, q).unwrap(), &d, &[]);
+        assert_eq!(
+            r("\u{2013}0.38", "Subsidence \u{2013}0.38 (0.37)"),
+            Receipt::Holds
+        );
+        assert_eq!(r("-0.38", "Subsidence \u{2013}0.38 (0.37)"), Receipt::Holds);
+        assert_eq!(r("0.94", "CI 0.60\u{2013}0.94"), Receipt::Holds);
         // A page whose fonts may misprint numbers is not checked.
         assert_eq!(
             receipt(&c("6.10", 2, "x").unwrap(), &d, &[false, true]),
