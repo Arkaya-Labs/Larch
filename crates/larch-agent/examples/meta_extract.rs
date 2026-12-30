@@ -20,7 +20,7 @@
 //! usage: meta_extract <manifest.jsonl> --model <gguf> [--out <dir>] [--limit <papers>]
 //!        [--skip <papers>] [--part <name>] [--text pdf|clean] [--max-context <tokens>]
 //!        [--workers <n>] [--gpu] [--thinking <tokens>] [--set <knob=value>]... [--serve <url>]
-//!        [--seed <n>] [--tables] [--prompts-only] [--no-format]
+//!        [--seed <n>] [--tables] [--prompts-only] [--no-format] [--app-sizing]
 //!
 //! `--pair <audit.jsonl> <audit.jsonl>` loads no model: it takes the final rows of two finished
 //! runs as two readings of each paper (`run::two_readings`) and scores the first run's rows
@@ -43,6 +43,13 @@
 //! JSON answer with a ```` ```json ```` fence, the server's `response_format` holds the reply to
 //! `[` first, and m18 then answered `[]` for every crop paper (Mac, 28 Dec). The in-process
 //! grammar (`ask_docs::list_grammar`) allows the fence; revisit when the server's does.
+//!
+//! `--app-sizing` (with `--serve`) reads each paper as the app's tool reads it in process
+//! (`serve::extract_as_app`): a thinking reading's pages and thinking budget are the app's
+//! (`run::reading_pages`, `run::thinking_tokens`), and a paper that leaves no room to think is read
+//! with thinking off, sampled. Without it a thinking turn takes what the context leaves after its
+//! prompt, which at 32K is more than the app gives a long paper (Mac, 30 Dec). A run that measures
+//! what the app does uses it.
 //!
 //! A run with `--serve` or `--prompts-only` writes what the model reads for each paper to
 //! `<out>/prompts/<paper>.txt`; `--prompts-only` then stops, with no model loaded.
@@ -674,7 +681,8 @@ fn main() -> anyhow::Result<()> {
                  [--limit <papers>] [--skip <papers>] [--part <name>] [--text pdf|clean] \
                  [--max-context <tokens>] [--workers <n>] [--gpu] [--thinking <tokens>] \
                  [--set <knob=value>]... [--serve <url>] [--seed <n>] [--tables] \
-                 [--prompts-only] [--no-format] [--pair <audit.jsonl> <audit.jsonl>] [--gaps]";
+                 [--prompts-only] [--no-format] [--app-sizing] \
+                 [--pair <audit.jsonl> <audit.jsonl>] [--gaps]";
     let manifest = PathBuf::from(args.next().context(usage)?);
     let (mut model, mut out) = (None::<PathBuf>, PathBuf::from("meta-extract-out"));
     let (mut limit, mut skip, mut part) = (usize::MAX, 0, None::<String>);
@@ -688,6 +696,7 @@ fn main() -> anyhow::Result<()> {
     let mut prompts_only = false;
     let mut gaps = false;
     let mut format = true;
+    let mut app_sizing = false;
     let mut pair = None::<(PathBuf, PathBuf)>;
     while let Some(a) = args.next() {
         let mut value = || args.next().context(usage);
@@ -708,6 +717,7 @@ fn main() -> anyhow::Result<()> {
             "--prompts-only" => prompts_only = true,
             "--gaps" => gaps = true,
             "--no-format" => format = false,
+            "--app-sizing" => app_sizing = true,
             "--pair" => {
                 let first = PathBuf::from(value()?);
                 pair = Some((first, PathBuf::from(value()?)));
@@ -847,9 +857,18 @@ fn main() -> anyhow::Result<()> {
         let count = |text: &str| tokenizer.encode(text, false).len();
         let dir = out.join("prompts");
         fs::create_dir_all(&dir)?;
-        let pages = run::page_tokens(max_context, count(run::system()) as u32, 0);
+        let system = count(run::system()) as u32;
+        let pages = match app_sizing {
+            true => run::reading_pages(max_context, system, thinking),
+            false => run::page_tokens(max_context, system, 0),
+        };
         for p in &papers {
             let (prompt, _) = run::prompt(p, pages, &count);
+            if app_sizing {
+                let n = count(&prompt) as u32;
+                let budget = run::thinking_tokens(max_context, system, n, thinking);
+                eprintln!("{}: prompt {n} tokens, thinking {budget}", p.doc.name);
+            }
             fs::write(dir.join(format!("{}.txt", p.doc.name)), prompt)?;
         }
         if prompts_only {
@@ -869,8 +888,12 @@ fn main() -> anyhow::Result<()> {
                 _ => Sampling::Thinking(seed),
             };
             for p in &papers {
-                let (x, stats) =
-                    serve::extract(url, p, max_context, (sampling, format, true), &count);
+                let (x, stats) = match app_sizing {
+                    true => {
+                        serve::extract_as_app(url, p, max_context, (thinking, seed, format), &count)
+                    }
+                    false => serve::extract(url, p, max_context, (sampling, format, true), &count),
+                };
                 if let Some(e) = &x.error {
                     eprintln!("{}: {e}", x.paper);
                 }

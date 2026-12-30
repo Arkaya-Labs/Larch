@@ -202,6 +202,43 @@ pub fn extract(
     )
 }
 
+/// `paper` read over `url` as the app reads it in process (`run::extract`), for a run that
+/// measures what the app does: pages from `run::reading_pages`, and a reading with `thinking` on
+/// has turns of at most `run::thinking_tokens` plus an answer, or is read with thinking off,
+/// sampled with `seed`, where the pages leave no room to think. At 32K a long paper leaves none,
+/// though `extract` gives its thinking turn what is left of the context (about 13,500 tokens on
+/// the crop papers). The server takes no thinking budget, so a turn that thinks past it eats into
+/// its answer, where the app closes the thinking at the budget and still answers.
+pub fn extract_as_app(
+    url: &str,
+    paper: &Paper,
+    ctx: u32,
+    (thinking, seed, format): (u32, u64, bool),
+    count: &dyn Fn(&str) -> usize,
+) -> (Extracted, Vec<TurnStat>) {
+    let system = count(run::system()) as u32;
+    let pages = run::reading_pages(ctx, system, thinking);
+    let (prompt, cut) = run::prompt(paper, pages, count);
+    let budget = run::thinking_tokens(ctx, system, count(&prompt) as u32, thinking);
+    let sampling = match (thinking, budget) {
+        (0, _) => Sampling::Greedy,
+        (_, 0) => Sampling::Plain(seed),
+        _ => Sampling::Thinking(seed),
+    };
+    let most = budget + run::answer_tokens(ctx);
+    let mut x = extract_turns(
+        url,
+        paper,
+        (prompt, cut),
+        ctx,
+        (sampling, format, true),
+        most,
+        count,
+    );
+    x.0.thinking = budget;
+    x
+}
+
 /// `extract` with the paper's user turn given (`prompt`, and whether pages were left out of it):
 /// the extra reading of what the readings missed (`gaps::prompt`) reads this way.
 pub fn extract_prompt(
@@ -210,6 +247,27 @@ pub fn extract_prompt(
     (prompt, cut): (String, bool),
     ctx: u32,
     (sampling, format, feedback): (Sampling, bool, bool),
+    count: &dyn Fn(&str) -> usize,
+) -> (Extracted, Vec<TurnStat>) {
+    extract_turns(
+        url,
+        paper,
+        (prompt, cut),
+        ctx,
+        (sampling, format, feedback),
+        THINK_TURN_TOKENS,
+        count,
+    )
+}
+
+/// `extract_prompt` with a thinking turn's tokens at most `think_most` (thinking and answer).
+fn extract_turns(
+    url: &str,
+    paper: &Paper,
+    (prompt, cut): (String, bool),
+    ctx: u32,
+    (sampling, format, feedback): (Sampling, bool, bool),
+    think_most: u32,
     count: &dyn Fn(&str) -> usize,
 ) -> (Extracted, Vec<TurnStat>) {
     let answer = run::answer_tokens(ctx);
@@ -225,7 +283,7 @@ pub fn extract_prompt(
         let used: usize = (messages.iter())
             .map(|m| count(m["content"].as_str().unwrap_or("")) + 8)
             .sum();
-        THINK_TURN_TOKENS.min(ctx.saturating_sub(used as u32 + 512))
+        think_most.min(ctx.saturating_sub(used as u32 + 512))
     };
     let (mut answers, mut stats, mut error) = (Vec::new(), Vec::new(), None);
     match turn(url, &messages, (sampling, format), max(&messages), count) {

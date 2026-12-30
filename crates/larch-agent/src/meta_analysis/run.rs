@@ -198,6 +198,37 @@ pub fn page_tokens(ctx: u32, system: u32, thinking: u32) -> u32 {
     ctx.saturating_sub(system + 2 * (answer_tokens(ctx) + thinking) + FEEDBACK_TOKENS)
 }
 
+/// Whether a reading that thinks keeps its thinking budget in a context bigger than
+/// `MIN_CONTEXT`, its pages taking only what that budget leaves (`reading_pages`):
+/// `LARCH_META_THINK_ROOM=1`. Without it a paper's pages fill any context, so a long paper is read
+/// with thinking off at 64K as at 32K (Mac, 30 Dec: the crop papers' prompts took 32K to 39K
+/// tokens at 64K). Off by default until the app's thinking reading at 32K and 64K is measured on
+/// the development papers.
+pub fn think_room() -> bool {
+    std::env::var("LARCH_META_THINK_ROOM").is_ok_and(|v| v == "1")
+}
+
+/// The tokens a paper's pages may take in a reading that thinks up to `thinking` tokens in a
+/// context of `ctx`: `page_tokens(ctx, system, 0)`, as in the measured runs; with `think_room`,
+/// what is left after that budget, but never fewer than a `MIN_CONTEXT` reading's pages. So at
+/// 32K nothing changes, and at 64K a long paper gets about 22K tokens of pages (32K gives 16K)
+/// and about its full thinking budget (the prompt's own words take a few hundred of it).
+pub fn reading_pages(ctx: u32, system: u32, thinking: u32) -> u32 {
+    reading_pages_as(ctx, system, thinking, think_room())
+}
+
+/// [`reading_pages`], with the thinking budget kept only when `room` (`think_room`).
+fn reading_pages_as(ctx: u32, system: u32, thinking: u32, room: bool) -> u32 {
+    let all = page_tokens(ctx, system, 0);
+    match room && thinking > 0 {
+        false => all,
+        true => {
+            let floor = page_tokens(MIN_CONTEXT, system, 0).min(all);
+            all.saturating_sub(thinking + CLOSE_TOKENS).max(floor)
+        }
+    }
+}
+
 /// The fewest tokens worth thinking: with less room a paper is read with thinking off.
 pub const MIN_THINKING: u32 = 1_024;
 
@@ -680,9 +711,12 @@ pub fn extract(
     let ctx = larch.deployment().ctx_max;
     let count = |text: &str| larch.token_ids(text).len();
     let system = count(system()) as u32;
-    let prompts: Vec<_> = (papers.iter())
-        .map(|x| prompt(x, page_tokens(ctx, system, 0), &count))
-        .collect();
+    let thinks = match family {
+        Some(Family::Inkling) => 0,
+        _ => options.thinking,
+    };
+    let pages = reading_pages(ctx, system, thinks);
+    let prompts: Vec<_> = (papers.iter()).map(|x| prompt(x, pages, &count)).collect();
     extract_prompts(
         larch,
         workers,
@@ -1311,6 +1345,33 @@ mod tests {
         assert_eq!(thinking_tokens(ctx, system, 1_000, 0), 0);
         // A context that holds the most beside full pages gives it whole.
         assert_eq!(thinking_tokens(131_072, system, 60_000, 16_000), 16_000);
+    }
+
+    /// Without the switch a reading's pages fill the context, so a long paper thinks no more at
+    /// 64K than at 32K. With it, a 64K reading keeps its budget and still gets more pages than a
+    /// 32K one; at 32K, and with thinking off, nothing changes.
+    #[test]
+    fn a_bigger_context_keeps_the_thinking_budget_only_with_the_switch() {
+        let (system, most) = (300, 16_000);
+        let think = |ctx: u32, pages: u32| thinking_tokens(ctx, system, pages, most);
+        for ctx in [32_768, 65_536, 131_072] {
+            let all = page_tokens(ctx, system, 0);
+            assert_eq!(reading_pages_as(ctx, system, most, false), all);
+            assert_eq!(reading_pages_as(ctx, system, 0, true), all);
+        }
+        assert_eq!(think(65_536, page_tokens(65_536, system, 0)), 0);
+        assert_eq!(
+            reading_pages_as(32_768, system, most, true),
+            page_tokens(32_768, system, 0)
+        );
+        let pages = reading_pages_as(65_536, system, most, true);
+        assert!(pages > page_tokens(MIN_CONTEXT, system, 0), "{pages}");
+        assert_eq!(think(65_536, pages), most);
+        // Between the two, the pages never fall below a 32K reading's.
+        assert_eq!(
+            reading_pages_as(40_000, system, most, true),
+            page_tokens(MIN_CONTEXT, system, 0)
+        );
     }
 
     #[test]
