@@ -1178,8 +1178,9 @@ impl SqliteStore {
     }
 }
 
-/// The schedule `run_id` is an occurrence of when its runs go one at a time; None for other runs.
-fn serial_schedule(tx: &Connection, run_id: &str) -> Result<Option<String>, String> {
+/// The schedule `run_id` is an occurrence of, and what it does with runs that overlap; None for
+/// other runs.
+fn schedule_of(tx: &Connection, run_id: &str) -> Result<Option<(String, Overlap)>, String> {
     let row: Option<(String, String)> = tx
         .query_row(
             "SELECT o.schedule_id,s.policy FROM occurrences o JOIN schedules s ON s.id=o.schedule_id WHERE o.run_id=?1",
@@ -1192,13 +1193,13 @@ fn serial_schedule(tx: &Connection, run_id: &str) -> Result<Option<String>, Stri
         return Ok(None);
     };
     let policy: Policy = serde_json::from_str(&policy).map_err(db_error)?;
-    Ok(policy.overlap.serial().then_some(schedule_id))
+    Ok(Some((schedule_id, policy.overlap)))
 }
 /// Queued and buffered occurrences run one at a time: refuse an attempt while another occurrence
 /// of the same schedule goes first, one already under way before any that waits, the oldest first
 /// among equals. Other runs pass.
 pub(crate) fn ensure_occurrence_turn(tx: &Connection, run_id: &str) -> Result<(), String> {
-    let Some(schedule_id) = serial_schedule(tx, run_id)? else {
+    let Some((schedule_id, _)) = schedule_of(tx, run_id)?.filter(|(_, o)| o.serial()) else {
         return Ok(());
     };
     let runs = unfinished_occurrences(tx, &schedule_id)?;
@@ -1210,9 +1211,11 @@ pub(crate) fn ensure_occurrence_turn(tx: &Connection, run_id: &str) -> Result<()
     Err("another occurrence of this schedule is still unfinished and goes first".into())
 }
 /// A parked run lost its turn, so a later occurrence may be under way when the user retries it:
-/// refuse the retry until that one ends, or the two would run side by side.
+/// refuse the retry until that one ends, or the two would run side by side, which only
+/// [`Overlap::Parallel`] allows.
 pub(crate) fn ensure_retry_turn(tx: &Connection, run_id: &str) -> Result<(), String> {
-    let Some(schedule_id) = serial_schedule(tx, run_id)? else {
+    let side_by_side = |o: Overlap| matches!(o, Overlap::Parallel { .. });
+    let Some((schedule_id, _)) = schedule_of(tx, run_id)?.filter(|(_, o)| !side_by_side(*o)) else {
         return Ok(());
     };
     let runs = unfinished_occurrences(tx, &schedule_id)?;

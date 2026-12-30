@@ -884,7 +884,6 @@ fn reply_bytes(reply: &Response) -> serde_json::Result<Vec<u8>> {
     ))))
 }
 
-/// 32 random bytes as hex: the service token, and on Windows the pipe's unguessable name.
 /// Settles, as one that did not happen, each effect an earlier start left unresolved that `driver`
 /// says only read. A run with an unresolved effect can be neither resumed nor deleted, and nobody
 /// can look up whether a page was read. Its run stays as it was: the user retries it.
@@ -916,6 +915,7 @@ fn settle_reads(actor: &ActorHandle, driver: &dyn crate::execution::Driver) -> R
     }
     Ok(())
 }
+/// 32 random bytes as hex: the service token, and on Windows the pipe's unguessable name.
 fn random_hex() -> Result<String, String> {
     let mut random = [0u8; 32];
     getrandom::fill(&mut random).map_err(|e| e.to_string())?;
