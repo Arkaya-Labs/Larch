@@ -670,6 +670,7 @@ pub fn pdf_text(bytes: &[u8]) -> Result<String, String> {
         if doc.is_encrypted() && doc.encryption_state.is_none() {
             doc.decrypt("")?;
         }
+        list_widths(&mut doc);
         let mut out = String::new();
         for n in doc.get_pages().into_keys() {
             let mut page = String::new();
@@ -690,6 +691,61 @@ pub fn pdf_text(bytes: &[u8]) -> Result<String, String> {
         Ok(Ok(text)) => Ok(text),
         Ok(Err(e)) => Err(format!("the PDF could not be read: {e}")),
         Err(_) => Err("the PDF could not be read: its reader failed on this file".into()),
+    }
+}
+
+/// The most widths `list_widths` writes for a file: four fonts that hold every character code.
+const LISTED_WIDTHS: usize = 4 << 16;
+
+/// Writes the widths that `doc`'s fonts give a run of characters ("48 57 556": 48 to 57 are each
+/// 556 wide) as the list that says the same ("48 [556 556 ...]"). pdf-extract 0.12.1 passes over a
+/// run, so its characters had the font's default width. Where that is 0, a space came after each
+/// that ended a string: NVIDIA's 10-K read "up 1 14%" and "Ta b le o f C o n ten ts".
+// ponytail: goes when pdf-extract reads runs itself (`PdfCIDFont::new` in its lib.rs).
+fn list_widths(doc: &mut pdf_extract::Document) {
+    use pdf_extract::Object;
+    let mut left = LISTED_WIDTHS;
+    let fonts: Vec<_> = (doc.objects.iter())
+        .filter_map(|(&id, o)| Some((id, o.as_dict().ok()?.get(b"W").ok()?)))
+        .map(|(id, widths)| widths.as_reference().unwrap_or(id))
+        .collect();
+    for id in fonts {
+        let widths = match doc.objects.get_mut(&id) {
+            Some(Object::Dictionary(font)) => font.get_mut(b"W").ok(),
+            own => own,
+        };
+        if let Some(Object::Array(widths)) = widths
+            && let Some(listed) = listed(widths, &mut left)
+        {
+            *widths = listed;
+        }
+    }
+}
+
+/// `widths`, a font's, with each run as a list (`list_widths`); none when it is not such an array,
+/// or its runs hold more characters than `left`, which counts them off.
+fn listed(
+    mut widths: &[pdf_extract::Object],
+    left: &mut usize,
+) -> Option<Vec<pdf_extract::Object>> {
+    use pdf_extract::Object;
+    let mut out = Vec::new();
+    loop {
+        widths = match widths {
+            [] => return Some(out),
+            [first, list @ Object::Array(_), rest @ ..] => {
+                out.extend([first.clone(), list.clone()]);
+                rest
+            }
+            [first, last, width, rest @ ..] => {
+                let run = first.as_i64().ok()?..=last.as_i64().ok()?;
+                let long = usize::try_from(run.end().checked_sub(*run.start())?).ok()? + 1;
+                *left = left.checked_sub(long)?;
+                out.extend([first.clone(), Object::Array(vec![width.clone(); long])]);
+                rest
+            }
+            _ => return None,
+        };
     }
 }
 
@@ -2189,6 +2245,78 @@ mod tests {
         );
     }
 
+    /// The PDF file of `objects`, numbered from 1, whose first is its catalog.
+    fn file(objects: &[String]) -> Vec<u8> {
+        let mut file = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objects.iter().enumerate() {
+            offsets.push(file.len());
+            file.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).bytes());
+        }
+        let (xref, size) = (file.len(), objects.len() + 1);
+        file.extend(format!("xref\n0 {size}\n0000000000 65535 f \n").bytes());
+        for o in offsets {
+            file.extend(format!("{o:010} 00000 n \n").bytes());
+        }
+        file.extend(
+            format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").bytes(),
+        );
+        file
+    }
+
+    /// As NVIDIA's 10-K does it: a font whose default width is 0 gives its digits' and letters'
+    /// widths as runs, and each string has its place. It read "up 1 14%" with pdf-extract alone.
+    #[test]
+    fn letters_whose_widths_are_a_run_get_no_space_between_them() {
+        let hex = |text: &str| -> String { text.bytes().map(|b| format!("{b:04x}")).collect() };
+        let shown = |text: &str, wide: f64| format!("<{}> Tj {wide} 0 Td", hex(text));
+        // At size 10: a digit is 5.56 wide, a letter 5, a space 2.78, "%" 8.89.
+        let stream = [
+            "BT /F1 10 Tf 72 720 Td".to_owned(),
+            shown("up 1", 18.34),
+            shown("14% ", 22.79),
+            shown("to", 10.0),
+            shown("tal", 17.78),
+            shown("sales", 25.0),
+            "ET".to_owned(),
+        ]
+        .join(" ");
+        let to_unicode = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+             1 begincodespacerange <0000> <ffff> endcodespacerange \
+             1 beginbfrange <0020> <007e> <0020> endbfrange endcmap end end";
+        let stream_of = |s: &str| format!("<< /Length {} >>\nstream\n{s}\nendstream", s.len());
+        let pdf = |widths: &str, rest: &[String]| {
+            let mut objects = vec![
+                "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+                 /Resources << /Font << /F1 5 0 R >> >> >>"
+                    .to_owned(),
+                stream_of(&stream),
+                "<< /Type /Font /Subtype /Type0 /BaseFont /ArialMT /Encoding /Identity-H \
+                 /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>"
+                    .to_owned(),
+                format!(
+                    "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ArialMT /DW 0 /W {widths} \
+                     /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> \
+                     /FontDescriptor 8 0 R >>"
+                ),
+                stream_of(to_unicode),
+                "<< /Type /FontDescriptor /FontName /ArialMT /Flags 4 >>".to_owned(),
+            ];
+            objects.extend_from_slice(rest);
+            pdf_text(&file(&objects)).unwrap()
+        };
+        let runs = "[32 [278] 37 37 889 48 57 556 97 122 500]";
+        let read = pdf(runs, &[]);
+        assert!(read.contains("up 114% total sales"), "{read:?}");
+        // The widths may be an object of their own.
+        assert_eq!(pdf("9 0 R", &[runs.to_owned()]), read);
+        // Runs that name far more letters than a font has stay as they are, and the text reads.
+        let many = format!("[{}]", "0 65535 500 ".repeat(5));
+        assert!(pdf(&many, &[]).contains("sales"));
+    }
+
     /// An AES-256 (R6) file with an empty user password, as manuals ship: the load decrypts it,
     /// and its text reads once, not decrypted twice into an error.
     #[test]
@@ -2209,20 +2337,7 @@ mod tests {
                 stream.len()
             ),
         ];
-        let mut plain = b"%PDF-1.7\n".to_vec();
-        let mut offsets = Vec::new();
-        for (i, o) in objects.iter().enumerate() {
-            offsets.push(plain.len());
-            plain.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).bytes());
-        }
-        let xref = plain.len();
-        plain.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
-        for o in offsets {
-            plain.extend(format!("{o:010} 00000 n \n").bytes());
-        }
-        plain.extend(
-            format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").bytes(),
-        );
+        let plain = file(&objects);
         let mut doc = Document::load_mem(&plain).unwrap();
         let filter: Arc<dyn CryptFilter> = Arc::new(Aes256CryptFilter);
         let state = EncryptionState::try_from(EncryptionVersion::V5 {

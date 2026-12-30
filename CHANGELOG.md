@@ -25,6 +25,8 @@ Fixes for 0.1.5, and:
   show, and are written once more when a check fails. When that fails too, a line under an answer from
   documents says what Larch could not find in them.
 - It reads Word files (`.docx`), attached or in a folder.
+- Where `pdftotext` is not installed, some PDFs read with spaces inside words and numbers, "1 14%" for "114%". They read
+  right now; one that Larch read before does once its file changes.
 - Two attached files of the same name show with their folders, so an answer says which one it used.
 - "I start a new job on 5 January", told in December, is remembered for next January, not the one that is long past.
 - A scanned PDF too long to read whole is answered from the text read from its pages. It used to be
