@@ -112,15 +112,21 @@ a value from before the treatment began.
 - measure is what the two means are: \"mean\", each arm's value as measured; \"adjusted mean\"; \
 \"change\", each arm's change from baseline; \"percent\", a percent of or over the control or the \
 baseline; \"median\"; or \"other\". Copy each arm's measured mean when the paper prints it, \
-and another measure only when it does not. A rate or share that each arm has on its own, printed \
+and another measure only when it does not: when a table gives both an arm's score at the time \
+point and its change from baseline, copy the score. A question about an outcome's improvement \
+or effect asks for that outcome; it asks for changes only when it says change from baseline. A rate or share that each arm has on its own, printed \
 in percent (germination, disease incidence, a share of participants), is that arm's \"mean\" with \
 unit \"%\"; \"percent\" is only a value stated relative to the control or the baseline.
 - spread_type is what the paper calls both arms' spread values, as said in the table's note or \
 headers, the figure's legend or the statistics section: \"SD\", \"SE\" (also SEM or standard error), \
-\"LSD\", \"CV\" (in percent) or \"none\", in double quotes. A ± alone does not say which.
+\"LSD\", \"CV\" (in percent) or \"none\", in double quotes. A ± or a value in parentheses \
+alone does not say which: when nothing in the paper names it, give \"none\", never a guess.
 - treatment_n and control_n are the replicates, plots or participants behind each arm's mean, as \
 the paper's statistics used them (blocks or replicates of a field trial; participants analysed \
-in each arm). null when the paper gives only a total for several arms.
+in each arm). When the paper gives both the number randomised and the number that completed, \
+take the number behind the means you copied: the completers, unless the paper says those means \
+are of everyone randomised (intention to treat). null when the paper gives only a total for \
+several arms.
 - p_value is the p value the paper prints for this comparison (such as \"0.03\" or \"<0.05\"), or \
 its stars or \"ns\". Letters after means (a, b, ab) mark each arm, not a p value: keep them in the \
 means' quotes, and give null for p_value when the paper prints no p, stars or ns for the \
@@ -158,8 +164,8 @@ static WITH_CI: LazyLock<[String; 2]> = LazyLock::new(|| {
         1,
     );
     let pick = SYSTEM_PICK.replacen(
-        "A ± alone does not say which.",
-        &format!("A ± alone does not say which. Also{CI_RULE}"),
+        "give \"none\", never a guess.",
+        &format!("give \"none\", never a guess. Also{CI_RULE}"),
         1,
     );
     [plain, pick]
@@ -1659,6 +1665,17 @@ mod tests {
     }
 
     #[test]
+    fn the_picking_rules_name_each_choice_seen_on_the_dev_papers() {
+        // m18 with pick took a table's change from baseline (and its unlabelled spreads as SD)
+        // beside the week-52 scores for a question about improvement, and the 25 randomised per
+        // arm beside the 12 and 16 completers behind the means (Mac, pick-r1b, 30 Dec).
+        let listed = SYSTEM_PICK.replace('\n', " ");
+        assert!(listed.contains("its change from baseline, copy the score"));
+        assert!(listed.contains("when nothing in the paper names it, give \"none\""));
+        assert!(listed.contains("the completers, unless the paper says those means"));
+    }
+
+    #[test]
     fn an_arms_own_rate_in_percent_is_its_mean() {
         // m18 with the measure rule read "rate rose from 11.5% to 13.6%" as a percent of the
         // control and left both means empty (Mac, pick-r1, PMC3195393 row 1, 30 Dec).
@@ -2039,6 +2056,6 @@ mod tests {
             assert!(with.len() > base.len() + CI_RULE.len() - 8);
         }
         assert!(WITH_CI[0].contains("\"CV\" (in percent), \"CI\" or \"none\""));
-        assert!(WITH_CI[1].contains("A ± alone does not say which. Also \"CI\" when"));
+        assert!(WITH_CI[1].contains("never a guess. Also \"CI\" when"));
     }
 }
