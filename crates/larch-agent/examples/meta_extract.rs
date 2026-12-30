@@ -828,6 +828,8 @@ fn report(
             let model = |rows: &[Row]| -> Vec<Effect> {
                 (rows.iter())
                     .filter_map(|r| run::converted(r).ok())
+                    // A row of changes, percents or medians gives no response ratio.
+                    .filter(|c| c.lnrr.is_some())
                     .filter_map(|c| {
                         let ((m1, sd1, n1), (m2, sd2, n2)) = (c.treatment, c.control);
                         lnrr(Arms {
