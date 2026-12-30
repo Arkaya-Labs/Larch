@@ -508,7 +508,8 @@ pub enum Problem {
         field: &'static str,
     },
     /// Soft: the value is quoted from a table cell that two PDF readers read differently
-    /// (`folio::cells::Second::Differs`), so a person should look at the cell.
+    /// (`folio::cells::Second::Differs`), or put under different rows or headers
+    /// (`Second::Elsewhere`), so a person should look at the cell.
     ReadersDiffer {
         /// The field.
         field: &'static str,
@@ -516,7 +517,8 @@ pub enum Problem {
         cell: String,
         /// The cell's text as the prompt showed it (Docling's).
         text: String,
-        /// The other reader's text.
+        /// The other reader's text, or "<text> under <row label / header>" when it puts the same
+        /// text under other labels.
         other: String,
     },
     /// Soft: a second reading of the paper gave this value otherwise (`other`, "none" when it gave
@@ -793,16 +795,21 @@ pub fn two_readers(row: &Row, cells: &[PdfCell]) -> Vec<Problem> {
                 && n(4).is_none_or(|col| cell.id.col == col)
                 && printed_in(value, &cell.text)
         });
-        if let (Some(cell), None) = (holding.next(), holding.next())
-            && let Second::Differs(other) = &cell.second
-        {
-            out.push(Problem::ReadersDiffer {
-                field,
-                cell: cell.id.to_string(),
-                text: cell.text.clone(),
-                other: other.clone(),
-            });
-        }
+        let Some(cell) = holding.next().filter(|_| holding.next().is_none()) else {
+            continue;
+        };
+        let other = match &cell.second {
+            Second::Differs(other) => other.clone(),
+            // The same value, which the other reader puts under another row or header.
+            Second::Elsewhere(at) => format!("{} under {at}", cell.text),
+            Second::Same | Second::Unread => continue,
+        };
+        out.push(Problem::ReadersDiffer {
+            field,
+            cell: cell.id.to_string(),
+            text: cell.text.clone(),
+            other,
+        });
     }
     out
 }
@@ -1390,5 +1397,22 @@ mod tests {
         assert!(two_readers(&r, &cells).is_empty());
         r.treatment_mean = c("5.42", 2, "[p9.t0.r1] Kelpak | 5.42");
         assert!(two_readers(&r, &cells).is_empty());
+        // The other reader puts the same value under another row: flagged with where.
+        let moved = [cell(
+            0,
+            "4.87 \u{b1} 0.28 b",
+            Second::Elsewhere("Kelpak / Grain yield".into()),
+        )];
+        r.control_mean = c("4.87", 2, "[p2.t0.r0] Control | 4.87 \u{b1} 0.28 b");
+        r.treatment_mean = c("5.42", 2, "Kelpak 5.42");
+        assert_eq!(
+            two_readers(&r, &moved),
+            vec![Problem::ReadersDiffer {
+                field: "control_mean",
+                cell: "p2.t0.r0.c1".into(),
+                text: "4.87 \u{b1} 0.28 b".into(),
+                other: "4.87 \u{b1} 0.28 b under Kelpak / Grain yield".into(),
+            }]
+        );
     }
 }

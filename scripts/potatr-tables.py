@@ -15,10 +15,11 @@ the models into <data dir>/potatr. Nothing here downloads.
 
 import argparse
 import json
+import math
 import os
 import sys
 
-VERSION = "1"
+VERSION = "3"
 WEIGHTS = "POTATR-v1.1-Pub.safetensors"
 CONFIG = "potatr_v1.json"
 # The page picture's scale: 144 dpi. POTATR resizes the longest side to 1,000 pixels itself.
@@ -28,7 +29,10 @@ SCALE = 2.0
 def words(page, scale):
     """The page's words as POTATR reads them: text, box in picture pixels, and line and word
     numbers that put them in reading order. PDFium gives characters in page space before the
-    page's turn (/Rotate); each box is turned and scaled to the rendered picture's."""
+    page's turn (/Rotate); each box is turned and scaled to the rendered picture's. A box is the
+    font's full height, not the glyph's: with tight glyph boxes POTATR read a row of column
+    headers as one cell (30 Dec 2026). Text that runs up or down the picture, a sideways table on
+    a page not turned, is grouped along its own direction."""
     left, bottom, right, top = page.get_cropbox()
     w0, h0 = right - left, top - bottom
     turn = page.get_rotation() % 360
@@ -43,8 +47,19 @@ def words(page, scale):
             return h0 - v, w0 - u
         return u, h0 - v
 
+    import pypdfium2.raw as pdfium_c
+
     text = page.get_textpage()
-    out, word, line = [], None, 0
+    out, word, line, along = [], None, 0, False
+
+    def same_word(wb, box, up):
+        # Across: boxes side by side on one line. Up or down: one above the other in one column.
+        a, b = (1, 0) if up else (0, 1)
+        small = max(min(wb[b + 2] - wb[b], box[b + 2] - box[b]), 1.0)
+        large = max(wb[b + 2] - wb[b], box[b + 2] - box[b], 1.0)
+        overlap = min(wb[b + 2], box[b + 2]) - max(wb[b], box[b])
+        gap = max(box[a] - wb[a + 2], wb[a] - box[a + 2], 0.0)
+        return overlap > small / 2 and gap <= large / 3
 
     def close():
         nonlocal word
@@ -61,16 +76,20 @@ def words(page, scale):
         if not ch or ch.isspace():
             close()
             continue
-        l, b, r, t = text.get_charbox(i)
+        # PDFium's mark for a hyphen at the end of a line.
+        ch = "-" if ch == "\ufffe" else ch
+        l, b, r, t = text.get_charbox(i, loose=True)
         (x0, y0), (x1, y1) = place(l, b), place(r, t)
         box = [min(x0, x1) * scale, min(y0, y1) * scale, max(x0, x1) * scale, max(y0, y1) * scale]
-        if word is not None:
-            wb = word["bbox"]
-            height = max(wb[3] - wb[1], box[3] - box[1], 1.0)
-            # A gap of more than a third of the letters' height, or a jump off the line, ends a word.
-            across = box[0] - wb[2] > height / 3 or wb[0] - box[2] > height / 3
-            if across or abs((box[1] + box[3]) - (wb[1] + wb[3])) / 2 > height / 2:
-                close()
+        # The character's angle, counterclockwise in radians; below 0 when PDFium has none.
+        angle = max(pdfium_c.FPDFText_GetCharAngle(text.raw, i), 0.0)
+        quarter = round(math.degrees(angle) / 90)
+        up = (quarter + turn // 90) % 2 == 1
+        # A gap of more than a third of the letters' height, a jump off the line, or a turn ends
+        # a word.
+        if word is not None and (up != along or not same_word(word["bbox"], box, up)):
+            close()
+        along = up
         if word is None:
             word = {"text": "", "bbox": box, "block_num": 0, "line_num": line, "span_num": len(out)}
         word["text"] += ch

@@ -13,6 +13,7 @@
 //! `Second::Differs` and `Second::Unread` are both a value only Docling vouches for.
 
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt, fs,
     path::Path,
@@ -71,6 +72,10 @@ pub enum Second {
     Same,
     /// Other text, as printed: the two readers disagree.
     Differs(String),
+    /// The same text in the same place, but under another row label or other headers, as
+    /// "row label / header / header": the two readers disagree on what the value is of. Most of
+    /// Docling's mistakes are of this kind, a table's rows or headers read wrong.
+    Elsewhere(String),
     /// No single value under that row label and those headers, or the table was read once, or
     /// the same text with a character no font maps (U+FFFD or private use), which the second
     /// reader read from the same text layer and so cannot vouch for: "1.23\u{fffd}" for "1.23*".
@@ -256,7 +261,7 @@ pub fn read(
             for (page, reader, grid) in all {
                 let mut t = add(page, reader, grid);
                 if let (Reader::Docling, Some(grids)) = (reader, theirs.get(&page)) {
-                    second(&mut t.cells, grids);
+                    second(&mut t.cells, grids, second_reader == Reader::Potatr);
                 }
                 tables.push(t);
             }
@@ -428,11 +433,19 @@ fn cells_of(grid: &Grid, page: usize, index: usize) -> Vec<PdfCell> {
     out
 }
 
-/// `cells` with how Larch's own reader read each, from `own`, its tables on the same page: the
-/// one that holds most of their values. A cell's value there is the one under a matching row
-/// label and every header over its column (else the lowest one); a label and headers that recur
-/// in a table ("Control" in two groups) pair the k-th with the k-th when both have as many.
-fn second(cells: &mut [PdfCell], own: &[Grid]) {
+/// `cells` with how the second reader read each, from `own`, its tables on the same page: the
+/// one that holds most of their values. With `by_place`, a cell is compared first with the one in
+/// its place there (`places`), row label and headers too. Any other cell takes the value under a
+/// matching row label and every header over its column (else the lowest one); a label and headers
+/// that recur in a table ("Control" in two groups) pair the k-th with the k-th when both have as
+/// many.
+///
+/// Only POTATR is paired by place: on 58 open-access crop papers (30 Dec 2026), it then flagged
+/// 38 and 46% of Docling's wrong cells, against 12 and 4% by label, and 4 and 5% of its right
+/// ones; `Second::Same` covered 50 and 61% of the cells, 98.8 and 99.2% right. Indra's labels and
+/// headers, read from the picture, differ from Docling's too often: by place it flagged 9 to 13%
+/// of Docling's right cells. Revisit with a better OCR reader.
+fn second(cells: &mut [PdfCell], own: &[Grid], by_place: bool) {
     let want: HashSet<String> = cells.iter().map(|c| value(&c.text)).collect();
     let theirs = (own.iter())
         .map(|g| cells_of(g, 0, 0))
@@ -457,8 +470,12 @@ fn second(cells: &mut [PdfCell], own: &[Grid]) {
     for c in cells.iter() {
         *total.entry(key(c)).or_default() += 1;
     }
+    let placed = match by_place {
+        true => places(cells, &theirs),
+        false => vec![None; cells.len()],
+    };
     let mut seen: HashMap<_, usize> = HashMap::new();
-    for c in cells.iter_mut() {
+    for (c, place) in cells.iter_mut().zip(placed) {
         let k = key(c);
         let (row, heads) = &k;
         let joined = |o: &PdfCell| o.header.iter().map(|h| label_key(h)).collect::<String>();
@@ -486,6 +503,10 @@ fn second(cells: &mut [PdfCell], own: &[Grid]) {
             _ => None,
         };
         *i += 1;
+        if let Some(o) = place.map(|k| &theirs[k]) {
+            c.second = at_place(c, o);
+            continue;
+        }
         c.second = match pick {
             None => Second::Unread,
             Some(t) if value(t) == value(&c.text) && unmapped(&c.text) => Second::Unread,
@@ -508,6 +529,97 @@ fn label_key(s: &str) -> String {
 fn same_label(a: &str, b: &str) -> bool {
     a == b
         || (a.chars().count().min(b.chars().count()) >= 4 && (a.starts_with(b) || b.starts_with(a)))
+}
+
+/// Each of `cells`' place among `theirs`, the other reader's cells of the same table, by index:
+/// rows matched by the values they share (two at least, and half the row's), then columns by the
+/// values of matched rows (half the column's). None where the row or column has no match or the
+/// place there is blank. A place does not hang on the labels and headers, which are what Docling
+/// most often reads wrong (30 Dec 2026).
+fn places(cells: &[PdfCell], theirs: &[PdfCell]) -> Vec<Option<usize>> {
+    let mine: Vec<String> = cells.iter().map(|c| value(&c.text)).collect();
+    let other: Vec<String> = theirs.iter().map(|c| value(&c.text)).collect();
+    let rows_of = |cs: &[PdfCell], vs: &[String]| {
+        let mut rows: BTreeMap<usize, HashMap<String, usize>> = BTreeMap::new();
+        for (c, v) in cs.iter().zip(vs) {
+            *rows
+                .entry(c.id.row)
+                .or_default()
+                .entry(v.clone())
+                .or_default() += 1;
+        }
+        rows
+    };
+    let (my_rows, their_rows) = (rows_of(cells, &mine), rows_of(theirs, &other));
+    let shared = |a: &HashMap<String, usize>, b: &HashMap<String, usize>| -> usize {
+        (a.iter())
+            .map(|(v, n)| (*n).min(b.get(v).copied().unwrap_or(0)))
+            .sum()
+    };
+    let row_of: HashMap<usize, usize> = (my_rows.iter())
+        .filter_map(|(&i, vs)| {
+            let (j, n) = (their_rows.iter())
+                .map(|(&j, ws)| (j, shared(vs, ws)))
+                .max_by_key(|&(j, n)| (n, Reverse(j.abs_diff(i))))?;
+            (n >= 2 && 2 * n >= vs.values().sum::<usize>()).then_some((i, j))
+        })
+        .collect();
+    let at: HashMap<(usize, usize), usize> = (theirs.iter().enumerate())
+        .map(|(k, o)| ((o.id.row, o.id.col), k))
+        .collect();
+    let mut votes: BTreeMap<usize, BTreeMap<usize, usize>> = BTreeMap::new();
+    let mut count: HashMap<usize, usize> = HashMap::new();
+    for (c, v) in cells.iter().zip(&mine) {
+        let Some(&j) = row_of.get(&c.id.row) else {
+            continue;
+        };
+        *count.entry(c.id.col).or_default() += 1;
+        let same = (theirs.iter().zip(&other)).filter(|(o, w)| o.id.row == j && *w == v);
+        for (o, _) in same {
+            *votes
+                .entry(c.id.col)
+                .or_default()
+                .entry(o.id.col)
+                .or_default() += 1;
+        }
+    }
+    let col_of: HashMap<usize, usize> = (votes.iter())
+        .filter_map(|(&c, vs)| {
+            let (&k, &n) = vs.iter().max_by_key(|&(&k, &n)| (n, Reverse(k)))?;
+            (2 * n >= count[&c]).then_some((c, k))
+        })
+        .collect();
+    (cells.iter())
+        .map(|c| {
+            let place = (*row_of.get(&c.id.row)?, *col_of.get(&c.id.col)?);
+            at.get(&place).copied()
+        })
+        .collect()
+}
+
+/// How the other reader read `c`, from `o`, its cell in the same place.
+fn at_place(c: &PdfCell, o: &PdfCell) -> Second {
+    if value(&o.text) != value(&c.text) {
+        return Second::Differs(o.text.clone());
+    }
+    // A character no font maps says nothing: "S. rolfsii\u{fffd}1" is "S. rolfsii-1".
+    let key = |s: &str| -> String {
+        let mapped = s.chars().filter(|c| !unmapped(c.encode_utf8(&mut [0; 4])));
+        label_key(&mapped.collect::<String>())
+    };
+    let heads = |x: &PdfCell| x.header.iter().map(|h| key(h)).collect::<String>();
+    let (a, b) = (heads(c), heads(o));
+    let same_heads =
+        a == b || (!a.is_empty() && !b.is_empty() && (a.contains(&b) || b.contains(&a)));
+    if !same_heads || !same_label(&key(&c.row_label), &key(&o.row_label)) {
+        let mut at = vec![o.row_label.as_str()];
+        at.extend(o.header.iter().map(String::as_str));
+        return Second::Elsewhere(at.join(" / "));
+    }
+    match unmapped(&c.text) {
+        true => Second::Unread,
+        false => Second::Same,
+    }
 }
 
 /// Whether `s` has a character no font maps: U+FFFD, or one of Unicode's private use.
@@ -652,6 +764,69 @@ mod tests {
     }
 
     #[test]
+    fn cells_are_compared_in_their_place_with_their_labels_and_headers() {
+        // Docling lost the "ZD958" label of the first two rows and gave the next block's first
+        // row the label above. The other reader read the labels right, one header otherwise
+        // ("Grains"), one ("Weight (g)") longer, one with a glyph no font maps, and one value
+        // otherwise.
+        let docling = grid(
+            "Table 2. Yield.",
+            &[&[("Hybrid", 1), ("Ears", 1), ("Kernels", 1), ("Weight", 1)]],
+            &[
+                &["", "7.5 a", "444 b", "27.9 a"],
+                &["", "7.5 a", "476 a", "28.1 a"],
+                &["ZD958", "7.6 a", "490 a", "28.3 a"],
+                &["", "7.5 a", "435 c", "31.2 b"],
+                &["DH605", "7.6 a", "467 b", "30.8 b"],
+            ],
+        );
+        let theirs = grid(
+            "Table 2. Yield.",
+            &[&[
+                ("Hybrid", 1),
+                ("Ears\u{fffd}", 1),
+                ("Grains", 1),
+                ("Weight (g)", 1),
+            ]],
+            &[
+                &["ZD958", "7.5 a", "444 b", "27.9 a"],
+                &["", "7.5 a", "476 a", "28.1 a"],
+                &["", "7.6 a", "490 a", "28.3 a"],
+                &["DH605", "7.5 a", "435 c", "31.2 b"],
+                &["", "7.6 a", "467 b", "30.9 b"],
+            ],
+        );
+        let mut cells = cells_of(&docling, 6, 0);
+        second(&mut cells, &[theirs], true);
+        let at = |r: usize, c: usize| {
+            let cell = cells
+                .iter()
+                .find(|x| (x.id.row, x.id.col) == (r, c))
+                .unwrap();
+            cell.second.clone()
+        };
+        let moved = |s: &str| Second::Elsewhere(s.to_owned());
+        assert_eq!(at(0, 1), moved("ZD958 / Ears\u{fffd}"));
+        assert_eq!(at(1, 3), moved("ZD958 / Weight (g)"));
+        assert_eq!(at(2, 1), Second::Same);
+        assert_eq!(at(2, 3), Second::Same);
+        assert_eq!(at(2, 2), moved("ZD958 / Grains"));
+        assert_eq!(at(3, 1), moved("DH605 / Ears\u{fffd}"));
+        assert_eq!(at(4, 1), Second::Same);
+        assert_eq!(at(4, 3), Second::Differs("30.9 b".into()));
+        // A row that shares one value only, or a table that shares none, has no place: the labels
+        // pair it as before.
+        let one = grid(
+            "Table 2. Yield.",
+            &[&[("Hybrid", 1), ("Ears", 1), ("Kernels", 1), ("Weight", 1)]],
+            &[&["ZD958", "7.5 a", "9", "9"]],
+        );
+        let mut cells = cells_of(&docling, 6, 0);
+        second(&mut cells, &[one], true);
+        assert_eq!(cells[0].second, Second::Unread);
+    }
+
+    #[test]
     fn the_second_reader_agrees_differs_or_has_no_single_value() {
         let docling = grid(
             "Table 1. Yield.",
@@ -679,7 +854,7 @@ mod tests {
         );
         let other = grid("Table 2. Other.", &[&[("A", 1), ("B", 1)]], &[&["x", "1"]]);
         let mut cells = cells_of(&docling, 3, 0);
-        second(&mut cells, &[other, own]);
+        second(&mut cells, &[other, own], false);
         let got: Vec<(String, Second)> = (cells.iter())
             .map(|c| (format!("{} {}", c.row_label, c.text), c.second.clone()))
             .collect();
@@ -699,6 +874,7 @@ mod tests {
         second(
             &mut cells,
             &[grid("Table 9.", &[&[("A", 1), ("B", 1)]], &[&["x", "7"]])],
+            false,
         );
         assert!(cells.iter().all(|c| c.second == Second::Unread));
     }

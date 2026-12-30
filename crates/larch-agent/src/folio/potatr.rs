@@ -7,11 +7,12 @@
 //! On 58 open-access crop papers (30 Dec 2026; 15,256 answer-key cells, matched by the answer
 //! key's labels), Docling and POTATR read the same on 56% of the cells, 99.4% of them right;
 //! POTATR read otherwise on 51% and 71% of Docling's wrong cells (two sets of papers) and 1% of
-//! its right ones. Through `cells`' own pairing, which goes by Docling's row labels and headers,
-//! `Second::Same` covers 42 and 45% of the cells, 99.2 and 97.7% of them right (Indra: 30 and 31%,
-//! 99.7 and 99.2%), and `Second::Differs` 4 and 12% of Docling's wrong cells and 1% of its right
-//! ones (Indra: 3 and 19%, 5 and 2%): Docling's mistakes are mostly its rows or headers read
-//! wrong, where that pairing finds no cell to compare.
+//! its right ones. Docling's mistakes are mostly its rows or headers read wrong, so `cells` pairs
+//! POTATR's cells with Docling's by their place in the table, not by Docling's labels: then
+//! `Second::Same` covers 61 and 50% of the cells, 99.2 and 98.8% right, and `Second::Differs` or
+//! `Second::Elsewhere` flags 46 and 38% of Docling's wrong cells and 5 and 4% of its right ones.
+//! Indra, paired by label, covers 30 and 31% (99.7 and 99.2% right) and flags 3 and 19% of the
+//! wrong cells and 5 and 2% of the right ones. Most catches fall in a few tables of 5 and 6 papers.
 //!
 //! `scripts/install-table-readers.sh` installs POTATR's code into Docling's Python environment,
 //! and `scripts/potatr-tables.py` and the weights into `<data dir>/potatr/`. Nothing here

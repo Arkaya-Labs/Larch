@@ -27,8 +27,11 @@ before 1.0, a minor version can change interfaces and file formats.
   put in the middle of a merged block to every row of the block.
 - POTATR as the second table reader (preview, `LARCH_PDF_POTATR=1`, installed with
   `scripts/install-table-readers.sh --potatr`): Kensho's MIT page-table model reads each table a
-  second time in place of Indra's tiny models. On 58 open-access crop papers, Docling and POTATR
-  read the same on 42 to 45% of the table cells, against 30 to 31% with Indra.
+  second time in place of Indra's tiny models, and its cells are compared with Docling's in the
+  same place in the table, row label and headers too, so a value Docling put under the wrong row
+  or header is flagged for the meta-analysis checks. On 58 open-access crop papers, the two read
+  the same on 50 to 61% of the table cells (99% right), against 30 to 31% with Indra, and 38 to 46%
+  of Docling's wrong cells were flagged, against 3 to 19%.
 - A table value with a character no font maps ("1.23" and a broken glyph for "1.23*") is never one
   the two readers read the same: both took it from the same broken text.
 - Memory recall finds people by the roles other lines give them: "when is my sister's birthday?"
