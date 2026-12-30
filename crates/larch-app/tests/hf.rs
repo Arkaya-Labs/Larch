@@ -1768,9 +1768,15 @@ fn a_download_never_replaces_another_model_of_its_name() {
     let id = app.download_model("other/model", name, None).unwrap();
     assert!(matches!(end(&rx, &id), Event::DownloadFailed(_)));
     assert_eq!(fs::read(&at).unwrap(), old);
-    // The same repo's newer revision replaces it.
+    // So is a file of the user's own, put where one from this repo was.
     list("org/model", &new);
     app.hf_files("org/model").unwrap();
+    fs::write(&at, &mine).unwrap();
+    let id = app.download_model("org/model", name, None).unwrap();
+    assert!(matches!(end(&rx, &id), Event::DownloadFailed(_)));
+    assert_eq!(fs::read(&at).unwrap(), mine);
+    // The same repo's newer revision replaces the older one.
+    fs::write(&at, &old).unwrap();
     let id = app.download_model("org/model", name, None).unwrap();
     done(&rx, &id);
     assert_eq!(fs::read(&at).unwrap(), new);
