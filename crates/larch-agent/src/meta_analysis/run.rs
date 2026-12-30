@@ -18,11 +18,11 @@ use serde::Serialize;
 
 use super::{
     Printed, charts,
-    convert::sd_from_cv,
+    convert::{sd_from_ci, sd_from_cv},
     effect::{Arms, log_response_ratio},
     extract::{
-        Cited, Measure, Problem, Row, SpreadType, arms, better, check_row, feedback, flag, label,
-        named, pair_rows, readings_differ, row_schema, sd_of, two_readers,
+        Cited, Measure, Problem, Row, SpreadType, arms, better, check_row, ci_level, feedback,
+        flag, interval, label, named, pair_rows, readings_differ, row_schema, sd_of, two_readers,
     },
 };
 use crate::{
@@ -134,11 +134,42 @@ pub fn pick_values() -> bool {
     std::env::var("LARCH_META_PICK").is_ok_and(|v| v == "1")
 }
 
-/// The system prompt of this run's workers: `SYSTEM_PICK` when `pick_values`, else `SYSTEM`.
+/// Whether rows may give each arm's 95% confidence interval as its spread (`SpreadType::Ci`), for
+/// code to make the SD from: `LARCH_META_CI=1`. People computed SDs from intervals that the 35B
+/// left empty (PMC1574360 "0.77 (0.60–0.94)", SD 1.37; Mac, 30 Dec). Off by default until a 35B
+/// run on the development papers shows it recovers such SDs without wrong ones unflagged.
+pub fn ci_spreads() -> bool {
+    std::env::var("LARCH_META_CI").is_ok_and(|v| v == "1")
+}
+
+/// What `SYSTEM` says of intervals with `ci_spreads`.
+const CI_RULE: &str = " \"CI\" when each arm's value is printed with its own confidence interval, \
+such as \"0.77 (0.60–0.94)\": give the interval exactly as printed as that arm's spread, and say \
+its level in note if it is not 95%. A confidence interval of the difference between the arms is \
+not an arm's spread: give \"none\" for that.";
+
+/// `SYSTEM` and `SYSTEM_PICK` with the interval rule (`CI_RULE`) after their spread kinds.
+static WITH_CI: LazyLock<[String; 2]> = LazyLock::new(|| {
+    let plain = SYSTEM.replacen(
+        "\"CV\" (in percent) or \"none\", in double quotes.",
+        &format!("\"CV\" (in percent), \"CI\" or \"none\", in double quotes.{CI_RULE}"),
+        1,
+    );
+    let pick = SYSTEM_PICK.replacen(
+        "A ± alone does not say which.",
+        &format!("A ± alone does not say which. Also{CI_RULE}"),
+        1,
+    );
+    [plain, pick]
+});
+
+/// The system prompt of this run's workers: `SYSTEM_PICK` when `pick_values`, else `SYSTEM`,
+/// each with the interval rule when `ci_spreads`.
 pub fn system() -> &'static str {
-    match pick_values() {
-        true => SYSTEM_PICK,
-        false => SYSTEM,
+    match (pick_values(), ci_spreads()) {
+        (true, false) => SYSTEM_PICK,
+        (false, false) => SYSTEM,
+        (pick, true) => WITH_CI[usize::from(pick)].as_str(),
     }
 }
 
@@ -940,6 +971,11 @@ pub struct Converted {
 // ponytail: LSD rows need the error df and no-spread rows a pooled CV (convert.rs has both); add
 // them when the crop dev set shows how many rows lack an SD
 pub fn converted(row: &Row) -> Result<Converted, &'static str> {
+    converted_as(row, ci_spreads())
+}
+
+/// [`converted`], with intervals read as spreads only when `ci` (`ci_spreads`).
+fn converted_as(row: &Row, ci: bool) -> Result<Converted, &'static str> {
     let (m1, sd1, n1, m2, sd2, n2, sd_from) = match row.spread_type {
         SpreadType::Sd | SpreadType::Se => {
             let (t, c) = arms(row).ok_or("a mean, spread or count is missing or not a number")?;
@@ -975,6 +1011,34 @@ pub fn converted(row: &Row) -> Result<Converted, &'static str> {
                 .zip(c)
                 .ok_or("a mean, CV or count is missing or not a number")?;
             (m1, sd1, n1, m2, sd2, n2, "CV x mean")
+        }
+        SpreadType::Ci if !ci => {
+            return Err("intervals are read only with LARCH_META_CI=1");
+        }
+        SpreadType::Ci => {
+            let num = |c: &Option<Cited>| {
+                c.as_ref()
+                    .and_then(|c| Printed::parse(&c.value.trim().replace('\u{2212}', "-")))
+                    .map(|p| p.value)
+            };
+            let ends = |c: &Option<Cited>| {
+                let (a, b) = interval(&c.as_ref()?.value)?;
+                let end = |v: &str| Printed::parse(&v.replace('\u{2212}', "-")).map(|p| p.value);
+                Some((end(a)?, end(b)?))
+            };
+            let level = ci_level(row).unwrap_or(0.95);
+            let get = |m, s, n| -> Option<(f64, f64, f64)> {
+                let (m, (lo, hi), n) = (num(m)?, ends(s)?, num(n)?);
+                Some((m, sd_from_ci(lo, hi, n, level).ok()?, n))
+            };
+            let (t, c) = (
+                get(&row.treatment_mean, &row.treatment_spread, &row.treatment_n),
+                get(&row.control_mean, &row.control_spread, &row.control_n),
+            );
+            let ((m1, sd1, n1), (m2, sd2, n2)) = t
+                .zip(c)
+                .ok_or("a mean, interval or count is missing or not a number")?;
+            (m1, sd1, n1, m2, sd2, n2, "CI: sqrt(n) x width / 2t")
         }
         SpreadType::Lsd => return Err("the paper gives an LSD, which needs the error df"),
         SpreadType::None => return Err("the paper prints no spread"),
@@ -1729,5 +1793,177 @@ mod tests {
         joined.cells[0].row_label = "Shandaweel, Kelpak".into();
         assert!(table_lines(&joined).contains("[p2.t0.r0] Shandaweel, Kelpak | 5.42 a"));
         assert!(table_lines(&joined).contains("[p2.t0 columns] Grain yield\n"));
+    }
+
+    /// A trial that prints each arm's change with its 95% interval (PMC1574360's form).
+    fn ci_paper(note: &str) -> Paper {
+        let text = format!(
+            "Methods. 497 were randomised (251 intervention and 246 control).\u{c}Table 2. Change \
+             in saturated fat, mean (95% CI){note}.\nIntervention 0.77 (0.60\u{2013}0.94)\n\
+             Control 0.04 (\u{2212}0.12\u{2013}0.20)\n"
+        );
+        Paper {
+            doc: source::doc(0, "trial.pdf", "", Rep::Pdf, text),
+            cannot_check: vec![],
+            cells: vec![],
+            tables_note: None,
+            question: "Advice vs general advice: saturated fat.".into(),
+        }
+    }
+
+    fn ci_row(level_note: Option<&str>) -> Row {
+        serde_json::from_value(json!({
+            "treatment": "Advice", "control": "General advice", "outcome": "saturated fat",
+            "site": null, "year": null, "unit": "%", "spread_type": "CI",
+            "treatment_mean": cited("0.77", 2, "Intervention 0.77 (0.60\u{2013}0.94)"),
+            "treatment_spread": cited("0.60\u{2013}0.94", 2, "Intervention 0.77 (0.60\u{2013}0.94)"),
+            "treatment_n": cited("251", 1, "251 intervention"),
+            "control_mean": cited("0.04", 2, "Control 0.04 (\u{2212}0.12\u{2013}0.20)"),
+            "control_spread": cited("\u{2212}0.12\u{2013}0.20", 2, "Control 0.04 (\u{2212}0.12\u{2013}0.20)"),
+            "control_n": cited("246", 1, "246 control"),
+            "p_value": null,
+            "note": level_note
+        }))
+        .unwrap()
+    }
+
+    /// A thousands comma is no interval, and only a CI row's spreads are split into two ends.
+    #[test]
+    fn a_number_with_a_thousands_comma_is_one_value() {
+        use super::super::extract::{Receipt, interval, receipt};
+        assert_eq!(interval("1,234"), None);
+        assert_eq!(interval("4,520.5"), None);
+        assert_eq!(interval("1.2, 3.4"), Some(("1.2", "3.4")));
+        let doc = source::doc(
+            0,
+            "y.pdf",
+            "",
+            Rep::Pdf,
+            "Table 3. Yield\nNPK 1,234 kg/ha\n".into(),
+        );
+        let c = cited("1,234", 1, "NPK 1,234 kg/ha");
+        let c: Cited = serde_json::from_value(c).unwrap();
+        assert_eq!(receipt(&c, &doc, &[]), Receipt::Holds);
+        let p = Paper {
+            doc,
+            ..ci_paper("")
+        };
+        let mut row: Row = serde_json::from_value(row("1,234")).unwrap();
+        row.treatment_mean = Some(c.clone());
+        assert!(
+            !checks(&p, &row).iter().any(|x| matches!(
+                x,
+                Problem::Receipt {
+                    field: "treatment_mean",
+                    ..
+                }
+            )),
+            "{:?}",
+            checks(&p, &row)
+        );
+    }
+
+    #[test]
+    fn intervals_are_read_with_their_signs() {
+        use super::super::extract::interval;
+        assert_eq!(interval("0.60\u{2013}0.94"), Some(("0.60", "0.94")));
+        assert_eq!(interval("0.60 to 0.94"), Some(("0.60", "0.94")));
+        assert_eq!(
+            interval("(\u{2212}0.20, 0.10)"),
+            Some(("\u{2212}0.20", "0.10"))
+        );
+        assert_eq!(interval("-1.2--0.4"), Some(("-1.2", "-0.4")));
+        assert_eq!(
+            interval("\u{2212}0.20 to 0.10"),
+            Some(("\u{2212}0.20", "0.10"))
+        );
+        assert_eq!(interval("0.60"), None);
+        assert_eq!(interval("<0.05"), None);
+    }
+
+    /// The SD from a 95% interval over 251 people: √251 × 0.34 / (2 × t(0.975, 250)) = 1.37, the
+    /// SD people computed for PMC1574360.
+    #[test]
+    fn an_arm_s_interval_becomes_its_sd_by_code() {
+        let p = ci_paper("");
+        let row = ci_row(None);
+        let problems = checks(&p, &row);
+        assert!(problems.is_empty(), "{problems:?}");
+        let c = converted_as(&row, true).unwrap();
+        assert!((c.treatment.1 - 1.367).abs() < 0.001, "{}", c.treatment.1);
+        assert!((c.control.1 - 1.274).abs() < 0.001, "{}", c.control.1);
+        assert_eq!(c.sd_from, "CI: sqrt(n) x width / 2t");
+        // A 90% interval, as the note says, is narrower for the same SD.
+        let ninety = converted_as(&ci_row(Some("90% CI")), true).unwrap();
+        assert!(ninety.treatment.1 > c.treatment.1);
+        // Without the switch a row the model calls "CI" unasked gets no SD.
+        assert!(converted_as(&row, false).is_err());
+    }
+
+    #[test]
+    fn an_interval_needs_both_ends_printed_and_a_named_level() {
+        use super::super::extract::Receipt;
+        let p = ci_paper("");
+        let mut row = ci_row(None);
+        row.treatment_spread.as_mut().unwrap().value = "0.60\u{2013}0.95".into();
+        assert!(checks(&p, &row).iter().any(|x| matches!(
+            x,
+            Problem::Receipt {
+                field: "treatment_spread",
+                receipt: Receipt::NotInQuote,
+                ..
+            }
+        )));
+        // A page with no interval named, and no level, gets both soft flags; never a silent 95%.
+        let bare = Paper {
+            doc: source::doc(
+                0,
+                "t.pdf",
+                "",
+                Rep::Pdf,
+                "Methods. 251 intervention and 246 control.\u{c}Intervention 0.77 \
+                 (0.60\u{2013}0.94)\nControl 0.04 (\u{2212}0.12\u{2013}0.20)\n"
+                    .into(),
+            ),
+            ..ci_paper("")
+        };
+        let flags = checks(&bare, &ci_row(None));
+        assert!(flags.contains(&Problem::CiUnnamed { page: 2 }), "{flags:?}");
+        assert!(
+            flags.contains(&Problem::CiLevel {
+                page: 2,
+                found: vec![]
+            }),
+            "{flags:?}"
+        );
+        assert!(flags.iter().all(|f| !f.sure()));
+        // A page that prints two levels is asked about, unless the row's note names one.
+        let two = ci_paper("; 99% CI in the text");
+        assert!(
+            checks(&two, &ci_row(None))
+                .iter()
+                .any(|x| matches!(x, Problem::CiLevel { .. }))
+        );
+        assert!(checks(&two, &ci_row(Some("95% CI"))).is_empty());
+    }
+
+    /// Off by default: the prompt and the answer schema stay as measured.
+    #[test]
+    fn without_the_switch_no_interval_kind_is_offered() {
+        if ci_spreads() {
+            return;
+        }
+        assert!(!system().contains(CI_RULE.trim()));
+        assert!(!super::super::extract::spread_types().contains(&"CI"));
+    }
+
+    #[test]
+    fn the_interval_rule_goes_after_the_spread_kinds_of_both_prompts() {
+        for (with, base) in WITH_CI.iter().zip([SYSTEM, SYSTEM_PICK]) {
+            assert!(with.contains(CI_RULE.trim()), "{with}");
+            assert!(with.len() > base.len() + CI_RULE.len() - 8);
+        }
+        assert!(WITH_CI[0].contains("\"CV\" (in percent), \"CI\" or \"none\""));
+        assert!(WITH_CI[1].contains("A ± alone does not say which. Also \"CI\" when"));
     }
 }
