@@ -71,14 +71,52 @@ pub enum Measure {
 
 /// One value as the model copied it: as printed, the 1-based page it is on, and a short quote
 /// from that page that holds it (a table cell or row, or the sentence).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Cited {
     /// The value exactly as printed ("5.42", "<0.05").
     pub value: String,
-    /// The page, from 1, as a PDF viewer counts it.
+    /// The page, from 1, as a PDF viewer counts it; 0 when the model gave the value alone.
     pub page: u32,
     /// Words copied from the page that hold the value.
     pub quote: String,
+}
+
+/// A value may also come alone, as text or a number, with no page or quote: m18 wrote
+/// `"treatment_n": "456"` and `"p_value": "<0.001"` with thinking on, and two papers' whole lists
+/// could not be read (Mac, held-out run, 30 Dec). Such a value is kept with page 0 and no quote,
+/// so its receipt fails (`Receipt::NoSuchPage`) and the feedback asks for its page and quote.
+impl<'de> Deserialize<'de> for Cited {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        /// The form the instructions ask for.
+        #[derive(Deserialize)]
+        struct Form {
+            #[serde(deserialize_with = "text_or_number")]
+            value: Option<String>,
+            page: u32,
+            quote: String,
+        }
+        let alone = |value: String| Cited {
+            value,
+            page: 0,
+            quote: String::new(),
+        };
+        match Value::deserialize(d)? {
+            Value::String(s) => Ok(alone(s)),
+            Value::Number(n) => Ok(alone(n.to_string())),
+            form @ Value::Object(_) => {
+                let f = Form::deserialize(form).map_err(D::Error::custom)?;
+                let value = f.value.ok_or_else(|| D::Error::custom("a value of null"))?;
+                Ok(Cited {
+                    value,
+                    page: f.page,
+                    quote: f.quote,
+                })
+            }
+            other => Err(D::Error::custom(format!(
+                "invalid type: {other}, expected a value with its page and quote"
+            ))),
+        }
+    }
 }
 
 /// One comparison of a treatment with its control, as the model extracts it. A value the paper
@@ -794,6 +832,11 @@ fn line(problem: &Problem) -> Option<String> {
                 "{field} \"{value}\" is not printed on page {page}. Find the page that prints \
                  it and copy it from there, or give null if the paper does not report it."
             ),
+            Receipt::NoSuchPage if *page == 0 => format!(
+                "{field} \"{value}\" came alone. Give it as {{\"value\", \"page\", \"quote\"}}: \
+                 the page it is printed on and the words around it, or null if the paper does not \
+                 report it."
+            ),
             Receipt::NoSuchPage => format!(
                 "{field} \"{value}\": the paper has no page {page}. Give the page as a PDF \
                  viewer counts it, from 1."
@@ -1110,6 +1153,9 @@ pub fn flag(problem: &Problem) -> String {
                 Receipt::NotInQuote => "is not in its quote".to_owned(),
                 Receipt::OtherPage(p) => format!("is quoted from page {p}"),
                 Receipt::NotOnPage => "is not on its page".to_owned(),
+                Receipt::NoSuchPage if *page == 0 => {
+                    return format!("{field} {value} has no page or quote");
+                }
                 Receipt::NoSuchPage => "cites a page the paper does not have".to_owned(),
                 Receipt::NotANumber => "is not a number".to_owned(),
                 Receipt::OtherSign => "has the other sign than its quote".to_owned(),

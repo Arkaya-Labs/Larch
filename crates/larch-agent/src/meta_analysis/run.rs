@@ -1383,6 +1383,55 @@ mod tests {
         assert!(fb.contains("in the line \"spread_type\": none,"), "{fb}");
     }
 
+    /// A value given alone, as text or a number, is read with page 0 and kept, and the feedback
+    /// asks for its page and quote: `"treatment_n": "456"` and `"p_value": "<0.001"` lost two
+    /// papers' whole lists (Mac, held-out run, 30 Dec).
+    #[test]
+    fn a_value_given_alone_is_kept_and_asked_for_its_page() {
+        let mut r = row("5.42");
+        r["treatment_n"] = json!("4");
+        r["control_n"] = json!(4);
+        r["p_value"] = json!("<0.001");
+        let a = answer(&serde_json::to_string(&json!([r])).unwrap());
+        let rows = rows_of(&a).expect("the list is read");
+        let alone = |c: &Option<Cited>| {
+            c.as_ref()
+                .map(|c| (c.value.clone(), c.page, c.quote.clone()))
+        };
+        assert_eq!(
+            alone(&rows[0].treatment_n),
+            Some(("4".into(), 0, String::new()))
+        );
+        assert_eq!(
+            alone(&rows[0].control_n),
+            Some(("4".into(), 0, String::new()))
+        );
+        assert_eq!(
+            alone(&rows[0].p_value),
+            Some(("<0.001".into(), 0, String::new()))
+        );
+        // The values the row cites in full still hold.
+        assert_eq!(rows[0].treatment_mean.as_ref().map(|c| c.page), Some(2));
+        let fb = retry_for(&paper(), &a).expect("feedback");
+        assert!(fb.contains("treatment_n \"4\" came alone"), "{fb}");
+        assert!(fb.contains("p_value \"<0.001\" came alone"), "{fb}");
+        let flags: Vec<String> = checks(&paper(), &rows[0]).iter().map(flag).collect();
+        assert!(
+            flags.contains(&"control_n 4 has no page or quote".to_string()),
+            "{flags:?}"
+        );
+        // A value of null in the asked form, or a value of another type, is still unreadable.
+        for bad in [
+            json!({"value": null, "page": 2, "quote": "n = 4"}),
+            json!(true),
+        ] {
+            let mut r = row("5.42");
+            r["treatment_n"] = bad;
+            let a = answer(&serde_json::to_string(&json!([r])).unwrap());
+            assert!(rows_of(&a).is_err());
+        }
+    }
+
     /// Two readings pair their rows by label, flag each value they give otherwise, and keep the
     /// rows only one gave, flagged.
     #[test]
