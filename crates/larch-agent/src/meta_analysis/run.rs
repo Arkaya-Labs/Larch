@@ -162,8 +162,8 @@ static WITH_CI: LazyLock<[String; 2]> = LazyLock::new(|| {
         1,
     );
     let pick = SYSTEM_PICK.replacen(
-        "A ± alone does not say which.",
-        &format!("A ± alone does not say which. Also{CI_RULE}"),
+        "give \"none\", never a guess.",
+        &format!("give \"none\", never a guess. Also{CI_RULE}"),
         1,
     );
     [plain, pick]
@@ -2042,6 +2042,6 @@ mod tests {
             assert!(with.len() > base.len() + CI_RULE.len() - 8);
         }
         assert!(WITH_CI[0].contains("\"CV\" (in percent), \"CI\" or \"none\""));
-        assert!(WITH_CI[1].contains("A ± alone does not say which. Also \"CI\" when"));
+        assert!(WITH_CI[1].contains("never a guess. Also \"CI\" when"));
     }
 }
