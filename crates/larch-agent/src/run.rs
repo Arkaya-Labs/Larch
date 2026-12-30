@@ -529,12 +529,15 @@ impl<'a> Turn<'a> {
                 // A meta-analysis: only the user's words start it, so Rust makes the call, on the
                 // first folder attached.
                 if let Some(question) = agent.family.and(signals::meta_analysis(user)) {
+                    // A context too small is answered here, so the model never reads the papers
+                    // some other way, unchecked.
                     let fixed = match question.is_empty() {
-                        true => Some(META_HOW),
-                        false => agent.ctx.allowed.is_empty().then_some(META_NO_FOLDER),
+                        true => Some(META_HOW.into()),
+                        false if agent.ctx.allowed.is_empty() => Some(META_NO_FOLDER.into()),
+                        false => meta_analysis::too_small(agent.larch.deployment().ctx_max),
                     };
                     if let Some(text) = fixed {
-                        return Turn::fixed(agent, notices, user, text.into(), false);
+                        return Turn::fixed(agent, notices, user, text, false);
                     }
                     let args = serde_json::json!({ "question": question });
                     return Turn::call(agent, notices, user, meta_analysis::TOOL, args);

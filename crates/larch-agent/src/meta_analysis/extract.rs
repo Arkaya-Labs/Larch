@@ -146,7 +146,8 @@ pub struct Row {
     /// What the means are; `None` in rows from before it was asked for, read as `Measure::Mean`.
     #[serde(default)]
     pub measure: Option<Measure>,
-    /// What the spread values are.
+    /// What the spread values are; `null` reads as `none` (`spread_or_null`).
+    #[serde(deserialize_with = "spread_or_null")]
     pub spread_type: SpreadType,
     /// The treatment's mean.
     pub treatment_mean: Option<Cited>,
@@ -177,6 +178,15 @@ fn text_or_number<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::
             "invalid type: {other}, expected a string"
         ))),
     }
+}
+
+/// A spread type given as `null` is `none`: the prompt asks for null wherever the paper prints
+/// nothing, and m18 wrote `"spread_type": null` in both turns of two medical trials, so neither
+/// list could be read and 14 right values were lost (Mac, 35B on the 16 GB setup, 30 Dec). A
+/// spread type of none gives no SD, so this cannot make a value wrong. The key itself is still
+/// required.
+fn spread_or_null<'de, D: Deserializer<'de>>(d: D) -> Result<SpreadType, D::Error> {
+    Ok(Option::<SpreadType>::deserialize(d)?.unwrap_or(SpreadType::None))
 }
 
 /// The JSON schema of one row for this run's prompt (`run::pick_values`): what the model's

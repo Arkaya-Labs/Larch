@@ -571,19 +571,26 @@ fn summary(o: &Outcome) -> String {
     out
 }
 
-/// Refuses a model loaded with less context than `run::MIN_CONTEXT`: its readings would see only a
-/// few pages of each paper and give few rows or none, which reads as values the papers lack.
-fn context_fits(ctx_max: u32) -> Result<(), ToolError> {
-    match ctx_max >= run::MIN_CONTEXT {
-        true => Ok(()),
-        false => Err(ToolError::Invalid(format!(
-            "the model is loaded with a context of {ctx_max} tokens, and a meta-analysis needs at \
+/// Why a model loaded with a context of `ctx_max` cannot run a meta-analysis, if it cannot: under
+/// `run::MIN_CONTEXT` its readings would see only a few pages of each paper and give few rows or
+/// none, which reads as values the papers lack. The chat answers `/meta-analysis` with this text
+/// itself, so the model never gets a turn to read the papers some other way, unchecked (a 16 GB
+/// Mac at 12,288 did, 30 Dec).
+pub fn too_small(ctx_max: u32) -> Option<String> {
+    (ctx_max < run::MIN_CONTEXT).then(|| {
+        format!(
+            "The model is loaded with a context of {ctx_max} tokens, and a meta-analysis needs at \
              least {} so that each paper's results pages fit. Set Settings \u{203a} Advanced \
              \u{203a} Context window to {} or more, load the model again, and ask again.",
             run::MIN_CONTEXT,
             run::MIN_CONTEXT
-        ))),
-    }
+        )
+    })
+}
+
+/// `too_small` as the tool's error, for a run that does not come through the chat.
+fn context_fits(ctx_max: u32) -> Result<(), ToolError> {
+    too_small(ctx_max).map_or(Ok(()), |why| Err(ToolError::Invalid(why)))
 }
 
 #[cfg(test)]

@@ -5278,6 +5278,29 @@ fn a_meta_analysis_command_without_its_question_or_a_folder_says_what_it_needs()
     assert!(!larch_agent::CHAT_TOOLS.contains(&"meta_analysis"));
 }
 
+/// A model loaded with too small a context gets the setting to change, and no turn of its own: a
+/// 16 GB Mac at 12,288 read the papers itself after the tool refused, with no checks (30 Dec).
+#[test]
+fn a_meta_analysis_command_in_too_small_a_context_says_what_to_set() {
+    let fake = Fake::new(12288);
+    fs::create_dir_all(fake.files()).unwrap();
+    fs::write(fake.files().join("trial.txt"), "Table 2. Grain yield.\n").unwrap();
+    let mut agent = fake.agent();
+    let got = events(
+        agent
+            .turn("/meta-analysis Kelpak vs control: grain yield")
+            .unwrap(),
+    );
+    assert!(calls(&got).is_empty(), "{got:?}");
+    assert!(
+        text(&got).starts_with("The model is loaded with a context of 12288 tokens"),
+        "{got:?}"
+    );
+    assert!(text(&got).contains("Context window to 32768"), "{got:?}");
+    let log = fs::read_to_string(fake.data().join(format!("agent/log/{}.jsonl", today())));
+    assert!(!log.unwrap_or_default().contains(r#""kind":"turn""#));
+}
+
 /// The command reads each paper of the attached folder twice on the chat's engine, shows which
 /// reading it is on, and writes the report, the CSV and the audit into the data folder; its
 /// summary is the reply, with the files' paths.
