@@ -768,6 +768,25 @@ pub enum Problem {
         /// What else the table gives, as "Mean change from BL; % MCID".
         other: String,
     },
+    /// Soft: the row's note says the paper also gives another defensible value for it (a change
+    /// beside a score, an ITT n beside the completers'), as the picking prompt asks
+    /// (`run::SYSTEM_PICK`), so a reviewer decides which one the review takes. Where guidance
+    /// allows both (Cochrane Handbook ch. 6 and 10: final values or changes; ITT or available
+    /// cases), no rule can pick for every review.
+    AlsoGiven {
+        /// What the note says is also given.
+        what: String,
+    },
+}
+
+/// The note's "Also given: ..." part of `row`, if any, as a soft problem (`Problem::AlsoGiven`).
+pub fn also_given(row: &Row) -> Option<Problem> {
+    let note = row.note.as_deref()?;
+    let at = note.to_lowercase().find("also given:")?;
+    let what = note[at + "also given:".len()..].trim();
+    (!what.is_empty()).then(|| Problem::AlsoGiven {
+        what: what.to_owned(),
+    })
 }
 
 impl Problem {
@@ -786,6 +805,7 @@ impl Problem {
                 | Problem::CiUnnamed { .. }
                 | Problem::CiLevel { .. }
                 | Problem::OtherMeasure { .. }
+                | Problem::AlsoGiven { .. }
         )
     }
 }
@@ -1032,7 +1052,8 @@ fn line(problem: &Problem) -> Option<String> {
         | Problem::FromChart { .. }
         | Problem::CiUnnamed { .. }
         | Problem::CiLevel { .. }
-        | Problem::OtherMeasure { .. } => {
+        | Problem::OtherMeasure { .. }
+        | Problem::AlsoGiven { .. } => {
             return None;
         }
     })
@@ -1217,6 +1238,7 @@ fn key(problem: &Problem) -> (&'static str, Option<&'static str>) {
         Problem::CiUnnamed { .. } => ("ci_unnamed", None),
         Problem::CiLevel { .. } => ("ci_level", None),
         Problem::OtherMeasure { field, .. } => ("other_measure", Some(*field)),
+        Problem::AlsoGiven { .. } => ("also_given", None),
     }
 }
 
@@ -1313,6 +1335,9 @@ pub fn soft_note(problem: &Problem) -> Option<String> {
         Problem::OtherMeasure { field, other } => Some(format!(
             "{field}: the table also gives {other} for this arm: check which the question wants."
         )),
+        Problem::AlsoGiven { what } => Some(format!(
+            "The paper also gives {what}: check which value the review takes."
+        )),
         _ => None,
     }
 }
@@ -1360,7 +1385,8 @@ pub fn flag(problem: &Problem) -> String {
         | Problem::FromChart { .. }
         | Problem::CiUnnamed { .. }
         | Problem::CiLevel { .. }
-        | Problem::OtherMeasure { .. } => soft_note(problem).unwrap_or_default(),
+        | Problem::OtherMeasure { .. }
+        | Problem::AlsoGiven { .. } => soft_note(problem).unwrap_or_default(),
     }
 }
 
