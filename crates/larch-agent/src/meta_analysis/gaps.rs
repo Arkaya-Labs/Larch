@@ -25,7 +25,7 @@ use regex::Regex;
 use serde::Serialize;
 
 use super::{
-    Printed,
+    Printed, charts,
     extract::{Cited, Problem, Row, SpreadType, cited, pair_rows, printed_in, receipt},
     run::{self, Extracted, Paper},
 };
@@ -452,7 +452,14 @@ fn pages_for(doc: &Doc, gaps: &[Gap]) -> Vec<u32> {
         }
     }
     if gaps.iter().any(|g| matches!(g, Gap::NoRows { .. })) {
-        // No page to start from: every page, in order, as far as they fit.
+        // No page to start from: pages with chart lines (`charts`) first, since a paper with no
+        // rows may print its values only in a chart, then every page, in order, as far as they fit.
+        for (i, page) in doc.pages.iter().enumerate() {
+            let text = doc.text.get(page.start..page.end).unwrap_or("");
+            if charts::without_charts(text).len() != text.len() {
+                add(i as u32 + 1);
+            }
+        }
         (1..=doc.pages.len() as u32).for_each(&mut add);
     }
     if counts {
@@ -896,6 +903,19 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].treatment, "K2");
         assert!(problems[1].contains(&Problem::FoundLate { field: None }));
+    }
+
+    #[test]
+    fn a_paper_with_no_rows_reads_its_chart_pages_first() {
+        let p = paper(&[
+            "Intro",
+            "Methods: three replications",
+            "[p3.c0.0 chart] Values below were READ FROM A CHART (picture on page 3), not printed.\n\
+             [p3.c0.0.m0] 2016 | C: 248.3 ± 1.9\nFigure 1. Seed yield",
+            "Discussion",
+        ]);
+        let gaps = [Gap::NoRows { pages: Vec::new() }];
+        assert_eq!(pages_for(&p.doc, &gaps), vec![3, 1, 2, 4]);
     }
 
     #[test]
