@@ -21,8 +21,8 @@ use super::{
     convert::sd_from_cv,
     effect::{Arms, log_response_ratio},
     extract::{
-        Cited, Problem, Row, SpreadType, arms, better, check_row, feedback, flag, label, named,
-        pair_rows, readings_differ, row_schema, sd_of, two_readers,
+        Cited, Measure, Problem, Row, SpreadType, arms, better, check_row, feedback, flag, label,
+        named, pair_rows, readings_differ, row_schema, sd_of, two_readers,
     },
 };
 use crate::{
@@ -66,6 +66,79 @@ treatment_n and control_n are the replicates, plots or participants behind each 
 the p value the paper prints for this comparison (such as \"0.03\" or \"<0.05\"), or its stars or \
 \"ns\". Letters after means (a, b, ab) mark each arm, not a p value: keep them in the means' \
 quotes, and give null for p_value when the paper prints no p, stars or ns for the comparison.";
+
+/// `SYSTEM` with rules for picking each number (`pick_values`). Most wrong values in
+/// the runs so far were real numbers from the wrong place: another time point, measure, arm or
+/// spread (Mac, pair scores, 29 Dec), as in published LLM extractions of trials (baseline for
+/// endpoint, change for final value, arms pooled, completers for randomised; arXiv 2405.01686,
+/// ASPIRE in Res Synth Methods 2026). So the prompt says how to pick each number, has the row name
+/// its time point and measure before its numbers, and asks a model that thinks to map the paper
+/// first. The review's own question overrides these defaults. Off by default until a run on the
+/// 35B shows it moves values from wrong or missed to right (`LARCH_META_PICK=1` turns it on).
+pub const SYSTEM_PICK: &str = "You extract data for a meta-analysis from one paper. The user gives the \
+review's question and the paper's pages, each after a [Page N] line.
+
+Answer with a JSON list of rows, one row for each comparison of a treatment with its control that \
+the question asks for. Give a separate row for each outcome, site, year, dose and time point that \
+the paper reports separately. Answer [] when the paper reports none.
+
+If you think before answering, first find in the paper: each outcome it measured, each arm (every \
+treatment level and the control), each site, year and time point, the tables and figures that \
+hold their results, and what the paper says its spread values are. Then choose the rows.
+
+Each row is a JSON object with all of these keys, in this order: treatment, control, outcome, site, \
+year, unit, time_point, measure, spread_type, treatment_mean, treatment_spread, treatment_n, \
+control_mean, control_spread, control_n, p_value, note. treatment is the product with its dose and \
+method, control what it is compared with and outcome what was measured, as the paper names them; \
+site, year, unit, time_point and note are text or null. Each of the seven keys from treatment_mean \
+to p_value is null or an object {\"value\": \"5.40\", \"page\": 7, \"quote\": \"...\"}.
+
+For each number, give three things: value, the number exactly as the paper prints it, with all \
+its decimals (\"5.40\", not \"5.4\"); page, the N of the [Page N] line before it; and quote, a few \
+words copied exactly from that page around the number, such as its table row or its sentence.
+
+Use null for anything the paper does not print. Never compute, round or guess a value.
+
+How to pick each number, unless the question says otherwise:
+- The arms: treatment_mean is the arm the row's treatment names, and control_mean the arm \
+without it (untreated, water only, or the base rate every arm got), from the same site, year and \
+time point. Never average or pool arms, doses or sites.
+- time_point is when the values were measured, as the paper names it (\"at harvest\", \"60 days \
+after sowing\", \"week 12\"). Take the outcome where the paper reports it for the end of the trial \
+(at harvest for a yield), and give another row for each other time the paper reports it, never \
+a value from before the treatment began.
+- measure is what the two means are: \"mean\", each arm's value as measured; \"adjusted mean\"; \
+\"change\", each arm's change from baseline; \"percent\", a percent of or over the control or the \
+baseline; \"median\"; or \"other\". Copy each arm's measured mean when the paper prints it, \
+and another measure only when it does not.
+- spread_type is what the paper calls both arms' spread values, as said in the table's note or \
+headers, the figure's legend or the statistics section: \"SD\", \"SE\" (also SEM or standard error), \
+\"LSD\", \"CV\" (in percent) or \"none\", in double quotes. A ± alone does not say which.
+- treatment_n and control_n are the replicates, plots or participants behind each arm's mean, as \
+the paper's statistics used them (blocks or replicates of a field trial; participants analysed \
+in each arm). null when the paper gives only a total for several arms.
+- p_value is the p value the paper prints for this comparison (such as \"0.03\" or \"<0.05\"), or \
+its stars or \"ns\". Letters after means (a, b, ab) mark each arm, not a p value: keep them in the \
+means' quotes, and give null for p_value when the paper prints no p, stars or ns for the \
+comparison.
+- In note, say which choice you made when the paper offered more than one (two tables, two \
+time points, two kinds of spread).";
+
+/// Whether a run asks for each row's time point and measure and gives the rules for picking
+/// each number (`SYSTEM_PICK`, `extract::row_schema`): `LARCH_META_PICK=1`. Off by default, so
+/// one build runs both arms; revisit (make it the only prompt) once the 35B's runs on the
+/// development papers say which is better.
+pub fn pick_values() -> bool {
+    std::env::var("LARCH_META_PICK").is_ok_and(|v| v == "1")
+}
+
+/// The system prompt of this run's workers: `SYSTEM_PICK` when `pick_values`, else `SYSTEM`.
+pub fn system() -> &'static str {
+    match pick_values() {
+        true => SYSTEM_PICK,
+        false => SYSTEM,
+    }
+}
 
 /// The most tokens one answer takes: a row with its quotes is about 300 to 400, and a field
 /// trial can have two dozen. A smaller context gives a fifth of itself (`answer_tokens`).
@@ -539,7 +612,8 @@ pub fn extract(
     let answer = answer_tokens(ctx);
     let mut grammar = ask_docs::list_grammar(&row_schema())?;
     let count = |text: &str| larch.token_ids(text).len();
-    let system = count(SYSTEM) as u32;
+    let prompt_system = system();
+    let system = count(prompt_system) as u32;
     let (prompts, cuts): (Vec<_>, Vec<_>) = (papers.iter())
         .map(|x| prompt(x, page_tokens(ctx, system, 0), &count))
         .unzip();
@@ -583,8 +657,16 @@ pub fn extract(
             .then(|| retry_for(&papers[i], a))
             .flatten()
     };
-    let replies =
-        workers.run_helpers_indexed(larch, SYSTEM, &prompts, &tasks, &p, retry, |_, _| {}, stop);
+    let replies = workers.run_helpers_indexed(
+        larch,
+        prompt_system,
+        &prompts,
+        &tasks,
+        &p,
+        retry,
+        |_, _| {},
+        stop,
+    );
     Ok((papers.iter().zip(cuts).zip(replies))
         .map(|((paper, cut), (answers, error))| Extracted {
             thinking,
@@ -791,6 +873,13 @@ pub struct Converted {
 // ponytail: LSD rows need the error df and no-spread rows a pooled CV (convert.rs has both); add
 // them when the crop dev set shows how many rows lack an SD
 pub fn converted(row: &Row) -> Result<Converted, &'static str> {
+    match row.measure {
+        None | Some(Measure::Mean | Measure::Adjusted) => {}
+        Some(Measure::Change) => return Err("the means are changes from baseline"),
+        Some(Measure::Percent) => return Err("the values are percents, not each arm's mean"),
+        Some(Measure::Median) => return Err("the values are medians"),
+        Some(Measure::Other) => return Err("the values are not each arm's mean"),
+    }
     let (m1, sd1, n1, m2, sd2, n2, sd_from) = match row.spread_type {
         SpreadType::Sd | SpreadType::Se => {
             let (t, c) = arms(row).ok_or("a mean, spread or count is missing or not a number")?;
@@ -854,7 +943,8 @@ pub fn csv(papers: &[Extracted]) -> String {
     let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     let value = |c: &Option<Cited>| c.as_ref().map_or("", |c| c.value.as_str()).to_owned();
     let mut out = String::from(
-        "paper,treatment,control,outcome,site,year,unit,spread_type,treatment_mean,\
+        "paper,treatment,control,outcome,site,year,unit,time_point,measure,spread_type,\
+         treatment_mean,\
          treatment_spread,treatment_n,control_mean,control_spread,control_n,p_value,treatment_sd,\
          control_sd,sd_from,lnrr,lnrr_variance,flags,note,receipts\n",
     );
@@ -890,6 +980,13 @@ pub fn csv(papers: &[Extracted]) -> String {
                 row.site.clone().unwrap_or_default(),
                 row.year.clone().unwrap_or_default(),
                 row.unit.clone().unwrap_or_default(),
+                row.time_point.clone().unwrap_or_default(),
+                row.measure.map_or(String::new(), |m| {
+                    serde_json::to_value(m)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default()
+                }),
                 spread,
                 value(&row.treatment_mean),
                 value(&row.treatment_spread),
@@ -1241,12 +1338,14 @@ mod tests {
     /// treatment_spread_type, no control) and no row could be read (Mac, 28 Dec).
     #[test]
     fn the_instructions_list_every_key_of_a_row_in_its_order() {
-        let schema = row_schema();
-        let keys: Vec<&str> = (schema["required"].as_array().unwrap().iter())
-            .map(|k| k.as_str().unwrap())
-            .collect();
-        let listed = SYSTEM.replace('\n', " ");
-        assert!(listed.contains(&keys.join(", ")), "{listed}");
+        for (pick, system) in [(false, SYSTEM), (true, SYSTEM_PICK)] {
+            let schema = crate::meta_analysis::extract::row_schema_for(pick);
+            let keys: Vec<&str> = (schema["required"].as_array().unwrap().iter())
+                .map(|k| k.as_str().unwrap())
+                .collect();
+            let listed = system.replace('\n', " ");
+            assert!(listed.contains(&keys.join(", ")), "{listed}");
+        }
     }
 
     /// Field trials mark each arm's mean with letters (a, b, ab). Told only "p value or
@@ -1255,9 +1354,11 @@ mod tests {
     /// (Mac, arm C, 29 Dec). The letters stay in the means' quotes, where code can read them.
     #[test]
     fn the_instructions_keep_letters_out_of_p_value() {
-        let listed = SYSTEM.replace('\n', " ");
-        assert!(listed.contains("Letters after means (a, b, ab) mark each arm, not a p value"));
-        assert!(listed.contains("give null for p_value when the paper prints no p"));
+        for system in [SYSTEM, SYSTEM_PICK] {
+            let listed = system.replace('\n', " ");
+            assert!(listed.contains("Letters after means (a, b, ab) mark each arm, not a p value"));
+            assert!(listed.contains("give null for p_value when the paper prints no p"));
+        }
     }
 
     #[test]
@@ -1333,6 +1434,19 @@ mod tests {
         let mut lsd = r.clone();
         lsd.spread_type = SpreadType::Lsd;
         assert!(converted(&lsd).is_err());
+        // A change from baseline or a percent of the control is no arm's mean: it gives no
+        // response ratio. An adjusted mean does.
+        for (m, ok) in [
+            (Measure::Mean, true),
+            (Measure::Adjusted, true),
+            (Measure::Change, false),
+            (Measure::Percent, false),
+            (Measure::Median, false),
+        ] {
+            let mut x = r.clone();
+            x.measure = Some(m);
+            assert_eq!(converted(&x).is_ok(), ok, "{m:?}");
+        }
         let mut missing = r;
         missing.control_n = None;
         assert!(converted(&missing).is_err());
