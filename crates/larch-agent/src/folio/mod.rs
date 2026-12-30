@@ -28,6 +28,7 @@ pub mod indra;
 pub mod map;
 pub mod ocr;
 pub mod source;
+pub mod symbols;
 pub mod table;
 pub mod tools;
 pub mod visible;

@@ -15,7 +15,7 @@ use larch::bench::{hex, sha256};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use super::{Doc, Page, Rep, ocr};
+use super::{Doc, Page, Rep, ocr, symbols};
 use crate::{skills::read_papers, web::fetch};
 
 /// The extractors' version, in every extract cache key: a change to the text they give bumps it,
@@ -117,14 +117,21 @@ impl Stamp {
 }
 
 /// Where the extract cache keeps the text of `file` with `stamp`: `<data>/agent/extract/`, by a
-/// hash of its path, its stamp and `EXTRACTOR`, so a changed file or an older extractor misses.
+/// hash of its path, its stamp and `EXTRACTOR`, so a changed file or an older extractor misses,
+/// and whether its symbol fonts are repaired (`symbols::tag`).
 fn cached_at(data_dir: &Path, file: &Path, stamp: Stamp) -> PathBuf {
-    let key = format!(
+    let mut key = format!(
         "{}\0{}\0{}\0{EXTRACTOR}",
         file.display(),
         stamp.size,
         stamp.modified
     );
+    // Empty without the repair, so the texts cached before it are still found.
+    let tag = symbols::tag();
+    if !tag.is_empty() {
+        key.push('\0');
+        key.push_str(&tag);
+    }
     (data_dir.join("agent/extract")).join(format!("{}.txt", hex(&sha256(key.as_bytes()))))
 }
 
