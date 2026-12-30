@@ -26,7 +26,10 @@ use serde::Serialize;
 
 use super::{
     Printed, charts,
-    extract::{Cited, Problem, Row, cited, pair_rows, printed_in, receipt},
+    extract::{
+        Cited, Problem, Row, SpreadType, cited, interval_receipt, name, pair_rows, printed_in,
+        receipt,
+    },
     run::{self, Extracted, Paper},
 };
 use crate::folio::{
@@ -493,6 +496,24 @@ question asks for, and each named row again with its missing values. Leave out r
 does not ask for, and rows the list above does not name. Use null for a value the paper does not \
 print; never compute or guess one. Answer [] if the paper prints none of them.";
 
+/// Whether the extra reading is told that a group size printed once is each outcome's n
+/// (`TRIAL_COUNTS`), with `LARCH_META_GAP_N=1`. Off until a 35B run on the development papers
+/// shows it fills counts without wrong ones: on dev the model saw "12 soy / 16 placebo" and
+/// "251 intervention, 246 control" and still answered null, because no outcome table repeats them.
+pub fn trial_counts() -> bool {
+    std::env::var("LARCH_META_GAP_N").is_ok_and(|v| v == "1")
+}
+
+/// What the extra reading is told of counts with `trial_counts`.
+const TRIAL_COUNTS: &str = "An arm's n printed once for the whole paper, such as \"four \
+replicates per treatment\" in the methods or \"12 soy, 16 placebo\" in the results, is that arm's \
+n for every outcome, unless a table or the text gives another n for that outcome. When the paper \
+prints several counts for an arm, take, in this order: the n analysed for that outcome; the n that \
+completed the trial; the n randomised, only if the paper says it analysed everyone randomised. \
+Never take a baseline table's n when the paper reports dropouts. Quote where the count is printed, \
+and say in the note which count it is. A total for several arms together is not an arm's n: leave \
+it null.";
+
 /// The extra reading's user turn for `paper` and its `gaps`, within `tokens` as `count` counts
 /// them: the question, the pages the gaps need (`pages_for`, as many as fit, in page order), and
 /// the gaps. `None` when no page fits.
@@ -503,8 +524,12 @@ pub fn prompt(
     count: &dyn Fn(&str) -> usize,
 ) -> Option<String> {
     let doc = &paper.doc;
+    let counts = match trial_counts() {
+        true => format!(" {TRIAL_COUNTS}"),
+        false => String::new(),
+    };
     let head = format!(
-        "Question: {}\n\n{GAPS_HEAD}\n{}\n\n{GAPS_TAIL}\n\n",
+        "Question: {}\n\n{GAPS_HEAD}\n{}\n\n{GAPS_TAIL}{counts}\n\n",
         paper.question.trim(),
         gaps.iter().map(ask).collect::<Vec<_>>().join("\n")
     );
@@ -531,9 +556,16 @@ pub fn prompt(
     Some(format!("{head}{}", kept.into_values().collect::<String>()))
 }
 
-/// Keeps of `c` only a value whose receipt holds or is on its page.
-fn checked(c: Option<Cited>, paper: &Paper) -> Option<Cited> {
-    c.filter(|c| receipt(c, &paper.doc, &paper.cannot_check).passes())
+/// Keeps of `c`, the `field` of a row whose spreads are `spread`, only a value whose receipt holds
+/// or is on its page; a confidence interval's two ends are each checked (`interval_receipt`).
+fn checked(c: Option<Cited>, field: &str, spread: SpreadType, paper: &Paper) -> Option<Cited> {
+    let (doc, cc) = (&paper.doc, &paper.cannot_check[..]);
+    c.filter(|c| match field {
+        "treatment_spread" | "control_spread" if spread == SpreadType::Ci => {
+            interval_receipt(c, doc, cc).passes()
+        }
+        _ => receipt(c, doc, cc).passes(),
+    })
 }
 
 /// `extra`'s rows merged into `rows` (with their `problems`): a value an earlier row left empty is
@@ -551,14 +583,30 @@ pub fn merge(
     let (mut filled, mut added) = (0, 0);
     for (row, pair) in extra.iter().zip(pairs) {
         let mut row = row.clone();
-        for slot in slots(&mut row) {
-            *slot = checked(slot.take(), paper);
+        let spread = row.spread_type;
+        for (field, slot) in fields_mut(&mut row) {
+            *slot = checked(slot.take(), field, spread, paper);
         }
         match pair {
             Some(i) => {
                 let old = &mut rows[i];
                 let before = old.clone();
                 let mut late = Vec::new();
+                // Spreads are read with the kind that names them: a row with none takes the extra
+                // reading's kind with its spreads, and a row with one keeps it and takes no spread
+                // of another kind.
+                let has_spread = old.treatment_spread.is_some() || old.control_spread.is_some();
+                let new_spread = row.treatment_spread.is_some() || row.control_spread.is_some();
+                if new_spread && !has_spread {
+                    old.spread_type = row.spread_type;
+                } else if new_spread && old.spread_type != row.spread_type {
+                    late.push(Problem::ReadingsDiffer {
+                        field: "spread_type",
+                        other: format!("{} (extra reading)", name(row.spread_type)),
+                    });
+                    row.treatment_spread = None;
+                    row.control_spread = None;
+                }
                 for ((field, slot), new) in fields_mut(old).into_iter().zip(slots(&mut row)) {
                     match (slot.as_ref(), new.as_ref()) {
                         (None, Some(_)) => {
@@ -733,7 +781,6 @@ pub fn finish(
 
 #[cfg(test)]
 mod tests {
-    use super::super::extract::SpreadType;
     use super::*;
     use crate::folio::{Rep, source};
 
@@ -929,6 +976,63 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].treatment, "K2");
         assert!(problems[1].contains(&Problem::FoundLate { field: None }));
+    }
+
+    #[test]
+    fn spreads_found_late_come_with_their_kind_and_intervals_have_both_ends_printed() {
+        let p = paper(&[
+            "Methods. Four replicates in blocks.",
+            "Table 2. Grain yield, mean (95% CI)\nC 5.10 (4.80\u{2013}5.40)\nK1 5.40 (5.02\u{2013}5.78)",
+        ]);
+        // The earlier row printed no spread and said so; the extra reading gives the intervals.
+        let mut old = row("K1", "5.40", "K1 5.40");
+        old.spread_type = SpreadType::None;
+        let mut rows = vec![old];
+        let mut problems = vec![run::checks(&p, &rows[0])];
+        let mut again = row("K1", "5.40", "K1 5.40");
+        again.spread_type = SpreadType::Ci;
+        again.treatment_spread = c("5.02\u{2013}5.78", 2, "K1 5.40 (5.02\u{2013}5.78)");
+        again.control_spread = c("4.80\u{2013}5.41", 2, "C 5.10 (4.80\u{2013}5.40)");
+        let (filled, _) = merge(&p, &mut rows, &mut problems, &[again.clone()]);
+        assert_eq!(filled, 1);
+        assert_eq!(rows[0].spread_type, SpreadType::Ci);
+        assert!(rows[0].treatment_spread.is_some());
+        // One end of the control's interval is not printed, so it is not taken.
+        assert_eq!(rows[0].control_spread, None);
+        // A row whose spreads are SDs takes no interval as its spread.
+        let mut sd = row("K1", "5.40", "K1 5.40");
+        sd.control_spread = c("0.30", 2, "C 5.10");
+        let mut rows = vec![sd];
+        let mut problems = vec![run::checks(&p, &rows[0])];
+        assert_eq!(merge(&p, &mut rows, &mut problems, &[again]).0, 0);
+        assert_eq!(
+            (rows[0].spread_type, rows[0].treatment_spread.as_ref()),
+            (SpreadType::Sd, None)
+        );
+        assert!(problems[0].iter().any(|x| matches!(
+            x,
+            Problem::ReadingsDiffer {
+                field: "spread_type",
+                ..
+            }
+        )));
+    }
+
+    /// Off by default, so the extra reading's prompt is as measured.
+    #[test]
+    fn the_count_rule_is_asked_only_with_its_switch() {
+        if trial_counts() {
+            return;
+        }
+        let p = paper(&["Methods. 12 soy and 16 placebo completed.", "Table 2"]);
+        let gaps = [Gap::Values {
+            row: 0,
+            label: "soy vs placebo".into(),
+            fields: vec!["treatment_n"],
+            pages: vec![2],
+        }];
+        let text = prompt(&p, &gaps, 100_000, &|t: &str| t.len() / 4).unwrap();
+        assert!(!text.contains("printed once for the whole paper"));
     }
 
     #[test]

@@ -936,7 +936,7 @@ pub fn sd_of(a: &PrintedArm) -> f64 {
 }
 
 /// The name a spread type has in the form and in feedback.
-fn name(t: SpreadType) -> &'static str {
+pub(crate) fn name(t: SpreadType) -> &'static str {
     match t {
         SpreadType::Sd => "SD",
         SpreadType::Se => "SE",
