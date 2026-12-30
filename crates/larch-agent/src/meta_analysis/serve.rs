@@ -191,10 +191,10 @@ pub fn extract(
     count: &dyn Fn(&str) -> usize,
 ) -> (Extracted, Vec<TurnStat>) {
     let answer = run::answer_tokens(ctx);
-    let pages = run::page_tokens(ctx, count(run::SYSTEM) as u32, 0);
+    let pages = run::page_tokens(ctx, count(run::system()) as u32, 0);
     let (prompt, cut) = run::prompt(paper, pages, count);
     let mut messages = vec![
-        serde_json::json!({"role": "system", "content": run::SYSTEM}),
+        serde_json::json!({"role": "system", "content": run::system()}),
         serde_json::json!({"role": "user", "content": prompt}),
     ];
     let thinking = sampling.thinks();

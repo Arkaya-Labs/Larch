@@ -352,7 +352,11 @@ fn bears_on(problem: &Problem, field: &str) -> bool {
         | Problem::NotACount { field: f, .. }
         | Problem::QuoteLoose { field: f }
         | Problem::ReadersDiffer { field: f, .. }
-        | Problem::ReadingsDiffer { field: f, .. } => from.contains(f),
+        | Problem::ReadingsDiffer { field: f, .. } => match *f {
+            // Where the numbers come from bears on all of them.
+            "measure" | "time_point" => true,
+            f => from.contains(&f),
+        },
         Problem::SpreadNamed { .. } | Problem::SdRatio => from.contains(&"spread_type"),
         Problem::PMismatch { .. } | Problem::OneReading => true,
     }
@@ -368,6 +372,8 @@ fn scored(gold: &[Gold], rows: &[Row], problems: &[Vec<Problem>]) -> Vec<Scored>
         site: None,
         year: None,
         unit: None,
+        time_point: None,
+        measure: None,
         spread_type: larch_agent::meta_analysis::extract::SpreadType::None,
         treatment_mean: None,
         treatment_spread: None,
@@ -712,7 +718,7 @@ fn main() -> anyhow::Result<()> {
         let count = |text: &str| tokenizer.encode(text, false).len();
         let dir = out.join("prompts");
         fs::create_dir_all(&dir)?;
-        let pages = run::page_tokens(max_context, count(run::SYSTEM) as u32, 0);
+        let pages = run::page_tokens(max_context, count(run::system()) as u32, 0);
         for p in &papers {
             let (prompt, _) = run::prompt(p, pages, &count);
             fs::write(dir.join(format!("{}.txt", p.doc.name)), prompt)?;

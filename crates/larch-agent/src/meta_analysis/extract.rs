@@ -42,6 +42,33 @@ pub enum SpreadType {
     None,
 }
 
+/// What a row's means are: each arm's own value, or a number made from it. Only each arm's own
+/// value, as measured or adjusted, gives a response ratio; a change from baseline can be zero or
+/// negative and a percent of the control is not an arm's mean. LLM extractions of trials take
+/// baseline or change values for endpoint means more than any other wrong-place error (arXiv
+/// 2405.01686; ASPIRE, Res Synth Methods 2026), so the model names what it copied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Measure {
+    /// Each arm's value as measured at the time point.
+    #[serde(rename = "mean")]
+    Mean,
+    /// Each arm's value adjusted by the paper's model (least-squares or covariate-adjusted).
+    #[serde(rename = "adjusted mean")]
+    Adjusted,
+    /// Each arm's change from its baseline.
+    #[serde(rename = "change")]
+    Change,
+    /// A percent of, or over, the control or the baseline.
+    #[serde(rename = "percent")]
+    Percent,
+    /// A median.
+    #[serde(rename = "median")]
+    Median,
+    /// Anything else (a ratio, an index of the control, a score difference).
+    #[serde(rename = "other")]
+    Other,
+}
+
 /// One value as the model copied it: as printed, the 1-based page it is on, and a short quote
 /// from that page that holds it (a table cell or row, or the sentence).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +100,14 @@ pub struct Row {
     /// The unit as printed ("t ha-1").
     #[serde(default, deserialize_with = "text_or_number")]
     pub unit: Option<String>,
+    /// When the values were measured, as the paper names it ("at harvest", "week 12"). Before
+    /// the numbers, so the model names the time point it copies them from. `None` in rows from
+    /// before it was asked for.
+    #[serde(default, deserialize_with = "text_or_number")]
+    pub time_point: Option<String>,
+    /// What the means are; `None` in rows from before it was asked for, read as `Measure::Mean`.
+    #[serde(default)]
+    pub measure: Option<Measure>,
     /// What the spread values are.
     pub spread_type: SpreadType,
     /// The treatment's mean.
@@ -106,8 +141,15 @@ fn text_or_number<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::
     }
 }
 
-/// The JSON schema of one row: what the model's grammar holds it to, in this key order.
+/// The JSON schema of one row for this run's prompt (`run::pick_values`): what the model's
+/// grammar holds it to, in this key order.
 pub fn row_schema() -> Value {
+    row_schema_for(super::run::pick_values())
+}
+
+/// The JSON schema of one row, with `time_point` and `measure` when `pick` (`run::SYSTEM_PICK`
+/// asks for them) and without them as `run::SYSTEM` asks.
+pub fn row_schema_for(pick: bool) -> Value {
     let cited = json!({
         "anyOf": [
             {
@@ -123,7 +165,7 @@ pub fn row_schema() -> Value {
         ]
     });
     let text_or_null = json!({"type": ["string", "null"]});
-    json!({
+    let mut schema = json!({
         "type": "object",
         "properties": {
             "treatment": {"type": "string"},
@@ -132,6 +174,8 @@ pub fn row_schema() -> Value {
             "site": text_or_null,
             "year": text_or_null,
             "unit": text_or_null,
+            "time_point": text_or_null,
+            "measure": {"enum": ["mean", "adjusted mean", "change", "percent", "median", "other"]},
             "spread_type": {"enum": ["SD", "SE", "LSD", "CV", "none"]},
             "treatment_mean": cited,
             "treatment_spread": cited,
@@ -143,11 +187,23 @@ pub fn row_schema() -> Value {
             "note": text_or_null
         },
         "required": [
-            "treatment", "control", "outcome", "site", "year", "unit", "spread_type",
+            "treatment", "control", "outcome", "site", "year", "unit", "time_point", "measure",
+            "spread_type",
             "treatment_mean", "treatment_spread", "treatment_n", "control_mean",
             "control_spread", "control_n", "p_value", "note"
         ]
-    })
+    });
+    if !pick {
+        for key in ["time_point", "measure"] {
+            if let Some(p) = schema["properties"].as_object_mut() {
+                p.remove(key);
+            }
+            if let Some(r) = schema["required"].as_array_mut() {
+                r.retain(|k| k != key);
+            }
+        }
+    }
+    schema
 }
 
 /// What a value's receipt came to.
@@ -836,9 +892,10 @@ fn alike(a: &str, b: &str) -> f64 {
 fn rows_alike(a: &Row, b: &Row) -> Option<f64> {
     let place = |r: &Row| {
         format!(
-            "{} {}",
+            "{} {} {}",
             r.site.as_deref().unwrap_or(""),
-            r.year.as_deref().unwrap_or("")
+            r.year.as_deref().unwrap_or(""),
+            r.time_point.as_deref().unwrap_or("")
         )
     };
     let (treatment, outcome) = (
@@ -899,6 +956,23 @@ pub fn readings_differ(row: &Row, other: &Row) -> Vec<Problem> {
         out.push(Problem::ReadingsDiffer {
             field: "spread_type",
             other: format!("\"{}\"", name(other.spread_type)),
+        });
+    }
+    // Two readings that took the means from different time points or as different measures
+    // disagree on where the numbers come from, even when the numbers happen to agree.
+    let measure = |r: &Row| r.measure.unwrap_or(Measure::Mean);
+    if measure(row) != measure(other) {
+        out.push(Problem::ReadingsDiffer {
+            field: "measure",
+            other: serde_json::to_string(&measure(other)).unwrap_or_default(),
+        });
+    }
+    if let (Some(a), Some(b)) = (&row.time_point, &other.time_point)
+        && alike(a, b) < 0.5
+    {
+        out.push(Problem::ReadingsDiffer {
+            field: "time_point",
+            other: format!("\"{b}\""),
         });
     }
     out
@@ -1103,6 +1177,8 @@ mod tests {
             site: None,
             year: None,
             unit: Some("t ha-1".into()),
+            time_point: None,
+            measure: None,
             spread_type: SpreadType::Se,
             treatment_mean: c("5.42", 2, "Kelpak 5.42 \u{b1} 0.31 a"),
             treatment_spread: c("0.31", 2, "Kelpak 5.42 \u{b1} 0.31 a"),
@@ -1244,6 +1320,49 @@ mod tests {
         assert_eq!(pair_rows(&first, &[]), [None, None, None]);
     }
 
+    /// Two readings of the same arms at two time points pair by their time points, and two
+    /// readings of one comparison that name another time point or measure are flagged, even
+    /// when their numbers agree: the numbers may come from the wrong place in both.
+    #[test]
+    fn readings_that_differ_on_where_the_numbers_come_from_are_flagged() {
+        let at = |time: &str, measure: Measure| Row {
+            time_point: Some(time.into()),
+            measure: Some(measure),
+            ..row()
+        };
+        let first = [at("week 0", Measure::Mean), at("week 12", Measure::Mean)];
+        let second = [at("week 12", Measure::Mean), at("week 0", Measure::Mean)];
+        assert_eq!(pair_rows(&first, &second), [Some(1), Some(0)]);
+        assert!(readings_differ(&first[1], &second[0]).is_empty());
+        assert_eq!(
+            readings_differ(&first[1], &at("at week 12", Measure::Change)),
+            [Problem::ReadingsDiffer {
+                field: "measure",
+                other: "\"change\"".into()
+            }]
+        );
+        assert_eq!(
+            readings_differ(&first[1], &at("harvest", Measure::Mean)),
+            [Problem::ReadingsDiffer {
+                field: "time_point",
+                other: "\"harvest\"".into()
+            }]
+        );
+        // A row from before the keys were asked for reads as each arm's mean at no named time.
+        assert!(readings_differ(&row(), &at("harvest", Measure::Mean)).is_empty());
+    }
+
+    /// Rows saved before the row named its time point and measure still read.
+    #[test]
+    fn a_row_without_a_time_point_or_measure_still_reads() {
+        let mut old = serde_json::to_value(row()).unwrap();
+        let map = old.as_object_mut().unwrap();
+        map.remove("time_point");
+        map.remove("measure");
+        let back: Row = serde_json::from_value(old).unwrap();
+        assert_eq!(back, row());
+    }
+
     /// A retried row takes the first's place only when it fails fewer sure checks and none new.
     #[test]
     fn a_retried_row_must_pass_more_checks() {
@@ -1335,6 +1454,10 @@ mod tests {
     fn the_schema_makes_a_grammar_and_parses_back() {
         let item = row_schema();
         crate::skills::ask_docs::list_grammar(&item).expect("the row schema has a regex");
+        let pick = row_schema_for(true);
+        crate::skills::ask_docs::list_grammar(&pick).expect("the picking schema has a regex");
+        assert_eq!(pick["required"].as_array().unwrap().len(), 17);
+        assert_eq!(item["required"].as_array().unwrap().len(), 15);
         let text = serde_json::to_string(&vec![row()]).unwrap();
         let back: Vec<Row> = crate::skills::ask_docs::parse_list(&text, false).unwrap();
         assert_eq!(back, vec![row()]);
