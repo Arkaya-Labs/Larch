@@ -391,6 +391,11 @@ def read_panel(img, texts, diff, bg, ax, right):
                 r_["notes"].append("touches the legend")
         res.append(r_)
     # series names from legend by colour
+    # the x-axis labels sit under the marks: page text beside a chart (a rendered PDF page) and
+    # the y axis's own labels are no group names
+    gx0 = max(px0, min((r["px"] for r in res), default=px0) - 2 * ax["label_h"])
+    gx1 = min(right, max((r["px"] for r in res), default=right) + 2 * ax["label_h"])
+    dividers = label_dividers(diff, zero_row, ax, gx0, gx1, lw)
     for r in res:
         if legend:
             d = [np.linalg.norm(np.array(r["color"]) - np.array(l["color"])) for l in legend]
@@ -398,8 +403,14 @@ def read_panel(img, texts, diff, bg, ax, right):
             if d[j] < 60:
                 r["series"] = legend[j]["legend_text"]
         legend_rows = [(l["y"], l["y"] + l["h"]) for l in legend]
-        gtexts = [t for t in texts if not any(t["y0"] - 4 <= (a_ + b_) / 2 <= t["y1"] + 4 for a_, b_ in legend_rows)]
-        r["group"] = group_label(gtexts, r["px"], zero_row, ax)
+        # legend words are series names, not groups, even where the legend reader missed their row
+        names = [str(l.get("legend_text") or "").casefold() for l in legend]
+        gtexts = [
+            t for t in texts
+            if not any(t["y0"] - 4 <= (a_ + b_) / 2 <= t["y1"] + 4 for a_, b_ in legend_rows)
+            and not any(len(t["text"].strip()) >= 2 and t["text"].strip().casefold() in n for n in names)
+        ]
+        r["group"] = group_label(gtexts, r["px"], zero_row, ax, gx0, gx1, dividers)
     res.sort(key=lambda r: r["px"])
     return {"axis": ax, "zero_row": zero_row, "marks": res}
 
@@ -763,26 +774,100 @@ def longest_run_through(row, c):
     return r - l + 1
 
 
-def group_label(texts, cx, zero_row, ax):
-    """All x-axis words under the mark (first line, then the lines below), joined with " / "."""
-    below = [t for t in texts if t["y0"] >= zero_row - 2 and t["y0"] - zero_row < 8 * ax["label_h"]]
-    hits = sorted([t for t in below if t["x0"] - 2 <= cx <= t["x1"] + 2], key=lambda t: t["y0"])
-    # stop at the first big vertical gap (the caption or text below the chart)
-    kept, last = [], zero_row
-    for t in hits:
-        if t["y0"] - last > 1.6 * ax["label_h"]:
-            break
-        if len(t["text"]) > 40:
-            break
-        kept.append(t)
-        last = t["y1"]
-    hits = kept
-    if not hits:
-        near = [t for t in below if t["y0"] - zero_row < 3 * ax["label_h"]]
-        if near:
-            hits = [min(near, key=lambda t: abs((t["x0"] + t["x1"]) / 2 - cx))]
-    return " / ".join(t["text"] for t in hits) if hits else None
+def label_dividers(diff, zero_row, ax, x0, x1, lw):
+    """Thin vertical lines under the x axis, which split a multi-level axis into its labels' cells
+    (Excel draws them): (x, top row, bottom row) of each, longer than 1.5 label heights."""
+    H, W = diff.shape
+    h = ax["label_h"]
+    r0, r1 = int(zero_row) + 2, int(min(H, zero_row + 8 * h))
+    a, b = int(max(0, x0 - h)), int(min(W, x1 + h))
+    if r1 - r0 < 1.5 * h or b <= a:
+        return []
+    dark = diff[r0:r1, a:b] > 20  # dividers are often light grey (Excel: about 32 off white)
+    found = []
+    for k in range(dark.shape[1]):
+        col = dark[:, k]
+        # longest run of ink down this column
+        best, start, run_start = (0, 0), None, 0
+        for r, v in enumerate(np.append(col, False)):
+            if v and start is None:
+                start = r
+            elif not v and start is not None:
+                if r - start > best[0]:
+                    best, run_start = (r - start, start), start
+                start = None
+        if best[0] >= 1.5 * h and best[1] <= 3:
+            found.append((a + k, r0 + best[1], r0 + best[1] + best[0]))
+    # neighbouring columns are one line; a wide run is a bar below zero, not a divider
+    out, group = [], []
+    for f in found + [(None, 0, 0)]:
+        if group and (f[0] is None or f[0] - group[-1][0] > 1):
+            if len(group) <= 2 * lw:
+                out.append((float(np.mean([g[0] for g in group])), min(g[1] for g in group), max(g[2] for g in group)))
+            group = []
+        if f[0] is not None:
+            group.append(f)
+    return out
 
+
+def group_label(texts, cx, zero_row, ax, x0=None, x1=None, dividers=()):
+    """The x-axis words that name the mark's group, from the axis down, joined with " / ". Each
+    label names a cell of the axis: up to the divider lines beside it (`label_dividers`), and no
+    further than halfway to the next label on its line. So a product name centred under its bars
+    names all of them, not only the bars beneath its letters. A label box that a divider crosses
+    (OCR joined two cells' words) is split there. Lines of one cell ("Terra Sorb" over "Complex")
+    are joined with a space when they nearly touch. Only labels inside the panel (x0..x1) count."""
+    h = ax["label_h"]
+    mid = lambda t: (t["x0"] + t["x1"]) / 2
+    inside = lambda t: (x0 is None or mid(t) >= x0) and (x1 is None or mid(t) <= x1)
+    below = [t for t in texts if t["y0"] >= zero_row - 2 and t["y0"] - zero_row < 8 * h and inside(t)]
+    crossing = lambda t: [d for d in dividers if d[1] <= (t["y0"] + t["y1"]) / 2 <= d[2]]
+    split = []
+    for t in below:
+        cuts = sorted(d[0] for d in crossing(t) if t["x0"] + 3 < d[0] < t["x1"] - 3)
+        edges, text = [t["x0"]] + cuts + [t["x1"]], t["text"]
+        if not cuts:
+            split.append(t)
+            continue
+        idx = [0] + [round(len(text) * (c - t["x0"]) / (t["x1"] - t["x0"])) for c in cuts] + [len(text)]
+        for k in range(len(edges) - 1):
+            part = text[idx[k]:idx[k + 1]].strip()
+            if part:
+                split.append(dict(t, x0=edges[k], x1=edges[k + 1], text=part))
+    split.sort(key=lambda t: t["y0"])
+    lines = []
+    for t in split:
+        if lines and t["y0"] - lines[-1][0]["y0"] < 0.6 * h:
+            lines[-1].append(t)
+        else:
+            lines.append([t])
+    out, last = [], zero_row  # out: (text, cell, bottom row)
+    for line in lines:
+        # stop at the first big vertical gap or a long line (the caption or text below the chart)
+        if min(t["y0"] for t in line) - last > 1.6 * h or any(len(t["text"]) > 40 for t in line):
+            break
+        last = max(t["y1"] for t in line)
+        # a lone word off the middle (a legend entry under the chart) names no group unless it
+        # goes on the label above it; a centred one (the axis title) names them all
+        lone = len(line) == 1 and x0 is not None and x1 is not None and abs(mid(line[0]) - (x0 + x1) / 2) > (x1 - x0) / 4
+        line.sort(key=mid)
+        for k, t in enumerate(line):
+            # a divider bounds the cell where no other label of the line stands before it;
+            # else the cell ends halfway to the next label
+            prev = mid(line[k - 1]) if k else -np.inf
+            nxt = mid(line[k + 1]) if k + 1 < len(line) else np.inf
+            ds = [d[0] for d in crossing(t)]
+            left = [d for d in ds if prev < d <= mid(t)]
+            right = [d for d in ds if mid(t) <= d < nxt]
+            lo = max(left) if left else (prev + mid(t)) / 2
+            hi = min(right) if right else (mid(t) + nxt) / 2
+            if lo <= cx <= hi:
+                same = out and all(abs(a - b) < h / 2 or a == b for a, b in zip(out[-1][1], (lo, hi)))
+                if same and t["y0"] - out[-1][2] < 0.25 * h:
+                    out[-1] = (out[-1][0] + " " + t["text"], (lo, hi), t["y1"])
+                elif not lone:
+                    out.append((t["text"], (lo, hi), t["y1"]))
+    return " / ".join(o[0] for o in out) if out else None
 
 if __name__ == "__main__":
     p = sys.argv[1]
