@@ -332,6 +332,10 @@ fn design(text: &str) -> bool {
 /// numbers go, a page that describes the design (its replicates) after the others and the first
 /// page last of all. Each leaves its "[Page N]" line and a note, so the page numbers stay the
 /// PDF's. A paper still too long is cut in the middle (`read_papers::fit`), which the text says.
+/// Values read from charts (`charts::with_charts`) never cost printed ones: pages are picked on
+/// their text without chart lines, and a kept page gets its chart lines back only where they
+/// still fit. With charts on for every paper, ranking them as page text left out an apple paper's
+/// results table for its 196 chart lines (cloud, 16 dev papers, 30 Dec).
 pub fn pages_text(doc: &Doc, tokens: u32, count: &dyn Fn(&str) -> usize) -> (String, bool) {
     let fits = |text: &str| count(text) <= tokens as usize;
     let pages = |end: usize| -> Vec<&str> {
@@ -356,7 +360,11 @@ pub fn pages_text(doc: &Doc, tokens: u32, count: &dyn Fn(&str) -> usize) -> (Str
     if fits(&whole) {
         return (whole, false);
     }
-    let pages = pages(read_papers::without_references(&doc.text).len());
+    let with_charts = pages(read_papers::without_references(&doc.text).len());
+    let pages: Vec<&str> = with_charts
+        .iter()
+        .map(|p| charts::without_charts(p))
+        .collect();
     let mut keep = vec![true; pages.len()];
     let mut order: Vec<usize> = (1..pages.len()).collect();
     // Pages that do not describe the design first, then the fewest decimals; of those, the
@@ -368,6 +376,16 @@ pub fn pages_text(doc: &Doc, tokens: u32, count: &dyn Fn(&str) -> usize) -> (Str
     let mut text = render(&pages, &keep);
     for i in order.into_iter().chain([0]) {
         if fits(&text) {
+            // Chart lines back on the kept pages, in page order, each only if it still fits.
+            let mut shown = pages.clone();
+            for j in (0..shown.len()).filter(|&j| keep[j] && with_charts[j] != pages[j]) {
+                shown[j] = with_charts[j];
+                let more = render(&shown, &keep);
+                match fits(&more) {
+                    true => text = more,
+                    false => shown[j] = pages[j],
+                }
+            }
             return (text, true);
         }
         keep[i] = false;
@@ -1004,6 +1022,34 @@ mod tests {
         assert!(text.contains("Kelpak 5.42"), "{text}");
         let (prompt, _) = prompt(&p, 10_000, &bytes);
         assert!(prompt.starts_with("Question: Biostimulant vs untreated control"));
+    }
+
+    #[test]
+    fn chart_lines_never_push_out_a_printed_table() {
+        let bytes = |t: &str| t.len() / 4;
+        let text = "Title: yield rose 9.1%.\n\u{c}Fig. 2. Yield by year.\n\u{c}Table 2. Yield 5.42 \u{b1} \
+                    0.31 and 4.87 \u{b1} 0.28.\n\u{c}References\n1. A. Smith. Yield. 2001.\n\u{c}";
+        let marks = (0..40)
+            .map(|i| format!("[p2.c0.0.m{i}] C: {i}.5 \u{b1} 0.1"))
+            .collect();
+        let charts = charts::ChartLines::from([(2, marks)]);
+        let doc = |t: &str| source::doc(0, "t.pdf", "", Rep::Pdf, t.to_owned());
+        let plain = doc(text);
+        let charted = doc(&charts::with_charts(text, &charts));
+        let (whole, _) = pages_text(&plain, 100_000, &bytes);
+        // Room for every page's text but not the chart lines: the same pages as without charts.
+        let room = bytes(&whole) as u32 - 1;
+        let (got, cut) = pages_text(&charted, room, &bytes);
+        assert_eq!((got.clone(), cut), pages_text(&plain, room, &bytes));
+        assert!(got.contains("Table 2") && !got.contains("[p2.c0"), "{got}");
+        // Room for the chart lines once the references go: they come back on their page.
+        let (all, _) = pages_text(&charted, 100_000, &bytes);
+        let (got, cut) = pages_text(&charted, bytes(&all) as u32 - 1, &bytes);
+        assert!(cut && !got.contains("A. Smith"), "{got}");
+        assert!(
+            got.contains("[p2.c0.0.m39]") && got.contains("Table 2"),
+            "{got}"
+        );
     }
 
     #[test]

@@ -111,6 +111,24 @@ pub fn with_charts(text: &str, charts: &ChartLines) -> String {
     pages.join("\u{c}")
 }
 
+/// A chart line as `with_charts` puts it at the head of a page: "[p3.c0.0 chart] ..." or
+/// "[p3.c0.0.m1] ...".
+static CHART_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\[p\d+\.c\d+\.\d+(?: chart|\.m\d+)\] ").expect("a valid pattern")
+});
+
+/// `page` without the chart lines `with_charts` put before its text.
+pub fn without_charts(page: &str) -> &str {
+    let mut rest = page;
+    while CHART_LINE.is_match(rest) {
+        rest = rest.split_once('\n').map_or("", |(_, r)| r);
+    }
+    match rest.len() == page.len() {
+        true => page,
+        false => rest.trim_start(),
+    }
+}
+
 /// A chart mark's id as the reader prints it, "[p3.c0.0.m1]": page, picture, panel, mark.
 static MARK_ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[p(\d+)\.c(\d+)\.(\d+)\.m(\d+)\]").expect("a valid pattern"));
@@ -156,6 +174,21 @@ mod tests {
         assert_eq!(pages[0], "one\n1");
         assert_eq!(pages[1], "[p2.c0.0.m0] A: 1.0 ± 0.1\n\ntwo\n2");
         assert!(pages[1].ends_with("2"));
+    }
+
+    #[test]
+    fn chart_lines_come_off_a_page() {
+        let charts = ChartLines::from([(
+            1,
+            vec![
+                "[p1.c0.0 chart] Values below were READ FROM A CHART.".to_owned(),
+                "[p1.c0.0.m0] C: 4.2 ± 0.1".to_owned(),
+            ],
+        )]);
+        let text = with_charts("Fig. 1. Yield.\nTable 1 5.42", &charts);
+        assert!(text.starts_with("[p1.c0.0 chart]"), "{text}");
+        assert_eq!(without_charts(&text), "Fig. 1. Yield.\nTable 1 5.42");
+        assert_eq!(without_charts("Plain page 1.2"), "Plain page 1.2");
     }
 
     #[test]
