@@ -1254,6 +1254,20 @@ mod tests {
         }
     }
 
+    /// A spread type of null reads as none, so the list is read; a row without the key is not.
+    #[test]
+    fn a_spread_type_of_null_reads_as_none() {
+        let mut r = row("5.42");
+        r["spread_type"] = Value::Null;
+        let rows = rows_of(&answer(&serde_json::to_string(&json!([r])).unwrap()))
+            .expect("the list is read");
+        assert_eq!(rows[0].spread_type, SpreadType::None);
+        assert_eq!(rows[0].treatment_mean.as_ref().map(|c| c.page), Some(2));
+        r.as_object_mut().unwrap().remove("spread_type");
+        let a = answer(&serde_json::to_string(&json!([r])).unwrap());
+        assert!(rows_of(&a).is_err());
+    }
+
     /// Two readings pair their rows by label, flag each value they give otherwise, and keep the
     /// rows only one gave, flagged.
     #[test]
