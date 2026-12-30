@@ -506,9 +506,10 @@ impl ClaudeSettings {
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let file = (options.open(&path)).with_context(|| path.display().to_string())?;
         let mut settings = Self { path, held: file };
-        // A disk without locks only keeps what a killed launch leaves.
-        let _ = settings.held.lock_shared();
         (settings.held).write_all(claude_settings(cmd, own).to_string().as_bytes())?;
+        // Once it is written: on Windows a shared lock stops its own holder's writes too. A disk
+        // without locks only keeps what a killed launch leaves.
+        let _ = settings.held.lock_shared();
         Ok(settings)
     }
 }
@@ -520,15 +521,19 @@ impl Drop for ClaudeSettings {
 }
 
 /// Deletes the settings files in `dir` that no launch holds: the server's key and the user's own
-/// settings are in them. An empty one may be another launch's, not locked yet.
+/// settings are in them. One of the last minute may be another launch's, not locked yet.
 fn remove_left(dir: &Path) {
+    let old = |m: fs::Metadata| {
+        let age = m.modified().ok().and_then(|t| t.elapsed().ok());
+        age.is_some_and(|age| age > Duration::from_secs(60))
+    };
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let ours =
             (name.to_str()).is_some_and(|n| n.starts_with("claude-") && n.ends_with(".json"));
         if ours
             && let Ok(file) = File::open(entry.path())
-            && file.metadata().is_ok_and(|m| m.len() > 0)
+            && file.metadata().is_ok_and(old)
             && file.try_lock().is_ok()
         {
             let _ = fs::remove_file(entry.path());
@@ -916,13 +921,16 @@ mod tests {
     fn a_killed_launchs_settings_are_deleted() {
         let dir = env::temp_dir().join(format!("larch-left-settings-{}", process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let file = |name: &str, text: &str| {
+        let file = |name: &str, minutes: u64| {
             let path = dir.join(name);
-            fs::write(&path, text).unwrap();
+            let mut file = File::create(&path).unwrap();
+            file.write_all(b"{}").unwrap();
+            let at = std::time::SystemTime::now() - Duration::from_secs(60 * minutes);
+            file.set_modified(at).unwrap();
             path
         };
-        let (left, held) = (file("claude-1.json", "{}"), file("claude-2.json", "{}"));
-        let (new, other) = (file("claude-3.json", ""), file("notes.json", "{}"));
+        let (left, held) = (file("claude-1.json", 5), file("claude-2.json", 5));
+        let (new, other) = (file("claude-3.json", 0), file("notes.json", 5));
         let lock = File::open(&held).unwrap();
         lock.lock_shared().unwrap();
         remove_left(&dir);

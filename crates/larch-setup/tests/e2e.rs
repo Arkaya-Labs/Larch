@@ -688,8 +688,11 @@ fn a_stopped_purge_is_finished_by_the_next_command() {
             }
         }
         f.good(&["recover", "--json"]);
-        // `recover` holds the lock, and leaves nothing else.
-        assert_eq!(files_under(&f.root), [".lock"], "{state}");
+        // `recover` keeps the lock, and on Windows the copy of itself that ran, which the next
+        // command deletes.
+        let mut left = files_under(&f.root);
+        left.retain(|p| !(cfg!(windows) && p.starts_with(".run")));
+        assert_eq!(left, [".lock"], "{state}");
         fs::remove_dir_all(&f.root).unwrap();
         assert_purged(&f, &data, &model);
         assert!(unknown.iter().all(|p| p.exists()), "{state}");
