@@ -278,15 +278,28 @@ fn recover(t: &Transaction, roots: &Roots, json: bool) -> Result<()> {
     Ok(())
 }
 /// Settles what an earlier run left, before a new change: finishes or undoes a transaction that was
-/// stopped, and finishes an uninstall that has removed every component but not its own records.
+/// stopped, and finishes an uninstall that has removed every component but not its own records, or
+/// not all of the data it was to purge.
 /// Returns the installed state, and whether it finished an uninstall.
 fn begin(t: &Transaction, roots: &Roots, json: bool) -> Result<(Option<Receipt>, bool)> {
     running::clean_old(t)?;
     recover(t, roots, json)?;
     files::clean_staging(t, roots, None)?;
     let receipt = t.receipt()?;
-    if receipt.as_ref().is_none_or(|r| !r.components.is_empty()) {
-        return Ok((receipt, false));
+    let purge = models::purge_left(t)?;
+    match &receipt {
+        // The uninstall was undone, and its purge with it.
+        Some(r) if !r.components.is_empty() => {
+            models::forget_purge(t)?;
+            return Ok((receipt, false));
+        }
+        None if purge.is_none() => return Ok((None, false)),
+        _ => {}
+    }
+    if let Some(files) = purge
+        && let Err(e) = models::purge(roots, None, &files, json)
+    {
+        emit_warning(json, &e.to_string());
     }
     cleanup_install(t, roots)?;
     eprintln!("Finished removing Larch");
@@ -409,6 +422,7 @@ fn cleanup_install(t: &Transaction, roots: &Roots) -> Result<()> {
         "setup.log.lock",
         "receipt.json.tmp",
         "journal.json.tmp",
+        models::PURGE,
         "receipt.json",
     ] {
         let p = t.root().join(name);
@@ -440,9 +454,9 @@ fn cleanup_install(t: &Transaction, roots: &Roots) -> Result<()> {
     }
     Ok(())
 }
-/// The end of an uninstall, once `cleanup_install` has removed the receipt: the data when `purge`
-/// names the unrecognized files to delete with it, then setup's folder. The folder goes even if some
-/// of the data stays, which is reported last.
+/// The end of an uninstall: the data when `purge` names the unrecognized files to delete with it,
+/// setup's own records, then its folder. The records go after the data, so that a run stopped here
+/// is finished by the next one. They go even if some of the data stays, which is reported last.
 fn leave(
     t: Transaction,
     old: Option<&Receipt>,
@@ -451,6 +465,7 @@ fn leave(
     json: bool,
 ) -> Result<()> {
     let purged = purge.map_or(Ok(()), |files| models::purge(roots, old, files, json));
+    cleanup_install(&t, roots)?;
     running::finish_uninstall(&t)?;
     let root = t.root().to_owned();
     fs::remove_file(root.join(".lock"))?;
@@ -484,7 +499,9 @@ fn uninstall_rest(
         eprintln!("Nothing changed.");
         return Ok(());
     }
-    cleanup_install(&t, roots)?;
+    if purge {
+        models::record_purge(&t, roots, None, &files)?;
+    }
     leave(t, None, roots, purge.then_some(files.as_slice()), args.json)
 }
 /// The review screen's line under --dry-run --json: the plan's sizes, the hardware choice and the
@@ -632,7 +649,7 @@ fn change(
         let selected = match (command, &old) {
             (Command::Install { version: v, .. }, _) if v.is_some() => v.clone(),
             // A repair, a part or another flavour of a pinned copy is of the installed release.
-            (_, Some(r)) if r.pinned.is_some() && r.channel == channel => files::version(r)?,
+            (_, Some(r)) if r.pinned.is_some() && r.channel == channel => files::pinned_version(r)?,
             _ => None,
         };
         Some(client.release(channel, selected.as_deref())?)
@@ -826,6 +843,9 @@ fn change(
         }
     };
     emit(args.json, serde_json::json!({"event": "apply"}));
+    if purge {
+        models::record_purge(&t, roots, old.as_ref(), &unrecognized)?;
+    }
     let mut h = hooks(plan.to.clone(), old.clone(), txn.into(), roots)?;
     let journal = Journal::new(txn.into(), t.receipt_digest()?, plan.to.clone(), plan.steps);
     let result = t.run(journal, &mut h);
@@ -877,7 +897,6 @@ fn change(
             ..
         }
     ) {
-        cleanup_install(&t, roots)?;
         leave(
             t,
             old.as_ref(),

@@ -66,8 +66,24 @@ pub(crate) fn snapshot(
 }
 /// Finds the newest committed component release for channel-level downgrade checks.
 pub(crate) fn version(receipt: &Receipt) -> Result<Option<String>> {
+    newest(receipt.components.values())
+}
+/// The release a repair of a pinned copy is of: the pinned one where the CLI or the app has it,
+/// else the newest of the two. Setup itself does not count: a rollback leaves it newer.
+pub(crate) fn pinned_version(receipt: &Receipt) -> Result<Option<String>> {
+    let programs = || {
+        ["cli", "app"]
+            .iter()
+            .filter_map(|n| receipt.components.get(*n))
+    };
+    match &receipt.pinned {
+        Some(pin) if programs().any(|c| c.version == *pin) => Ok(Some(pin.clone())),
+        _ => newest(programs()),
+    }
+}
+fn newest<'a>(components: impl Iterator<Item = &'a txn::Component>) -> Result<Option<String>> {
     let mut newest: Option<String> = None;
-    for c in receipt.components.values() {
+    for c in components {
         manifest::accept_version(None, &c.version, true)?;
         if match &newest {
             Some(old) => manifest::compare_versions(&c.version, old)?.is_gt(),
