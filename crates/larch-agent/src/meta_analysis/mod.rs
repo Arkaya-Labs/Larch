@@ -50,14 +50,16 @@ pub struct Printed {
 }
 
 impl Printed {
-    /// Reads a number as printed: an optional sign (`-`, `+` or the Unicode minus `−`), digits
-    /// with optional thousands commas (`1,234.5`), and an optional decimal point (`.05` counts).
-    /// `None` for anything else, including a decimal comma (`12,3`), which a caller must resolve
-    /// from the paper's own convention before calling this.
+    /// Reads a number as printed: an optional sign (`-`, `+`, the Unicode minus `−` or an en dash
+    /// `–`), digits with optional thousands commas (`1,234.5`), and an optional decimal point
+    /// (`.05` counts). `None` for anything else, including a decimal comma (`12,3`), which a caller
+    /// must resolve from the paper's own convention before calling this. Journals set a minus as
+    /// an en dash too: a hip trial prints subsidence as "–0.38 (0.37)", and that value, copied as
+    /// printed, was not read as a number (dev papers, 30 Dec).
     pub fn parse(s: &str) -> Option<Printed> {
         let s = s.trim();
         let (negative, digits) = match s.chars().next()? {
-            '-' | '\u{2212}' => (true, &s[s.chars().next()?.len_utf8()..]),
+            '-' | '\u{2212}' | '\u{2013}' => (true, &s[s.chars().next()?.len_utf8()..]),
             '+' => (false, &s[1..]),
             _ => (false, s),
         };
@@ -134,6 +136,13 @@ mod tests {
             })
         );
         assert_eq!(
+            Printed::parse("\u{2013}0.38"),
+            Some(Printed {
+                value: -0.38,
+                decimals: 2
+            })
+        );
+        assert_eq!(
             Printed::parse("1,234.5"),
             Some(Printed {
                 value: 1234.5,
@@ -147,7 +156,7 @@ mod tests {
                 decimals: 0
             })
         );
-        for bad in ["12,3", "1,23", "abc", "", "-", "1.2.3", "3."] {
+        for bad in ["12,3", "1,23", "abc", "", "-", "\u{2013}", "1.2.3", "3."] {
             assert_eq!(Printed::parse(bad), None, "{bad}");
         }
         let (lo, hi) = Printed::parse("2.1").unwrap().bounds();
