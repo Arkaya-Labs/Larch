@@ -110,7 +110,9 @@ a value from before the treatment began.
 - measure is what the two means are: \"mean\", each arm's value as measured; \"adjusted mean\"; \
 \"change\", each arm's change from baseline; \"percent\", a percent of or over the control or the \
 baseline; \"median\"; or \"other\". Copy each arm's measured mean when the paper prints it, \
-and another measure only when it does not.
+and another measure only when it does not. A rate or share that each arm has on its own, printed \
+in percent (germination, disease incidence, a share of participants), is that arm's \"mean\" with \
+unit \"%\"; \"percent\" is only a value stated relative to the control or the baseline.
 - spread_type is what the paper calls both arms' spread values, as said in the table's note or \
 headers, the figure's legend or the statistics section: \"SD\", \"SE\" (also SEM or standard error), \
 \"LSD\", \"CV\" (in percent) or \"none\", in double quotes. A ± alone does not say which.
@@ -1516,6 +1518,15 @@ mod tests {
             assert!(listed.contains("Letters after means (a, b, ab) mark each arm, not a p value"));
             assert!(listed.contains("give null for p_value when the paper prints no p"));
         }
+    }
+
+    #[test]
+    fn an_arms_own_rate_in_percent_is_its_mean() {
+        // m18 with the measure rule read "rate rose from 11.5% to 13.6%" as a percent of the
+        // control and left both means empty (Mac, pick-r1, PMC3195393 row 1, 30 Dec).
+        let listed = SYSTEM_PICK.replace('\n', " ");
+        assert!(listed.contains("printed in percent (germination, disease incidence"));
+        assert!(listed.contains("\"percent\" is only a value stated relative to the control"));
     }
 
     #[test]
