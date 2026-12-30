@@ -26,7 +26,7 @@ use serde::Serialize;
 
 use super::{
     Printed, charts,
-    extract::{Cited, Problem, Row, SpreadType, cited, pair_rows, printed_in, receipt},
+    extract::{Cited, Problem, Row, cited, pair_rows, printed_in, receipt},
     run::{self, Extracted, Paper},
 };
 use crate::folio::{
@@ -262,14 +262,20 @@ fn means_on(rows: &[Row], page: u32) -> Vec<Printed> {
         .collect()
 }
 
-/// The fields a row needs for pooling that it leaves empty. A row whose paper names no spread
-/// ("none") is not asked for spreads.
+/// The fields a row needs for pooling that it leaves empty, spreads too when the row says the
+/// paper prints none: m18 said "none" for rows whose SDs were printed on the pages it read
+/// (PMC1574360, PMC3003523, PMC3195393; Mac, 30 Dec), so its word is not taken for it.
 fn empty(row: &Row) -> Vec<&'static str> {
-    let spreads = row.spread_type != SpreadType::None;
     (cited(row).into_iter())
-        .filter(|(f, c)| c.is_none() && *f != "p_value" && (spreads || !f.ends_with("_spread")))
+        .filter(|(f, c)| c.is_none() && *f != "p_value")
         .map(|(f, _)| f)
         .collect()
+}
+
+/// Whether `label` reads as a table row's label, not a sentence that a table reader took for a
+/// row ("higher body mass index and among people above 40 y of age", PMC1574360; Mac, 30 Dec).
+fn row_label(label: &str) -> bool {
+    !label.is_empty() && label.split_whitespace().count() <= 8
 }
 
 /// The pages a row's values cite.
@@ -321,7 +327,7 @@ pub fn find(question: &str, tables: &[PageTable], rows: &[Row], left: &[u32]) ->
         }
         let (mut read, mut unread, mut other) = (0, Vec::new(), Vec::new());
         for (label, cells) in &t.rows {
-            if label.is_empty() || STATS.is_match(label) || !cells.iter().any(|c| has_number(c)) {
+            if !row_label(label) || STATS.is_match(label) || !cells.iter().any(|c| has_number(c)) {
                 continue;
             }
             match means
@@ -337,6 +343,9 @@ pub fn find(question: &str, tables: &[PageTable], rows: &[Row], left: &[u32]) ->
         if 2 * read >= read + unread.len() + other.len() {
             unread.extend(other);
         }
+        // A label printed on several rows ("% MCID" under each outcome) is asked for once.
+        let mut seen = BTreeSet::new();
+        unread.retain(|l| seen.insert(l.clone()));
         if read > 0 && !unread.is_empty() {
             out.push(Gap::TableRows {
                 page: t.page,
@@ -724,6 +733,7 @@ pub fn finish(
 
 #[cfg(test)]
 mod tests {
+    use super::super::extract::SpreadType;
     use super::*;
     use crate::folio::{Rep, source};
 
@@ -807,6 +817,22 @@ mod tests {
         assert!(matches!(&gaps[1], Gap::Values { fields, .. }
             if fields == &["treatment_spread", "control_spread"]));
         assert_eq!(gaps.len(), 2);
+    }
+
+    #[test]
+    fn empty_spreads_count_though_the_row_says_none_and_sentences_are_no_rows() {
+        let mut r = row("K1", "5.40", "K1 5.40");
+        r.spread_type = SpreadType::None;
+        let mut t = table();
+        t.rows.push(("K2".into(), vec!["5.62".into()]));
+        t.rows.push((
+            "higher body mass index and among people above 40 y of age".into(),
+            vec!["40".into()],
+        ));
+        let gaps = find("Kelpak (K2) vs untreated: grain yield", &[t], &[r], &[]);
+        assert!(matches!(&gaps[0], Gap::TableRows { unread, .. } if unread == &["K2"]));
+        assert!(matches!(&gaps[1], Gap::Values { fields, .. }
+            if fields == &["treatment_spread", "control_spread"]));
     }
 
     #[test]

@@ -32,8 +32,9 @@
 //! `--gaps` after `--pair` looks for what the two readings missed (`meta_analysis::gaps`): table
 //! rows no row was read from, empty means, spreads and counts, papers with no rows, and pages left
 //! out. With `--serve` it reads only those once more (thinking with `--thinking`, seeded with
-//! `--seed`) and scores the two readings as "checks off" against them with the extra reading
-//! merged in as "checks on"; without, no model runs and only what is missing is listed. Each
+//! `--seed`) and scores the pair with the extra reading merged in as "checks on" ("checks off"
+//! stays the first run alone, so both lines compare with `--pair`'s); without, no model runs and
+//! only what is missing is listed. Each
 //! paper's gaps, the extra prompt's size, the values and rows it added and what is still missing
 //! go to `<out>/gaps.jsonl`, and the extra prompts to `<out>/prompts-gaps/`.
 //!
@@ -563,7 +564,8 @@ fn final_rows(audit: &Path) -> anyhow::Result<BTreeMap<String, Vec<Row>>> {
 /// `--gaps` after `--pair`: for each paper, the gaps code finds in its two readings
 /// (`gaps::plan`, on the tables Larch's own reader finds, or the prompt's with `--tables`), one extra
 /// reading of only them over `serve` when given, merged in (`gaps::finish`), and what is still
-/// missing. Scored with the two readings as "off" and after the extra reading as "on". Without
+/// missing. "Off" scores the first run alone, as `--pair` does, and "on" the pair with the extra
+/// reading merged in, so "on" compares with `--pair`'s own "on" line. Without
 /// `serve`, no model runs: only what is missing is listed. Writes `<out>/gaps.jsonl`, a line a
 /// paper: its gaps before, the extra prompt's size, the rows filled and added, and what is left.
 fn extra_readings(
@@ -588,8 +590,6 @@ fn extra_readings(
     fs::create_dir_all(&dir)?;
     let (mut log, mut turns) = (String::new(), BTreeMap::new());
     for (x, p) in extracted.iter_mut().zip(papers) {
-        // The readings as they were: what "off" scores.
-        (x.first, x.first_problems) = (Ok(x.rows.clone()), x.problems.clone());
         // `--tables` gives the cells the prompt shows; else Larch's own reader reads the PDF.
         let pdf = (lines.iter())
             .find(|l| l.paper == p.doc.name)
