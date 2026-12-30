@@ -318,7 +318,7 @@ static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// The numbers in `text`, as printed.
-fn numbers_in(text: &str) -> Vec<Printed> {
+pub(crate) fn numbers_in(text: &str) -> Vec<Printed> {
     NUMBER
         .find_iter(text)
         .filter_map(|m| Printed::parse(m.as_str()))
@@ -759,6 +759,15 @@ pub enum Problem {
         /// The levels the page prints, in percent.
         found: Vec<String>,
     },
+    /// Soft: the value is quoted from a table that also gives another measure of its outcome for
+    /// its arm (`measures::other_measures`): a change beside a score, or another analysis
+    /// population, so a person checks which one the question wants.
+    OtherMeasure {
+        /// The field.
+        field: &'static str,
+        /// What else the table gives, as "Mean change from BL; % MCID".
+        other: String,
+    },
 }
 
 impl Problem {
@@ -776,6 +785,7 @@ impl Problem {
                 | Problem::FromChart { .. }
                 | Problem::CiUnnamed { .. }
                 | Problem::CiLevel { .. }
+                | Problem::OtherMeasure { .. }
         )
     }
 }
@@ -1021,7 +1031,8 @@ fn line(problem: &Problem) -> Option<String> {
         | Problem::FoundLate { .. }
         | Problem::FromChart { .. }
         | Problem::CiUnnamed { .. }
-        | Problem::CiLevel { .. } => {
+        | Problem::CiLevel { .. }
+        | Problem::OtherMeasure { .. } => {
             return None;
         }
     })
@@ -1205,6 +1216,7 @@ fn key(problem: &Problem) -> (&'static str, Option<&'static str>) {
         Problem::FromChart { field, .. } => ("from_chart", Some(*field)),
         Problem::CiUnnamed { .. } => ("ci_unnamed", None),
         Problem::CiLevel { .. } => ("ci_level", None),
+        Problem::OtherMeasure { field, .. } => ("other_measure", Some(*field)),
     }
 }
 
@@ -1298,6 +1310,9 @@ pub fn soft_note(problem: &Problem) -> Option<String> {
             "The intervals are taken as 95%, but page {page} prints {}% intervals: check which.",
             found.join("%, ")
         )),
+        Problem::OtherMeasure { field, other } => Some(format!(
+            "{field}: the table also gives {other} for this arm: check which the question wants."
+        )),
         _ => None,
     }
 }
@@ -1344,7 +1359,8 @@ pub fn flag(problem: &Problem) -> String {
         | Problem::FoundLate { .. }
         | Problem::FromChart { .. }
         | Problem::CiUnnamed { .. }
-        | Problem::CiLevel { .. } => soft_note(problem).unwrap_or_default(),
+        | Problem::CiLevel { .. }
+        | Problem::OtherMeasure { .. } => soft_note(problem).unwrap_or_default(),
     }
 }
 

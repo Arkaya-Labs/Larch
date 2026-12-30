@@ -91,7 +91,9 @@ impl PageTable {
 }
 
 /// The tables of `cells` (a paper's table cells as its prompt shows them, `run::Paper::cells`),
-/// one for each page and table, each row its label and cells in column order.
+/// one for each page and table, each row its label and cells in their columns' places, as
+/// `from_grid` gives them (column 0 is the label): a blank cell, which has no `PdfCell`, stays
+/// blank, so the cells after it keep their columns (`measures` reads a column as an arm).
 pub fn from_cells(cells: &[PdfCell]) -> Vec<PageTable> {
     // Each table's rows by their place: label and cells.
     type Rows = BTreeMap<usize, (String, Vec<String>)>;
@@ -100,7 +102,11 @@ pub fn from_cells(cells: &[PdfCell]) -> Vec<PageTable> {
         let row = (by.entry((c.id.page, c.id.table)).or_default())
             .entry(c.id.row)
             .or_insert_with(|| (c.row_label.clone(), Vec::new()));
-        row.1.push(c.text.clone());
+        let at = c.id.col.saturating_sub(1);
+        if row.1.len() <= at {
+            row.1.resize(at + 1, String::new());
+        }
+        row.1[at] = c.text.clone();
     }
     (by.into_iter())
         .map(|((page, table), rows)| PageTable {
@@ -791,6 +797,7 @@ mod tests {
             question: "Kelpak (K1, K2) vs untreated control: grain yield of wheat".into(),
             cells: Vec::new(),
             tables_note: None,
+            tables: Vec::new(),
         }
     }
 
@@ -839,6 +846,33 @@ mod tests {
                 r("Plant height", "71"),
             ],
         }
+    }
+
+    #[test]
+    fn cells_keep_their_columns_past_a_blank_one() {
+        use crate::folio::cells::{CellId, Second};
+        let cell = |row: usize, col: usize, text: &str| PdfCell {
+            id: CellId {
+                page: 4,
+                table: 0,
+                row,
+                col,
+            },
+            row_label: format!("r{row}"),
+            header: Vec::new(),
+            text: text.into(),
+            second: Second::Unread,
+        };
+        // Row 1 has no cell in column 1.
+        let t = from_cells(&[cell(0, 1, "38.9"), cell(0, 2, "31.5"), cell(1, 2, "1.7")]);
+        assert_eq!(t.len(), 1);
+        assert_eq!(
+            t[0].rows,
+            [
+                ("r0".to_owned(), vec!["38.9".to_owned(), "31.5".to_owned()]),
+                ("r1".to_owned(), vec![String::new(), "1.7".to_owned()]),
+            ]
+        );
     }
 
     #[test]

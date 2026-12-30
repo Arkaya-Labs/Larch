@@ -24,6 +24,8 @@ use super::{
         Cited, Measure, Problem, Row, SpreadType, arms, better, check_row, ci_level, feedback,
         flag, interval, label, named, pair_rows, readings_differ, row_schema, sd_of, two_readers,
     },
+    gaps::{self, PageTable},
+    measures,
 };
 use crate::{
     config::Thinking,
@@ -282,6 +284,9 @@ pub struct Paper {
     pub cells: Vec<PdfCell>,
     /// Why its tables were read by one reader, or not at all (`cells::PdfTables::note`).
     pub tables_note: Option<String>,
+    /// Its tables for the check of other measures (`measures::other_measures`), as
+    /// `gaps::tables_of` reads them, when `measures::on`; else empty.
+    pub tables: Vec<PageTable>,
 }
 
 impl Paper {
@@ -327,13 +332,19 @@ impl Paper {
                 .map_err(|e| format!("reading the charts of {name}: {e}"))?;
             read.text = charts::with_charts(&read.text, &found);
         }
-        Ok(Paper {
+        let mut paper = Paper {
             doc: source::doc(index, &name, &read.sha256, read.rep, read.text),
             cannot_check,
             question: question.to_owned(),
             cells,
             tables_note,
-        })
+            tables: Vec::new(),
+        };
+        // Off by default: `LARCH_META_MEASURES=1` (`measures::on`).
+        if measures::on() && read.rep == Rep::Pdf {
+            paper.tables = gaps::tables_of(&paper, file, stop);
+        }
+        Ok(paper)
     }
 }
 
@@ -413,6 +424,7 @@ pub fn checks(paper: &Paper, row: &Row) -> Vec<Problem> {
     let mut out = check_row(row, &paper.doc, &paper.cannot_check);
     out.extend(two_readers(row, &paper.cells));
     out.extend(charts::from_chart(row));
+    out.extend(measures::other_measures(row, &paper.tables));
     out
 }
 
@@ -1199,6 +1211,7 @@ mod tests {
             cannot_check: vec![],
             cells: vec![],
             tables_note: None,
+            tables: vec![],
             question: "Biostimulant vs untreated control: grain yield.".into(),
         }
     }
@@ -1868,6 +1881,7 @@ mod tests {
             cannot_check: vec![],
             cells: vec![],
             tables_note: None,
+            tables: vec![],
             question: "Advice vs general advice: saturated fat.".into(),
         }
     }
