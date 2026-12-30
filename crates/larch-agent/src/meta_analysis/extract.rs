@@ -37,6 +37,10 @@ pub enum SpreadType {
     /// Coefficient of variation, in percent.
     #[serde(rename = "CV")]
     Cv,
+    /// A confidence interval of each arm's own mean, as printed ("0.60–0.94"); code makes the SD
+    /// (`convert::sd_from_ci`). Asked for only with `run::ci_spreads`.
+    #[serde(rename = "CI")]
+    Ci,
     /// The paper prints no spread.
     #[serde(rename = "none")]
     None,
@@ -195,6 +199,16 @@ pub fn row_schema() -> Value {
     row_schema_for(super::run::pick_values())
 }
 
+/// The spread types the form allows: "CI" too with `run::ci_spreads`.
+pub(crate) fn spread_types() -> Vec<&'static str> {
+    let mut out = vec!["SD", "SE", "LSD", "CV"];
+    if super::run::ci_spreads() {
+        out.push("CI");
+    }
+    out.push("none");
+    out
+}
+
 /// The JSON schema of one row, with `time_point` and `measure` when `pick` (`run::SYSTEM_PICK`
 /// asks for them) and without them as `run::SYSTEM` asks.
 pub fn row_schema_for(pick: bool) -> Value {
@@ -224,7 +238,7 @@ pub fn row_schema_for(pick: bool) -> Value {
             "unit": text_or_null,
             "time_point": text_or_null,
             "measure": {"enum": ["mean", "adjusted mean", "change", "percent", "median", "other"]},
-            "spread_type": {"enum": ["SD", "SE", "LSD", "CV", "none"]},
+            "spread_type": {"enum": spread_types()},
             "treatment_mean": cited,
             "treatment_spread": cited,
             "treatment_n": cited,
@@ -430,10 +444,40 @@ fn other_sign(value: Printed, wants: Direction, quote: &str) -> bool {
     signs.iter().any(|&s| s.is_some_and(|s| s != wants)) && !signs.contains(&Some(wants))
 }
 
+/// The two ends of an interval as printed: "0.60–0.94", "0.60 to 0.94", "(−0.20, 0.10)" or
+/// "0.60-0.94"; a minus before a number stays its sign ("−0.20 to 0.10", "-1.2--0.4").
+pub fn interval(value: &str) -> Option<(&str, &str)> {
+    static RANGE: LazyLock<Regex> = LazyLock::new(|| {
+        let num = r"[-\u{2212}+]?(?:\d+(?:\.\d+)?|\.\d+)";
+        let dash = r"\u{2013}|\u{2014}|\u{2012}|\bto\b|,|;|-";
+        Regex::new(&format!(
+            r"^\s*[(\[]?\s*({num})\s*(?:{dash})\s*({num})\s*[)\]]?\s*$"
+        ))
+        .expect("a valid pattern")
+    });
+    let c = RANGE.captures(value)?;
+    Some((c.get(1)?.as_str(), c.get(2)?.as_str()))
+}
+
 /// The receipt of one cited value in `doc`. `cannot_check` marks the pages (from 0) whose text
 /// cannot show numbers right; a value cited there is not checked. A p value may carry its sign
 /// ("<0.05"): the number after it is the value checked.
 pub fn receipt(c: &Cited, doc: &Doc, cannot_check: &[bool]) -> Receipt {
+    // An interval holds when both its ends do; the first end that fails says why.
+    if let Some((lower, upper)) = interval(&c.value) {
+        let end = |v: &str| {
+            let one = Cited {
+                value: v.to_owned(),
+                ..c.clone()
+            };
+            receipt(&one, doc, cannot_check)
+        };
+        let (a, b) = (end(lower), end(upper));
+        return match a.passes() {
+            true => b,
+            false => a,
+        };
+    }
     let number = c
         .value
         .trim()
@@ -553,6 +597,39 @@ static SAYS_LSD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\bLSD\b|(?i:least significant difference)").expect("a valid pattern")
 });
 
+static SAYS_CI: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bC\.?I\.?\b|(?i:confidence (?:interval|limit))").expect("a valid pattern")
+});
+
+/// The levels a text prints for confidence intervals ("95% CI", "90 % confidence"), in percent.
+fn ci_levels(text: &str) -> BTreeSet<String> {
+    static LEVEL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(\d{2}(?:\.\d+)?)\s*%\s*(?:CI\b|C\.I\.|confidence|CL\b)")
+            .expect("a valid pattern")
+    });
+    (LEVEL.captures_iter(text))
+        .map(|c| c[1].to_owned())
+        .collect()
+}
+
+/// The level of a row's intervals as its note or its spreads' quotes say ("90% CI"), as a
+/// fraction; `None` when they say none, or more than one.
+pub fn ci_level(row: &Row) -> Option<f64> {
+    let mut text = row.note.clone().unwrap_or_default();
+    for c in [&row.treatment_spread, &row.control_spread]
+        .into_iter()
+        .flatten()
+    {
+        text.push(' ');
+        text.push_str(&c.quote);
+    }
+    let levels = ci_levels(&text);
+    match levels.len() {
+        1 => levels.first()?.parse::<f64>().ok().map(|l| l / 100.0),
+        _ => None,
+    }
+}
+
 /// The spread type a page's words name, when they name exactly one of SD, SE and LSD.
 fn page_names(text: &str) -> Option<SpreadType> {
     let named = [
@@ -654,6 +731,20 @@ pub enum Problem {
         /// The chart mark, as "p3.c0.0.m1".
         mark: String,
     },
+    /// Soft: the row's spreads are confidence intervals, but the page of its spread does not
+    /// name a confidence interval, so they may be an IQR or a range printed the same way.
+    CiUnnamed {
+        /// The page, from 1.
+        page: u32,
+    },
+    /// Soft: the row's intervals are taken as 95%, but neither the row nor the page of its
+    /// spread says 95% alone: the page prints `found` levels (none, or several).
+    CiLevel {
+        /// The page, from 1.
+        page: u32,
+        /// The levels the page prints, in percent.
+        found: Vec<String>,
+    },
 }
 
 impl Problem {
@@ -669,6 +760,8 @@ impl Problem {
                 | Problem::OneReading
                 | Problem::FoundLate { .. }
                 | Problem::FromChart { .. }
+                | Problem::CiUnnamed { .. }
+                | Problem::CiLevel { .. }
         )
     }
 }
@@ -749,6 +842,27 @@ pub fn check_row(row: &Row, doc: &Doc, cannot_check: &[bool]) -> Vec<Problem> {
             page: c.page,
         });
     }
+    if row.spread_type == SpreadType::Ci
+        && let Some(c) = row
+            .treatment_spread
+            .as_ref()
+            .or(row.control_spread.as_ref())
+        && let Some(index) = (c.page as usize)
+            .checked_sub(1)
+            .filter(|&i| i < doc.pages.len())
+    {
+        let page = page_text(doc, index);
+        if !SAYS_CI.is_match(page) {
+            loose.push(Problem::CiUnnamed { page: c.page });
+        }
+        let found = ci_levels(page);
+        if ci_level(row).is_none() && !(found.len() == 1 && found.contains("95")) {
+            loose.push(Problem::CiLevel {
+                page: c.page,
+                found: found.into_iter().collect(),
+            });
+        }
+    }
     if let Some((a, b)) = arms(row) {
         if let Some(p) = row.p_value.as_ref()
             && let Some(reported) = reported_p(&p.value)
@@ -811,6 +925,7 @@ fn name(t: SpreadType) -> &'static str {
         SpreadType::Se => "SE",
         SpreadType::Lsd => "LSD",
         SpreadType::Cv => "CV",
+        SpreadType::Ci => "CI",
         SpreadType::None => "none",
     }
 }
@@ -887,7 +1002,9 @@ fn line(problem: &Problem) -> Option<String> {
         | Problem::ReadingsDiffer { .. }
         | Problem::OneReading
         | Problem::FoundLate { .. }
-        | Problem::FromChart { .. } => {
+        | Problem::FromChart { .. }
+        | Problem::CiUnnamed { .. }
+        | Problem::CiLevel { .. } => {
             return None;
         }
     })
@@ -1069,6 +1186,8 @@ fn key(problem: &Problem) -> (&'static str, Option<&'static str>) {
         Problem::OneReading => ("one_reading", None),
         Problem::FoundLate { field } => ("found_late", *field),
         Problem::FromChart { field, .. } => ("from_chart", Some(*field)),
+        Problem::CiUnnamed { .. } => ("ci_unnamed", None),
+        Problem::CiLevel { .. } => ("ci_level", None),
     }
 }
 
@@ -1151,6 +1270,17 @@ pub fn soft_note(problem: &Problem) -> Option<String> {
         Problem::FromChart { field, mark } => Some(format!(
             "{field}: read from a chart ({mark}), not printed: check it against the chart."
         )),
+        Problem::CiUnnamed { page } => Some(format!(
+            "The spreads are read as confidence intervals, but page {page} does not name one: \
+             check they are not an IQR or a range."
+        )),
+        Problem::CiLevel { page, found } if found.is_empty() => Some(format!(
+            "The intervals are taken as 95%, but page {page} prints no level: check it."
+        )),
+        Problem::CiLevel { page, found } => Some(format!(
+            "The intervals are taken as 95%, but page {page} prints {}% intervals: check which.",
+            found.join("%, ")
+        )),
         _ => None,
     }
 }
@@ -1195,7 +1325,9 @@ pub fn flag(problem: &Problem) -> String {
         | Problem::ReadingsDiffer { .. }
         | Problem::OneReading
         | Problem::FoundLate { .. }
-        | Problem::FromChart { .. } => soft_note(problem).unwrap_or_default(),
+        | Problem::FromChart { .. }
+        | Problem::CiUnnamed { .. }
+        | Problem::CiLevel { .. } => soft_note(problem).unwrap_or_default(),
     }
 }
 
