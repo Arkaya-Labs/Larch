@@ -2,8 +2,8 @@
 #[path = "tasks_model.rs"]
 mod tasks_model;
 use tasks_model::{
-    Attempt, BlockState, CapabilitySet, Category, ChildRecovery, Control, Draft, Host, InFlight, Model, Record,
-    Start, StepNode, StepState, Tab,
+    Attempt, BlockState, CapabilitySet, Category, ChildRecovery, Control, Draft, Host, InFlight,
+    Model, Record, Start, StepNode, StepState, Tab,
 };
 
 fn record(id: &str, revision: u64, status: &str) -> Record {
