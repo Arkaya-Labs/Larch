@@ -17,6 +17,7 @@ pub mod dist;
 pub mod effect;
 pub mod extract;
 pub mod gaps;
+pub mod measures;
 pub mod pool;
 pub mod report;
 pub mod run;
