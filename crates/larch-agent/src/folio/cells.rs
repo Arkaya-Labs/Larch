@@ -22,7 +22,7 @@ use std::{
 use regex::Regex;
 
 use super::{
-    docling, indra,
+    docling, fixed, indra,
     table::{self, Grid, Table},
 };
 use crate::skills::read_papers;
@@ -138,6 +138,12 @@ pub fn read(
 ) -> Result<PdfTables, String> {
     let bytes = fs::read(pdf).map_err(|e| format!("{}: {e}", pdf.display()))?;
     let fonts = read_papers::unmapped_fonts(&bytes)?;
+    // With LARCH_PDF_SYMBOLS=1 or LARCH_PDF_UPRIGHT=1, the readers read a copy whose symbol fonts
+    // say what they draw, or whose sideways pages are turned: a copy has a hash of its own, so the
+    // table caches keep its tables apart from the file's.
+    let read = fixed::readable(pdf, &bytes);
+    let copy_sha = (read.is_copy()).then(|| larch::bench::hex(&larch::bench::sha256(&read.bytes)));
+    let (pdf, sha256) = (&*read.path, copy_sha.as_deref().unwrap_or(sha256));
     let mut notes = Vec::new();
     let read = match docling::program(data_dir) {
         None => {

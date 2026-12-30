@@ -16,6 +16,15 @@ before 1.0, a minor version can change interfaces and file formats.
   checks it against the paper, and values that fail a check or differ between the two readings are
   flagged.
   See [Ask about your documents](docs/documents.md#data-for-a-meta-analysis).
+- PDF symbol fonts (preview, `LARCH_PDF_SYMBOLS=1`): a paper set in the symbol fonts many journals
+  used until about 2019 reads "±", "−", "<" and "×" where every reader gave "6", "2", "," and "|",
+  or nothing ("CI 22.4, 59.3" for "CI −22.4, 59.3"). Larch gives those fonts the Unicode map their
+  files lack, in a copy that every reader reads, and the meta-analysis checks then check those pages.
+- Sideways PDF tables (preview, `LARCH_PDF_UPRIGHT=1`): a page whose text runs up the page, as a wide
+  table set across a portrait page often does, is turned in the same copy, so the table readers and
+  poppler read it across with its headers instead of as loose columns of numbers.
+- Docling tables read column names Docling took for data as headers, and give a row label Docling
+  put in the middle of a merged block to every row of the block.
 - Memory recall finds people by the roles other lines give them: "when is my sister's birthday?"
   finds "Ines was born on 14 March 1991" when another line says "my sister Ines". "Tell me
   everything about my sister" lists her lines, and "how do I contact whoever repaired the boiler?"
