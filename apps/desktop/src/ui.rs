@@ -923,7 +923,13 @@ pub const FAILED_UPDATE: &str = "The last update did not install and was undone.
                                  runs, and your chats are kept.";
 
 /// What a restart would stop, as "a reply, 2 task runs and a download"; None when nothing is going.
-fn going(replies: usize, runs: usize, downloads: usize, copies: usize) -> Option<String> {
+fn going(
+    replies: usize,
+    unsent: usize,
+    runs: usize,
+    downloads: usize,
+    copies: usize,
+) -> Option<String> {
     let count = |n: usize, one: &str, many: &str| match n {
         0 => None,
         1 => Some(one.to_owned()),
@@ -931,6 +937,7 @@ fn going(replies: usize, runs: usize, downloads: usize, copies: usize) -> Option
     };
     let mut parts: Vec<String> = [
         count(replies, "a reply", "replies"),
+        count(unsent, "a message not sent yet", "messages not sent yet"),
         count(runs, "a task run", "task runs"),
         count(downloads, "a model download", "model downloads"),
         count(
@@ -1536,12 +1543,15 @@ impl Ecl {
         crate::update::offer(self.install.as_ref()?, self.found.as_ref()?)
     }
 
-    /// What ending the app would stop now, in words: replies, task runs, downloads and faster
-    /// versions being made. None of them goes on by itself at the next start.
+    /// What ending the app would stop now, in words: replies, messages that wait for a model, task
+    /// runs, downloads and faster versions being made. None of them goes on by itself at the next
+    /// start.
     fn would_stop(&self) -> Option<String> {
-        let replies = self.threads.values().filter(|t| t.live).count();
+        let live = || self.threads.values().filter(|t| t.live);
+        let unsent = live().filter(|t| t.waits).count();
         going(
-            replies,
+            live().count() - unsent,
+            unsent,
             self.tasks.running(),
             self.dls.len(),
             self.fasters.len(),
@@ -2415,12 +2425,27 @@ impl Ecl {
         );
     }
 
-    /// The core refused the message carrying `refs`: their chips are back, to send again.
-    fn images_unsent(&mut self, refs: &[String]) {
-        for c in &mut self.chips {
-            if refs.contains(&c.reference) {
-                c.sending = false;
+    /// The core refused the message carrying `refs`, written in `place`: their chips are back
+    /// there, to send again, and in no other chat's message box.
+    fn images_unsent(&mut self, place: &Option<String>, refs: &[String]) {
+        let here = self.open == *place;
+        let (mut back, mut rest) = (Vec::new(), Vec::new());
+        for mut c in std::mem::take(&mut self.chips) {
+            if !c.sending || !refs.contains(&c.reference) {
+                rest.push(c);
+                continue;
             }
+            c.sending = false;
+            match here {
+                true => rest.push(c),
+                false => back.push(c),
+            }
+        }
+        self.chips = rest;
+        if !back.is_empty() {
+            let held = self.drafts.entry(place.clone()).or_default();
+            back.append(&mut held.images);
+            held.images = back;
         }
     }
 
@@ -2430,7 +2455,7 @@ impl Ecl {
             return;
         }
         self.page = Page::Home;
-        self.chips.clear();
+        self.chips.retain(|c| c.sending);
         self.quotes.clear();
         self.reading.clear();
         self.attach_later.clear();
@@ -2558,7 +2583,7 @@ impl Ecl {
             self.deliver(id, message, refused, cx);
         } else {
             if self.core.is_none() {
-                self.images_unsent(&refs);
+                self.images_unsent(&None, &refs);
                 self.say(self.no_core());
                 self.redraft(None, draft, cx);
                 cx.notify();
@@ -2605,7 +2630,7 @@ impl Ecl {
                 },
                 move |s, e, cx| {
                     s.say(e);
-                    s.images_unsent(&unsent);
+                    s.images_unsent(&None, &unsent);
                     s.redraft(None, draft, cx);
                 },
             );
@@ -2721,8 +2746,9 @@ impl Ecl {
             t.live = false;
             t.items.push(Item::Error(e));
         }
-        self.images_unsent(refs);
-        self.redraft(Some(id.to_owned()), draft, cx);
+        let place = Some(id.to_owned());
+        self.images_unsent(&place, refs);
+        self.redraft(place, draft, cx);
     }
 
     /// A new chat's first message was refused, so the chat holds nothing: it is removed rather
@@ -2745,7 +2771,7 @@ impl Ecl {
             }
             self.go(Page::Home, cx);
         }
-        self.images_unsent(refs);
+        self.images_unsent(&None, refs);
         self.say(e);
         // The chat that showed the message is gone: text typed since joins it, not replaces it.
         let since = match (&self.open, self.drafts.get_mut(&None)) {
@@ -2766,7 +2792,7 @@ impl Ecl {
 
     /// Opens `to` (None is Home) under the composer: what was typed for the place it leaves waits
     /// for it, and `to` gets its own draft back, so one chat's half-typed message never follows
-    /// into another. Images still sending stay with their send.
+    /// into another. Images still sending stay with their send (`images_unsent`).
     ///
     /// Returns false, having changed nothing, when the file beside the chat has an edit that is
     /// not saved (`file_unsaved` says so): the edit keeps its chat until it is saved or
@@ -4030,6 +4056,7 @@ struct Need {
 }
 
 /// A place's waiting draft and its images.
+#[derive(Default)]
 struct Held {
     draft: Draft,
     images: Vec<Chip>,
@@ -8808,14 +8835,15 @@ mod tests {
     /// A restart to update asks only while something is going, and names what it would stop.
     #[test]
     fn a_restart_to_update_names_what_it_would_stop() {
-        let going = |r, t, d, c| going(r, t, d, c).unwrap_or_default();
-        assert_eq!(going(0, 0, 0, 0), "");
-        assert_eq!(going(1, 0, 0, 0), "a reply");
-        assert_eq!(going(0, 3, 0, 0), "3 task runs");
-        assert_eq!(going(2, 1, 0, 0), "2 replies and a task run");
-        assert_eq!(going(0, 0, 1, 0), "a model download");
+        let going = |r, u, t, d, c| going(r, u, t, d, c).unwrap_or_default();
+        assert_eq!(going(0, 0, 0, 0, 0), "");
+        assert_eq!(going(1, 0, 0, 0, 0), "a reply");
+        assert_eq!(going(0, 0, 3, 0, 0), "3 task runs");
+        assert_eq!(going(2, 0, 1, 0, 0), "2 replies and a task run");
+        assert_eq!(going(0, 0, 0, 1, 0), "a model download");
+        assert_eq!(going(0, 1, 0, 0, 0), "a message not sent yet");
         assert_eq!(
-            going(1, 0, 2, 1),
+            going(1, 0, 0, 2, 1),
             "a reply, 2 model downloads and a faster version being made"
         );
     }
@@ -9216,6 +9244,51 @@ mod tests {
         app.update_in(cx, |s, _, cx| {
             assert_eq!(said(s), "Load a model first.");
             assert_eq!(typed(s, cx), "hello again");
+        });
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A message with a picture that waited for a model and did not go: the picture is back in the
+    /// chat it was written in with the text, not in the chat that is open now, and New Chat does
+    /// not drop it.
+    #[gpui::test]
+    fn a_refused_picture_goes_back_to_its_own_chat(cx: &mut gpui::TestAppContext) {
+        let (app, dir, cx) = no_model(cx, "picture-back", vec![]);
+        let chip = |reference: &str, number| Chip {
+            reference: reference.into(),
+            image: Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1])),
+            tokens: None,
+            sending: false,
+            number,
+        };
+        let shown = |s: &Ecl| {
+            let shown = s.chips.iter().filter(|c| !c.sending);
+            shown.map(|c| c.reference.clone()).collect::<Vec<_>>()
+        };
+        app.update_in(cx, |s, w, cx| {
+            s.threads.clear();
+            s.tasks.replace(vec![]);
+            s.dls.clear();
+            s.open_chat("a".into(), cx);
+            // A load is under way.
+            s.loads = 1;
+            s.chips = vec![chip("cat", 1)];
+            write(s, "what is this?", w, cx);
+            assert_eq!((shown(s).len(), s.after_load.len()), (0, 1));
+            assert_eq!(s.would_stop().as_deref(), Some("a message not sent yet"));
+            // Another picture for the next message, then New Chat, then another chat.
+            s.chips.push(chip("dog", 2));
+            s.new_chat(w, cx);
+            s.open_chat("b".into(), cx);
+            s.chips.push(chip("bird", 3));
+            s.loads = 0;
+            s.go_on(Err("Cannot load it.".into()), cx);
+            assert_eq!(shown(s), ["bird"]);
+            s.open_chat("a".into(), cx);
+            assert_eq!(shown(s), ["cat", "dog"]);
+            assert_eq!(typed(s, cx), "what is this?");
+            s.open_chat("b".into(), cx);
+            assert_eq!(shown(s), ["bird"]);
         });
         std::fs::remove_dir_all(dir).ok();
     }
