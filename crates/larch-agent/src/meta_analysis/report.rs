@@ -7,7 +7,7 @@ use std::fmt::Write;
 use super::{
     Invalid,
     effect::Effect,
-    extract::{Cited, Problem, Row, flag, label},
+    extract::{Cited, Measure, Problem, Row, flag, label},
     pool::{Pooled, Tau2, Test, random_effects},
     run::{Extracted, converted, receipts},
 };
@@ -114,7 +114,15 @@ pub fn markdown(question: &str, papers: &[Extracted]) -> String {
                 .collect();
             let pooled = match converted(r) {
                 Ok(c) if c.lnrr.is_some() => "yes".to_owned(),
-                Ok(_) => "no: a mean is not positive".to_owned(),
+                Ok(_) => match r.measure {
+                    None | Some(Measure::Mean | Measure::Adjusted) => {
+                        "no: a mean is not positive".to_owned()
+                    }
+                    Some(Measure::Change) => "no: the means are changes from baseline".into(),
+                    Some(Measure::Percent) => "no: the values are percents".into(),
+                    Some(Measure::Median) => "no: the values are medians".into(),
+                    Some(Measure::Other) => "no: the values are not each arm's mean".into(),
+                },
                 Err(why) => format!("no: {why}"),
             };
             let _ = writeln!(

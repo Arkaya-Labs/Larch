@@ -938,13 +938,6 @@ pub struct Converted {
 // ponytail: LSD rows need the error df and no-spread rows a pooled CV (convert.rs has both); add
 // them when the crop dev set shows how many rows lack an SD
 pub fn converted(row: &Row) -> Result<Converted, &'static str> {
-    match row.measure {
-        None | Some(Measure::Mean | Measure::Adjusted) => {}
-        Some(Measure::Change) => return Err("the means are changes from baseline"),
-        Some(Measure::Percent) => return Err("the values are percents, not each arm's mean"),
-        Some(Measure::Median) => return Err("the values are medians"),
-        Some(Measure::Other) => return Err("the values are not each arm's mean"),
-    }
     let (m1, sd1, n1, m2, sd2, n2, sd_from) = match row.spread_type {
         SpreadType::Sd | SpreadType::Se => {
             let (t, c) = arms(row).ok_or("a mean, spread or count is missing or not a number")?;
@@ -984,16 +977,24 @@ pub fn converted(row: &Row) -> Result<Converted, &'static str> {
         SpreadType::Lsd => return Err("the paper gives an LSD, which needs the error df"),
         SpreadType::None => return Err("the paper prints no spread"),
     };
-    let lnrr = log_response_ratio(&Arms {
-        m1,
-        sd1,
-        n1,
-        m2,
-        sd2,
-        n2,
-    })
-    .ok()
-    .map(|e| (e.yi, e.vi));
+    // Only each arm's own value gives a response ratio: a change from baseline can be zero or
+    // negative, and a percent of the control or a median is no arm's mean. Their SDs still come
+    // out, as a mean difference of changes needs them.
+    let ratio = matches!(row.measure, None | Some(Measure::Mean | Measure::Adjusted));
+    let lnrr = ratio
+        .then(|| {
+            log_response_ratio(&Arms {
+                m1,
+                sd1,
+                n1,
+                m2,
+                sd2,
+                n2,
+            })
+            .ok()
+        })
+        .flatten()
+        .map(|e| (e.yi, e.vi));
     Ok(Converted {
         treatment: (m1, sd1, n1),
         control: (m2, sd2, n2),
@@ -1591,7 +1592,8 @@ mod tests {
         lsd.spread_type = SpreadType::Lsd;
         assert!(converted(&lsd).is_err());
         // A change from baseline or a percent of the control is no arm's mean: it gives no
-        // response ratio. An adjusted mean does.
+        // response ratio, but its SDs (a change row's SE x sqrt(n)) still come out. An
+        // adjusted mean gives both.
         for (m, ok) in [
             (Measure::Mean, true),
             (Measure::Adjusted, true),
@@ -1601,7 +1603,8 @@ mod tests {
         ] {
             let mut x = r.clone();
             x.measure = Some(m);
-            assert_eq!(converted(&x).is_ok(), ok, "{m:?}");
+            let c = converted(&x).expect("its SDs come out");
+            assert_eq!(c.lnrr.is_some(), ok, "{m:?}");
         }
         let mut missing = r;
         missing.control_n = None;
