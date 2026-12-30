@@ -21,8 +21,8 @@ use super::{
     convert::sd_from_cv,
     effect::{Arms, log_response_ratio},
     extract::{
-        Cited, Measure, Problem, Row, SpreadType, arms, better, check_row, feedback, flag, label,
-        named, pair_rows, readings_differ, row_schema, sd_of, two_readers,
+        Cited, Measure, Problem, Row, SpreadType, also_given, arms, better, check_row, feedback,
+        flag, label, named, pair_rows, readings_differ, row_schema, sd_of, two_readers,
     },
 };
 use crate::{
@@ -109,10 +109,7 @@ after sowing\", \"week 12\"). Take the outcome where the paper reports it for th
 a value from before the treatment began.
 - measure is what the two means are: \"mean\", each arm's value as measured; \"adjusted mean\"; \
 \"change\", each arm's change from baseline; \"percent\", a percent of or over the control or the \
-baseline; \"median\"; or \"other\". Copy each arm's measured mean when the paper prints it, \
-and another measure only when it does not: when a table gives both an arm's score at the time \
-point and its change from baseline, copy the score. A question about an outcome's improvement \
-or effect asks for that outcome; it asks for changes only when it says change from baseline. A rate or share that each arm has on its own, printed \
+baseline; \"median\"; or \"other\". A rate or share that each arm has on its own, printed \
 in percent (germination, disease incidence, a share of participants), is that arm's \"mean\" with \
 unit \"%\"; \"percent\" is only a value stated relative to the control or the baseline.
 - spread_type is what the paper calls both arms' spread values, as said in the table's note or \
@@ -121,10 +118,13 @@ headers, the figure's legend or the statistics section: \"SD\", \"SE\" (also SEM
 alone does not say which: when nothing in the paper names it, give \"none\", never a guess.
 - treatment_n and control_n are the replicates, plots or participants behind each arm's mean, as \
 the paper's statistics used them (blocks or replicates of a field trial; participants analysed \
-in each arm). When the paper gives both the number randomised and the number that completed, \
-take the number behind the means you copied: the completers, unless the paper says those means \
-are of everyone randomised (intention to treat). null when the paper gives only a total for \
-several arms.
+in each arm), the n of the same analysis as the means. null when the paper gives only a total \
+for several arms.
+- When the paper gives an arm's result in more than one defensible form (a score at the time \
+point and its change from baseline, an adjusted and an unadjusted mean, the n randomised and the \
+n analysed), copy the form the question names, else the form the paper presents as its main \
+result. Then write in note \"Also given:\" and the other form with its place, such as \"Also \
+given: change from baseline, Table 2\" or \"Also given: 25 randomised per arm, page 2\".
 - p_value is the p value the paper prints for this comparison (such as \"0.03\" or \"<0.05\"), or \
 its stars or \"ns\". Letters after means (a, b, ab) mark each arm, not a p value: keep them in the \
 means' quotes, and give null for p_value when the paper prints no p, stars or ns for the \
@@ -342,6 +342,7 @@ pub fn with_tables(text: &str, tables: &PdfTables) -> String {
 pub fn checks(paper: &Paper, row: &Row) -> Vec<Problem> {
     let mut out = check_row(row, &paper.doc, &paper.cannot_check);
     out.extend(two_readers(row, &paper.cells));
+    out.extend(also_given(row));
     out
 }
 
@@ -1371,14 +1372,30 @@ mod tests {
     }
 
     #[test]
-    fn the_picking_rules_name_each_choice_seen_on_the_dev_papers() {
-        // m18 with pick took a table's change from baseline (and its unlabelled spreads as SD)
-        // beside the week-52 scores for a question about improvement, and the 25 randomised per
-        // arm beside the 12 and 16 completers behind the means (Mac, pick-r1b, 30 Dec).
+    fn the_picking_rules_name_a_second_defensible_value_instead_of_choosing_it() {
+        // m18 with pick took a table's change from baseline beside the week-52 scores, and the
+        // 25 randomised per arm beside the 12 and 16 completers (Mac, pick-r1b, 30 Dec). Both are
+        // defensible (Cochrane Handbook ch. 6 and 10), so the prompt asks the model to name the
+        // other form for the reviewer rather than to pick one review's choice; an unnamed spread
+        // is not a choice, so it stays "none".
         let listed = SYSTEM_PICK.replace('\n', " ");
-        assert!(listed.contains("its change from baseline, copy the score"));
+        assert!(listed.contains("write in note \"Also given:\" and the other form"));
         assert!(listed.contains("when nothing in the paper names it, give \"none\""));
-        assert!(listed.contains("the completers, unless the paper says those means"));
+        assert!(!listed.contains("copy the score"));
+        assert!(!listed.contains("the completers, unless"));
+        let row = Row {
+            note: Some("Week 52 scores. Also given: change from baseline, Table 2".into()),
+            ..serde_json::from_value(row("5.42")).unwrap()
+        };
+        assert_eq!(
+            also_given(&row),
+            Some(Problem::AlsoGiven {
+                what: "change from baseline, Table 2".into()
+            })
+        );
+        assert!(checks(&paper(), &row).contains(&Problem::AlsoGiven {
+            what: "change from baseline, Table 2".into()
+        }));
     }
 
     #[test]

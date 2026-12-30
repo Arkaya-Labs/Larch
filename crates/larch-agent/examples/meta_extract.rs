@@ -358,7 +358,7 @@ fn bears_on(problem: &Problem, field: &str) -> bool {
             f => from.contains(&f),
         },
         Problem::SpreadNamed { .. } | Problem::SdRatio => from.contains(&"spread_type"),
-        Problem::PMismatch { .. } | Problem::OneReading => true,
+        Problem::PMismatch { .. } | Problem::OneReading | Problem::AlsoGiven { .. } => true,
     }
 }
 

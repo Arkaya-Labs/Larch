@@ -587,6 +587,25 @@ pub enum Problem {
     },
     /// Soft: only one of two readings of the paper gave this row.
     OneReading,
+    /// Soft: the row's note says the paper also gives another defensible value for it (a change
+    /// beside a score, an ITT n beside the completers'), as the picking prompt asks
+    /// (`run::SYSTEM_PICK`), so a reviewer decides which one the review takes. Where guidance
+    /// allows both (Cochrane Handbook ch. 6 and 10: final values or changes; ITT or available
+    /// cases), no rule can pick for every review.
+    AlsoGiven {
+        /// What the note says is also given.
+        what: String,
+    },
+}
+
+/// The note's "Also given: ..." part of `row`, if any, as a soft problem (`Problem::AlsoGiven`).
+pub fn also_given(row: &Row) -> Option<Problem> {
+    let note = row.note.as_deref()?;
+    let at = note.to_lowercase().find("also given:")?;
+    let what = note[at + "also given:".len()..].trim();
+    (!what.is_empty()).then(|| Problem::AlsoGiven {
+        what: what.to_owned(),
+    })
 }
 
 impl Problem {
@@ -600,6 +619,7 @@ impl Problem {
                 | Problem::ReadersDiffer { .. }
                 | Problem::ReadingsDiffer { .. }
                 | Problem::OneReading
+                | Problem::AlsoGiven { .. }
         )
     }
 }
@@ -811,7 +831,8 @@ fn line(problem: &Problem) -> Option<String> {
         | Problem::QuoteLoose { .. }
         | Problem::ReadersDiffer { .. }
         | Problem::ReadingsDiffer { .. }
-        | Problem::OneReading => {
+        | Problem::OneReading
+        | Problem::AlsoGiven { .. } => {
             return None;
         }
     })
@@ -991,6 +1012,7 @@ fn key(problem: &Problem) -> (&'static str, Option<&'static str>) {
         Problem::ReadersDiffer { field, .. } => ("readers_differ", Some(*field)),
         Problem::ReadingsDiffer { field, .. } => ("readings_differ", Some(*field)),
         Problem::OneReading => ("one_reading", None),
+        Problem::AlsoGiven { .. } => ("also_given", None),
     }
 }
 
@@ -1064,6 +1086,9 @@ pub fn soft_note(problem: &Problem) -> Option<String> {
             "{field}: a second reading of the paper gave {other}."
         )),
         Problem::OneReading => Some("Only one of two readings of the paper gave this row.".into()),
+        Problem::AlsoGiven { what } => Some(format!(
+            "The paper also gives {what}: check which value the review takes."
+        )),
         _ => None,
     }
 }
@@ -1103,7 +1128,8 @@ pub fn flag(problem: &Problem) -> String {
         | Problem::QuoteLoose { .. }
         | Problem::ReadersDiffer { .. }
         | Problem::ReadingsDiffer { .. }
-        | Problem::OneReading => soft_note(problem).unwrap_or_default(),
+        | Problem::OneReading
+        | Problem::AlsoGiven { .. } => soft_note(problem).unwrap_or_default(),
     }
 }
 
