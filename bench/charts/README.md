@@ -1,0 +1,106 @@
+# Reading means and error bars from charts (prototype)
+
+Some papers print their means and error bars only in a bar or point chart. This folder holds a
+prototype that reads those values from the chart, with a stated range for every value, and leaves a
+value out when it can't read it reliably. It is a prototype for the meta-analysis feature: nothing in
+the app calls it yet.
+
+## How it reads a chart
+
+`read_chart.py` reads one picture. It doesn't use a learned model, except OCR for the axis numbers.
+
+1. It runs OCR on all the text. A column of 3 or more numbers at the same right edge, evenly spaced,
+   is a y axis. A picture can hold several charts, and each axis gives one panel.
+2. It moves each axis number to its tick mark or grid line, to a fraction of a pixel. Then it fits a
+   straight line (or a log line) from row to value. The fit is refused when an axis number doesn't fit
+   the others (for example rounded labels such as 0.01, 0.01, 0.02) or when a number repeats.
+3. Bars are solid regions that stand on the baseline. Points are small compact marks. Outlined white
+   bars are found from their edges. Each bar top or point centre is measured to a fraction of a pixel.
+4. Error bars are thin lines that leave the mark at its centre column. The error bar's end is the
+   centre line of its cap, or else the end of the line.
+5. Series names come from the legend, matched by colour. Group names come from the x-axis labels under
+   each mark.
+6. Every value gets a range: `RANGE_K` (2) times the error from pixel size, edge disagreement and the
+   axis fit. A value is left out, with the reason, when:
+   - its range is wider than 2% of the value;
+   - the bar seems partly hidden (its colour goes on past the top);
+   - something touches the bar top;
+   - it touches the legend.
+
+   The reader refuses a whole panel when it holds boxes or floating bars, because box plots are not
+   supported yet.
+
+`chart_text.py` reads a whole PDF. It reads every large embedded picture at the picture's own
+resolution. A page with drawn charts and no picture is rendered at 300 dpi. It prints one line per
+value, which the model can quote:
+
+```
+[p3.c0.0 chart] Values below were READ FROM A CHART (picture on page 3), not printed. ...
+[p3.c0.0.m1] 2016 | LSS: 319.8 ± 1.9; error bar half-length 7.3 ± 1.8
+```
+
+## Measured (30 Dec 2026, cloud, Linux)
+
+**Generated charts with known values.** `synth.py` generates them with matplotlib. The set varies the
+chart type (bars or points), the colours (bright, Excel-like, grey or white with an edge), grid
+lines, error-bar caps, upper-only error bars and letters over the bars. It also varies the resolution
+(100 to 300 dpi), the file type (JPEG quality 60 to 90, or PNG) and the legend. Seed 1 (40 charts)
+was used to build the reader. Seed 2 (80 charts) was a first test, and 3 faults were fixed after it.
+Seed 3 (100 charts) was the final test: nothing was changed after it.
+
+| Seed 3, 100 charts, 1,145 values | Result |
+|---|---|
+| Charts refused | 12 |
+| Values kept (status ok) | 759 (66%) |
+| Value error, median / 95th percentile | 0.14% / 0.70% of the value |
+| Truth inside the stated range | 97.1% (99.6% inside twice the range) |
+| Kept values wrong by more than 1% and outside twice the range | 3 (0.4%); the worst is 10.4% |
+| Error bars read on kept values | 726; median error 1.5%, 96.1% inside the range |
+| Error bars wrong by more than 10% and outside twice the range | 4 |
+
+**Real charts with printed numbers.** Two Excel bar charts in an open-access crop paper (PMC7575559,
+CC BY, page 7) print each bar's mean above it. All 30 readings fall inside the stated range. The
+largest difference is 1.7 on an axis that runs 0 to 1,100. On a weather chart (page 9, first
+panel), the bars match their printed one-decimal numbers to within 0.15.
+
+**Real chart that people digitised.** The seed-yield chart in PMC7575559 (page 3) is the chart the
+Li et al. 2022 review digitised by hand. The reader keeps all 40 bars. Its readings sit on average
+1.1 g/m² below the people's values (at most 2.5, on bars of 250 to 410). The people's values come in
+steps of 3 g/m², their pixel size. On the control bar, a check by eye at the pixel level agrees with
+the reader (247.5 against 248.3; the people have 248.5). The error-bar half-lengths are 0.6 to 0.9
+times the people's SDs divided by the square root of 3, so the people likely turned SE bars into SDs.
+
+**Speed and memory.** About 1 to 2 s per picture on 4 CPU cores, most of it OCR. Peak memory is under
+0.5 GB. The reader runs before the 35B loads, like Docling.
+
+## Known limits
+
+- Box plots, floating bars, stacked bars, horizontal bars, line charts without markers, scatter
+  plots and log axes with gaps are not read. Box plots are refused. Some of the others may give
+  wrong marks, which is why the model has to treat chart values as "read from a chart".
+- A legend marker inside the plot can be taken for a data point when the legend frame is not found.
+  This happened once in a run of 6 charts (250% error).
+- A picture that was scaled up (Excel charts saved at screen resolution) has grid lines off by 1 or
+  2 pixels. The reader then widens the range from the axis fit, and doesn't narrow it.
+- The prototype doesn't read what the error bar means (SD, SE or CI). The model must take that from
+  the caption or the methods, as it does for tables.
+- Vector charts are rendered and read as pictures. The PDF drawing itself is exact (the FIGVERIFY
+  paper reports about 0.1% on real figures). Reading it directly is a later upgrade, worth doing only
+  if drawn charts turn out to be common. In the 6 crop development papers, every chart is a picture.
+
+## Running
+
+The reader needs numpy, opencv-python-headless, pillow, pypdfium2 and rapidocr 3.10 with
+onnxruntime. These are the same packages, at the same versions, as the table-readers runtime
+(crates/larch-setup/release/tables). The PP-OCR models ship inside the rapidocr wheel.
+
+```
+python -I synth.py /tmp/charts 40 3          # 40 charts, seed 3 (picture + .json truth + .pdf)
+python -I score.py /tmp/charts               # read them all and score against the truth
+python -I read_chart.py picture.png          # one picture -> JSON
+python -I chart_text.py paper.pdf            # whole paper -> lines for the prompt
+```
+
+Licenses: everything here is new code. The packages are numpy (BSD), OpenCV (Apache 2.0),
+pypdfium2/PDFium (Apache 2.0 / BSD), RapidOCR (Apache 2.0), PP-OCR models (Apache 2.0) and
+matplotlib (PSF-style, used only to make test charts).

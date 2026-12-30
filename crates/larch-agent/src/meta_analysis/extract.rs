@@ -593,6 +593,14 @@ pub enum Problem {
         /// The field it filled, or `None` for a row it added.
         field: Option<&'static str>,
     },
+    /// Soft: the value is quoted from a chart line (`charts`): read from a picture of a chart,
+    /// with a range, not printed, so a person should look at the chart.
+    FromChart {
+        /// The field.
+        field: &'static str,
+        /// The chart mark, as "p3.c0.0.m1".
+        mark: String,
+    },
 }
 
 impl Problem {
@@ -607,6 +615,7 @@ impl Problem {
                 | Problem::ReadingsDiffer { .. }
                 | Problem::OneReading
                 | Problem::FoundLate { .. }
+                | Problem::FromChart { .. }
         )
     }
 }
@@ -819,7 +828,8 @@ fn line(problem: &Problem) -> Option<String> {
         | Problem::ReadersDiffer { .. }
         | Problem::ReadingsDiffer { .. }
         | Problem::OneReading
-        | Problem::FoundLate { .. } => {
+        | Problem::FoundLate { .. }
+        | Problem::FromChart { .. } => {
             return None;
         }
     })
@@ -1000,6 +1010,7 @@ fn key(problem: &Problem) -> (&'static str, Option<&'static str>) {
         Problem::ReadingsDiffer { field, .. } => ("readings_differ", Some(*field)),
         Problem::OneReading => ("one_reading", None),
         Problem::FoundLate { field } => ("found_late", *field),
+        Problem::FromChart { field, .. } => ("from_chart", Some(*field)),
     }
 }
 
@@ -1079,6 +1090,9 @@ pub fn soft_note(problem: &Problem) -> Option<String> {
         Problem::FoundLate { field: None } => {
             Some("Only the extra reading of what was missing gave this row.".into())
         }
+        Problem::FromChart { field, mark } => Some(format!(
+            "{field}: read from a chart ({mark}), not printed: check it against the chart."
+        )),
         _ => None,
     }
 }
@@ -1119,7 +1133,8 @@ pub fn flag(problem: &Problem) -> String {
         | Problem::ReadersDiffer { .. }
         | Problem::ReadingsDiffer { .. }
         | Problem::OneReading
-        | Problem::FoundLate { .. } => soft_note(problem).unwrap_or_default(),
+        | Problem::FoundLate { .. }
+        | Problem::FromChart { .. } => soft_note(problem).unwrap_or_default(),
     }
 }
 

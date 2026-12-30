@@ -366,6 +366,7 @@ fn bears_on(problem: &Problem, field: &str) -> bool {
             "measure" | "time_point" => true,
             f => from.contains(&f),
         },
+        Problem::FromChart { field: f, .. } => from.contains(f),
         Problem::SpreadNamed { .. } | Problem::SdRatio => from.contains(&"spread_type"),
         Problem::FoundLate { field: Some(f) } => from.contains(f),
         Problem::PMismatch { .. } | Problem::OneReading | Problem::FoundLate { field: None } => {
