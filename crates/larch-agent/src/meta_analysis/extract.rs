@@ -283,7 +283,7 @@ const SPELLED: [&str; 20] = [
 /// Whether `value` is printed in `text`: the same number with the same decimals, or a whole
 /// number up to twenty spelled out. A minus sign in the text that the value does not have is a
 /// hyphen ("ha-1") as often as a sign, so the value without one matches either.
-fn printed_in(value: Printed, text: &str) -> bool {
+pub(crate) fn printed_in(value: Printed, text: &str) -> bool {
     let digits = numbers_in(text).iter().any(|n| {
         n.decimals == value.decimals
             && (n.value == value.value || (value.value >= 0.0 && n.value == -value.value))
@@ -587,6 +587,12 @@ pub enum Problem {
     },
     /// Soft: only one of two readings of the paper gave this row.
     OneReading,
+    /// Soft: the extra reading of what the readings missed (`gaps`) gave this value (`field`), or
+    /// this whole row (`None`), and its receipt passed; no earlier reading gave it.
+    FoundLate {
+        /// The field it filled, or `None` for a row it added.
+        field: Option<&'static str>,
+    },
 }
 
 impl Problem {
@@ -600,6 +606,7 @@ impl Problem {
                 | Problem::ReadersDiffer { .. }
                 | Problem::ReadingsDiffer { .. }
                 | Problem::OneReading
+                | Problem::FoundLate { .. }
         )
     }
 }
@@ -811,7 +818,8 @@ fn line(problem: &Problem) -> Option<String> {
         | Problem::QuoteLoose { .. }
         | Problem::ReadersDiffer { .. }
         | Problem::ReadingsDiffer { .. }
-        | Problem::OneReading => {
+        | Problem::OneReading
+        | Problem::FoundLate { .. } => {
             return None;
         }
     })
@@ -991,6 +999,7 @@ fn key(problem: &Problem) -> (&'static str, Option<&'static str>) {
         Problem::ReadersDiffer { field, .. } => ("readers_differ", Some(*field)),
         Problem::ReadingsDiffer { field, .. } => ("readings_differ", Some(*field)),
         Problem::OneReading => ("one_reading", None),
+        Problem::FoundLate { field } => ("found_late", *field),
     }
 }
 
@@ -1064,6 +1073,12 @@ pub fn soft_note(problem: &Problem) -> Option<String> {
             "{field}: a second reading of the paper gave {other}."
         )),
         Problem::OneReading => Some("Only one of two readings of the paper gave this row.".into()),
+        Problem::FoundLate { field: Some(field) } => Some(format!(
+            "{field}: only the extra reading of what was missing gave this value."
+        )),
+        Problem::FoundLate { field: None } => {
+            Some("Only the extra reading of what was missing gave this row.".into())
+        }
         _ => None,
     }
 }
@@ -1103,7 +1118,8 @@ pub fn flag(problem: &Problem) -> String {
         | Problem::QuoteLoose { .. }
         | Problem::ReadersDiffer { .. }
         | Problem::ReadingsDiffer { .. }
-        | Problem::OneReading => soft_note(problem).unwrap_or_default(),
+        | Problem::OneReading
+        | Problem::FoundLate { .. } => soft_note(problem).unwrap_or_default(),
     }
 }
 

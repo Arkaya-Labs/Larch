@@ -15,6 +15,7 @@ pub mod convert;
 pub mod dist;
 pub mod effect;
 pub mod extract;
+pub mod gaps;
 pub mod pool;
 pub mod report;
 pub mod run;

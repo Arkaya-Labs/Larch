@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use crate::{
     meta_analysis::{
         extract::Row,
-        report,
+        gaps, report,
         run::{self, Extracted, Options, Paper},
     },
     parse::Family,
@@ -87,7 +87,18 @@ pub struct Review {
     pub readings: u8,
     /// Tokens each turn may think; 0 turns thinking off. With 2 readings only the second thinks.
     pub thinking: u32,
+    /// After the readings, look for what they missed and read only that once more
+    /// (`meta_analysis::gaps`). Off unless `LARCH_META_GAPS=1` until a 35B run on the development
+    /// papers shows it moves missed values to right without adding wrong ones unflagged; then
+    /// turn it on by default.
+    pub gaps: bool,
 }
+
+/// The switch that turns the extra reading of what the readings missed on (`Review::gaps`).
+pub const GAPS_ENV: &str = "LARCH_META_GAPS";
+
+/// The seed of the extra reading, apart from the readings' 1 and 2.
+const GAPS_SEED: u64 = 3;
 
 impl Default for Review {
     fn default() -> Self {
@@ -95,6 +106,7 @@ impl Default for Review {
             family: None,
             readings: 2,
             thinking: THINKING,
+            gaps: std::env::var_os(GAPS_ENV).is_some_and(|v| v == "1"),
         }
     }
 }
@@ -115,6 +127,9 @@ struct Line {
     /// When the paper was done (UTC), so a memory log kept beside the app can be matched to it.
     #[serde(default)]
     finished: String,
+    /// The extra reading of what the readings missed (`Review::gaps`), when one ran.
+    #[serde(default)]
+    extra: Option<Reading>,
 }
 
 /// One reading of a paper, as the audit keeps it.
@@ -316,29 +331,66 @@ impl Review {
                         question: question.into(),
                         paper: paper.doc.name.clone(),
                         sha256: paper.doc.sha256.clone(),
-                        readings: (readings.iter())
-                            .map(|x| Reading {
-                                rows: x.rows.clone(),
-                                error: x.error.clone(),
-                                prompt_tokens: x.prompt_tokens,
-                                generated_tokens: x.generated_tokens,
-                                thinking: x.thinking,
-                                extracted: serde_json::to_value(x).ok(),
-                            })
-                            .collect(),
+                        readings: readings.iter().map(reading).collect(),
                         seconds: start.elapsed().as_secs_f64(),
                         finished: larch::bench::utc_now(),
+                        extra: None,
                     };
-                    let mut text = serde_json::to_string(&line)
-                        .map_err(|e| ToolError::Skill(e.to_string()))?;
-                    text.push('\n');
-                    (audit.write_all(text.as_bytes()))
-                        .and_then(|()| audit.sync_data())
-                        .map_err(|e| ToolError::Io(audit_path.display().to_string(), e))?;
+                    append(&mut audit, &audit_path, &line)?;
                     readings
                 }
             };
-            done.push(run::paired(&paper, &readings[0], readings.get(1)));
+            let mut x = run::paired(&paper, &readings[0], readings.get(1));
+            if self.gaps {
+                let start = Instant::now();
+                let tables = gaps::tables_of(&paper, file, stop);
+                let count = |t: &str| larch.token_ids(t).len();
+                let tokens = run::page_tokens(d.ctx_max, count(run::system()) as u32, 0);
+                let (found, text) = gaps::plan(&paper, &tables, &x.rows, tokens, &count);
+                let extra = match (kept.and_then(|l| l.extra.as_ref()), text) {
+                    (_, None) => None,
+                    (Some(r), Some(text)) => Some((text, reading_of(&paper, r))),
+                    (None, Some(text)) => {
+                        progress(&format!("{at}: reading what the readings missed"));
+                        let options = Options {
+                            feedback: true,
+                            thinking: self.thinking,
+                            seed: Some(GAPS_SEED),
+                        };
+                        let e = run::extract_prompts(
+                            larch,
+                            workers,
+                            (self.family, namespace),
+                            std::slice::from_ref(&paper),
+                            vec![(text.clone(), false)],
+                            options,
+                            stop,
+                        )
+                        .map_err(|e| ToolError::Skill(e.to_string()))?
+                        .pop()
+                        .ok_or_else(|| ToolError::Skill("the run returned no paper".into()))?;
+                        if stop.load(Ordering::Relaxed) {
+                            stopped = true;
+                            break;
+                        }
+                        let line = Line {
+                            question: question.into(),
+                            paper: paper.doc.name.clone(),
+                            sha256: paper.doc.sha256.clone(),
+                            readings: readings.iter().map(reading).collect(),
+                            seconds: kept.map_or(0.0, |l| l.seconds)
+                                + start.elapsed().as_secs_f64(),
+                            finished: larch::bench::utc_now(),
+                            extra: Some(reading(&e)),
+                        };
+                        append(&mut audit, &audit_path, &line)?;
+                        Some((text, e))
+                    }
+                };
+                let extra = extra.as_ref().map(|(t, e)| (t.as_str(), e));
+                gaps::finish(&paper, &mut x, &tables, &found, extra);
+            }
+            done.push(x);
             // What is read so far, so a long run shows its rows before it ends.
             write(&out, question, &done, &skipped)?;
         }
@@ -352,6 +404,27 @@ impl Review {
             markdown,
         })
     }
+}
+
+/// A reading as the audit keeps it.
+fn reading(x: &Extracted) -> Reading {
+    Reading {
+        rows: x.rows.clone(),
+        error: x.error.clone(),
+        prompt_tokens: x.prompt_tokens,
+        generated_tokens: x.generated_tokens,
+        thinking: x.thinking,
+        extracted: serde_json::to_value(x).ok(),
+    }
+}
+
+/// Writes `line` at the end of the audit and syncs it, so a stopped run keeps it.
+fn append(audit: &mut fs::File, path: &Path, line: &Line) -> Result<(), ToolError> {
+    let mut text = serde_json::to_string(line).map_err(|e| ToolError::Skill(e.to_string()))?;
+    text.push('\n');
+    (audit.write_all(text.as_bytes()))
+        .and_then(|()| audit.sync_data())
+        .map_err(|e| ToolError::Io(path.display().to_string(), e))
 }
 
 /// A reading an earlier run kept, judged again on `paper`: its rows, with their checks.
@@ -370,6 +443,7 @@ fn reading_of(paper: &Paper, r: &Reading) -> Extracted {
         prompt_tokens: r.prompt_tokens,
         generated_tokens: r.generated_tokens,
         thinking: r.thinking,
+        missing: Vec::new(),
     }
 }
 
@@ -535,6 +609,7 @@ mod tests {
                 }],
                 seconds: 3.0,
                 finished: String::new(),
+                extra: None,
             })
             .unwrap()
         };

@@ -190,9 +190,29 @@ pub fn extract(
     (sampling, format, feedback): (Sampling, bool, bool),
     count: &dyn Fn(&str) -> usize,
 ) -> (Extracted, Vec<TurnStat>) {
-    let answer = run::answer_tokens(ctx);
     let pages = run::page_tokens(ctx, count(run::system()) as u32, 0);
     let (prompt, cut) = run::prompt(paper, pages, count);
+    extract_prompt(
+        url,
+        paper,
+        (prompt, cut),
+        ctx,
+        (sampling, format, feedback),
+        count,
+    )
+}
+
+/// `extract` with the paper's user turn given (`prompt`, and whether pages were left out of it):
+/// the extra reading of what the readings missed (`gaps::prompt`) reads this way.
+pub fn extract_prompt(
+    url: &str,
+    paper: &Paper,
+    (prompt, cut): (String, bool),
+    ctx: u32,
+    (sampling, format, feedback): (Sampling, bool, bool),
+    count: &dyn Fn(&str) -> usize,
+) -> (Extracted, Vec<TurnStat>) {
+    let answer = run::answer_tokens(ctx);
     let mut messages = vec![
         serde_json::json!({"role": "system", "content": run::system()}),
         serde_json::json!({"role": "user", "content": prompt}),
