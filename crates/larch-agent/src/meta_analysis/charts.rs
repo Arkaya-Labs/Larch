@@ -207,6 +207,8 @@ mod tests {
             site: None,
             year: None,
             unit: None,
+            time_point: None,
+            measure: None,
             spread_type: SpreadType::Se,
             treatment_mean: None,
             treatment_spread: None,

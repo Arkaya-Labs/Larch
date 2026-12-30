@@ -746,6 +746,8 @@ mod tests {
             site: None,
             year: None,
             unit: Some("t/ha".into()),
+            time_point: None,
+            measure: None,
             spread_type: SpreadType::Sd,
             treatment_mean: c(t, 2, quote),
             treatment_spread: None,
