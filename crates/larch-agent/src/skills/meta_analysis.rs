@@ -220,11 +220,12 @@ impl Review {
                 folder.display()
             )));
         }
+        let d = larch.deployment();
+        context_fits(d.ctx_max)?;
         let out = out_dir(&ctx.data_dir, folder, question);
         fs::create_dir_all(&out).map_err(|e| ToolError::Io(out.display().to_string(), e))?;
         // What ran it, for a person comparing runs: the audit's lines give each paper's seconds
         // and tokens.
-        let d = larch.deployment();
         let started = json!({
             "started": larch::bench::utc_now(),
             "question": question,
@@ -570,9 +571,34 @@ fn summary(o: &Outcome) -> String {
     out
 }
 
+/// Refuses a model loaded with less context than `run::MIN_CONTEXT`: its readings would see only a
+/// few pages of each paper and give few rows or none, which reads as values the papers lack.
+fn context_fits(ctx_max: u32) -> Result<(), ToolError> {
+    match ctx_max >= run::MIN_CONTEXT {
+        true => Ok(()),
+        false => Err(ToolError::Invalid(format!(
+            "the model is loaded with a context of {ctx_max} tokens, and a meta-analysis needs at \
+             least {} so that each paper's results pages fit. Set Settings \u{203a} Advanced \
+             \u{203a} Context window to {} or more, load the model again, and ask again.",
+            run::MIN_CONTEXT,
+            run::MIN_CONTEXT
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A context too small for a paper's results pages is refused before any paper is read.
+    #[test]
+    fn a_small_context_is_refused() {
+        assert!(context_fits(run::MIN_CONTEXT).is_ok());
+        assert!(context_fits(606_208).is_ok());
+        let e = context_fits(12_288).unwrap_err().to_string();
+        assert!(e.contains("context of 12288 tokens"), "{e}");
+        assert!(e.contains("Context window to 32768"), "{e}");
+    }
 
     #[test]
     fn a_folder_gives_its_papers_by_name() {

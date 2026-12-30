@@ -147,6 +147,12 @@ pub const ANSWER_TOKENS: u32 = 12_000;
 /// Tokens kept for the feedback message and the chat template's turns around the prompts.
 pub const FEEDBACK_TOKENS: u32 = 2_048;
 
+/// The smallest context a meta-analysis reads its papers in. Every measured run had 32,768 (Mac,
+/// 28 to 30 Dec); at 12,288 a paper's pages got about 3,760 tokens and a wheat trial gave no rows
+/// (Mac, 16 GB setup in process, 30 Dec). Lower it only after a run at a smaller context scores as
+/// well on the development papers.
+pub const MIN_CONTEXT: u32 = 32_768;
+
 /// The most tokens one answer of a run takes, after its thinking, in a context of `ctx` tokens.
 pub fn answer_tokens(ctx: u32) -> u32 {
     ANSWER_TOKENS.min(ctx / 5)
