@@ -16,12 +16,14 @@ Fixes for 0.1.5, and:
   tables keep their numbers and rows.
 - A message sent while a model loads waits for it. Quitting names what it would stop, and asks first.
 - A download never replaces another model that has the same file name.
+- A message that could not be sent goes back to its own chat, with its pictures.
 - Text fields have undo and redo, and the usual keys to move and select.
 - A second copy of the app says that Larch is already open, and ends.
 
 ### Agent
 - Answers from documents and web pages check their quotes, numbers and page numbers before they
-  show, and are written once more when a check fails.
+  show, and are written once more when a check fails. When that fails too, a line under an answer from
+  documents says what Larch could not find in them.
 - It reads Word files (`.docx`), attached or in a folder.
 - Two attached files of the same name show with their folders, so an answer says which one it used.
 - "I start a new job on 5 January", told in December, is remembered for next January, not the one that is long past.
@@ -49,12 +51,14 @@ Fixes for 0.1.5, and:
   not at the first message. Split models load for Inkling 2 and repack.
 - Mac: a model loads right after another Larch closed. It was sometimes refused as too big, or ran slowly until
   the next restart, as the closed one's memory still counted.
-- The same `seed` gives a different text than in 0.1.5.
+- The same `seed` gives a different text than in 0.1.5: it no longer depends on what a drafter guessed, so a seed
+  repeats its text beside a drafter too.
 - Split models read their saved documents once more.
 
 ### Install
-- Setup finishes an uninstall that was stopped, deletes what a stopped install left, and reopens the app when an
-  update cannot start.
+- Setup finishes an uninstall that was stopped, with the deletion of your data if you asked for it, deletes what a
+  stopped install left, and reopens the app when an update cannot start.
+- `larch-setup repair` keeps the version you rolled back to and pinned.
 - The first model it offers fits the graphics card's memory.
 
 ## 0.1.5 (20 Dec 2026)

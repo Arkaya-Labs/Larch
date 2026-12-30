@@ -559,12 +559,15 @@ fn claude_settings(cmd: &Command, own: Option<Settings>) -> Value {
 /// A Claude Code settings file, or `--settings`, as read.
 type Settings = serde_json::Map<String, Value>;
 
-/// The user's own `--settings` among their Claude Code arguments, read, and the other arguments,
-/// with where it stood among them: it may end the list of another option before the prompt
-/// (`--allowedTools Read --settings mine.json "say hi"`), so larch's goes there. Claude Code takes a file or the JSON itself, and only the last `--settings` it is given: theirs
-/// after larch's dropped the server's address, whatever it set, and prompts went to the gateway of
-/// `~/.claude/settings.json`.
-fn own_settings(args: &[OsString]) -> Result<(Option<(Settings, usize)>, Vec<OsString>)> {
+/// The user's own settings with where their `--settings` stood among the other arguments, and those.
+type OwnSettings = (Option<(Settings, usize)>, Vec<OsString>);
+
+/// Takes the user's own `--settings` out of their Claude Code arguments. It may end the list of
+/// another option before the prompt (`--allowedTools Read --settings mine.json "say hi"`), so
+/// larch's goes where it stood. Claude Code takes a file or the JSON itself, and only the last
+/// `--settings` it is given: theirs after larch's dropped the server's address, whatever it set, and
+/// prompts went to the gateway of `~/.claude/settings.json`.
+fn own_settings(args: &[OsString]) -> Result<OwnSettings> {
     let (mut own, mut rest) = (None, Vec::new());
     let mut args = args.iter();
     while let Some(arg) = args.next() {

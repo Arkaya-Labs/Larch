@@ -672,6 +672,9 @@ mod tests {
     use crate::EngineOptions;
 
     /// A GPU of `backend` with `total` bytes, `free` of them free.
+    // ponytail: no decode graphs on the CUDA card, though real ones capture them: the load runs on the
+    // CPU, which captures none and so reserves nothing for them, and the two could not agree. The
+    // reserve itself is `fit`'s, with its own tests. Compare on a real card if a label is off there.
     fn card(backend: Backend, total: u64, free: u64) -> DeviceProps {
         DeviceProps {
             backend,
