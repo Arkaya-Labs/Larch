@@ -99,6 +99,7 @@ pub fn markdown(question: &str, papers: &[Extracted]) -> String {
         }
         if x.rows.is_empty() {
             out.push_str("No rows.\n\n");
+            missing(&mut out, x);
             continue;
         }
         out.push_str(
@@ -147,8 +148,21 @@ pub fn markdown(question: &str, papers: &[Extracted]) -> String {
             }
             out.push('\n');
         }
+        missing(&mut out, x);
     }
     out
+}
+
+/// What code still finds missing in `x` (`gaps::finish`), for the person to look up.
+fn missing(out: &mut String, x: &Extracted) {
+    if x.missing.is_empty() {
+        return;
+    }
+    out.push_str("May be missing (check these places in the paper):\n\n");
+    for gap in &x.missing {
+        let _ = writeln!(out, "- {}", super::gaps::note(gap));
+    }
+    out.push('\n');
 }
 
 #[cfg(test)]
@@ -186,6 +200,7 @@ mod tests {
             prompt_tokens: 0,
             generated_tokens: 0,
             thinking: 0,
+            missing: Vec::new(),
         }
     }
 
@@ -232,5 +247,17 @@ mod tests {
         let md = markdown("q", &[paper(vec![], vec![])]);
         assert!(md.contains("Not pooled: "), "{md}");
         assert!(md.contains("## trial.pdf\n\nNo rows."), "{md}");
+    }
+
+    #[test]
+    fn what_is_still_missing_is_listed_with_its_page() {
+        let mut x = paper(vec![], vec![]);
+        x.missing = vec![super::super::gaps::Gap::NoRows { pages: vec![4] }];
+        let md = markdown("Biostimulant vs untreated: yield", &[x]);
+        assert!(md.contains("No rows.\n\nMay be missing"), "{md}");
+        assert!(
+            md.contains("- No rows found. Page 4 has tables with the question's words"),
+            "{md}"
+        );
     }
 }

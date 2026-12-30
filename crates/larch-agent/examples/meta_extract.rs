@@ -29,6 +29,14 @@
 //! `<audit.jsonl>#<n>` takes reading n of the meta_analysis tool's audit, so
 //! `--pair audit.jsonl#1 audit.jsonl#2` scores a chat's `/meta-analysis` run.
 //!
+//! `--gaps` after `--pair` looks for what the two readings missed (`meta_analysis::gaps`): table
+//! rows no row was read from, empty means, spreads and counts, papers with no rows, and pages left
+//! out. With `--serve` it reads only those once more (thinking with `--thinking`, seeded with
+//! `--seed`) and scores the two readings as "checks off" against them with the extra reading
+//! merged in as "checks on"; without, no model runs and only what is missing is listed. Each
+//! paper's gaps, the extra prompt's size, the values and rows it added and what is still missing
+//! go to `<out>/gaps.jsonl`, and the extra prompts to `<out>/prompts-gaps/`.
+//!
 //! `--no-format` sends a thinking-off turn with no `response_format`, so the model writes its
 //! JSON list freely and the reply is read as a thinking turn's is. Qwen 4 needs it: it opens a
 //! JSON answer with a ```` ```json ```` fence, the server's `response_format` holds the reply to
@@ -71,6 +79,7 @@ use larch_agent::{
         Printed,
         effect::{Arms, Effect, log_response_ratio},
         extract::{Problem, Row},
+        gaps,
         pool::{Pooled, Tau2, Test, random_effects},
         run::{self, Extracted, Paper},
         serve::{self, Sampling, TurnStat},
@@ -354,7 +363,10 @@ fn bears_on(problem: &Problem, field: &str) -> bool {
         | Problem::ReadersDiffer { field: f, .. }
         | Problem::ReadingsDiffer { field: f, .. } => from.contains(f),
         Problem::SpreadNamed { .. } | Problem::SdRatio => from.contains(&"spread_type"),
-        Problem::PMismatch { .. } | Problem::OneReading => true,
+        Problem::FoundLate { field: Some(f) } => from.contains(f),
+        Problem::PMismatch { .. } | Problem::OneReading | Problem::FoundLate { field: None } => {
+            true
+        }
     }
 }
 
@@ -541,6 +553,100 @@ fn final_rows(audit: &Path) -> anyhow::Result<BTreeMap<String, Vec<Row>>> {
     Ok(out)
 }
 
+/// `--gaps` after `--pair`: for each paper, the gaps code finds in its two readings
+/// (`gaps::plan`, on the tables Larch's own reader finds, or the prompt's with `--tables`), one extra
+/// reading of only them over `serve` when given, merged in (`gaps::finish`), and what is still
+/// missing. Scored with the two readings as "off" and after the extra reading as "on". Without
+/// `serve`, no model runs: only what is missing is listed. Writes `<out>/gaps.jsonl`, a line a
+/// paper: its gaps before, the extra prompt's size, the rows filled and added, and what is left.
+fn extra_readings(
+    extracted: &mut [Extracted],
+    papers: &[Paper],
+    lines: &[Line],
+    (serve, model, ctx): (Option<&str>, &Path, u32),
+    (thinking, seed, format): (u32, u64, bool),
+    out: &Path,
+    stop: &AtomicBool,
+) -> anyhow::Result<BTreeMap<String, Vec<TurnStat>>> {
+    let file = fs::File::open(model)?;
+    let len = file.metadata()?.len();
+    let tokenizer = Tokenizer::from_gguf(&Gguf::read(BufReader::new(file), len)?)?;
+    let count = |text: &str| tokenizer.encode(text, false).len();
+    let tokens = run::page_tokens(ctx, count(run::SYSTEM) as u32, 0);
+    let sampling = match thinking {
+        0 => Sampling::Greedy,
+        _ => Sampling::Thinking(seed),
+    };
+    let dir = out.join("prompts-gaps");
+    fs::create_dir_all(&dir)?;
+    let (mut log, mut turns) = (String::new(), BTreeMap::new());
+    for (x, p) in extracted.iter_mut().zip(papers) {
+        // The readings as they were: what "off" scores.
+        (x.first, x.first_problems) = (Ok(x.rows.clone()), x.problems.clone());
+        // `--tables` gives the cells the prompt shows; else Larch's own reader reads the PDF.
+        let pdf = (lines.iter())
+            .find(|l| l.paper == p.doc.name)
+            .map(|l| l.pdf.clone());
+        let found = pdf.map_or_else(Vec::new, |f| gaps::tables_of(p, &f, stop));
+        let (before, text) = gaps::plan(p, &found, &x.rows, tokens, &count);
+        let rows = x.rows.len();
+        let mut extra = None;
+        if let (Some(url), Some(text)) = (serve, &text) {
+            fs::write(dir.join(format!("{}.txt", p.doc.name)), text)?;
+            let (e, stats) = serve::extract_prompt(
+                url,
+                p,
+                (text.clone(), false),
+                ctx,
+                (sampling, format, true),
+                &count,
+            );
+            eprintln!(
+                "{}: extra reading {} rows, {:.0} s{}",
+                p.doc.name,
+                e.rows.len(),
+                stats.iter().map(|s| s.seconds).sum::<f64>(),
+                e.error.as_ref().map_or(String::new(), |e| format!(", {e}"))
+            );
+            turns.insert(p.doc.name.clone(), stats);
+            extra = Some(e);
+        }
+        let filled_before: usize = x.rows.iter().map(fields).sum();
+        gaps::finish(p, x, &found, &before, text.as_deref().zip(extra.as_ref()));
+        let filled_after: usize = x.rows.iter().map(fields).sum();
+        log.push_str(&serde_json::to_string(&serde_json::json!({
+            "paper": p.doc.name,
+            "tables": found.len(),
+            "gaps": before,
+            "extra_prompt_tokens": text.as_deref().map(count),
+            "extra_rows": extra.as_ref().map(|e| e.rows.len()),
+            "extra_error": extra.as_ref().and_then(|e| e.error.clone()),
+            "rows_added": x.rows.len() - rows,
+            "values_added": filled_after - filled_before,
+            "missing": x.missing,
+        }))?);
+        log.push('\n');
+    }
+    fs::write(out.join("gaps.jsonl"), log)?;
+    Ok(turns)
+}
+
+/// How many of a row's seven values are given.
+fn fields(row: &Row) -> usize {
+    [
+        &row.treatment_mean,
+        &row.treatment_spread,
+        &row.treatment_n,
+        &row.control_mean,
+        &row.control_spread,
+        &row.control_n,
+        &row.p_value,
+    ]
+    .iter()
+    .filter(|c| c.is_some())
+    .count()
+}
+
 /// The model's architecture name, from its GGUF header.
 fn arch_of(model: &Path) -> anyhow::Result<String> {
     let file = fs::File::open(model).with_context(|| format!("opening {}", model.display()))?;
@@ -558,7 +664,7 @@ fn main() -> anyhow::Result<()> {
                  [--limit <papers>] [--skip <papers>] [--part <name>] [--text pdf|clean] \
                  [--max-context <tokens>] [--workers <n>] [--gpu] [--thinking <tokens>] \
                  [--set <knob=value>]... [--serve <url>] [--seed <n>] [--tables] \
-                 [--prompts-only] [--no-format] [--pair <audit.jsonl> <audit.jsonl>]";
+                 [--prompts-only] [--no-format] [--pair <audit.jsonl> <audit.jsonl>] [--gaps]";
     let manifest = PathBuf::from(args.next().context(usage)?);
     let (mut model, mut out) = (None::<PathBuf>, PathBuf::from("meta-extract-out"));
     let (mut limit, mut skip, mut part) = (usize::MAX, 0, None::<String>);
@@ -570,6 +676,7 @@ fn main() -> anyhow::Result<()> {
     let mut seed = 1u64;
     let mut tables = false;
     let mut prompts_only = false;
+    let mut gaps = false;
     let mut format = true;
     let mut pair = None::<(PathBuf, PathBuf)>;
     while let Some(a) = args.next() {
@@ -589,6 +696,7 @@ fn main() -> anyhow::Result<()> {
             "--seed" => seed = value()?.parse()?,
             "--tables" => tables = true,
             "--prompts-only" => prompts_only = true,
+            "--gaps" => gaps = true,
             "--no-format" => format = false,
             "--pair" => {
                 let first = PathBuf::from(value()?);
@@ -655,7 +763,7 @@ fn main() -> anyhow::Result<()> {
     if let Some((a, b)) = &pair {
         let (a, b) = (final_rows(a)?, final_rows(b)?);
         let start = Instant::now();
-        let extracted: Vec<Extracted> = (papers.iter())
+        let mut extracted: Vec<Extracted> = (papers.iter())
             .map(|p| {
                 let none = Vec::new();
                 let first = a.get(&p.doc.name).unwrap_or(&none);
@@ -674,16 +782,33 @@ fn main() -> anyhow::Result<()> {
                     prompt_tokens: 0,
                     generated_tokens: 0,
                     thinking: 0,
+                    missing: Vec::new(),
                 }
             })
             .collect();
+        let mut turns = BTreeMap::new();
+        if gaps {
+            turns = extra_readings(
+                &mut extracted,
+                &papers,
+                &lines,
+                (serve.as_deref(), &model, max_context),
+                (thinking, seed, format),
+                &out,
+                &stop,
+            )?;
+        }
         let seconds = start.elapsed().as_secs_f64();
+        let name = match gaps {
+            true => "two readings, then gaps",
+            false => "two readings",
+        };
         return report(
             &out,
             &extracted,
             &golds,
-            &BTreeMap::new(),
-            (&model, "two readings", clean, thinking),
+            &turns,
+            (&model, name, clean, thinking),
             (seconds, 0),
         );
     }

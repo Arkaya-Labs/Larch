@@ -303,7 +303,7 @@ fn decimals(text: &str) -> usize {
 
 /// Whether `text` describes a trial's design, where its replicates or arm sizes are: such a page
 /// is kept before others with as few decimals.
-fn design(text: &str) -> bool {
+pub(crate) fn design(text: &str) -> bool {
     let text = text.to_lowercase();
     [
         "replicat",
@@ -491,6 +491,9 @@ pub struct Extracted {
     pub generated_tokens: u32,
     /// Tokens each turn could think (`thinking_tokens`); 0 read it with thinking off.
     pub thinking: u32,
+    /// What code finds still missing after every reading (`gaps::finish`), for the person to
+    /// check in the paper; empty when no gaps were looked for.
+    pub missing: Vec<super::gaps::Gap>,
 }
 
 /// The feedback for an answer to `paper`: a list the token limit cut off is asked for its rest
@@ -536,13 +539,40 @@ pub fn extract(
     stop: &AtomicBool,
 ) -> Result<Vec<Extracted>, larch::api::GrammarError> {
     let ctx = larch.deployment().ctx_max;
+    let count = |text: &str| larch.token_ids(text).len();
+    let system = count(SYSTEM) as u32;
+    let prompts: Vec<_> = (papers.iter())
+        .map(|x| prompt(x, page_tokens(ctx, system, 0), &count))
+        .collect();
+    extract_prompts(
+        larch,
+        workers,
+        (family, namespace),
+        papers,
+        prompts,
+        options,
+        stop,
+    )
+}
+
+/// `extract` with each paper's user turn given: `prompts` holds, for each of `papers`, its text
+/// and whether pages were left out of it. The extra reading of what the readings missed
+/// (`gaps::prompt`) reads this way.
+pub fn extract_prompts(
+    larch: &Larch,
+    workers: &Workers,
+    (family, namespace): (Option<Family>, u64),
+    papers: &[Paper],
+    prompts: Vec<(String, bool)>,
+    options: Options,
+    stop: &AtomicBool,
+) -> Result<Vec<Extracted>, larch::api::GrammarError> {
+    let ctx = larch.deployment().ctx_max;
     let answer = answer_tokens(ctx);
     let mut grammar = ask_docs::list_grammar(&row_schema())?;
     let count = |text: &str| larch.token_ids(text).len();
     let system = count(SYSTEM) as u32;
-    let (prompts, cuts): (Vec<_>, Vec<_>) = (papers.iter())
-        .map(|x| prompt(x, page_tokens(ctx, system, 0), &count))
-        .unzip();
+    let (prompts, cuts): (Vec<_>, Vec<_>) = prompts.into_iter().unzip();
     // One budget for every paper of the call: the room the longest prompt leaves.
     let longest = (prompts.iter()).map(|x| count(x) as u32).max().unwrap_or(0);
     let thinking = match family {
@@ -653,6 +683,7 @@ pub fn judged(
             prompt_tokens: sum(|a| a.usage.prompt_tokens),
             generated_tokens: sum(|a| a.usage.completion_tokens),
             thinking: 0,
+            missing: Vec::new(),
         };
     }
     let first = answers.first().map_or_else(
@@ -726,6 +757,7 @@ pub fn judged(
         prompt_tokens: sum(|a| a.usage.prompt_tokens),
         generated_tokens: sum(|a| a.usage.completion_tokens),
         thinking: 0,
+        missing: Vec::new(),
     }
 }
 
