@@ -31,7 +31,7 @@ const LIMIT: Duration = Duration::from_secs(20 * 60);
 const VERSION_LIMIT: Duration = Duration::from_secs(120);
 
 /// Bumped when what the cache keeps changes, so an older cache is read again.
-const CACHE: u32 = 2;
+const CACHE: u32 = 3;
 
 /// How deep `pages` follows Docling's tree of groups and pictures: a deeper one is broken.
 const MAX_DEPTH: usize = 64;
@@ -295,9 +295,13 @@ fn parse(doc: &Value) -> Result<Reading, String> {
         let head = |row: &Vec<Option<(&Value, bool)>>| {
             row.iter().any(heads) && (row.iter()).all(|s| heads(s) || text(s).trim().is_empty())
         };
-        let n_head = (place.iter().take(rows - 1))
+        let flagged = (place.iter().take(rows - 1))
             .take_while(|r| head(r))
             .count();
+        let texts: Vec<Vec<String>> = (place.iter())
+            .map(|r| r.iter().map(text).collect())
+            .collect();
+        let n_head = more_heads(&texts, flagged);
         let header: Vec<Vec<Cell>> = (place[..n_head].iter().enumerate())
             .map(|(r, row)| {
                 let mut out = Vec::new();
@@ -319,10 +323,11 @@ fn parse(doc: &Value) -> Result<Reading, String> {
                 out
             })
             .collect();
-        let body: Vec<Vec<String>> = (place[n_head..].iter())
-            .map(|row| row.iter().map(text).collect())
-            .filter(|row: &Vec<String>| row.iter().any(|c| !c.trim().is_empty()))
+        let mut body: Vec<Vec<String>> = (texts[n_head..].iter())
+            .filter(|row| row.iter().any(|c| !c.trim().is_empty()))
+            .cloned()
             .collect();
+        fill_groups(&mut body);
         if body.is_empty() {
             continue;
         }
@@ -403,6 +408,74 @@ fn page_text(
     }
     for kid in item["children"].as_array().into_iter().flatten() {
         page_text(doc, kid, kept, depth + 1, seen, pages);
+    }
+}
+
+/// How many of a table's first rows are its headers, given the cells' text by row and the
+/// `flagged` rows Docling marks as headers: those, and up to `MORE_HEADS` rows after them whose
+/// cells past the first column are words, or whole numbers beside a word (years and doses), when
+/// a row of numbers follows them. Docling marked no header row in 9 of 54 tables of the tuned papers,
+/// and only the first of two in others, so their column names read as data (30 Dec 2026).
+fn more_heads(rows: &[Vec<String>], flagged: usize) -> usize {
+    let number = |s: &str| {
+        let s = s.trim_start_matches(|c: char| "−-–+±<>≤≥~∼≈ ".contains(c));
+        s.starts_with(|c: char| c.is_ascii_digit()) || s.starts_with('.')
+    };
+    let whole = |s: &str| s.len() <= 4 && s.bytes().all(|b| b.is_ascii_digit());
+    let data = |row: &[String]| -> Vec<String> {
+        (row.iter().skip(1))
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty())
+            .collect()
+    };
+    let words = |row: &[String]| {
+        let cells = data(row);
+        cells.iter().any(|c| !number(c)) && cells.iter().all(|c| !number(c) || whole(c))
+    };
+    let numbers = |row: &[String]| {
+        let cells = data(row);
+        !cells.is_empty() && cells.iter().filter(|c| number(c)).count() * 2 >= cells.len()
+    };
+    let mut n = flagged;
+    while n < flagged + MORE_HEADS && n + 1 < rows.len() && words(&rows[n]) {
+        n += 1;
+    }
+    match n > flagged && numbers(&rows[n]) {
+        true => n,
+        false => flagged,
+    }
+}
+
+/// The most header rows `more_heads` adds to those Docling marks.
+const MORE_HEADS: usize = 3;
+
+/// Gives a label Docling put in one row of a block every row of it. A label set over several rows
+/// lands in the middle one when Docling misses the merge ("ZD958" beside its three nitrogen rates,
+/// 30 Dec 2026), and the rows above it read as the block before's. A block is a run of rows over
+/// which the second column's labels repeat, row for row, through the whole table; only a block
+/// whose first column has one label is filled.
+fn fill_groups(body: &mut [Vec<String>]) {
+    let n = body.len();
+    if n < 4 || body.iter().any(|r| r.len() < 3) {
+        return;
+    }
+    let second: Vec<&str> = body.iter().map(|r| r[1].trim()).collect();
+    let Some(p) = (2..=n / 2).find(|&p| {
+        n.is_multiple_of(p)
+            && (0..n - p).all(|i| !second[i].is_empty() && second[i] == second[i + p])
+    }) else {
+        return;
+    };
+    for block in body.chunks_mut(p) {
+        let labels: Vec<String> = (block.iter())
+            .map(|r| r[0].trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if let [label] = labels.as_slice() {
+            for row in block.iter_mut() {
+                row[0] = label.clone();
+            }
+        }
     }
 }
 
@@ -569,5 +642,76 @@ mod tests {
             &stop,
         );
         assert!(got.unwrap_err().starts_with("not a SHA-256"));
+    }
+
+    fn rows(rows: &[&[&str]]) -> Vec<Vec<String>> {
+        (rows.iter())
+            .map(|r| r.iter().map(|c| (*c).to_owned()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn rows_of_column_names_above_the_numbers_are_headers() {
+        // Docling marked no header: the names, a row of a word and a year, then numbers.
+        let t = rows(&[
+            &["Site", "Yield (Mg ha−1)", "N rate"],
+            &["", "Rainfed", "2019"],
+            &["NE1", "8.98±1.09", "150"],
+            &["NE2", "−0.24", "142"],
+        ]);
+        assert_eq!(more_heads(&t, 0), 2);
+        // What Docling marks stays when it is right or no row of numbers follows.
+        assert_eq!(more_heads(&t, 2), 2);
+        let words = rows(&[
+            &["Soil", "Texture", "Colour"],
+            &["A", "Sandy loam", "Brown"],
+        ]);
+        assert_eq!(more_heads(&words, 0), 0);
+        // A row with a decimal number is data, not a header.
+        let data = rows(&[&["Site", "Yield"], &["NE1", "8.98"], &["NE2", "7.10"]]);
+        assert_eq!(more_heads(&data, 0), 1);
+        let data = rows(&[&["NE1", "8.98", "150"], &["NE2", "7.10", "142"]]);
+        assert_eq!(more_heads(&data, 0), 0);
+    }
+
+    #[test]
+    fn a_label_in_the_middle_of_its_block_labels_every_row() {
+        let mut body = rows(&[
+            &["", "N0", "6.4"],
+            &["ZD958", "N150", "8.9"],
+            &["", "N300", "9.1"],
+            &["", "N0", "6.0"],
+            &["XY335", "N150", "8.1"],
+            &["", "N300", "8.7"],
+        ]);
+        fill_groups(&mut body);
+        let first: Vec<&str> = body.iter().map(|r| r[0].as_str()).collect();
+        assert_eq!(
+            first,
+            ["ZD958"; 3]
+                .into_iter()
+                .chain(["XY335"; 3])
+                .collect::<Vec<_>>()
+        );
+        // Second columns that do not repeat, or a block with two labels, are left as they are.
+        let mut plain = rows(&[
+            &["", "N0", "6.4"],
+            &["ZD958", "N150", "8.9"],
+            &["", "N300", "9.1"],
+            &["", "N450", "6.0"],
+        ]);
+        let before = plain.clone();
+        fill_groups(&mut plain);
+        assert_eq!(plain, before);
+        let mut two = rows(&[
+            &["A", "x", "1"],
+            &["B", "y", "2"],
+            &["", "x", "3"],
+            &["C", "y", "4"],
+        ]);
+        fill_groups(&mut two);
+        assert_eq!(two[0][0], "A");
+        assert_eq!(two[1][0], "B");
+        assert_eq!(two[2][0], "C");
     }
 }
