@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 
 use crate::{
     audit::{Audit, AuditEvent},
-    folio::{Doc, Rep, ocr, source, symbols},
+    folio::{Doc, Rep, fixed, ocr, source, symbols},
     parse::Family,
     run::{self, Kind},
     skill::SkillError,
@@ -375,8 +375,9 @@ pub(crate) fn text_in(file: &Path, bytes: &[u8], stop: &AtomicBool) -> Result<St
     if !is_pdf(file, bytes) {
         return Ok(String::from_utf8_lossy(bytes).into_owned());
     }
-    // With LARCH_PDF_SYMBOLS=1, every reader reads a copy whose symbol fonts say what they draw.
-    let read = symbols::readable(file, bytes);
+    // With LARCH_PDF_SYMBOLS=1 or LARCH_PDF_UPRIGHT=1, every reader reads a copy whose symbol
+    // fonts say what they draw, or whose sideways pages are turned.
+    let read = fixed::readable(file, bytes);
     let (file, bytes) = (&*read.path, &*read.bytes);
     let mut poppler = || {
         // Another pdftotext gives no reason worth showing: the built-in reader's error is.
@@ -567,7 +568,7 @@ pub fn pdf_text(bytes: &[u8]) -> Result<String, String> {
 /// map ("C211", "H11002", "g3"). Fonts inside a form XObject are not looked at. The names are as
 /// the file gives them, without the subset prefix (`symbols::base_name`). With
 /// `LARCH_PDF_SYMBOLS=1`, a font is not named when the repair maps every code it draws
-/// (`symbols::readable`), as every reader then reads the repaired copy.
+/// (`fixed::readable`), as every reader then reads the repaired copy.
 // ponytail: tuned on the 26-paper set; add a rule when a check finds a page whose symbols read
 // wrong and none of these named its font
 pub fn unmapped_fonts(bytes: &[u8]) -> Result<Vec<Vec<String>>, String> {
@@ -589,7 +590,7 @@ pub fn unmapped_fonts(bytes: &[u8]) -> Result<Vec<Vec<String>>, String> {
         let name = |o: Option<&Object>| -> String {
             symbols::base_name(o.and_then(|o| o.as_name().ok()).unwrap_or_default())
         };
-        // Each font's glyph keys, for the fonts the repair would map (`symbols::readable`).
+        // Each font's glyph keys, for the fonts the repair would map (`fixed::readable`).
         let mut keys: BTreeMap<String, Vec<String>> = BTreeMap::new();
         // Each page's fonts by base name, those with no map a reader trusts, and the codes each
         // font draws in the whole file.

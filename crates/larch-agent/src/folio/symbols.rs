@@ -5,7 +5,7 @@
 //! map or a wrong one. Every reader here (poppler, pdf-extract, PDFKit, docling-parse) read
 //! "8.91±1.19" as "8.9161.19" and "−0.01" as "20.01" (28 Dec 2026). `repair` gives each font
 //! that `glyph` knows a Unicode map (`ToUnicode`) with the characters its glyphs show, in a copy
-//! of the file that every reader then reads (`readable`).
+//! of the file that every reader then reads (`fixed::readable`).
 //!
 //! A font's glyphs are the same in every file that embeds it: Advent names a font by a hash of it
 //! ("AdvPS586B"), so a name seen in one paper is the same drawing in the next. The table was read
@@ -14,12 +14,7 @@
 //!
 //! Off unless `LARCH_PDF_SYMBOLS=1` (`enabled`), until the meta-analysis checks have measured it.
 
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-    io::Write,
-    path::Path,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use pdf_extract::{Dictionary, Document, Object, Stream};
 
@@ -31,15 +26,6 @@ pub const VERSION: u32 = 1;
 // once they keep it
 pub fn enabled() -> bool {
     std::env::var_os("LARCH_PDF_SYMBOLS").is_some_and(|v| v == "1")
-}
-
-/// What the extract caches add to a key while `enabled`, so a text read without the repair is not
-/// served with it, or the other way round.
-pub fn tag() -> String {
-    match enabled() {
-        true => format!("symbols{VERSION}"),
-        false => String::new(),
-    }
 }
 
 /// The positions of TeX's math symbol font (OMS, `cmsy`), which Elsevier's AdvP4C4E74 and the
@@ -483,88 +469,60 @@ pub fn keys(doc: &Document, font: &Dictionary) -> Vec<String> {
         .collect()
 }
 
-/// A PDF whose symbol fonts were repaired.
-#[derive(Debug)]
-pub struct Repaired {
-    /// The copy's bytes.
-    pub bytes: Vec<u8>,
-    /// The fonts given a new Unicode map, by `base_name`.
-    pub fonts: BTreeSet<String>,
-}
-
-/// `bytes`, a PDF, with a Unicode map for each simple font that has a glyph `glyph` knows: its
-/// old map's characters, with the table's in place of theirs for those glyphs. None when no font
-/// has one. An encrypted file that opens with no password is saved without its encryption. A font
-/// with two-byte codes, or a map no code of which is one byte, is left as it is.
-pub fn repair(bytes: &[u8]) -> Result<Option<Repaired>, String> {
-    let run = || -> Result<Option<Repaired>, String> {
-        let mut doc = Document::load_mem(bytes).map_err(|e| e.to_string())?;
-        if doc.is_encrypted() && doc.encryption_state.is_none() {
-            doc.decrypt("").map_err(|e| e.to_string())?;
+/// Gives each simple font of `doc` that has a glyph `glyph` knows a Unicode map: its old map's
+/// characters, with the table's in place of theirs for those glyphs. The fonts given one, by
+/// `base_name`. A font with two-byte codes, or a map no code of which is one byte, is left as it is.
+pub fn repair(doc: &mut Document) -> BTreeSet<String> {
+    let mut fixes: Vec<(pdf_extract::ObjectId, String, BTreeMap<u8, String>)> = Vec::new();
+    for (id, object) in &doc.objects {
+        let Object::Dictionary(font) = object else {
+            continue;
+        };
+        let simple = matches!(
+            font.get(b"Subtype").and_then(Object::as_name),
+            Ok(b"Type1" | b"TrueType" | b"MMType1")
+        );
+        if !font.has_type(b"Font") || !simple {
+            continue;
         }
-        let mut fixes: Vec<(pdf_extract::ObjectId, String, BTreeMap<u8, String>)> = Vec::new();
-        for (id, object) in &doc.objects {
-            let Object::Dictionary(font) = object else {
-                continue;
-            };
-            let simple = matches!(
-                font.get(b"Subtype").and_then(Object::as_name),
-                Ok(b"Type1" | b"TrueType" | b"MMType1")
-            );
-            if !font.has_type(b"Font") || !simple {
-                continue;
-            }
-            let base = base_name(
-                font.get(b"BaseFont")
-                    .and_then(Object::as_name)
-                    .unwrap_or(b""),
-            );
-            let keys = keys(&doc, font);
-            let fixed: BTreeMap<u8, &str> = (0..=255u8)
-                .filter_map(|c| glyph(&base, &keys[c as usize]).map(|g| (c, g)))
-                .collect();
-            if fixed.is_empty() {
-                continue;
-            }
-            let mut map = match font.get(b"ToUnicode") {
-                Ok(Object::Reference(r)) => match doc.get_object(*r).and_then(Object::as_stream) {
-                    Ok(s) => match old_map(s) {
-                        Some(m) => m,
-                        None => continue,
-                    },
-                    Err(_) => BTreeMap::new(),
-                },
-                Ok(Object::Stream(s)) => match old_map(s) {
+        let base = base_name(
+            font.get(b"BaseFont")
+                .and_then(Object::as_name)
+                .unwrap_or(b""),
+        );
+        let keys = keys(doc, font);
+        let fixed: BTreeMap<u8, &str> = (0..=255u8)
+            .filter_map(|c| glyph(&base, &keys[c as usize]).map(|g| (c, g)))
+            .collect();
+        if fixed.is_empty() {
+            continue;
+        }
+        let mut map = match font.get(b"ToUnicode") {
+            Ok(Object::Reference(r)) => match doc.get_object(*r).and_then(Object::as_stream) {
+                Ok(s) => match old_map(s) {
                     Some(m) => m,
                     None => continue,
                 },
-                _ => BTreeMap::new(),
-            };
-            map.extend(fixed.into_iter().map(|(c, g)| (c, g.to_owned())));
-            fixes.push((*id, base, map));
+                Err(_) => BTreeMap::new(),
+            },
+            Ok(Object::Stream(s)) => match old_map(s) {
+                Some(m) => m,
+                None => continue,
+            },
+            _ => BTreeMap::new(),
+        };
+        map.extend(fixed.into_iter().map(|(c, g)| (c, g.to_owned())));
+        fixes.push((*id, base, map));
+    }
+    let mut fonts = BTreeSet::new();
+    for (id, base, map) in fixes {
+        let cmap = doc.add_object(Stream::new(Dictionary::new(), cmap(&map)));
+        if let Ok(Object::Dictionary(font)) = doc.get_object_mut(id) {
+            font.set("ToUnicode", Object::Reference(cmap));
+            fonts.insert(base);
         }
-        if fixes.is_empty() {
-            return Ok(None);
-        }
-        let mut fonts = BTreeSet::new();
-        for (id, base, map) in fixes {
-            let cmap = doc.add_object(Stream::new(Dictionary::new(), cmap(&map)));
-            if let Ok(Object::Dictionary(font)) = doc.get_object_mut(id) {
-                font.set("ToUnicode", Object::Reference(cmap));
-                fonts.insert(base);
-            }
-        }
-        if doc.encryption_state.is_some() {
-            doc.trailer.remove(b"Encrypt");
-            doc.encryption_state = None;
-        }
-        let mut out = Vec::with_capacity(bytes.len());
-        doc.save_to(&mut out).map_err(|e| e.to_string())?;
-        Ok(Some(Repaired { bytes: out, fonts }))
-    };
-    // The parser panics on some malformed files, as in `read_papers::pdf_text`.
-    std::panic::catch_unwind(run)
-        .unwrap_or_else(|_| Err("the PDF's fonts could not be read".into()))
+    }
+    fonts
 }
 
 /// The one-byte codes of a `ToUnicode` map and their text: `bfchar` and `bfrange` entries. None
@@ -660,58 +618,21 @@ fn cmap(map: &BTreeMap<u8, String>) -> Vec<u8> {
     out.into_bytes()
 }
 
-/// A PDF as the readers read it: the file itself, or with `enabled` and a font repaired, a
-/// repaired copy in a temporary file that goes when this does.
-pub struct Readable<'a> {
-    /// Where the readers find it.
-    pub path: Cow<'a, Path>,
-    /// Its bytes.
-    pub bytes: Cow<'a, [u8]>,
-    /// The fonts repaired, by `base_name`: none for the file itself.
-    pub fonts: BTreeSet<String>,
-    _copy: Option<tempfile::TempPath>,
-}
-
-/// `file`, whose bytes are `bytes`, as the readers read it (`Readable`). A file the repair cannot
-/// read, or a copy that cannot be written, is read as it is: the readers then read what they read
-/// without the repair.
-pub fn readable<'a>(file: &'a Path, bytes: &'a [u8]) -> Readable<'a> {
-    let original = || Readable {
-        path: Cow::Borrowed(file),
-        bytes: Cow::Borrowed(bytes),
-        fonts: BTreeSet::new(),
-        _copy: None,
-    };
-    if !enabled() {
-        return original();
-    }
-    let Ok(Some(fixed)) = repair(bytes) else {
-        return original();
-    };
-    let copy = (tempfile::Builder::new()
-        .prefix("larch-symbols-")
-        .suffix(".pdf")
-        .tempfile())
-    .and_then(|mut f| f.write_all(&fixed.bytes).and_then(|_| f.flush()).map(|_| f));
-    match copy {
-        Ok(f) => {
-            let path = f.into_temp_path();
-            Readable {
-                path: Cow::Owned(path.to_path_buf()),
-                bytes: Cow::Owned(fixed.bytes),
-                fonts: fixed.fonts,
-                _copy: Some(path),
-            }
-        }
-        Err(_) => original(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use pdf_extract::dictionary;
 
     use super::*;
+    use crate::folio::fixed::{Fixes, fix};
+
+    /// `pdf` with its symbol fonts repaired, as `fixed::fix` makes it.
+    fn repaired(pdf: &[u8]) -> Option<crate::folio::fixed::Fixed> {
+        let symbols = Fixes {
+            symbols: true,
+            upright: false,
+        };
+        fix(pdf, symbols).unwrap()
+    }
 
     #[test]
     fn names_lose_their_prefixes() {
@@ -813,7 +734,7 @@ mod tests {
         let pdf = advent_pdf();
         let before = crate::skills::read_papers::pdf_text(&pdf).unwrap();
         assert!(before.contains("8.9161.19"), "{before:?}");
-        let fixed = repair(&pdf).unwrap().expect("the font is in the table");
+        let fixed = repaired(&pdf).expect("the font is in the table");
         assert_eq!(fixed.fonts, BTreeSet::from(["AdvPS586B".to_owned()]));
         let after = crate::skills::read_papers::pdf_text(&fixed.bytes).unwrap();
         assert!(after.contains("8.91±1.19"), "{after:?}");
@@ -829,8 +750,7 @@ mod tests {
         }
         let mut out = Vec::new();
         plain.save_to(&mut out).unwrap();
-        assert!(repair(&out).unwrap().is_none());
-        assert!(repair(b"%PDF-1.7 not a pdf").is_err());
+        assert!(repaired(&out).is_none());
     }
 
     #[test]
@@ -850,7 +770,7 @@ mod tests {
         }
         let mut pdf = Vec::new();
         doc.save_to(&mut pdf).unwrap();
-        let fixed = repair(&pdf).unwrap().unwrap();
+        let fixed = repaired(&pdf).unwrap();
         let doc = Document::load_mem(&fixed.bytes).unwrap();
         let font = (doc.objects.values())
             .filter_map(|o| o.as_dict().ok())

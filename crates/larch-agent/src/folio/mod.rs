@@ -23,6 +23,7 @@ pub mod cache;
 pub mod cells;
 pub mod cite;
 pub mod docling;
+pub mod fixed;
 pub mod held;
 pub mod indra;
 pub mod map;
@@ -31,6 +32,7 @@ pub mod source;
 pub mod symbols;
 pub mod table;
 pub mod tools;
+pub mod upright;
 pub mod visible;
 
 use larch::{ChatMessage, EngineError, Finish, Larch, Role, SessionOptions, Timings};
