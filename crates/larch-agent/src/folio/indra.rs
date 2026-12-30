@@ -121,7 +121,7 @@ fn parse(said: &str) -> Result<Vec<Found>, String> {
 /// else the rows the first row's cells span down, at least one, never all of them. A header cell
 /// that spans columns is one `Cell` over them, and blank in the rows below its first that it
 /// spans; a body cell's text is in every place it spans. None for a table with no body row.
-fn grid(rows: Vec<Vec<extract::TableCell>>) -> Option<Grid> {
+pub(super) fn grid(rows: Vec<Vec<extract::TableCell>>) -> Option<Grid> {
     let rows: Vec<_> = rows.into_iter().filter(|r| !r.is_empty()).collect();
     let n = rows.len();
     let spans: usize = rows.iter().flatten().map(|c| c.cols).sum();

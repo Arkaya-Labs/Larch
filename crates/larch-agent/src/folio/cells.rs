@@ -1,8 +1,8 @@
 //! A PDF's table cells, each with where it is and how two readers read it: Docling when it is
 //! installed (`docling`), and a second reader, Indra's tiny models when they are installed
-//! (`indra`), else Larch's own (`table::table` on the page's word boxes). A value both read the
-//! same can be trusted more than one only one reads, and one they read differently is for a
-//! person to check.
+//! (`indra`; POTATR in their place with `LARCH_PDF_POTATR=1`, `potatr`), else Larch's own
+//! (`table::table` on the page's word boxes). A value both read the same can be trusted more than
+//! one only one reads, and one they read differently is for a person to check.
 //!
 //! On 52 open-access crop papers (28 Dec 2026), Docling's value was right 93.5% of the time.
 //! With Indra second, it was right 98.0% where Indra read the same, on 35% of the answer key's
@@ -22,7 +22,7 @@ use std::{
 use regex::Regex;
 
 use super::{
-    docling, fixed, indra,
+    docling, fixed, indra, potatr,
     table::{self, Grid, Table},
 };
 use crate::skills::read_papers;
@@ -36,6 +36,8 @@ pub enum Reader {
     Larch,
     /// Indra OCR's tiny models.
     Indra,
+    /// POTATR (`potatr`), with `LARCH_PDF_POTATR=1`.
+    Potatr,
 }
 
 /// Where a cell is: its page from 1, its table's place among the tables on that page from 0, and
@@ -69,7 +71,9 @@ pub enum Second {
     Same,
     /// Other text, as printed: the two readers disagree.
     Differs(String),
-    /// No single value under that row label and those headers, or the table was read once.
+    /// No single value under that row label and those headers, or the table was read once, or
+    /// the same text with a character no font maps (U+FFFD or private use), which the second
+    /// reader read from the same text layer and so cannot vouch for: "1.23\u{fffd}" for "1.23*".
     Unread,
 }
 
@@ -114,8 +118,9 @@ pub struct PdfTables {
     /// For each page from 0, the fonts that can turn ± and − into digits there
     /// (`read_papers::unmapped_fonts`): a value on such a page cannot be checked by its text.
     pub fonts: Vec<Vec<String>>,
-    /// The reader each of Docling's cells was compared with: `Reader::Indra` when it is
-    /// installed and read the file, else `Reader::Larch`.
+    /// The reader each of Docling's cells was compared with: `Reader::Potatr` with
+    /// `LARCH_PDF_POTATR=1` when it is installed and read the file, else `Reader::Indra` when it
+    /// is, else `Reader::Larch`.
     pub second_reader: Reader,
     /// What was not installed or could not be read, when something was not.
     pub note: Option<String>,
@@ -183,7 +188,27 @@ pub fn read(
     let mut second_reader = Reader::Larch;
     let mut theirs: BTreeMap<usize, Vec<Grid>> = BTreeMap::new();
     let larch = "so Docling's cells are compared with Larch's own reader";
+    if found.is_some() && potatr::enabled() {
+        match potatr::program(data_dir) {
+            None => notes.push(
+                "POTATR is not installed (scripts/install-table-readers.sh), so Indra is the second reader"
+                    .to_owned(),
+            ),
+            Some(program) => match potatr::tables(&program, pdf, sha256, data_dir, stop) {
+                Ok(read) => {
+                    second_reader = Reader::Potatr;
+                    for f in read {
+                        theirs.entry(f.page).or_default().push(f.grid);
+                    }
+                }
+                Err(e) => notes.push(format!(
+                    "POTATR could not read the tables ({e}), so Indra is the second reader"
+                )),
+            },
+        }
+    }
     match (&found, indra::program(data_dir)) {
+        _ if second_reader == Reader::Potatr => {}
         (None, _) => {}
         (Some(_), None) => notes.push(format!(
             "Indra is not installed (scripts/install-table-readers.sh), {larch}"
@@ -463,6 +488,7 @@ fn second(cells: &mut [PdfCell], own: &[Grid]) {
         *i += 1;
         c.second = match pick {
             None => Second::Unread,
+            Some(t) if value(t) == value(&c.text) && unmapped(&c.text) => Second::Unread,
             Some(t) if value(t) == value(&c.text) => Second::Same,
             Some(t) => Second::Differs(t.to_owned()),
         };
@@ -482,6 +508,12 @@ fn label_key(s: &str) -> String {
 fn same_label(a: &str, b: &str) -> bool {
     a == b
         || (a.chars().count().min(b.chars().count()) >= 4 && (a.starts_with(b) || b.starts_with(a)))
+}
+
+/// Whether `s` has a character no font maps: U+FFFD, or one of Unicode's private use.
+fn unmapped(s: &str) -> bool {
+    s.chars()
+        .any(|c| c == '\u{fffd}' || ('\u{e000}'..='\u{f8ff}').contains(&c))
 }
 
 /// A cell's text as two readers are compared on: no spaces, every minus or dash a hyphen, no
@@ -628,11 +660,11 @@ mod tests {
                 &["Control", "5.42 a", "101"],
                 &["N 120", "6.10 a", "99"],
                 &["Site B", "", ""],
-                &["Control", "4.10", "88"],
+                &["Control", "4.10", "88\u{fffd}"],
             ],
         );
         // Larch's own read a header line apart, one value otherwise, missed a row, and has the
-        // repeated "Control" rows in the same order.
+        // repeated "Control" rows in the same order. Both lost the same star to U+FFFD.
         let own = grid(
             "Table 1. Yield.",
             &[
@@ -642,7 +674,7 @@ mod tests {
             &[
                 &["Control", "5.420 a", "101"],
                 &["N 120", "6.01 a", "99"],
-                &["Control", "4.10", "88"],
+                &["Control", "4.10", "88\u{fffd}"],
             ],
         );
         let other = grid("Table 2. Other.", &[&[("A", 1), ("B", 1)]], &[&["x", "1"]]);
@@ -659,7 +691,7 @@ mod tests {
                 ("N 120 6.10 a".into(), Second::Differs("6.01 a".into())),
                 ("N 120 99".into(), Second::Same),
                 ("Control 4.10".into(), Second::Same),
-                ("Control 88".into(), Second::Same),
+                ("Control 88\u{fffd}".into(), Second::Unread),
             ]
         );
         // With no table of its own on the page that shares a value, every cell stays unread.
@@ -733,7 +765,7 @@ mod tests {
             {
                 assert_eq!(cell.second, Second::Same)
             }
-            Reader::Docling | Reader::Indra => {}
+            Reader::Docling | Reader::Indra | Reader::Potatr => {}
             // Docling 2.159 reads this plain table as a paragraph: Larch's own keeps it.
             Reader::Larch => {
                 assert_eq!(t.label, "Table 1");
