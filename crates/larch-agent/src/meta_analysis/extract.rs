@@ -531,6 +531,14 @@ pub enum Problem {
     },
     /// Soft: only one of two readings of the paper gave this row.
     OneReading,
+    /// Soft: the value is quoted from a chart line (`charts`): read from a picture of a chart,
+    /// with a range, not printed, so a person should look at the chart.
+    FromChart {
+        /// The field.
+        field: &'static str,
+        /// The chart mark, as "p3.c0.0.m1".
+        mark: String,
+    },
 }
 
 impl Problem {
@@ -544,6 +552,7 @@ impl Problem {
                 | Problem::ReadersDiffer { .. }
                 | Problem::ReadingsDiffer { .. }
                 | Problem::OneReading
+                | Problem::FromChart { .. }
         )
     }
 }
@@ -755,7 +764,8 @@ fn line(problem: &Problem) -> Option<String> {
         | Problem::QuoteLoose { .. }
         | Problem::ReadersDiffer { .. }
         | Problem::ReadingsDiffer { .. }
-        | Problem::OneReading => {
+        | Problem::OneReading
+        | Problem::FromChart { .. } => {
             return None;
         }
     })
@@ -917,6 +927,7 @@ fn key(problem: &Problem) -> (&'static str, Option<&'static str>) {
         Problem::ReadersDiffer { field, .. } => ("readers_differ", Some(*field)),
         Problem::ReadingsDiffer { field, .. } => ("readings_differ", Some(*field)),
         Problem::OneReading => ("one_reading", None),
+        Problem::FromChart { field, .. } => ("from_chart", Some(*field)),
     }
 }
 
@@ -990,6 +1001,9 @@ pub fn soft_note(problem: &Problem) -> Option<String> {
             "{field}: a second reading of the paper gave {other}."
         )),
         Problem::OneReading => Some("Only one of two readings of the paper gave this row.".into()),
+        Problem::FromChart { field, mark } => Some(format!(
+            "{field}: read from a chart ({mark}), not printed: check it against the chart."
+        )),
         _ => None,
     }
 }
@@ -1029,7 +1043,8 @@ pub fn flag(problem: &Problem) -> String {
         | Problem::QuoteLoose { .. }
         | Problem::ReadersDiffer { .. }
         | Problem::ReadingsDiffer { .. }
-        | Problem::OneReading => soft_note(problem).unwrap_or_default(),
+        | Problem::OneReading
+        | Problem::FromChart { .. } => soft_note(problem).unwrap_or_default(),
     }
 }
 

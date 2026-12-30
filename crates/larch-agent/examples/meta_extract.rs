@@ -352,7 +352,8 @@ fn bears_on(problem: &Problem, field: &str) -> bool {
         | Problem::NotACount { field: f, .. }
         | Problem::QuoteLoose { field: f }
         | Problem::ReadersDiffer { field: f, .. }
-        | Problem::ReadingsDiffer { field: f, .. } => from.contains(f),
+        | Problem::ReadingsDiffer { field: f, .. }
+        | Problem::FromChart { field: f, .. } => from.contains(f),
         Problem::SpreadNamed { .. } | Problem::SdRatio => from.contains(&"spread_type"),
         Problem::PMismatch { .. } | Problem::OneReading => true,
     }

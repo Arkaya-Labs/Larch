@@ -17,7 +17,7 @@ use regex::Regex;
 use serde::Serialize;
 
 use super::{
-    Printed,
+    Printed, charts,
     convert::sd_from_cv,
     effect::{Arms, log_response_ratio},
     extract::{
@@ -176,6 +176,14 @@ impl Paper {
             cells = found.tables.into_iter().flat_map(|t| t.cells).collect();
             tables_note = found.note;
         }
+        // Off by default: `LARCH_CHARTS` names the chart reader (`charts`).
+        if let Some(script) = charts::reader()
+            && read.rep == Rep::Pdf
+        {
+            let found = charts::read(&script, file, data_dir, stop)
+                .map_err(|e| format!("reading the charts of {name}: {e}"))?;
+            read.text = charts::with_charts(&read.text, &found);
+        }
         Ok(Paper {
             doc: source::doc(index, &name, &read.sha256, read.rep, read.text),
             cannot_check,
@@ -261,6 +269,7 @@ pub fn with_tables(text: &str, tables: &PdfTables) -> String {
 pub fn checks(paper: &Paper, row: &Row) -> Vec<Problem> {
     let mut out = check_row(row, &paper.doc, &paper.cannot_check);
     out.extend(two_readers(row, &paper.cells));
+    out.extend(charts::from_chart(row));
     out
 }
 

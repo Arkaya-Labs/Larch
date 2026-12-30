@@ -1,6 +1,8 @@
 """Read every bar/point chart in a PDF and print text lines a model can quote.
 
-Usage: python -I chart_text.py <paper.pdf> [--json out.json] [--dpi 300]
+Usage: python -I chart_text.py <paper.pdf> [--json out.json] [--dpi 300] [--pages-json]
+
+With --pages-json, stdout is one JSON object {"pages": {"3": [line, ...]}} (for Larch).
 
 Pictures: each embedded image of a page (bigger than 4% of the page) is read at its own resolution.
 Drawings: a page with many drawn paths and no big picture is rendered at --dpi and read whole.
@@ -111,4 +113,10 @@ if __name__ == "__main__":
     charts = read_paper(pdf, dpi)
     if "--json" in sys.argv:
         json.dump(charts, open(sys.argv[sys.argv.index("--json") + 1], "w"), default=float, indent=1)
-    print("\n".join(lines(charts)))
+    if "--pages-json" in sys.argv:
+        pages = {}
+        for c in charts:
+            pages.setdefault(str(c["page"]), []).extend(lines([c]))
+        sys.stdout.write(json.dumps({"pages": pages}))
+    else:
+        print("\n".join(lines(charts)))
