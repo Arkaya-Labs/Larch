@@ -89,12 +89,12 @@ question, for example:
 /meta-analysis biostimulant vs untreated control: harvested yield
 ```
 
-Unless the question says otherwise, each row takes each arm's measured mean (not a change from
-baseline or a percent of the control) at the end of the trial, with another row for each other time
-point the paper reports. Say in the question when you want another choice, for example
-`/meta-analysis biostimulant vs untreated control: grain yield at final harvest, change from baseline if no final values`.
-Each row names its time point and what its means are; rows of changes, percents or medians stay
-in the CSV but are not pooled.
+Say in the question which outcome, time point and measure you want when the paper could offer
+more than one, for example
+`/meta-analysis biostimulant vs untreated control: grain yield at final harvest`. With the test
+switch `LARCH_META_PICK=1`, each row also names its time point and what its means are (each arm's
+mean, a change from baseline, a percent of the control, a median), and rows of changes, percents
+or medians stay in the CSV but are not pooled.
 
 For each comparison of a treatment with its control, the model gives the means, spreads and counts,
 each with its page and a quote. Code then checks every value against the page, the spread's name
