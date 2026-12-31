@@ -798,6 +798,7 @@ mod tests {
             question: "Kelpak (K1, K2) vs untreated control: grain yield of wheat".into(),
             cells: Vec::new(),
             tables_note: None,
+            charts_note: None,
             tables: Vec::new(),
         }
     }

@@ -76,8 +76,7 @@ quotes, and give null for p_value when the paper prints no p, stars or ns for th
 /// endpoint, change for final value, arms pooled, completers for randomised; arXiv 2405.01686,
 /// ASPIRE in Res Synth Methods 2026). So the prompt says how to pick each number, has the row name
 /// its time point and measure before its numbers, and asks a model that thinks to map the paper
-/// first. The review's own question overrides these defaults. Off by default until a run on the
-/// 35B shows it moves values from wrong or missed to right (`LARCH_META_PICK=1` turns it on).
+/// first. The review's own question overrides these defaults. On unless `LARCH_META_PICK=0`.
 pub const SYSTEM_PICK: &str = "You extract data for a meta-analysis from one paper. The user gives the \
 review's question and the paper's pages, each after a [Page N] line.
 
@@ -133,11 +132,12 @@ comparison.
 time points, two kinds of spread).";
 
 /// Whether a run asks for each row's time point and measure and gives the rules for picking
-/// each number (`SYSTEM_PICK`, `extract::row_schema`): `LARCH_META_PICK=1`. Off by default, so
-/// one build runs both arms; revisit (make it the only prompt) once the 35B's runs on the
-/// development papers say which is better.
+/// each number (`SYSTEM_PICK`, `extract::row_schema`): on unless `LARCH_META_PICK=0`. Every Mac
+/// baseline and arm since 30 Dec ran with it, and the app, opened from Finder, gets no
+/// environment, so it is on by default to read as those runs did. Revisit (make it the only
+/// prompt) once no run needs the old one.
 pub fn pick_values() -> bool {
-    std::env::var("LARCH_META_PICK").is_ok_and(|v| v == "1")
+    std::env::var_os("LARCH_META_PICK").is_none_or(|v| v != "0")
 }
 
 /// Whether rows may give each arm's 95% confidence interval as its spread (`SpreadType::Ci`), for
@@ -422,6 +422,8 @@ pub struct Paper {
     pub cells: Vec<PdfCell>,
     /// Why its tables were read by one reader, or not at all (`cells::PdfTables::note`).
     pub tables_note: Option<String>,
+    /// Why its charts were not read, when the chart reader is there and failed on it.
+    pub charts_note: Option<String>,
     /// Its tables for the check of other measures (`measures::other_measures`), as
     /// `gaps::tables_of` reads them, when `measures::on`; else empty.
     pub tables: Vec<PageTable>,
@@ -466,13 +468,17 @@ impl Paper {
             cells = found.tables.into_iter().flat_map(|t| t.cells).collect();
             tables_note = found.note;
         }
-        // Off by default: `LARCH_CHARTS` names the chart reader (`charts`).
-        if let Some(script) = charts::reader()
+        // When the chart reader is there (`charts::reader`). Charts only add lines, so a reader
+        // that fails (a Python without its packages, a picture it cannot open) costs this paper
+        // its chart lines, never the paper: the paper reads as with no chart reader.
+        let mut charts_note = None;
+        if let Some(script) = charts::reader(data_dir)
             && read.rep == Rep::Pdf
         {
-            let found = charts::read(&script, file, data_dir, stop)
-                .map_err(|e| format!("reading the charts of {name}: {e}"))?;
-            read.text = charts::with_charts(&read.text, &found);
+            match charts::read(&script, file, data_dir, stop) {
+                Ok(found) => read.text = charts::with_charts(&read.text, &found),
+                Err(e) => charts_note = Some(format!("its charts were not read: {e}")),
+            }
         }
         let mut paper = Paper {
             doc: source::doc(index, &name, &read.sha256, read.rep, read.text),
@@ -480,6 +486,7 @@ impl Paper {
             question: question.to_owned(),
             cells,
             tables_note,
+            charts_note,
             tables: Vec::new(),
         };
         // Off by default: `LARCH_META_MEASURES=1` (`measures::on`).
@@ -1383,6 +1390,45 @@ mod tests {
     use super::*;
     use crate::folio::Rep;
 
+    /// An installed chart reader whose Python fails costs a paper its chart lines, never the
+    /// paper: before, `Paper::read` returned the error and the run skipped every PDF.
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_chart_reader_keeps_the_paper() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if std::env::var_os(charts::ENV).is_some() || std::env::var_os(charts::PYTHON_ENV).is_some()
+        {
+            return;
+        }
+        let data = tempfile::tempdir().expect("a temp dir");
+        let dir = data.path().join(charts::DIR);
+        std::fs::create_dir_all(dir.join("python/bin")).unwrap();
+        std::fs::write(dir.join("chart_text.py"), "").unwrap();
+        let python = dir.join("python/bin/python3");
+        std::fs::write(
+            &python,
+            "#!/bin/sh\necho 'No module named onnxruntime' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pdf = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pages/paper-01.pdf");
+        let plain = Paper::read(
+            tempfile::tempdir().unwrap().path(),
+            &pdf,
+            0,
+            "q",
+            false,
+            &AtomicBool::new(false),
+        )
+        .expect("reads with no chart reader");
+        let paper = Paper::read(data.path(), &pdf, 0, "q", false, &AtomicBool::new(false))
+            .expect("a failing chart reader keeps the paper");
+        assert_eq!(paper.doc.text, plain.doc.text);
+        let note = paper.charts_note.expect("says why");
+        assert!(note.contains("charts were not read"), "{note}");
+        assert!(plain.charts_note.is_none());
+    }
+
     /// A three-page paper: methods, a results table, and references.
     fn paper() -> Paper {
         let methods = "Materials and methods. Each treatment had four replicate plots, laid out \
@@ -1396,6 +1442,7 @@ mod tests {
             cannot_check: vec![],
             cells: vec![],
             tables_note: None,
+            charts_note: None,
             tables: vec![],
             question: "Biostimulant vs untreated control: grain yield.".into(),
         }
@@ -2127,6 +2174,7 @@ mod tests {
             cannot_check: vec![],
             cells: vec![],
             tables_note: None,
+            charts_note: None,
             tables: vec![],
             question: "Advice vs general advice: saturated fat.".into(),
         }

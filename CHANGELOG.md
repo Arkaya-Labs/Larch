@@ -16,11 +16,11 @@ before 1.0, a minor version can change interfaces and file formats.
   checks it against the paper, and values that fail a check or differ between the two readings are
   flagged.
   See [Ask about your documents](docs/documents.md#data-for-a-meta-analysis).
-- PDF symbol fonts (preview, `LARCH_PDF_SYMBOLS=1`): a paper set in the symbol fonts many journals
+- PDF symbol fonts (on by default; `LARCH_PDF_SYMBOLS=0` turns it off): a paper set in the symbol fonts many journals
   used until about 2019 reads "±", "−", "<" and "×" where every reader gave "6", "2", "," and "|",
   or nothing ("CI 22.4, 59.3" for "CI −22.4, 59.3"). Larch gives those fonts the Unicode map their
   files lack, in a copy that every reader reads, and the meta-analysis checks then check those pages.
-- Sideways PDF tables (preview, `LARCH_PDF_UPRIGHT=1`): a page whose text runs up the page, as a wide
+- Sideways PDF tables (on by default; `LARCH_PDF_UPRIGHT=0` turns it off): a page whose text runs up the page, as a wide
   table set across a portrait page often does, is turned in the same copy, so the table readers and
   poppler read it across with its headers instead of as loose columns of numbers.
 - Docling tables read column names Docling took for data as headers, and give a row label Docling

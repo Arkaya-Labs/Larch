@@ -8,7 +8,7 @@
 //! journals have such a page. `turn` sets `/Rotate` on each, in a copy of the file
 //! (`fixed::readable`); the page's drawing and numbers stay as they are.
 //!
-//! Off unless `LARCH_PDF_UPRIGHT=1` (`enabled`), until the meta-analysis checks have measured it.
+//! On unless `LARCH_PDF_UPRIGHT=0` (`enabled`).
 
 use std::collections::BTreeMap;
 
@@ -21,11 +21,11 @@ pub const VERSION: u32 = 1;
 /// sideways figure label is left alone.
 const MIN_CHARS: usize = 200;
 
-/// Whether reading a PDF turns its sideways pages first: `LARCH_PDF_UPRIGHT=1`.
-// ponytail: a switch while the meta-analysis checks measure it; on by default (and this goes)
-// once they keep it
+/// Whether reading a PDF turns its sideways pages first: on unless `LARCH_PDF_UPRIGHT=0`. The meta-analysis checks kept it (every
+/// Mac run since 30 Dec read with it), and the app, opened from Finder, gets no environment, so it
+/// is on by default. Revisit (drop the switch) once no comparison run needs it off.
 pub fn enabled() -> bool {
-    std::env::var_os("LARCH_PDF_UPRIGHT").is_some_and(|v| v == "1")
+    std::env::var_os("LARCH_PDF_UPRIGHT").is_none_or(|v| v != "0")
 }
 
 /// The characters drawn on each page, by the way their baseline runs on the page before its

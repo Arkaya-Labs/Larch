@@ -1,15 +1,18 @@
 //! Values read from a paper's charts, as lines in its prompt (a prototype, off by default).
 //!
-//! Some papers print their means and error bars only in a bar or point chart. When
-//! `LARCH_CHARTS` names the chart reader (`bench/charts/chart_text.py`), `run::Paper::read` runs it
-//! on each PDF and puts each page's chart lines before the page's text, as it does tables. Each
-//! line says that its values were READ FROM A CHART, with a range, so the model can quote one like
-//! a table row, and `from_chart` flags every value quoted from one for a person to check.
+//! Some papers print their means and error bars only in a bar or point chart. When the chart
+//! reader (`bench/charts/chart_text.py`) is there (`reader`), `run::Paper::read` runs it on each
+//! PDF and puts each page's chart lines before the page's text, as it does tables. Each line says
+//! that its values were READ FROM A CHART, with a range, so the model can quote one like a table
+//! row, and `from_chart` flags every value quoted from one for a person to check.
 //!
-//! The reader runs under the Python that `LARCH_CHARTS_PYTHON` names, else the table readers'
-//! Python (`<data dir>/docling/venv`), which has every package it needs. On generated charts
-//! (bench/charts/README.md) 97% of its values were inside their stated range. Revisit once the
-//! reader ships with the table readers and a Mac run shows what it adds.
+//! The reader is the one `LARCH_CHARTS` names, else `<data dir>/charts/chart_text.py` when it is
+//! installed there (`DIR`), so the app, which gets no environment when opened from Finder, reads
+//! charts as the Mac runs did; `LARCH_CHARTS=0` turns it off. It runs under the Python that
+//! `LARCH_CHARTS_PYTHON` names, else the chart folder's own (`DIR/python`), else the table readers'
+//! (`<data dir>/docling/venv`). On generated charts (bench/charts/README.md) 97% of its values were
+//! inside their stated range. A paper whose charts cannot be read is read without chart lines, as
+//! it would be with no reader. Revisit once the reader ships with the table readers.
 
 use std::{
     collections::BTreeMap,
@@ -26,8 +29,13 @@ use serde::Deserialize;
 use super::extract::{Problem, Row, cited};
 use crate::{skills::read_papers::output_until, tool::no_window};
 
-/// The environment variable that turns chart reading on: the path of `chart_text.py`.
+/// The environment variable that names the chart reader, the path of `chart_text.py`, or turns
+/// chart reading off with `0`.
 pub const ENV: &str = "LARCH_CHARTS";
+
+/// The chart folder in the data folder: `chart_text.py` and `read_chart.py`, and the Python that
+/// runs them in `python/` (a python-build-standalone install with the reader's packages).
+pub const DIR: &str = "charts";
 
 /// The environment variable that names the Python to run the reader with.
 pub const PYTHON_ENV: &str = "LARCH_CHARTS_PYTHON";
@@ -35,17 +43,33 @@ pub const PYTHON_ENV: &str = "LARCH_CHARTS_PYTHON";
 /// How long the reader may take on one paper: about 2 s a picture, so this allows 300 pictures.
 const LIMIT: Duration = Duration::from_secs(600);
 
-/// The chart reader to run, when `LARCH_CHARTS` names one.
-pub fn reader() -> Option<PathBuf> {
-    env::var_os(ENV)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+/// The chart reader to run: the one `LARCH_CHARTS` names, none when it is `0`, else the chart
+/// folder's when it is installed in `data_dir`.
+pub fn reader(data_dir: &Path) -> Option<PathBuf> {
+    reader_for(env::var_os(ENV), data_dir)
 }
 
-/// The Python to run the reader with: `LARCH_CHARTS_PYTHON`, else the table readers' Python.
+/// `reader` with `LARCH_CHARTS` as `set`.
+fn reader_for(set: Option<std::ffi::OsString>, data_dir: &Path) -> Option<PathBuf> {
+    match set.filter(|v| !v.is_empty()) {
+        Some(v) if v == "0" => None,
+        Some(v) => Some(PathBuf::from(v)),
+        None => Some(data_dir.join(DIR).join("chart_text.py")).filter(|p| p.is_file()),
+    }
+}
+
+/// The Python to run the reader with: `LARCH_CHARTS_PYTHON`, else the chart folder's own, else
+/// the table readers'.
 fn python(data_dir: &Path) -> PathBuf {
     if let Some(p) = env::var_os(PYTHON_ENV).filter(|v| !v.is_empty()) {
         return PathBuf::from(p);
+    }
+    let own = match cfg!(windows) {
+        true => data_dir.join(DIR).join("python/python.exe"),
+        false => data_dir.join(DIR).join("python/bin/python3"),
+    };
+    if own.is_file() {
+        return own;
     }
     let venv = data_dir.join("docling/venv");
     if cfg!(windows) {
@@ -154,6 +178,39 @@ pub fn from_chart(row: &Row) -> Vec<Problem> {
 mod tests {
     use super::*;
     use crate::meta_analysis::extract::{Cited, SpreadType};
+    use std::fs;
+
+    #[test]
+    fn the_installed_reader_is_used_unless_turned_off() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        assert_eq!(reader_for(None, dir.path()), None, "nothing installed");
+        let script = dir.path().join(DIR).join("chart_text.py");
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, "").unwrap();
+        assert_eq!(reader_for(None, dir.path()), Some(script.clone()));
+        assert_eq!(reader_for(Some("".into()), dir.path()), Some(script));
+        assert_eq!(reader_for(Some("0".into()), dir.path()), None);
+        assert_eq!(
+            reader_for(Some("/x/chart_text.py".into()), dir.path()),
+            Some(PathBuf::from("/x/chart_text.py"))
+        );
+    }
+
+    #[test]
+    fn the_chart_folder_python_comes_before_the_table_readers() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        if env::var_os(PYTHON_ENV).is_some() {
+            return;
+        }
+        assert!(python(dir.path()).starts_with(dir.path().join("docling/venv")));
+        let own = match cfg!(windows) {
+            true => dir.path().join(DIR).join("python/python.exe"),
+            false => dir.path().join(DIR).join("python/bin/python3"),
+        };
+        fs::create_dir_all(own.parent().unwrap()).unwrap();
+        fs::write(&own, "").unwrap();
+        assert_eq!(python(dir.path()), own);
+    }
 
     #[test]
     fn reads_the_pages_json() {

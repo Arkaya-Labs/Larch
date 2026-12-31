@@ -570,6 +570,7 @@ mod tests {
             question: "Biostimulant vs untreated control: grain yield.".into(),
             cells: Vec::new(),
             tables_note: None,
+            charts_note: None,
             tables: Vec::new(),
         };
         let sketch = r#"{"arms": [{"name": "Kelpak"}], "n_per_arm": {"Kelpak": 4}}"#;
@@ -624,6 +625,7 @@ mod tests {
             question: "Drug vs placebo: score at week 52.".into(),
             cells: Vec::new(),
             tables_note: None,
+            charts_note: None,
             tables: Vec::new(),
         };
         let cite = |v: &str, q: &str| serde_json::json!({"value": v, "page": 1, "quote": q});
