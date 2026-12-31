@@ -150,7 +150,7 @@ pub struct Row {
     #[serde(default, deserialize_with = "text_or_number")]
     pub time_point: Option<String>,
     /// What the means are; `None` in rows from before it was asked for, read as `Measure::Mean`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "measure_named")]
     pub measure: Option<Measure>,
     /// What the spread values are; `null` reads as `none` (`spread_or_null`).
     #[serde(deserialize_with = "spread_or_null")]
@@ -186,6 +186,39 @@ pub(crate) fn text_or_number<'de, D: Deserializer<'de>>(d: D) -> Result<Option<S
     }
 }
 
+/// A measure by its name in any case, or a usual name for one: "Mean", "adjusted",
+/// "least squares mean", "change from baseline". With no grammar (a thinking reading, or a server
+/// sent no format) one row's measure outside the six exact names lost the whole list, as an
+/// unknown spread type did (`spread_named`); any other name still fails, so the feedback asks
+/// again.
+fn measure_named<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Measure>, D::Error> {
+    let Some(s) = Option::<String>::deserialize(d)? else {
+        return Ok(None);
+    };
+    let words: String = (s.to_lowercase().split(|c: char| !c.is_alphanumeric()))
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok(Some(match words.as_str() {
+        "mean" | "means" | "mean value" => Measure::Mean,
+        "adjusted mean" | "adjusted" | "least squares mean" | "ls mean" | "lsmean" => {
+            Measure::Adjusted
+        }
+        "change" | "change from baseline" | "mean change" | "mean change from baseline" => {
+            Measure::Change
+        }
+        "percent" => Measure::Percent,
+        "median" => Measure::Median,
+        "other" => Measure::Other,
+        _ => {
+            return Err(D::Error::custom(format!(
+                "unknown measure \"{s}\", expected one of mean, adjusted mean, change, percent, \
+                 median, other"
+            )));
+        }
+    }))
+}
+
 /// A spread type given as `null` is `none`: the prompt asks for null wherever the paper prints
 /// nothing, and m18 wrote `"spread_type": null` in both turns of two medical trials, so neither
 /// list could be read and 14 right values were lost (Mac, 35B on the 16 GB setup, 30 Dec). A
@@ -207,19 +240,50 @@ fn spread_or_null<'de, D: Deserializer<'de>>(d: D) -> Result<SpreadType, D::Erro
 /// "SEM", "standard error"), and "95% CI" for CI: m18 wrote `"spread_type": "95% CI"` in both
 /// turns of a trial, so neither list could be read and its 12 values were lost (Mac, MED-FULL,
 /// 31 Dec). An interval of another level is not read: code makes an SD only from a 95% interval
-/// (`convert::sd_from_ci`).
+/// (`convert::sd_from_ci`). The words a crop paper's table note puts around the name read too, as
+/// the prompt asks for the name "as said in the table's note": "mean ± SE", "SE (n = 4)",
+/// "Standard error (SE)" (PMC8189154 prints "Data presented as mean ± SE, n = 4"), and an LSD with
+/// its level, "LSD0.05", "LSD (P < 0.05)" or "LSD 5%".
 fn spread_named(s: &str) -> Option<SpreadType> {
-    let words: String = (s.to_lowercase().replace("95%", "").chars())
-        .filter(|c| c.is_alphanumeric())
-        .collect();
-    Some(match words.as_str() {
-        "sd" | "standarddeviation" => SpreadType::Sd,
-        "se" | "sem" | "standarderror" | "standarderrorofthemean" => SpreadType::Se,
-        "lsd" | "leastsignificantdifference" => SpreadType::Lsd,
-        "cv" | "coefficientofvariation" => SpreadType::Cv,
-        "ci" | "confidenceinterval" => SpreadType::Ci,
-        "none" => SpreadType::None,
-        _ => return None,
+    static AROUND: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\([^)]*\)|,?\s*\bn\s*=\s*\d+").expect("a valid pattern"));
+    static LEVEL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)^lsd\s*(?:[(\[]?\s*(?:p|α|alpha)?\s*[<≤=]?\s*(?:0?\.0[15]|[15]\s*%)\s*[)\]]?)$",
+        )
+        .expect("a valid pattern")
+    });
+    let lower = s.trim().to_lowercase();
+    if LEVEL.is_match(&lower) {
+        return Some(SpreadType::Lsd);
+    }
+    let kind = |w: &str| -> Option<SpreadType> {
+        Some(match w {
+            "sd" | "standarddeviation" => SpreadType::Sd,
+            "se" | "sem" | "standarderror" | "standarderrorofthemean" | "standarderrorofmean" => {
+                SpreadType::Se
+            }
+            "lsd" | "leastsignificantdifference" => SpreadType::Lsd,
+            "cv" | "coefficientofvariation" => SpreadType::Cv,
+            "ci" | "confidenceinterval" => SpreadType::Ci,
+            "none" => SpreadType::None,
+            _ => return None,
+        })
+    };
+    let named = |text: &str| -> Option<SpreadType> {
+        let words: String = (text.replace("95%", "").chars())
+            .filter(|c| c.is_alphanumeric())
+            .collect();
+        // "mean ± SE", "means ± SD": the name after the word for what it spreads.
+        kind(&words)
+            .or_else(|| kind(words.strip_prefix("mean")?))
+            .or_else(|| kind(words.strip_prefix("means")?))
+    };
+    named(&lower).or_else(|| {
+        // Only words around the name, never a level: "CI (90%)" stays unread.
+        let bare = AROUND.replace_all(&lower, "");
+        let t = named(&bare)?;
+        (t != SpreadType::Ci).then_some(t)
     })
 }
 
