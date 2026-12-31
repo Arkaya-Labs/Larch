@@ -227,11 +227,17 @@ fn words(text: &str) -> Vec<String> {
 /// taken. Outcome words go first because counts and even values repeat across a paper's rows:
 /// matched by right fields first, a paper's gold "B cells" row took the model's tocopherol row,
 /// which shared only n = 30, and its values counted as wrong (Mac, 28 Dec). A crop gold row's
-/// generic labels ("biostimulant 1", "fresh yield") leave the values to decide.
+/// generic labels ("biostimulant 1", "fresh yield") leave the values to decide, so its arm
+/// words skip numbers: a review sheet's dose code ("None 1") shared the "1" of a model's
+/// "CH-1 200 mg/ha" row, outranked the row whose response ratio was right, and two right
+/// values counted as wrong (Mac, p4-old, lx042, 30 Dec).
 fn matched(gold: &[Gold], rows: &[Row]) -> Vec<Option<usize>> {
-    let shared = |a: &str, b: &str| {
+    let shared = |a: &str, b: &str, numbers: bool| {
         let have = words(b);
-        words(a).iter().filter(|w| have.contains(w)).count()
+        (words(a).iter())
+            .filter(|w| numbers || !w.chars().all(|c| c.is_ascii_digit()))
+            .filter(|w| have.contains(w))
+            .count()
     };
     let mut pairs = Vec::new();
     for (k, g) in gold.iter().enumerate() {
@@ -242,10 +248,11 @@ fn matched(gold: &[Gold], rows: &[Row]) -> Vec<Option<usize>> {
                     .filter(|(f, m)| *m == Mark::Right && f.ends_with("_n") == counts)
                     .count()
             };
-            let outcome = shared(&g.outcome, &r.outcome);
+            let outcome = shared(&g.outcome, &r.outcome, true);
             let arms = shared(
                 &format!("{} {}", g.treatment, g.control),
                 &format!("{} {}", r.treatment, r.control),
+                g.compare != Compare::Lnrr,
             );
             let rank = (outcome, arms, right(false), right(true));
             if rank != (0, 0, 0, 0) {
@@ -991,6 +998,44 @@ mod tests {
             row("Pain on walking", "Traffic light label", "5.0", "6.0"),
         ];
         assert_eq!(matched(&gold, &rows), vec![Some(1), Some(0)]);
+    }
+
+    /// A crop gold row's dose code is not a word to match on: "None 1" shares the "1" of the
+    /// model's "CH-1 200 mg/ha", but the rows whose response ratios are right are its pairs
+    /// (Mac, p4-old, lx042, 30 Dec).
+    #[test]
+    fn a_crop_gold_rows_dose_code_leaves_the_values_to_decide() {
+        let crop = |treatment: &str, t: f64, c: f64| Gold {
+            treatment: treatment.into(),
+            control: "untreated control".into(),
+            compare: Compare::Lnrr,
+            ..gold("fresh yield", t, c)
+        };
+        // The sheet's means are the paper's divided by 10; the ratio is the same.
+        let sheet = [
+            crop("None 1", 4.023, 3.295),
+            crop("None 0.58", 3.711, 3.295),
+        ];
+        let rows = [
+            row("Tuber yield", "CH-1 200 mg/ha", "34.92", "32.95"),
+            row("Tuber yield", "CHH 558 mg/ha", "40.23", "32.95"),
+            row("Tuber yield", "CHH 325 mg/ha", "37.11", "32.95"),
+        ];
+        assert_eq!(matched(&sheet, &rows), vec![Some(1), Some(2)]);
+        // A trial's dose in its labels still counts.
+        assert_eq!(
+            matched(
+                &[Gold {
+                    treatment: "Drug 20 mg".into(),
+                    ..gold("Pain", 1.0, 2.0)
+                }],
+                &[
+                    row("Pain", "Drug 10 mg", "9", "9"),
+                    row("Pain", "Drug 20 mg", "8", "9")
+                ]
+            ),
+            vec![Some(1)]
+        );
     }
 
     #[test]
