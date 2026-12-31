@@ -8,7 +8,7 @@ use super::{
     Invalid,
     effect::Effect,
     extract::{Cited, Measure, Problem, Row, flag, label},
-    pool::{Pooled, Tau2, Test, random_effects},
+    pool::{Clustered, Pooled, Tau2, Test, clustered, random_effects},
     run::{Extracted, converted, receipts},
 };
 
@@ -16,11 +16,20 @@ use super::{
 /// convert (`run::converted`), pooled by REML with a z test and a 95% interval: metafor's `rma`
 /// defaults. It suits outcomes measured on a ratio scale with positive means, such as yields.
 pub fn pooled(papers: &[Extracted]) -> Result<Pooled, Invalid> {
-    let effects: Vec<Effect> = (papers.iter())
-        .flat_map(|x| &x.rows)
-        .filter_map(|r| pool_row(r).ok())
-        .collect();
-    random_effects(&effects, Tau2::Reml, Test::Wald, 0.95)
+    pooled_by_paper(papers).map(|(p, _)| p)
+}
+
+/// [`pooled`], with its interval clustered by paper (`pool::clustered`): rows of one paper share
+/// a site, a year or a control, so they are not independent, and the interval that treats them
+/// as independent is too narrow. `None` with rows from fewer than two papers.
+fn pooled_by_paper(papers: &[Extracted]) -> Result<(Pooled, Option<Clustered>), Invalid> {
+    let (effects, paper): (Vec<Effect>, Vec<usize>) = (papers.iter().enumerate())
+        .flat_map(|(i, x)| x.rows.iter().map(move |r| (i, r)))
+        .filter_map(|(i, r)| Some((pool_row(r).ok()?, i)))
+        .unzip();
+    let fit = random_effects(&effects, Tau2::Reml, Test::Wald, 0.95)?;
+    let by_paper = clustered(&effects, &paper, &fit, 0.95).ok();
+    Ok((fit, by_paper))
 }
 
 /// The row's log response ratio for the pool, or why it is left out. A ratio with no sampling
@@ -78,6 +87,13 @@ fn cell(text: &str) -> String {
         .replace('|', "\\|")
 }
 
+/// How many of `papers` give at least one pooled row.
+fn papers_pooled(papers: &[Extracted]) -> usize {
+    (papers.iter())
+        .filter(|x| x.rows.iter().any(|r| pool_row(r).is_ok()))
+        .count()
+}
+
 /// The report for `question` over `papers`, in Markdown.
 pub fn markdown(question: &str, papers: &[Extracted]) -> String {
     let rows: usize = papers.iter().map(|x| x.rows.len()).sum();
@@ -93,21 +109,52 @@ pub fn markdown(question: &str, papers: &[Extracted]) -> String {
          pooling.\n",
         papers.len()
     );
-    match pooled(papers) {
-        Ok(p) => {
+    match pooled_by_paper(papers) {
+        Ok((p, by_paper)) => {
+            let ratio = |v: f64| v.exp();
             let _ = writeln!(
                 out,
                 "Pooled log response ratio (REML, 95% CI): {:.4} ({:.4} to {:.4}), a ratio of \
-                 {:.3} ({:+.1}%), from {} rows; tau² {:.4}, I² {:.1}%. Rows with no SD, SE or CV \
-                 and both counts are listed but not pooled.\n",
+                 {:.3} ({:+.1}%), from {} rows of {} papers; tau² {:.4}, I² {:.1}%. Rows with no \
+                 SD, SE or CV and both counts are listed but not pooled.\n",
                 p.estimate,
                 p.ci_lower,
                 p.ci_upper,
-                p.estimate.exp(),
-                100.0 * (p.estimate.exp() - 1.0),
+                ratio(p.estimate),
+                100.0 * (ratio(p.estimate) - 1.0),
                 p.k,
+                papers_pooled(papers),
                 p.tau2,
                 p.i2
+            );
+            match by_paper {
+                Some(c) => {
+                    let _ = writeln!(
+                        out,
+                        "Rows of one paper share a site, year or control, so they are not \
+                         independent, and the interval above treats them as if they were. \
+                         Clustered by paper (robust variance, as metafor's robust()), the 95% CI \
+                         is {:.4} to {:.4}, a ratio of {:.3} to {:.3} (t on {} df, p {:.4}).\n",
+                        c.ci_lower,
+                        c.ci_upper,
+                        ratio(c.ci_lower),
+                        ratio(c.ci_upper),
+                        c.df,
+                        c.p
+                    );
+                }
+                None => out.push_str(
+                    "All pooled rows come from one paper, so no interval clustered by paper can \
+                     be made: if its rows share a site, year or control, the interval above is \
+                     too narrow.\n\n",
+                ),
+            }
+            let _ = writeln!(
+                out,
+                "95% prediction interval, where the true effect of a new site or year is \
+                 expected to fall: a ratio of {:.3} to {:.3}.\n",
+                ratio(p.pi_lower),
+                ratio(p.pi_upper)
             );
         }
         Err(why) => {
@@ -248,7 +295,11 @@ mod tests {
             md.contains("3 rows, 1 of them with a value to check"),
             "{md}"
         );
-        assert!(md.contains("from 2 rows"), "{md}");
+        assert!(md.contains("from 2 rows of 1 papers"), "{md}");
+        assert!(
+            md.contains("no interval clustered by paper can be made"),
+            "{md}"
+        );
         // The bar in the treatment's name does not split the table's cell.
         assert!(md.contains("| 1 | Kelpak \\| foliar | Untreated | grain yield | Ames, 2021 | 5.42 ± 0.31 (n 4) | 4.87 ± 0.28 (n 4) | 7 | yes |"), "{md}");
         assert!(md.contains("| no: the paper prints no spread |"), "{md}");
@@ -289,6 +340,37 @@ mod tests {
         );
     }
 
+    /// Three rows of one paper that share its control, and one row of another. Pooled as four
+    /// independent rows, the 95% CI is metafor's rma(yi, vi); clustered by paper it is
+    /// robust(fit, cluster = c(1, 1, 1, 2)), much wider (metafor 5.3-7, R 4.3.3).
+    #[test]
+    fn rows_of_one_paper_get_an_interval_clustered_by_paper() {
+        let a = paper(
+            vec![
+                row("5.42", "4.87"),
+                row("5.60", "4.87"),
+                row("5.91", "4.87"),
+            ],
+            vec![vec![]; 3],
+        );
+        let mut b = paper(vec![row("4.10", "4.30")], vec![vec![]]);
+        b.paper = "other.pdf".into();
+        let both = [a, b];
+        let (fit, by_paper) = pooled_by_paper(&both).unwrap();
+        let c = by_paper.unwrap();
+        let close = |got: f64, want: f64| assert!((got - want).abs() < 1e-9, "{got} vs {want}");
+        close(fit.ci_lower, CI4[0]);
+        close(fit.ci_upper, CI4[1]);
+        close(c.ci_lower, ROBUST[0]);
+        close(c.ci_upper, ROBUST[1]);
+        close(c.p, ROBUST[2]);
+        let md = markdown("q", &both);
+        assert!(md.contains("from 4 rows of 2 papers"), "{md}");
+        assert!(md.contains("Clustered by paper (robust variance"), "{md}");
+        assert!(md.contains("t on 1 df"), "{md}");
+        assert!(md.contains("95% prediction interval"), "{md}");
+    }
+
     #[test]
     fn a_run_with_nothing_to_pool_says_so() {
         let md = markdown("q", &[paper(vec![], vec![])]);
@@ -307,4 +389,11 @@ mod tests {
             "{md}"
         );
     }
+
+    const CI4: [f64; 2] = [0.027817656845252989, 0.19789518694778896];
+    const ROBUST: [f64; 3] = [
+        -0.61434598663676432,
+        0.84005883042980634,
+        0.29878452980383352,
+    ];
 }
