@@ -2828,10 +2828,7 @@ int main() {
   attn_full();
   sigmoid_mul();
   draft_conv();
-  if (props.backend != LARCH_BACKEND_HIP)  // HIP has no entry
-    gdn();
-  else
-    std::printf("ops: gdn not on this backend (%s): NOT RUN\n", props.name);
+  gdn();
   if (props.backend == LARCH_BACKEND_METAL || props.backend == LARCH_BACKEND_CPU)  // CUDA and HIP have no entries
     trees();
   else
