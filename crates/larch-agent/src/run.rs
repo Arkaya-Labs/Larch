@@ -555,7 +555,9 @@ impl<'a> Turn<'a> {
                         return Turn::fixed(agent, notices, user, text, false);
                     }
                     // The review's rules first, for one yes (`meta_analysis::ask`).
-                    let folder = agent.ctx.allowed[0].clone();
+                    // The first folder attached, or the folder of the papers attached one by one.
+                    let folder = meta_analysis::folder_of(&agent.ctx.allowed)
+                        .unwrap_or_else(|| agent.ctx.allowed[0].clone());
                     let next =
                         meta_analysis::ask(&agent.ctx.data_dir, &agent.chat_id, &folder, question);
                     return meta_turn(agent, notices, user, next);

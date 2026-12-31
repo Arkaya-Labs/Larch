@@ -193,21 +193,38 @@ pub fn papers_in(folder: &Path) -> Result<Vec<PathBuf>, ToolError> {
         .filter_map(Result::ok)
         .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
         .map(|e| e.path())
-        .filter(|p| p.is_file())
-        .filter(|p| {
-            let ext = p
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(str::to_lowercase);
-            matches!(ext.as_deref(), Some("pdf" | "txt" | "md"))
-        })
-        .filter(|p| {
-            let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase());
-            !name.is_some_and(|n| NOT_PAPERS.contains(&n.as_str()))
-        })
+        .filter(|p| is_paper(p))
         .collect();
     files.sort();
     Ok(files)
+}
+
+/// Whether `path` is a file a run reads: a .pdf, .txt or .md that is not a folder's rules or
+/// readme (`NOT_PAPERS`).
+fn is_paper(path: &Path) -> bool {
+    let ext = (path.extension())
+        .and_then(|e| e.to_str())
+        .map(str::to_lowercase);
+    let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    path.is_file()
+        && matches!(ext.as_deref(), Some("pdf" | "txt" | "md"))
+        && !name.is_some_and(|n| NOT_PAPERS.contains(&n.as_str()))
+}
+
+/// The folder a chat's run is kept by, where its rules go: the first folder attached, or with
+/// none, the folder of the first paper attached one by one; `None` with neither.
+pub(crate) fn folder_of(allowed: &[PathBuf]) -> Option<PathBuf> {
+    match allowed.iter().find(|a| a.is_dir()) {
+        Some(folder) => Some(folder.clone()),
+        None => singles(allowed).first()?.parent().map(Path::to_path_buf),
+    }
+}
+
+/// The papers attached one by one, by name: the chat's papers when no folder is attached.
+fn singles(allowed: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = allowed.iter().filter(|a| is_paper(a)).cloned().collect();
+    files.sort();
+    files
 }
 
 /// The audit's lines for `question`, by file name, as an earlier run wrote them. A line that
@@ -332,7 +349,7 @@ impl Review {
         larch: &Larch,
         workers: &Workers,
         ctx: &ToolCtx,
-        (folder, question, rules, from): (&Path, &str, Option<&Rules>, &str),
+        (folder, files, question, rules, from): (&Path, &[PathBuf], &str, Option<&Rules>, &str),
         stop: &AtomicBool,
         progress: &mut dyn FnMut(&str),
     ) -> Result<Outcome, ToolError> {
@@ -340,7 +357,6 @@ impl Review {
         if question.is_empty() {
             return Err(ToolError::Invalid("the question is empty".into()));
         }
-        let files = papers_in(folder)?;
         if files.is_empty() {
             return Err(ToolError::Invalid(format!(
                 "{} has no .pdf, .txt or .md papers",
@@ -689,13 +705,25 @@ impl crate::tool::Tool for MetaTool {
             )));
         };
         let question = crate::tool::str_arg(args, "question")?;
-        let first = ctx
-            .allowed
-            .first()
-            .map(|a| a.display().to_string())
-            .ok_or_else(|| ToolError::Invalid("no folder is attached".into()))?;
-        let folder = args["folder"].as_str().unwrap_or(&first);
-        let folder = crate::tool::plain(ctx.resolve(folder, false)?);
+        // With no folder attached, the papers attached one by one are the run's, kept by their
+        // folder (`folder_of`), which the chat does not allow as a whole.
+        let singles = singles(&ctx.allowed);
+        let (folder, files) = match ctx.allowed.iter().any(|a| a.is_dir()) {
+            false if !singles.is_empty() => {
+                let folder = folder_of(&ctx.allowed)
+                    .ok_or_else(|| ToolError::Invalid("no folder is attached".into()))?;
+                (folder, singles)
+            }
+            _ => {
+                let first = folder_of(&ctx.allowed)
+                    .map(|a| a.display().to_string())
+                    .ok_or_else(|| ToolError::Invalid("no folder is attached".into()))?;
+                let folder = args["folder"].as_str().unwrap_or(&first);
+                let folder = crate::tool::plain(ctx.resolve(folder, false)?);
+                let files = papers_in(&folder)?;
+                (folder, files)
+            }
+        };
         // Hours of reading: idle sleep would pause it until someone woke the Mac (an Air's
         // default sleeps a few minutes after the screen goes dark).
         let _awake = larch_fetch::Awake::new();
@@ -725,7 +753,7 @@ impl crate::tool::Tool for MetaTool {
             larch,
             workers,
             ctx,
-            (&folder, question, rules.as_ref(), &from),
+            (&folder, &files, question, rules.as_ref(), &from),
             &self.stop,
             &mut tell,
         )?;
