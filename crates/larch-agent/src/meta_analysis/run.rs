@@ -868,6 +868,24 @@ pub struct Extracted {
     /// What code finds still missing after every reading (`gaps::finish`), for the person to
     /// check in the paper; empty when no gaps were looked for.
     pub missing: Vec<super::gaps::Gap>,
+    /// Whether the engine failed a turn in a way that need not happen again (`passing`): the
+    /// reading is then not saved for a later run to reuse, so the paper is read again rather than
+    /// kept with no rows after a lost GPU or a restart.
+    pub engine_failed: bool,
+}
+
+/// Whether `e` says the engine could not answer this time, not that the paper's turn cannot be
+/// answered: a lost device, an engine not ready or overloaded, a stop, or an internal fault. A
+/// prompt too long or a request refused would fail the same way again.
+pub fn passing(e: &EngineError) -> bool {
+    matches!(
+        e,
+        EngineError::DeviceLost
+            | EngineError::NotReady(_)
+            | EngineError::Overloaded { .. }
+            | EngineError::Cancelled
+            | EngineError::Internal(_)
+    )
 }
 
 /// The feedback for an answer to `paper`: a list the token limit cut off is asked for its rest
@@ -1017,6 +1035,7 @@ pub fn judged(
     answers: &[Answer],
     error: Option<EngineError>,
 ) -> Extracted {
+    let engine_failed = error.as_ref().is_some_and(passing);
     let check =
         |rows: &[Row]| -> Vec<Vec<Problem>> { rows.iter().map(|r| checks(paper, r)).collect() };
     let sum = |f: fn(&Answer) -> u32| answers.iter().map(f).sum();
@@ -1070,6 +1089,7 @@ pub fn judged(
             generated_tokens: sum(|a| a.usage.completion_tokens),
             thinking: 0,
             missing: Vec::new(),
+            engine_failed,
         };
     }
     let first = answers.first().map_or_else(
@@ -1144,6 +1164,7 @@ pub fn judged(
         generated_tokens: sum(|a| a.usage.completion_tokens),
         thinking: 0,
         missing: Vec::new(),
+        engine_failed,
     }
 }
 
@@ -1186,6 +1207,7 @@ pub fn paired(paper: &Paper, first: &Extracted, second: Option<&Extracted>) -> E
         error,
         prompt_tokens: first.prompt_tokens + second.prompt_tokens,
         generated_tokens: first.generated_tokens + second.generated_tokens,
+        engine_failed: first.engine_failed || second.engine_failed,
         ..first.clone()
     }
 }

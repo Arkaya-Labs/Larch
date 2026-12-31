@@ -234,6 +234,12 @@ fn fingerprint(parts: &[(&str, String)], switches: &[(String, String)]) -> Strin
     larch::bench::hex(&larch::bench::sha256(text.as_bytes()))
 }
 
+/// Whether a paper's readings may be saved for a later run to keep: not when the engine failed a
+/// turn in a way that need not happen again (`run::passing`).
+fn worth_saving(readings: &[Extracted]) -> bool {
+    !readings.iter().any(|x| x.engine_failed)
+}
+
 /// The newest of `before` for the paper named `name` with contents `sha256` that was read
 /// `readings` times with `fingerprint`; a line without a fingerprint never matches.
 fn kept_line<'a>(
@@ -443,17 +449,21 @@ impl Review {
                         stopped = true;
                         break;
                     }
-                    let line = Line {
-                        question: question.into(),
-                        paper: paper.doc.name.clone(),
-                        sha256: paper.doc.sha256.clone(),
-                        readings: readings.iter().map(reading).collect(),
-                        seconds: start.elapsed().as_secs_f64(),
-                        finished: larch::bench::utc_now(),
-                        extra: None,
-                        fingerprint: fp.clone(),
-                    };
-                    append(&mut audit, &audit_path, &line)?;
+                    // A reading the engine failed (a lost GPU, say) is shown but not saved, so
+                    // the next ask reads the paper again instead of keeping it with no rows.
+                    if worth_saving(&readings) {
+                        let line = Line {
+                            question: question.into(),
+                            paper: paper.doc.name.clone(),
+                            sha256: paper.doc.sha256.clone(),
+                            readings: readings.iter().map(reading).collect(),
+                            seconds: start.elapsed().as_secs_f64(),
+                            finished: larch::bench::utc_now(),
+                            extra: None,
+                            fingerprint: fp.clone(),
+                        };
+                        append(&mut audit, &audit_path, &line)?;
+                    }
                     readings
                 }
             };
@@ -501,7 +511,9 @@ impl Review {
                             extra: Some(reading(&e)),
                             fingerprint: fp.clone(),
                         };
-                        append(&mut audit, &audit_path, &line)?;
+                        if worth_saving(std::slice::from_ref(&e)) {
+                            append(&mut audit, &audit_path, &line)?;
+                        }
                         Some((text, e))
                     }
                 };
@@ -562,6 +574,7 @@ fn reading_of(paper: &Paper, r: &Reading) -> Extracted {
         generated_tokens: r.generated_tokens,
         thinking: r.thinking,
         missing: Vec::new(),
+        engine_failed: false,
     }
 }
 
@@ -860,6 +873,47 @@ mod tests {
         v.as_object_mut().unwrap().remove("fingerprint");
         let back: Line = serde_json::from_value(v).unwrap();
         assert!(back.fingerprint.is_empty());
+    }
+
+    /// A reading the engine failed for a reason that need not repeat is not saved for reuse; a
+    /// paper whose turn cannot be answered (its prompt too long) is, as it would fail again.
+    #[test]
+    fn a_reading_the_engine_failed_is_not_saved() {
+        let paper = Paper {
+            doc: crate::folio::source::doc(
+                0,
+                "a.pdf",
+                "",
+                crate::folio::Rep::Pdf,
+                "Control 4.87, Kelpak 5.42 t/ha.\u{c}".into(),
+            ),
+            cannot_check: vec![],
+            cells: vec![],
+            tables_note: None,
+            tables: vec![],
+            question: "yield".into(),
+            charts_note: None,
+        };
+        let failed = |e| run::judged(&paper, false, &[], Some(e));
+        for e in [
+            larch::EngineError::DeviceLost,
+            larch::EngineError::Internal(3),
+            larch::EngineError::Cancelled,
+        ] {
+            let x = failed(e);
+            assert!(x.rows.is_empty() && x.engine_failed);
+            assert!(!worth_saving(std::slice::from_ref(&x)));
+            // Paired with a good reading, the paper is still read again.
+            let good = run::judged(&paper, false, &[], None);
+            assert!(!worth_saving(&[good.clone(), x.clone()]));
+            assert!(run::paired(&paper, &good, Some(&x)).engine_failed);
+        }
+        let too_long = failed(larch::EngineError::PromptTooLong {
+            tokens: 9,
+            limit: 8,
+        });
+        assert!(!too_long.engine_failed);
+        assert!(worth_saving(&[too_long]));
     }
 
     /// The same folder and question find the same folder of files; another question does not.
