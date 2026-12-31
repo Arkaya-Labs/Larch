@@ -164,12 +164,14 @@ pub struct Outcome {
     pub markdown: String,
 }
 
-/// The papers in `folder`: its .pdf, .txt and .md files, by name, not those of its subfolders.
+/// The papers in `folder`: its .pdf, .txt and .md files, by name, not those of its subfolders,
+/// and not hidden ones, such as the `._` copies macOS writes on a USB stick.
 pub fn papers_in(folder: &Path) -> Result<Vec<PathBuf>, ToolError> {
     let entries =
         fs::read_dir(folder).map_err(|e| ToolError::Io(folder.display().to_string(), e))?;
     let mut files: Vec<PathBuf> = entries
         .filter_map(Result::ok)
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
         .map(|e| e.path())
         .filter(|p| p.is_file())
         .filter(|p| {
@@ -619,6 +621,20 @@ mod tests {
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["a.PDF", "b.pdf", "c.txt", "notes.md"]);
+    }
+
+    /// The `._` files macOS writes beside each file on a USB stick or other non-Mac disk, and
+    /// other hidden files, are not papers: each would be listed as a paper that could not be read.
+    #[test]
+    fn hidden_files_in_a_folder_are_not_papers() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["trial.pdf", "._trial.pdf", ".notes.md"] {
+            fs::write(dir.path().join(name), "x").unwrap();
+        }
+        let names: Vec<String> = (papers_in(dir.path()).unwrap().iter())
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["trial.pdf"]);
     }
 
     /// The audit is read back for the same question only, and a line it cannot read is left
