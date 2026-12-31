@@ -18,10 +18,32 @@ use super::{
 pub fn pooled(papers: &[Extracted]) -> Result<Pooled, Invalid> {
     let effects: Vec<Effect> = (papers.iter())
         .flat_map(|x| &x.rows)
-        .filter_map(|r| converted(r).ok()?.lnrr)
-        .map(|(yi, vi)| Effect { yi, vi })
+        .filter_map(|r| pool_row(r).ok())
         .collect();
     random_effects(&effects, Tau2::Reml, Test::Wald, 0.95)
+}
+
+/// The row's log response ratio for the pool, or why it is left out. A ratio with no sampling
+/// variance (both arms print a spread of 0) is left out: it cannot be weighted, and pooling it
+/// would stop the whole pool.
+fn pool_row(r: &Row) -> Result<Effect, String> {
+    match converted(r) {
+        Ok(c) => match c.lnrr {
+            Some((yi, vi)) if vi > 0.0 && vi.is_finite() && yi.is_finite() => Ok(Effect { yi, vi }),
+            Some(_) => {
+                Err("both arms' spreads are 0, so the row has no variance to weight it".into())
+            }
+            None => Err(match r.measure {
+                None | Some(Measure::Mean | Measure::Adjusted) => "a mean is not positive",
+                Some(Measure::Change) => "the means are changes from baseline",
+                Some(Measure::Percent) => "the values are percents",
+                Some(Measure::Median) => "the values are medians",
+                Some(Measure::Other) => "the values are not each arm's mean",
+            }
+            .into()),
+        },
+        Err(why) => Err(why.into()),
+    }
 }
 
 /// One arm's value as "5.42 ± 0.31 (n 4)", with what the paper does not give left out.
@@ -112,17 +134,8 @@ pub fn markdown(question: &str, papers: &[Extracted]) -> String {
                 .flatten()
                 .map(String::as_str)
                 .collect();
-            let pooled = match converted(r) {
-                Ok(c) if c.lnrr.is_some() => "yes".to_owned(),
-                Ok(_) => match r.measure {
-                    None | Some(Measure::Mean | Measure::Adjusted) => {
-                        "no: a mean is not positive".to_owned()
-                    }
-                    Some(Measure::Change) => "no: the means are changes from baseline".into(),
-                    Some(Measure::Percent) => "no: the values are percents".into(),
-                    Some(Measure::Median) => "no: the values are medians".into(),
-                    Some(Measure::Other) => "no: the values are not each arm's mean".into(),
-                },
+            let pooled = match pool_row(r) {
+                Ok(_) => "yes".to_owned(),
                 Err(why) => format!("no: {why}"),
             };
             let _ = writeln!(
@@ -246,6 +259,32 @@ mod tests {
         );
         assert!(
             md.contains("    - treatment_mean 5.42, page 7: \"Kelpak 5.42 ± 0.31 a\""),
+            "{md}"
+        );
+    }
+
+    /// A row whose two arms both print a spread of 0 (germination 100 ± 0.0 in both arms) has a
+    /// response ratio with no sampling variance. It cannot be weighted, so it is left out of the
+    /// pool with its reason, and the other rows still pool: before, that one row made the whole
+    /// report say "Not pooled".
+    #[test]
+    fn a_row_with_no_sampling_variance_is_left_out_not_the_whole_pool() {
+        let mut zero = row("100.0", "100.0");
+        for c in [&mut zero.treatment_spread, &mut zero.control_spread] {
+            c.as_mut().unwrap().value = "0.0".into();
+        }
+        let x = paper(
+            vec![row("5.42", "4.87"), row("5.80", "4.87"), zero],
+            vec![vec![], vec![], vec![]],
+        );
+        let p = pooled(std::slice::from_ref(&x)).unwrap();
+        assert_eq!(p.k, 2);
+        let md = markdown("q", &[x]);
+        assert!(md.contains("from 2 rows"), "{md}");
+        assert!(
+            md.contains(
+                "| no: both arms' spreads are 0, so the row has no variance to weight it |"
+            ),
             "{md}"
         );
     }
