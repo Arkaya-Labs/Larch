@@ -15,7 +15,11 @@
 //! where a
 //! gold row has treatment, control, outcome, "compare" ("values": means, SDs and counts; or
 //! "lnrr": ln(treatment / control) and counts, for a gold set whose units were converted) and
-//! t_mean, t_sd, t_n, c_mean, c_sd, c_n (null where unknown).
+//! t_mean, t_sd, t_n, c_mean, c_sd, c_n (null where unknown). A gold row may also list "alts":
+//! other answers a careful scientist could defend from the paper where the question leaves the
+//! choice open, each {"choice", "label": [words a row must name], t_mean ... c_n}. A row's fields
+//! are then judged against whichever one answer fits them best, and the report counts the right
+//! fields that are right only through one. With no "alts" the scores are as before.
 //!
 //! usage: meta_extract <manifest.jsonl> --model <gguf> [--out <dir>] [--limit <papers>]
 //!        [--skip <papers>] [--part <name>] [--text pdf|clean] [--max-context <tokens>]
@@ -113,6 +117,32 @@ struct Gold {
     c_mean: Option<f64>,
     c_sd: Option<f64>,
     c_n: Option<f64>,
+    /// Other answers a careful scientist could defend from the paper, where the question leaves
+    /// the choice open; empty in a key that lists only the published answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    alts: Vec<Alt>,
+}
+
+/// Another answer to a gold row that a careful scientist could defend from the paper, where the
+/// question leaves the choice open: another count (plots, not blocks), basis (dry, not fresh
+/// yield), harvest, or the other control the question allows. NJ asked that the tests accept the
+/// judgment a scientist would use, not one answer for everything (31 Dec). A blind builder
+/// lists them from the paper, the question and the published row before any scoring
+/// (crop-key/RULES.md in the project files), so a key does not bend to the model's answers.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Alt {
+    /// What was chosen, for the reader of the audit ("plots as replicates").
+    choice: String,
+    /// Words a row must name, any one of them, in its labels for this answer to count, so a row
+    /// with the second harvest's numbers says so. Empty when the choice needs no label (a count).
+    #[serde(default)]
+    label: Vec<String>,
+    t_mean: Option<f64>,
+    t_sd: Option<f64>,
+    t_n: Option<f64>,
+    c_mean: Option<f64>,
+    c_sd: Option<f64>,
+    c_n: Option<f64>,
 }
 
 /// What a gold row's numbers can be compared on.
@@ -178,9 +208,73 @@ fn sd_alone() -> bool {
     std::env::var("LARCH_SCORE_SD_ALONE").is_ok_and(|v| v == "1")
 }
 
-/// Each scored field of `gold` as `row` gives it, by name.
+/// Each scored field of `gold` as `row` gives it, by name, against the answer that fits the row
+/// best ([`answered`]).
 fn marks(gold: &Gold, row: &Row) -> Vec<(&'static str, Mark)> {
-    marks_as(gold, row, sd_alone())
+    answered(gold, row, &[]).1
+}
+
+/// Whether `row` names a choice: one of `label`'s words or phrases is in its labels. No label
+/// needs no naming.
+fn names(row: &Row, label: &[String]) -> bool {
+    let measure = row.measure.and_then(|m| serde_json::to_string(&m).ok());
+    let labels = [
+        Some(&row.treatment),
+        Some(&row.control),
+        Some(&row.outcome),
+        row.site.as_ref(),
+        row.year.as_ref(),
+        row.unit.as_ref(),
+        row.time_point.as_ref(),
+        measure.as_ref(),
+        row.note.as_ref(),
+    ];
+    let text = (labels.iter().flatten())
+        .map(|s| s.to_lowercase())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    label.is_empty()
+        || (label.iter()).any(|w| !w.trim().is_empty() && text.contains(&w.trim().to_lowercase()))
+}
+
+/// The marks of `row` against the published answer of `gold` and against each alternative the
+/// row names, and which wins: the one with the most right fields, the published one on a tie, so
+/// a row's mean, SD and count are all judged against one choice. On an alternative, a field with
+/// a sure problem of the row's bearing on it (`problems`: a quote that fails) is wrong, not
+/// right. `None` is the published answer.
+fn answered(
+    gold: &Gold,
+    row: &Row,
+    problems: &[Problem],
+) -> (Option<usize>, Vec<(&'static str, Mark)>) {
+    let alone = sd_alone();
+    let right = |m: &[(&str, Mark)]| m.iter().filter(|(_, m)| *m == Mark::Right).count();
+    let mut best = (None, marks_as(gold, row, alone));
+    for (k, alt) in gold.alts.iter().enumerate() {
+        if !names(row, &alt.label) {
+            continue;
+        }
+        let other = Gold {
+            t_mean: alt.t_mean,
+            t_sd: alt.t_sd,
+            t_n: alt.t_n,
+            c_mean: alt.c_mean,
+            c_sd: alt.c_sd,
+            c_n: alt.c_n,
+            alts: Vec::new(),
+            ..gold.clone()
+        };
+        let mut m = marks_as(&other, row, alone);
+        for (field, mark) in &mut m {
+            if *mark == Mark::Right && problems.iter().any(|p| p.sure() && bears_on(p, field)) {
+                *mark = Mark::Wrong;
+            }
+        }
+        if right(&m) > right(&best.1) {
+            best = (Some(k), m);
+        }
+    }
+    best
 }
 
 /// [`marks`], with a printed SD scored alone when `sd_alone`.
@@ -341,6 +435,10 @@ struct Tally {
     wrong_on_unflagged: usize,
     /// Right after feedback, with a flag bearing on it: what flags cost the person.
     right_on_flagged: usize,
+    /// Gold rows that list other defensible answers (`Gold::alts`).
+    alt_rows: usize,
+    /// Right after feedback only through one of those answers.
+    right_on_alt: usize,
     /// Rows the model gave, first answer and final.
     rows_first: usize,
     rows_final: usize,
@@ -360,6 +458,8 @@ impl Tally {
         self.wrong_on += b.wrong_on;
         self.wrong_on_unflagged += b.wrong_on_unflagged;
         self.right_on_flagged += b.right_on_flagged;
+        self.alt_rows += b.alt_rows;
+        self.right_on_alt += b.right_on_alt;
         self.rows_first += b.rows_first;
         self.rows_final += b.rows_final;
         self.sure_first += b.sure_first;
@@ -380,6 +480,9 @@ struct Scored {
     sure: bool,
     /// A flag of its row bears on it.
     flagged: bool,
+    /// The alternative of the gold row it was judged against (`Gold::alts`, from 0); `None` for
+    /// the published answer.
+    alt: Option<usize>,
 }
 
 /// The row fields a gold field is made from: an SD from its spread, the spreads' name and, for an
@@ -457,13 +560,15 @@ fn scored(gold: &[Gold], rows: &[Row], problems: &[Vec<Problem>]) -> Vec<Scored>
             Some(i) => (&rows[i], &problems[i][..]),
             None => (&blank, &[][..]),
         };
-        out.extend(marks(g, row).into_iter().map(|(field, mark)| Scored {
+        let (alt, marks) = answered(g, row, found);
+        out.extend(marks.into_iter().map(|(field, mark)| Scored {
             gold: j,
             row: at,
             field,
             mark,
             sure: found.iter().any(|p| p.sure() && bears_on(p, field)),
             flagged: found.iter().any(|p| bears_on(p, field)),
+            alt,
         }));
     }
     out
@@ -500,11 +605,15 @@ fn tally(off: &[Scored], on: &[Scored], x: &Extracted) -> Tally {
             Mark::Missing => {}
         }
     }
-    for &Scored { mark, flagged, .. } in on {
+    for &Scored {
+        mark, flagged, alt, ..
+    } in on
+    {
         match mark {
             Mark::Right => {
                 t.right_on += 1;
                 t.right_on_flagged += usize::from(flagged);
+                t.right_on_alt += usize::from(alt.is_some());
             }
             Mark::Wrong => {
                 t.wrong_on += 1;
@@ -524,13 +633,19 @@ fn pct(n: usize, d: usize) -> String {
 }
 
 fn summary(name: &str, t: &Tally) -> String {
+    // Every flagged value, right or wrong, is one a scientist checks; a field no row gave is one
+    // they fill in.
+    let checked = t.right_on_flagged + (t.wrong_on - t.wrong_on_unflagged);
+    let missed = t.fields - t.right_on - t.wrong_on;
     format!(
         "{name}: {} gold fields, {} rows given (final {})\n\
          checks off: right {} ({}), wrong {} ({}), all unflagged\n\
          checks on:  right {} ({}), wrong {} ({}), wrong and unflagged {} ({}), right but \
          flagged {}\n\
          first answers: the checks saw {} of {} wrong fields ({}), and raised {} false alarms \
-         on {} right fields ({})\n",
+         on {} right fields ({})\n\
+         for a scientist (checks on): usable as given {} ({}), needs a check {} ({}), to fill in \
+         {} ({}), wrong with no warning {} ({})\n{}",
         t.fields,
         t.rows_first,
         t.rows_final,
@@ -551,6 +666,22 @@ fn summary(name: &str, t: &Tally) -> String {
         t.right_off_alarmed,
         t.right_off,
         pct(t.right_off_alarmed, t.right_off),
+        t.right_on - t.right_on_flagged,
+        pct(t.right_on - t.right_on_flagged, t.fields),
+        checked,
+        pct(checked, t.fields),
+        missed,
+        pct(missed, t.fields),
+        t.wrong_on_unflagged,
+        pct(t.wrong_on_unflagged, t.fields),
+        match t.alt_rows {
+            0 => String::new(),
+            n => format!(
+                "other defensible answers: {n} gold rows list some; {} right fields (checks on) \
+                 are right only through one\n",
+                t.right_on_alt
+            ),
+        },
     )
 }
 
@@ -1023,7 +1154,10 @@ fn report(
         let first = x.first.as_deref().unwrap_or(&[]);
         let off = scored(gold, first, &x.first_problems);
         let on = scored(gold, &x.rows, &x.problems);
-        let t = tally(&off, &on, x);
+        let t = Tally {
+            alt_rows: gold.iter().filter(|g| !g.alts.is_empty()).count(),
+            ..tally(&off, &on, x)
+        };
         if gold.iter().any(|g| g.compare == Compare::Lnrr) {
             let pool = pools.entry(part.clone()).or_default();
             pool[0].extend(gold.iter().filter_map(|g| {
@@ -1160,6 +1294,7 @@ mod tests {
             c_mean: Some(c),
             c_sd: None,
             c_n: None,
+            alts: Vec::new(),
         }
     }
 
@@ -1278,6 +1413,96 @@ mod tests {
         assert_eq!(get(&r, true, "t_n"), Some(Mark::Missing));
         r.spread_type = larch_agent::meta_analysis::extract::SpreadType::Se;
         assert_eq!(get(&r, true, "t_sd"), Some(Mark::Missing));
+    }
+
+    /// A crop gold row with two other defensible answers: the dry yield, which a row must name,
+    /// and plots as the replicates, which needs no name.
+    fn with_alts() -> Gold {
+        let alt = |choice: &str, label: &[&str], t: f64, c: f64, n: f64| Alt {
+            choice: choice.into(),
+            label: label.iter().map(|w| w.to_string()).collect(),
+            t_mean: Some(t),
+            t_sd: None,
+            t_n: Some(n),
+            c_mean: Some(c),
+            c_sd: None,
+            c_n: Some(n),
+        };
+        Gold {
+            treatment: "Kelpak".into(),
+            control: "untreated control".into(),
+            compare: Compare::Lnrr,
+            t_n: Some(4.0),
+            c_n: Some(4.0),
+            alts: vec![
+                alt("dry yield", &["dry"], 1.2, 1.0, 4.0),
+                alt("plots as replicates", &[], 4.0, 3.0, 12.0),
+            ],
+            ..gold("fresh yield", 4.0, 3.0)
+        }
+    }
+
+    /// The row as the model gave it, with each arm's count.
+    fn crop_row(outcome: &str, t: &str, c: &str, n: &str) -> Row {
+        let mut r = row(outcome, "Kelpak", t, c);
+        r.control = "untreated control".into();
+        let cited = |v: &str| {
+            serde_json::from_value(serde_json::json!({"value": v, "page": 3,
+            "quote": v}))
+            .unwrap()
+        };
+        (r.treatment_n, r.control_n) = (Some(cited(n)), Some(cited(n)));
+        r
+    }
+
+    /// A defensible other answer counts only when the row names it, all of a row's fields are
+    /// judged against one answer, and a tie goes to the published answer (crop-key/RULES.md).
+    #[test]
+    fn an_other_answer_counts_only_named_and_whole() {
+        let g = with_alts();
+        let right = |m: &[(&str, Mark)]| m.iter().filter(|(_, m)| *m == Mark::Right).count();
+        // The published answer: no alternative, all right.
+        let (alt, m) = answered(&g, &crop_row("Yield", "4.0", "3.0", "4"), &[]);
+        assert_eq!((alt, right(&m)), (None, 3));
+        // The dry yield's ratio, named: right through the dry answer.
+        let (alt, m) = answered(&g, &crop_row("Dry yield", "1.2", "1.0", "4"), &[]);
+        assert_eq!((alt, right(&m)), (Some(0), 3));
+        // The same numbers, unnamed: judged against the published answer, the ratio wrong.
+        let (alt, m) = answered(&g, &crop_row("Yield", "1.2", "1.0", "4"), &[]);
+        assert_eq!((alt, m[2]), (None, ("lnrr", Mark::Wrong)));
+        // Plots as replicates need no name.
+        let (alt, m) = answered(&g, &crop_row("Yield", "4.0", "3.0", "12"), &[]);
+        assert_eq!((alt, right(&m)), (Some(1), 3));
+        // The dry ratio with the plots' count mixes two choices: never all right.
+        let (_, m) = answered(&g, &crop_row("Dry yield", "1.2", "1.0", "12"), &[]);
+        assert!(right(&m) < 3);
+        // A failed quote on a mean leaves the dry answer's ratio wrong.
+        let failed = Problem::Receipt {
+            field: "treatment_mean",
+            value: "1.2".into(),
+            page: 3,
+            receipt: larch_agent::meta_analysis::extract::Receipt::NotInQuote,
+        };
+        let (_, m) = answered(&g, &crop_row("Dry yield", "1.2", "1.0", "4"), &[failed]);
+        assert_eq!(m[2], ("lnrr", Mark::Wrong));
+        // The scored fields carry the answer they were judged against, and the tally counts them.
+        let rows = [crop_row("Dry yield", "1.2", "1.0", "4")];
+        let on = scored(std::slice::from_ref(&g), &rows, &[vec![]]);
+        assert!(on.iter().all(|s| s.alt == Some(0) && s.mark == Mark::Right));
+    }
+
+    /// A gold row with no other answers is scored as before, and its JSON has no "alts".
+    #[test]
+    fn a_key_without_other_answers_scores_as_before() {
+        let g = Gold {
+            alts: Vec::new(),
+            ..with_alts()
+        };
+        let r = crop_row("Dry yield", "1.2", "1.0", "12");
+        assert_eq!(marks(&g, &r), marks_as(&g, &r, sd_alone()));
+        assert!(!serde_json::to_string(&g).unwrap().contains("alts"));
+        let read: Gold = serde_json::from_str(&serde_json::to_string(&g).unwrap()).unwrap();
+        assert!(read.alts.is_empty());
     }
 
     #[test]
