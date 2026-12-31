@@ -173,7 +173,7 @@ LUMEN's round-1 extraction prompt, `prompts/extractor_round1.yaml`, unchanged. L
 MIT License and the repository names no copyright holder: credit "YHHuan/LUMEN contributors".
 Source: https://github.com/YHHuan/LUMEN
 
-The same prompt, and the Count rule of `protocol.rs`, add rules from Moshe Halpern's extraction skill (rules 2 and 5 of
+The same prompt adds two rules from Moshe Halpern's extraction skill (rules 2 and 5 of
 `1_extraction/protocol/extract-meta-analysis/SKILL.md`), and the Halpern reading in
 `crates/larch-agent/src/meta_analysis/method.rs` (behind `LARCH_META_METHOD=halpern`) copies that
 skill's Phase 2 steps and rules 1 to 11 and its observation schema. The terms below apply to that

@@ -149,14 +149,6 @@ const KEYS: &[(&str, &[(&str, &str)])] = &[
     ("Studies", &[]),
 ];
 
-/// Where the Count rule says to look for each arm's n, after its choice's words: Halpern's rule 5
-/// ("Finding Sample Size": Methods, table footnotes, the experimental design section, figure
-/// legends; github.com/halpernmoshe/Meta-analysis-extractor-agriculture, MIT, see
-/// THIRD_PARTY_NOTICES). A reading under "participants analysed" saw a trial's completers in its
-/// flow chart and gave null, because no n stood beside the 24-month values (PMC5541727, Mac, 31 Dec).
-const COUNT_PLACES: &str = "look for it in the methods, the table footnotes, the experimental \
-design and the figure legends (such as a flow chart), not only beside the values";
-
 /// What a row's note starts with when the paper cannot give the row within the rules.
 pub const OUTSIDE: &str = "outside the rules:";
 
@@ -238,9 +230,6 @@ impl Rules {
                     .find(|(k, _)| k == key)
                     .map_or(&[][..], |(_, c)| c);
                 let said = match choices.iter().find(|(c, _)| c == value) {
-                    Some((_, words)) if *key == "Count" => {
-                        format!("{value}: {words}; {COUNT_PLACES}")
-                    }
                     Some((_, words)) => format!("{value}: {words}"),
                     None => value.clone(),
                 };
@@ -392,7 +381,6 @@ mod tests {
             block.contains("- Count: replicates per treatment: each arm's n, the control's too")
         );
         assert!(block.contains(OUTSIDE) && block.contains("Never leave out a row"));
-        assert!(block.contains(&format!("years or sites; {COUNT_PLACES}\n")));
         assert_eq!(Rules::default().block(), "");
     }
 
