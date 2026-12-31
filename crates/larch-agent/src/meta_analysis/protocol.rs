@@ -497,6 +497,14 @@ static NOT_PER_AREA: LazyLock<Regex> = LazyLock::new(|| {
     .expect("a valid pattern")
 });
 
+/// A unit that is per area by its last part, whatever names the crop before it: "t ha-1 of
+/// tubers", "fresh fruit yield (t ha-1)", "kg fruits plot-1", "heads/m²". The crop's word in such
+/// a unit is what is weighed, not what it is per.
+static PER_AREA: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:/|\bper\s+|\s|·)\s*(?:ha|hectares?|m2|m²|acres?|plots?)\b(?:\s*[-−⁻]?\s*[12¹²])?|\b(?:ha|m|plot)\s*[-−⁻]\s*[12¹²]")
+        .expect("a valid pattern")
+});
+
 /// Words or a second year that make a row's year or site a mean over several.
 static POOLED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -504,6 +512,30 @@ static POOLED: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("a valid pattern")
 });
+
+/// One growing season written with the two calendar years it spans: "2012/2013", or "2016–2017
+/// season". Winter crops and sugarcane are sown in one year and harvested in the next, and a crop
+/// trial names each season so (PMC5078835 prints "growing season 2012/2013", PMC8189154
+/// "2018/2019"), so such a year is one season, not a mean over years. A dash alone is not read as
+/// one season: a bean trial prints "2016–2017" for two summers (PMC7575559).
+fn one_season(year: &str) -> bool {
+    static SEASON: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^\D*?((?:19|20)\d\d)\s*(/|[-\u{2013}]\s*(?:(?:19|20)\d\d)\s*(?:growing\s+)?season)")
+            .expect("a valid pattern")
+    });
+    static YEARS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:19|20)\d\d").expect("a valid pattern"));
+    let years: Vec<u32> = (YEARS.find_iter(year))
+        .filter_map(|m| m.as_str().parse().ok())
+        .collect();
+    static WORDS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(mean|average|pooled|combined|across|over|both|all)\b")
+            .expect("a valid pattern")
+    });
+    matches!(years.as_slice(), [a, b] if *b == a + 1)
+        && SEASON.is_match(year)
+        && !WORDS.is_match(year)
+}
 
 /// The problems of `row` against `rules`: for a row whose note says it is outside the rules, only
 /// that soft flag; else a sure problem for each rule the row's own words show it breaks, so the
@@ -536,12 +568,15 @@ pub fn check(rules: &Rules, row: &Row) -> Vec<Problem> {
         && let Some(unit) = row.unit.as_deref()
         && YieldUnit::parse(unit, None).is_none()
         && NOT_PER_AREA.is_match(unit)
+        && !PER_AREA.is_match(unit)
     {
         out.push(broke("Basis", format!("unit \"{unit}\"")));
     }
     if rules.get("Years and sites") == Some("each its own row") {
         for (what, value) in [("year", &row.year), ("site", &row.site)] {
-            if let Some(v) = value.as_deref().filter(|v| POOLED.is_match(v)) {
+            if let Some(v) = (value.as_deref())
+                .filter(|v| POOLED.is_match(v) && !(what == "year" && one_season(v)))
+            {
                 out.push(broke("Years and sites", format!("{what} \"{v}\"")));
             }
         }
@@ -639,6 +674,56 @@ mod tests {
             }]
         ));
         assert!(!found(serde_json::json!({"site": "mean of three sites"})).is_empty());
+        // One growing season names the two years it spans (PMC5078835 "growing season
+        // 2012/2013"): it is that season's own row. Two summers, or a mean, still break the rule.
+        for season in [
+            "2012/2013",
+            "2018 / 2019",
+            "2016-2017 season",
+            "season 2013/2014",
+        ] {
+            assert!(
+                found(serde_json::json!({"year": season})).is_empty(),
+                "{season}"
+            );
+        }
+        for pooled in [
+            "2016\u{2013}2017",
+            "2012/2014",
+            "2012/2013 mean",
+            "2015-2017",
+            "mean of 2012/2013 and 2013/2014",
+        ] {
+            assert!(
+                !found(serde_json::json!({"year": pooled})).is_empty(),
+                "{pooled}"
+            );
+        }
+        // A unit per area that names what is weighed stays per area.
+        for unit in [
+            "t ha-1 of tubers",
+            "fresh fruit yield (t ha-1)",
+            "t/ha fresh fruits",
+            "kg fruits plot-1",
+            "heads ha\u{207b}\u{b9}",
+            "bunches/ha",
+        ] {
+            assert!(
+                found(serde_json::json!({"unit": unit})).is_empty(),
+                "{unit}"
+            );
+        }
+        for unit in [
+            "kg tree-1",
+            "fruits per plant",
+            "g per pot",
+            "kg fruit per tree",
+        ] {
+            assert!(
+                !found(serde_json::json!({"unit": unit})).is_empty(),
+                "{unit}"
+            );
+        }
         // What the rules take passes.
         for ok in [
             serde_json::json!({"measure": "mean", "unit": "t ha-1", "year": "2016", "site": "Lublin"}),

@@ -88,9 +88,8 @@ use std::{
 use anyhow::{Context, bail};
 use larch_agent::{
     meta_analysis::{
-        Printed,
         effect::{Arms, Effect, log_response_ratio},
-        extract::{Problem, Row},
+        extract::{Problem, Row, printed_value},
         gaps,
         pool::{Pooled, Tau2, Test, random_effects},
         run::{self, Extracted, Paper},
@@ -191,10 +190,11 @@ fn near(got: Option<f64>, want: f64, rel: f64) -> Mark {
     }
 }
 
-/// A cited value as a number, when it is one.
+/// A cited value as a number, when it is one: a count spelled out ("four") too, as the checks
+/// read it (`extract::printed_value`).
 fn num(c: &Option<larch_agent::meta_analysis::extract::Cited>) -> Option<f64> {
     c.as_ref()
-        .and_then(|c| Printed::parse(c.value.trim()))
+        .and_then(|c| printed_value(&c.value))
         .map(|p| p.value)
 }
 

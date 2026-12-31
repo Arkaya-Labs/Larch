@@ -150,7 +150,7 @@ pub struct Row {
     #[serde(default, deserialize_with = "text_or_number")]
     pub time_point: Option<String>,
     /// What the means are; `None` in rows from before it was asked for, read as `Measure::Mean`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "measure_named")]
     pub measure: Option<Measure>,
     /// What the spread values are; `null` reads as `none` (`spread_or_null`).
     #[serde(deserialize_with = "spread_or_null")]
@@ -186,6 +186,39 @@ pub(crate) fn text_or_number<'de, D: Deserializer<'de>>(d: D) -> Result<Option<S
     }
 }
 
+/// A measure by its name in any case, or a usual name for one: "Mean", "adjusted",
+/// "least squares mean", "change from baseline". With no grammar (a thinking reading, or a server
+/// sent no format) one row's measure outside the six exact names lost the whole list, as an
+/// unknown spread type did (`spread_named`); any other name still fails, so the feedback asks
+/// again.
+fn measure_named<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Measure>, D::Error> {
+    let Some(s) = Option::<String>::deserialize(d)? else {
+        return Ok(None);
+    };
+    let words: String = (s.to_lowercase().split(|c: char| !c.is_alphanumeric()))
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok(Some(match words.as_str() {
+        "mean" | "means" | "mean value" => Measure::Mean,
+        "adjusted mean" | "adjusted" | "least squares mean" | "ls mean" | "lsmean" => {
+            Measure::Adjusted
+        }
+        "change" | "change from baseline" | "mean change" | "mean change from baseline" => {
+            Measure::Change
+        }
+        "percent" => Measure::Percent,
+        "median" => Measure::Median,
+        "other" => Measure::Other,
+        _ => {
+            return Err(D::Error::custom(format!(
+                "unknown measure \"{s}\", expected one of mean, adjusted mean, change, percent, \
+                 median, other"
+            )));
+        }
+    }))
+}
+
 /// A spread type given as `null` is `none`: the prompt asks for null wherever the paper prints
 /// nothing, and m18 wrote `"spread_type": null` in both turns of two medical trials, so neither
 /// list could be read and 14 right values were lost (Mac, 35B on the 16 GB setup, 30 Dec). A
@@ -207,19 +240,50 @@ fn spread_or_null<'de, D: Deserializer<'de>>(d: D) -> Result<SpreadType, D::Erro
 /// "SEM", "standard error"), and "95% CI" for CI: m18 wrote `"spread_type": "95% CI"` in both
 /// turns of a trial, so neither list could be read and its 12 values were lost (Mac, MED-FULL,
 /// 31 Dec). An interval of another level is not read: code makes an SD only from a 95% interval
-/// (`convert::sd_from_ci`).
+/// (`convert::sd_from_ci`). The words a crop paper's table note puts around the name read too, as
+/// the prompt asks for the name "as said in the table's note": "mean ± SE", "SE (n = 4)",
+/// "Standard error (SE)" (PMC8189154 prints "Data presented as mean ± SE, n = 4"), and an LSD with
+/// its level, "LSD0.05", "LSD (P < 0.05)" or "LSD 5%".
 fn spread_named(s: &str) -> Option<SpreadType> {
-    let words: String = (s.to_lowercase().replace("95%", "").chars())
-        .filter(|c| c.is_alphanumeric())
-        .collect();
-    Some(match words.as_str() {
-        "sd" | "standarddeviation" => SpreadType::Sd,
-        "se" | "sem" | "standarderror" | "standarderrorofthemean" => SpreadType::Se,
-        "lsd" | "leastsignificantdifference" => SpreadType::Lsd,
-        "cv" | "coefficientofvariation" => SpreadType::Cv,
-        "ci" | "confidenceinterval" => SpreadType::Ci,
-        "none" => SpreadType::None,
-        _ => return None,
+    static AROUND: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\([^)]*\)|,?\s*\bn\s*=\s*\d+").expect("a valid pattern"));
+    static LEVEL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)^lsd\s*(?:[(\[]?\s*(?:p|α|alpha)?\s*[<≤=]?\s*(?:0?\.0[15]|[15]\s*%)\s*[)\]]?)$",
+        )
+        .expect("a valid pattern")
+    });
+    let lower = s.trim().to_lowercase();
+    if LEVEL.is_match(&lower) {
+        return Some(SpreadType::Lsd);
+    }
+    let kind = |w: &str| -> Option<SpreadType> {
+        Some(match w {
+            "sd" | "standarddeviation" => SpreadType::Sd,
+            "se" | "sem" | "standarderror" | "standarderrorofthemean" | "standarderrorofmean" => {
+                SpreadType::Se
+            }
+            "lsd" | "leastsignificantdifference" => SpreadType::Lsd,
+            "cv" | "coefficientofvariation" => SpreadType::Cv,
+            "ci" | "confidenceinterval" => SpreadType::Ci,
+            "none" => SpreadType::None,
+            _ => return None,
+        })
+    };
+    let named = |text: &str| -> Option<SpreadType> {
+        let words: String = (text.replace("95%", "").chars())
+            .filter(|c| c.is_alphanumeric())
+            .collect();
+        // "mean ± SE", "means ± SD": the name after the word for what it spreads.
+        kind(&words)
+            .or_else(|| kind(words.strip_prefix("mean")?))
+            .or_else(|| kind(words.strip_prefix("means")?))
+    };
+    named(&lower).or_else(|| {
+        // Only words around the name, never a level: "CI (90%)" stays unread.
+        let bare = AROUND.replace_all(&lower, "");
+        let t = named(&bare)?;
+        (t != SpreadType::Ci).then_some(t)
     })
 }
 
@@ -377,6 +441,21 @@ const SPELLED: [&str; 20] = [
     "twenty",
 ];
 
+/// A value as a number: as `Printed::parse` reads it, or a whole number up to twenty spelled out as
+/// the methods print a count ("four replicates"; five of the six dev crop papers spell theirs).
+/// The prompt asks for each value exactly as printed, so "four" is a count like "4", not a value
+/// that is no number.
+pub fn printed_value(s: &str) -> Option<Printed> {
+    let s = s.trim();
+    Printed::parse(s).or_else(|| {
+        let i = SPELLED.iter().position(|w| w.eq_ignore_ascii_case(s))?;
+        Some(Printed {
+            value: (i + 1) as f64,
+            decimals: 0,
+        })
+    })
+}
+
 /// Whether `value` is printed in `text`: the same number with the same decimals, or a whole
 /// number up to twenty spelled out. A minus sign in the text that the value does not have is a
 /// hyphen ("ha-1") as often as a sign, so the value without one matches either.
@@ -524,7 +603,7 @@ pub fn receipt(c: &Cited, doc: &Doc, cannot_check: &[bool]) -> Receipt {
         .value
         .trim()
         .trim_start_matches(['p', 'P', '<', '>', '=', ' ', '\u{2264}', '\u{2265}']);
-    let Some(value) = Printed::parse(number) else {
+    let Some(value) = printed_value(number) else {
         return Receipt::NotANumber;
     };
     let Some(index) = (c.page as usize)
@@ -872,7 +951,7 @@ pub(crate) fn cited(row: &Row) -> [(&'static str, Option<&Cited>); 7] {
 
 /// A count as printed, when it is a whole number of at least 1.
 fn count(c: &Cited) -> Option<f64> {
-    let p = Printed::parse(c.value.trim())?;
+    let p = printed_value(&c.value)?;
     (p.value >= 1.0 && p.value.fract() == 0.0).then_some(p.value)
 }
 
@@ -1183,10 +1262,36 @@ fn alike(a: &str, b: &str) -> f64 {
     }
 }
 
+/// The numbers of `text` ("Kelpak 4 L/ha" has 4, "2012/2013" has 2012 and 2013).
+fn label_numbers(text: &str) -> BTreeSet<String> {
+    (tokens(text).into_iter())
+        .filter(|t| t.starts_with(|c: char| c.is_ascii_digit()))
+        .collect()
+}
+
+/// Whether two labels name different things by their numbers: both have numbers and share none,
+/// as two doses ("Kelpak 2 L/ha" and "Kelpak 4 L/ha") or two years ("2012" and "2013") do.
+fn numbers_differ(a: &str, b: &str) -> bool {
+    let (a, b) = (label_numbers(a), label_numbers(b));
+    !a.is_empty() && !b.is_empty() && a.is_disjoint(&b)
+}
+
 /// How alike two rows' labels are: treatment, control, outcome, and site with year, each from 0
 /// to 1; `None` unless their treatments and outcomes are more than half alike ("grain yield" and
-/// "straw yield" are not).
+/// "straw yield" are not), and when their treatments or years name different numbers or their
+/// sites share no word: another dose, year or site is another comparison, never the same one read
+/// otherwise. Without that, a row the gap reading found for a dose or year no reading gave took
+/// the place of the dose or year read, filled its empty values with its own and was never added.
 fn rows_alike(a: &Row, b: &Row) -> Option<f64> {
+    let year = |r: &Row| r.year.clone().unwrap_or_default();
+    let sites_differ = matches!((&a.site, &b.site), (Some(x), Some(y))
+        if !tokens(x).is_empty() && !tokens(y).is_empty() && alike(x, y) == 0.0);
+    if numbers_differ(&a.treatment, &b.treatment)
+        || numbers_differ(&year(a), &year(b))
+        || sites_differ
+    {
+        return None;
+    }
     let place = |r: &Row| {
         format!(
             "{} {} {}",
@@ -1233,16 +1338,38 @@ pub fn pair_rows(first: &[Row], second: &[Row]) -> Vec<Option<usize>> {
 fn reading_of(c: Option<&Cited>) -> Option<Result<f64, String>> {
     c.map(|c| {
         let v = c.value.trim().replace('\u{2212}', "-");
-        Printed::parse(&v).map(|p| p.value).ok_or(v)
+        printed_value(&v).map(|p| p.value).ok_or(v)
     })
 }
 
+/// Whether two readings give the same value of `field`: the same number, or for a p value the
+/// same sign and number however it is spaced or prefixed ("<0.05", "< 0.05", "P<0.05"; "ns" and
+/// "NS"), or the same text.
+pub(crate) fn same_reading(field: &str, a: Option<&Cited>, b: Option<&Cited>) -> bool {
+    let p = |c: Option<&Cited>| {
+        let v = c?.value.replace('\u{2212}', "-");
+        let v = v.trim();
+        reported_p(v).or_else(|| reported_p(&v.replace(' ', "")))
+    };
+    match (field, a, b) {
+        ("p_value", Some(_), Some(_)) if p(a).is_some() && p(b).is_some() => {
+            let num = |r: ReportedP| match r {
+                ReportedP::Equals(p) => ('=', p.value),
+                ReportedP::Below(v) => ('<', v),
+                ReportedP::Above(v) => ('>', v),
+            };
+            p(a).map(num) == p(b).map(num)
+        }
+        _ => reading_of(a) == reading_of(b),
+    }
+}
+
 /// The values a second reading `other` of `row` gives otherwise: each cited field whose number
-/// (or text) differs, or that only one gives, and the spreads' name.
+/// (or text) differs, or that only one gives (`same_reading`), and the spreads' name.
 pub fn readings_differ(row: &Row, other: &Row) -> Vec<Problem> {
     let mut out = Vec::new();
     for ((field, a), (_, b)) in cited(row).into_iter().zip(cited(other)) {
-        if reading_of(a) != reading_of(b) {
+        if !same_reading(field, a, b) {
             out.push(Problem::ReadingsDiffer {
                 field,
                 other: b.map_or("none".into(), |c| format!("\"{}\"", c.value)),
@@ -1762,6 +1889,72 @@ mod tests {
         assert!(check_row(&bad, &doc(), &[]).contains(&Problem::NotACount {
             field: "treatment_n",
             value: "4.5".into()
+        }));
+    }
+
+    /// Two readings that write one p value two ways ("<0.05" and "P < 0.05", "ns" and "NS") agree;
+    /// another sign or number still differs.
+    #[test]
+    fn a_p_value_written_two_ways_is_one_reading() {
+        let with_p = |p: &str| Row {
+            p_value: c(p, 2, "p = 0.23"),
+            ..row()
+        };
+        for (a, b) in [
+            ("<0.05", "< 0.05"),
+            ("<0.05", "P < 0.05"),
+            ("p<0.001", "<0.001"),
+            ("ns", "NS"),
+            ("0.23", "p = 0.23"),
+            ("\u{2264}0.05", "≤ 0.05"),
+            ("**", "**"),
+        ] {
+            assert!(
+                readings_differ(&with_p(a), &with_p(b)).is_empty(),
+                "{a} {b}"
+            );
+        }
+        for (a, b) in [
+            ("<0.05", ">0.05"),
+            ("<0.05", "<0.01"),
+            ("0.23", "0.32"),
+            ("*", "**"),
+        ] {
+            assert_eq!(
+                readings_differ(&with_p(a), &with_p(b)),
+                [Problem::ReadingsDiffer {
+                    field: "p_value",
+                    other: format!("\"{b}\"")
+                }],
+                "{a} {b}"
+            );
+        }
+    }
+
+    /// A count copied as the methods spell it ("four replicate plots"), as the prompt asks for
+    /// each value exactly as printed, is the count 4: its receipt holds, the row has its arms, and
+    /// a second reading that gave "4" agrees.
+    #[test]
+    fn a_count_spelled_out_is_a_count() {
+        let spelled = Row {
+            treatment_n: c("four", 1, "four replicate plots"),
+            control_n: c("Four", 1, "four replicate plots"),
+            ..row()
+        };
+        assert_eq!(
+            check_row(&spelled, &doc(), &[]),
+            check_row(&row(), &doc(), &[])
+        );
+        assert_eq!(arms(&spelled).map(|(t, _)| t.n), Some(4.0));
+        assert!(readings_differ(&spelled, &row()).is_empty());
+        // A word that is no count stays no number.
+        let bad = Row {
+            treatment_n: c("several", 1, "four replicate plots"),
+            ..row()
+        };
+        assert!(check_row(&bad, &doc(), &[]).contains(&Problem::NotACount {
+            field: "treatment_n",
+            value: "several".into()
         }));
     }
 

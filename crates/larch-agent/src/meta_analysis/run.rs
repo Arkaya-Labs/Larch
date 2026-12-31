@@ -1269,7 +1269,7 @@ fn converted_as(row: &Row, ci: bool) -> Result<Converted, &'static str> {
         SpreadType::Cv => {
             let num = |c: &Option<Cited>| {
                 c.as_ref()
-                    .and_then(|c| Printed::parse(c.value.trim()))
+                    .and_then(|c| super::extract::printed_value(&c.value))
                     .map(|p| p.value)
             };
             let get = |m, s, n| -> Option<(f64, f64, f64)> {
@@ -1291,7 +1291,7 @@ fn converted_as(row: &Row, ci: bool) -> Result<Converted, &'static str> {
         SpreadType::Ci => {
             let num = |c: &Option<Cited>| {
                 c.as_ref()
-                    .and_then(|c| Printed::parse(&c.value.trim().replace('\u{2212}', "-")))
+                    .and_then(|c| super::extract::printed_value(&c.value.replace('\u{2212}', "-")))
                     .map(|p| p.value)
             };
             let ends = |c: &Option<Cited>| {
@@ -1881,6 +1881,17 @@ mod tests {
             ("SEM", SpreadType::Se),
             ("standard error", SpreadType::Se),
             ("None", SpreadType::None),
+            // As a crop table's note names them (PMC8189154 "mean ± SE, n = 4").
+            ("mean ± SE", SpreadType::Se),
+            ("SE (n = 4)", SpreadType::Se),
+            ("Mean ± SE, n = 4", SpreadType::Se),
+            ("Standard error (SE)", SpreadType::Se),
+            ("standard error of mean", SpreadType::Se),
+            ("Mean ± SD", SpreadType::Sd),
+            ("LSD0.05", SpreadType::Lsd),
+            ("LSD (P < 0.05)", SpreadType::Lsd),
+            ("LSD (p≤0.05)", SpreadType::Lsd),
+            ("LSD 5%", SpreadType::Lsd),
         ] {
             let mut r = row("5.42");
             r["spread_type"] = json!(name);
@@ -1888,7 +1899,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(rows[0].spread_type, want, "{name}");
         }
-        for name in ["90% CI", "IQR"] {
+        for name in ["90% CI", "IQR", "CI (90%)", "LSD 10%", "SD or SE", "range"] {
             let mut r = row("5.42");
             r["spread_type"] = json!(name);
             let mut cost = row("5.42");
@@ -1901,6 +1912,32 @@ mod tests {
                 "{e}"
             );
         }
+    }
+
+    /// A measure reads by its name in any case and by its usual names; an unknown one does not.
+    #[test]
+    fn measures_read_by_their_usual_names() {
+        for (name, want) in [
+            ("mean", Measure::Mean),
+            ("Mean", Measure::Mean),
+            ("Adjusted mean", Measure::Adjusted),
+            ("least-squares mean", Measure::Adjusted),
+            ("Change from baseline", Measure::Change),
+            ("Percent", Measure::Percent),
+        ] {
+            let mut r = row("5.42");
+            r["measure"] = json!(name);
+            let rows = rows_of(&answer(&serde_json::to_string(&json!([r])).unwrap()))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(rows[0].measure, Some(want), "{name}");
+        }
+        let mut r = row("5.42");
+        r["measure"] = Value::Null;
+        let rows = rows_of(&answer(&serde_json::to_string(&json!([r])).unwrap())).unwrap();
+        assert_eq!(rows[0].measure, None);
+        r["measure"] = json!("ratio of means");
+        let e = rows_of(&answer(&serde_json::to_string(&json!([r])).unwrap())).unwrap_err();
+        assert!(e.contains("unknown measure \"ratio of means\""), "{e}");
     }
 
     /// Two readings pair their rows by label, flag each value they give otherwise, and keep the

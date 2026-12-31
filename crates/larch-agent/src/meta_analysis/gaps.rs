@@ -28,7 +28,7 @@ use super::{
     Printed, charts,
     extract::{
         Cited, Problem, Row, SpreadType, cited, interval_receipt, name, pair_rows, printed_in,
-        receipt,
+        receipt, same_reading,
     },
     run::{self, Extracted, Paper},
 };
@@ -625,7 +625,7 @@ pub fn merge(
                             late.push(Problem::FoundLate { field: Some(field) });
                             filled += 1;
                         }
-                        (Some(a), Some(b)) if number(a) != number(b) => {
+                        (Some(a), Some(b)) if !same_reading(field, Some(a), Some(b)) => {
                             late.push(Problem::ReadingsDiffer {
                                 field,
                                 other: format!("\"{}\" (extra reading)", b.value),
@@ -652,12 +652,6 @@ pub fn merge(
         }
     }
     (filled, added)
-}
-
-/// A cited value's number, or its text.
-fn number(c: &Cited) -> Result<f64, String> {
-    let v = c.value.trim().replace('\u{2212}', "-");
-    Printed::parse(&v).map(|p| p.value).ok_or(v)
 }
 
 /// A row's seven cited values, in `extract::cited`'s order, to change.
@@ -1017,6 +1011,41 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].treatment, "K2");
         assert!(problems[1].contains(&Problem::FoundLate { field: None }));
+    }
+
+    /// A row the readings missed, for another dose or year of a comparison they read, is added:
+    /// it does not take the place of the comparison read, whose values it would flag as read
+    /// otherwise and whose empty values it would fill with another dose's.
+    #[test]
+    fn a_missed_dose_or_year_is_added_beside_the_row_read() {
+        let p = paper(&[
+            "Methods. Four replicates in blocks.",
+            "Table 2. Grain yield\nC 5.10 ± 0.20\nKelpak 2 L/ha 5.40 ± 0.31\n\
+             Kelpak 4 L/ha 5.62 ± 0.28\n2013: C 4.90, Kelpak 2 L/ha 5.20 ± 0.25",
+        ]);
+        let read = row("Kelpak 2 L/ha", "5.40", "Kelpak 2 L/ha 5.40");
+        let mut dose = row("Kelpak 4 L/ha", "5.62", "Kelpak 4 L/ha 5.62 ± 0.28");
+        dose.treatment_spread = c("0.28", 2, "Kelpak 4 L/ha 5.62 ± 0.28");
+        let mut year = row("Kelpak 2 L/ha", "5.20", "Kelpak 2 L/ha 5.20 ± 0.25");
+        year.control_mean = c("4.90", 2, "2013: C 4.90");
+        let read_2012 = Row {
+            year: Some("2012".into()),
+            ..read.clone()
+        };
+        let year = Row {
+            year: Some("2013".into()),
+            ..year
+        };
+        for (old, extra) in [(read.clone(), dose), (read_2012, year)] {
+            let mut rows = vec![old.clone()];
+            let mut problems = vec![run::checks(&p, &rows[0])];
+            let before = problems[0].clone();
+            let (filled, added) = merge(&p, &mut rows, &mut problems, std::slice::from_ref(&extra));
+            assert_eq!((filled, added), (0, 1), "{}", label(&extra));
+            assert_eq!(rows[0], old);
+            assert_eq!(problems[0], before);
+            assert_eq!(rows[1], extra);
+        }
     }
 
     #[test]
