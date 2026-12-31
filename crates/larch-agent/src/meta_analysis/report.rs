@@ -350,7 +350,9 @@ pub fn markdown(question: &str, papers: &[Extracted]) -> String {
                         "Rows of one paper share a site, year or control, so they are not \
                          independent, and the interval above treats them as if they were. \
                          Clustered by paper (robust variance, as metafor's robust()), the 95% CI \
-                         is {:.4} to {:.4}, a ratio of {:.3} to {:.3} (t on {} df, p {:.4}).\n",
+                         is {:.4} to {:.4}, a ratio of {:.3} to {:.3} (t on {} df, p {:.4}). \
+                         With few papers this interval can itself be too narrow (Tipton 2015): \
+                         take the wider of the two.\n",
                         c.ci_lower,
                         c.ci_upper,
                         ratio(c.ci_lower),
@@ -365,6 +367,13 @@ pub fn markdown(question: &str, papers: &[Extracted]) -> String {
                      too narrow.\n\n",
                 ),
             }
+            let _ = writeln!(
+                out,
+                "95% prediction interval, where the true effect of a new site or year is \
+                 expected to fall: a ratio of {:.3} to {:.3}.\n",
+                ratio(p.pi_lower),
+                ratio(p.pi_upper)
+            );
             pooled_mix(&mut out, papers);
             match filled(papers) {
                 None => {}
@@ -399,13 +408,6 @@ pub fn markdown(question: &str, papers: &[Extracted]) -> String {
                     let _ = writeln!(out, "Rows with no spread could not be filled in: {why}.\n");
                 }
             }
-            let _ = writeln!(
-                out,
-                "95% prediction interval, where the true effect of a new site or year is \
-                 expected to fall: a ratio of {:.3} to {:.3}.\n",
-                ratio(p.pi_lower),
-                ratio(p.pi_upper)
-            );
         }
         Err(why) => {
             let _ = writeln!(out, "Not pooled: {why}.\n");
@@ -635,6 +637,7 @@ mod tests {
         assert!(md.contains("from 4 rows of 2 papers"), "{md}");
         assert!(md.contains("Clustered by paper (robust variance"), "{md}");
         assert!(md.contains("t on 1 df"), "{md}");
+        assert!(md.contains("take the wider of the two"), "{md}");
         assert!(md.contains("95% prediction interval"), "{md}");
     }
 
