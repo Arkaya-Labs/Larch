@@ -271,10 +271,12 @@ fn kept_line<'a>(
 }
 
 impl Review {
-    /// This run's `fingerprint` on the loaded model: its name, quant, size in bytes and context.
+    /// This run's `fingerprint` on the loaded model: its name, quant, size in bytes and context,
+    /// with the review's `rules` as the prompt gives them (`Rules::block`; none, as before them).
     fn fingerprint(
         &self,
         (model, quant, weights_bytes, ctx_max): (&str, &str, u64, u32),
+        rules: Option<&Rules>,
     ) -> String {
         let parts = [
             ("model", model.to_string()),
@@ -289,7 +291,7 @@ impl Review {
                 "schema",
                 crate::meta_analysis::extract::row_schema().to_string(),
             ),
-            ("protocol", crate::meta_analysis::protocol::block()),
+            ("protocol", rules.map(Rules::block).unwrap_or_default()),
             ("readings", self.readings.to_string()),
             ("thinking", self.thinking.to_string()),
             ("gaps", self.gaps.to_string()),
@@ -357,12 +359,15 @@ impl Review {
             .map_err(|e| ToolError::Io(runs.display().to_string(), e))?;
         let audit_path = out.join("audit.jsonl");
         let before = earlier(&audit_path, question);
-        let fp = self.fingerprint((
-            d.model.as_str(),
-            d.quant.as_str(),
-            d.weights_bytes,
-            d.ctx_max,
-        ));
+        let fp = self.fingerprint(
+            (
+                d.model.as_str(),
+                d.quant.as_str(),
+                d.weights_bytes,
+                d.ctx_max,
+            ),
+            rules,
+        );
         let mut audit = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -1216,5 +1221,25 @@ mod tests {
             "{text}"
         );
         assert_eq!(answer(d, "chat4", "yes"), None);
+    }
+
+    /// The chat's rules are in the fingerprint as the prompt gives them: a changed rule reads the
+    /// papers again; none, or only "Spread" (code only), reads them as with no rules.
+    #[test]
+    fn the_rules_are_in_the_fingerprint() {
+        let r = Review::default();
+        let m = ("m18", "Q4_K_M", 1, 32_768);
+        let none = r.fingerprint(m, None);
+        assert_eq!(none, r.fingerprint(m, Some(&Rules::default())));
+        assert_eq!(
+            none,
+            r.fingerprint(m, Some(&Rules::parse("Spread: yes").unwrap()))
+        );
+        let form = r.fingerprint(m, Some(&Rules::parse("Form: final value").unwrap()));
+        assert_ne!(none, form);
+        assert_ne!(
+            form,
+            r.fingerprint(m, Some(&Rules::parse("Form: either").unwrap()))
+        );
     }
 }
