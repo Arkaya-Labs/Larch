@@ -735,10 +735,12 @@ impl crate::tool::Tool for MetaTool {
 
 /// The chat's result for a run: its head lines and the files it wrote.
 fn summary(o: &Outcome) -> String {
-    // The report's first lines say the papers, rows and the pooled effect.
+    // The report's first lines say the papers, rows, the pooled effect and its interval clustered
+    // by paper (report::markdown).
     let head: Vec<&str> = (o.markdown.lines())
         .filter(|l| !l.trim().is_empty())
-        .take(3)
+        .take_while(|l| !l.starts_with("## "))
+        .take(4)
         .collect();
     let mut out = head.join("\n\n");
     if o.resumed > 0 {
@@ -1256,6 +1258,41 @@ mod tests {
         assert!(s.contains("1 papers could not be read"), "{s}");
         assert!(s.contains("Ask again to go on"), "{s}");
         assert!(s.contains("/papers/meta-analysis/rows.csv"), "{s}");
+        // On a report as report::markdown writes it, the chat gets the pooled line and its
+        // interval clustered by paper, not the report's method paragraph in their place.
+        let cited = |v: &str| json!({"value": v, "page": 2, "quote": format!("Kelpak {v}")});
+        let row: crate::meta_analysis::extract::Row = serde_json::from_value(json!({
+            "treatment": "Kelpak", "control": "Control", "outcome": "grain yield",
+            "site": null, "year": null, "unit": "t ha-1", "spread_type": "SE",
+            "treatment_mean": cited("5.42"), "treatment_spread": cited("0.31"),
+            "treatment_n": cited("4"), "control_mean": cited("4.87"),
+            "control_spread": cited("0.28"), "control_n": cited("4"),
+            "p_value": null, "note": null
+        }))
+        .unwrap();
+        let x = run::Extracted {
+            paper: "a.pdf".into(),
+            cut: false,
+            first: Ok(Vec::new()),
+            first_problems: Vec::new(),
+            feedback: None,
+            rows: vec![row.clone(), row],
+            kept_first: Vec::new(),
+            problems: vec![Vec::new(), Vec::new()],
+            error: None,
+            prompt_tokens: 0,
+            generated_tokens: 0,
+            thinking: 0,
+            missing: Vec::new(),
+        };
+        let real = summary(&Outcome {
+            markdown: report::markdown("q", &[x]),
+            ..o
+        });
+        assert!(real.contains("1 paper, 2 rows"), "{real}");
+        assert!(real.contains("Pooled log response ratio"), "{real}");
+        assert!(real.contains("no interval clustered by paper"), "{real}");
+        assert!(!real.contains("## a.pdf"), "{real}");
     }
 
     /// The chat writes the questions into the folder for one yes; a changed line shows them again;

@@ -304,20 +304,23 @@ pub fn markdown(question: &str, papers: &[Extracted]) -> String {
         .flat_map(|x| &x.problems)
         .filter(|p| !p.is_empty())
         .count();
+    let must: usize = (papers.iter())
+        .flat_map(|x| &x.problems)
+        .filter(|p| p.iter().any(Problem::sure))
+        .count();
+    let maybe = flagged - must;
     let mut out = format!("# Meta-analysis: {}\n\n", question.trim());
     let _ = writeln!(
         out,
-        "{} papers, {rows} rows, {flagged} of them with a value to check. The model copied each \
-         value from its paper with a page and a quote; code did every conversion and the \
-         pooling.\n",
-        papers.len()
-    );
-    out.push_str(
-        "How code made the numbers: each row's effect is the log response ratio ln(treatment \
-         mean / control mean) with the small-sample bias correction of Lajeunesse (2015), as \
-         metafor's escalc(\"ROM\"); an SD is the printed SD, SE × √n, CV × mean, or from a confidence \
-         interval, √n × width / 2t (t on n − 1 df); rows are pooled by REML with a z test, as \
-         metafor's rma. Each row's SD and how it was made are in rows.csv (sd_from).\n\n",
+        "{}, {rows} rows: {must} with a sure problem to fix before use (Check \"must\"), \
+         {maybe} more with a value worth a look (Check \"maybe\"), and {ready} with none. The \
+         model copied each value from its paper with a page and a quote; code did every \
+         conversion and the pooling.\n",
+        match papers.len() {
+            1 => "1 paper".to_owned(),
+            n => format!("{n} papers"),
+        },
+        ready = rows - flagged,
     );
     match pooled_by_paper(papers) {
         Ok((p, by_paper)) => {
@@ -408,6 +411,13 @@ pub fn markdown(question: &str, papers: &[Extracted]) -> String {
             let _ = writeln!(out, "Not pooled: {why}.\n");
         }
     }
+    out.push_str(
+        "How code made the numbers: each row's effect is the log response ratio ln(treatment \
+         mean / control mean) with the small-sample bias correction of Lajeunesse (2015), as \
+         metafor's escalc(\"ROM\"); an SD is the printed SD, SE × √n, CV × mean, or from a confidence \
+         interval, √n × width / 2t (t on n − 1 df); rows are pooled by REML with a z test, as \
+         metafor's rma. Each row's SD and how it was made are in rows.csv (sd_from).\n\n",
+    );
     for x in papers {
         let _ = writeln!(out, "## {}\n", x.paper);
         if let Some(e) = &x.error {
@@ -419,11 +429,12 @@ pub fn markdown(question: &str, papers: &[Extracted]) -> String {
             continue;
         }
         out.push_str(
-            "| Row | Treatment | Control | Outcome | Site, year | Treatment value | Control value \
-             | Pages | Pooled |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
+            "| Row | Treatment | Control | Outcome | Site, year, time | Treatment value | Control \
+             value | Pages | Check | Pooled |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- \
+             | --- |\n",
         );
         for (i, r) in x.rows.iter().enumerate() {
-            let place: Vec<&str> = [&r.site, &r.year]
+            let place: Vec<&str> = [&r.site, &r.year, &r.time_point]
                 .into_iter()
                 .flatten()
                 .map(String::as_str)
@@ -432,9 +443,15 @@ pub fn markdown(question: &str, papers: &[Extracted]) -> String {
                 Ok(_) => "yes".to_owned(),
                 Err(why) => format!("no: {why}"),
             };
+            let problems = x.problems.get(i).map_or(&[][..], Vec::as_slice);
+            let check = match () {
+                _ if problems.iter().any(Problem::sure) => "must",
+                _ if !problems.is_empty() => "maybe",
+                _ => "",
+            };
             let _ = writeln!(
                 out,
-                "| {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {check} | {} |",
                 i + 1,
                 cell(&r.treatment),
                 cell(&r.control),
@@ -541,7 +558,7 @@ mod tests {
         let md = markdown("Biostimulant vs untreated: yield", &[x]);
         assert!(md.starts_with("# Meta-analysis: Biostimulant vs untreated: yield"));
         assert!(
-            md.contains("3 rows, 1 of them with a value to check"),
+            md.contains("3 rows: 0 with a sure problem to fix before use (Check \"must\"), 1 more with a value worth a look (Check \"maybe\"), and 2 with none."),
             "{md}"
         );
         assert!(md.contains("from 2 rows of 1 paper;"), "{md}");
@@ -550,7 +567,8 @@ mod tests {
             "{md}"
         );
         // The bar in the treatment's name does not split the table's cell.
-        assert!(md.contains("| 1 | Kelpak \\| foliar | Untreated | grain yield | Ames, 2021 | 5.42 ± 0.31 (n 4) | 4.87 ± 0.28 (n 4) | 7 | yes |"), "{md}");
+        assert!(md.contains("| 1 | Kelpak \\| foliar | Untreated | grain yield | Ames, 2021 | 5.42 ± 0.31 (n 4) | 4.87 ± 0.28 (n 4) | 7 |  | yes |"), "{md}");
+        assert!(md.contains("| 2 | Kelpak \\| foliar | Untreated | grain yield | Ames, 2021 | 5.42 ± 0.31 (n 4) | 4.87 ± 0.28 (n 4) | 7 | maybe | yes |"), "{md}");
         assert!(md.contains("| no: the paper prints no spread |"), "{md}");
         // The flagged row gives each value's page and quote.
         assert!(
@@ -644,6 +662,11 @@ mod tests {
             "{md}"
         );
         assert!(md.contains("Without them: "), "{md}");
+        assert!(md.contains("| 7 | must | yes |"), "{md}");
+        assert!(
+            md.contains("1 with a sure problem to fix before use"),
+            "{md}"
+        );
         assert!(md.contains("from 2 rows."), "{md}");
         assert!(
             md.contains(
@@ -654,7 +677,7 @@ mod tests {
         // One outcome, no sure problem: neither line.
         let clean = markdown("q", &[paper(vec![row("5.42", "4.87"); 2], vec![vec![]; 2])]);
         assert!(
-            !clean.contains("sure problem") && !clean.contains("mixes"),
+            !clean.contains("pooled rows have a sure problem") && !clean.contains("mixes"),
             "{clean}"
         );
     }
