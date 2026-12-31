@@ -5,7 +5,8 @@
 use std::fmt::Write;
 
 use super::{
-    Invalid,
+    Invalid, Printed,
+    convert::{Reported, pooled_cv},
     effect::Effect,
     extract::{Cited, Measure, Problem, Row, flag, label},
     pool::{Clustered, Pooled, Tau2, Test, clustered, random_effects},
@@ -176,6 +177,82 @@ fn pooled_mix(out: &mut String, papers: &[Extracted]) {
     }
 }
 
+/// A row that code cannot convert but whose means and counts are printed: (m1, n1, m2, n2), for
+/// [`filled`]. Its means must be each arm's own and positive, as for a response ratio.
+fn bare(r: &Row) -> Option<(f64, f64, f64, f64)> {
+    if converted(r).is_ok() || !matches!(r.measure, None | Some(Measure::Mean | Measure::Adjusted))
+    {
+        return None;
+    }
+    let num = |c: &Option<Cited>| Printed::parse(c.as_ref()?.value.trim()).map(|p| p.value);
+    let count = |c: &Option<Cited>| num(c).filter(|n| *n >= 1.0 && n.fract() == 0.0);
+    let (m1, n1, m2, n2) = (
+        num(&r.treatment_mean)?,
+        count(&r.treatment_n)?,
+        num(&r.control_mean)?,
+        count(&r.control_n)?,
+    );
+    (m1 > 0.0 && m2 > 0.0).then_some((m1, n1, m2, n2))
+}
+
+/// The pool with the rows that print no usable spread ([`bare`]) given one, the "all-cases"
+/// way of Nakagawa et al. (2023, Ecology Letters, equation 7): every row's variance is
+/// CV̄₁²/n₁ + CV̄₂²/n₂, with CV̄ the size-weighted mean CV (SD / mean) of each group over the
+/// rows that print a spread (`convert::pooled_cv`), as metafor's `escalc(measure = "ROM",
+/// vtype = "AV")` gives it. A row with its own SD keeps its own bias-corrected ratio; a filled
+/// row's ratio is corrected with CV̄. Returns the fit, its interval clustered by paper, and how
+/// many rows were filled; `None` when no row is filled.
+#[allow(clippy::type_complexity)]
+fn filled(papers: &[Extracted]) -> Option<Result<(Pooled, Option<Clustered>, usize), Invalid>> {
+    let mut complete = Vec::new();
+    let mut missing = Vec::new();
+    for (i, x) in papers.iter().enumerate() {
+        for r in &x.rows {
+            if let (Ok(e), Ok(c)) = (pool_row(r), converted(r)) {
+                complete.push((i, e, c.treatment, c.control));
+            } else if let Some(b) = bare(r) {
+                missing.push((i, b));
+            }
+        }
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    let group =
+        |pick: fn(&(usize, Effect, (f64, f64, f64), (f64, f64, f64))) -> (f64, f64, f64)| {
+            let arms: Vec<Reported> = (complete.iter())
+                .map(|r| {
+                    let (mean, sd, n) = pick(r);
+                    Reported { sd, mean, n }
+                })
+                .collect();
+            pooled_cv(&arms)
+        };
+    let cvs = group(|r| r.2).and_then(|cv1| Ok((cv1, group(|r| r.3)?)));
+    Some(cvs.and_then(|(cv1, cv2)| {
+        let (a, b) = (cv1 * cv1, cv2 * cv2);
+        let mut effects = Vec::new();
+        let mut paper = Vec::new();
+        for (i, e, t, c) in &complete {
+            effects.push(Effect {
+                yi: e.yi,
+                vi: a / t.2 + b / c.2,
+            });
+            paper.push(*i);
+        }
+        for (i, (m1, n1, m2, n2)) in &missing {
+            effects.push(Effect {
+                yi: (m1 / m2).ln() + (a / n1 - b / n2) / 2.0,
+                vi: a / n1 + b / n2,
+            });
+            paper.push(*i);
+        }
+        let fit = random_effects(&effects, Tau2::Reml, Test::Wald, 0.95)?;
+        let by_paper = clustered(&effects, &paper, &fit, 0.95).ok();
+        Ok((fit, by_paper, missing.len()))
+    }))
+}
+
 /// How many of `papers` give at least one pooled row.
 fn papers_pooled(papers: &[Extracted]) -> usize {
     (papers.iter())
@@ -239,6 +316,39 @@ pub fn markdown(question: &str, papers: &[Extracted]) -> String {
                 ),
             }
             pooled_mix(&mut out, papers);
+            match filled(papers) {
+                None => {}
+                Some(Ok((f, c, n))) => {
+                    let _ = write!(
+                        out,
+                        "With an SD filled in for the {n} rows that print means and counts but no \
+                         usable spread (each group's size-weighted mean CV of the rows that print \
+                         one; Nakagawa et al. 2023, \"all-cases\", as metafor's escalc(vtype = \
+                         \"AV\")): {:.4} ({:.4} to {:.4}), a ratio of {:.3} ({:+.1}%), from {} \
+                         rows",
+                        f.estimate,
+                        f.ci_lower,
+                        f.ci_upper,
+                        f.estimate.exp(),
+                        100.0 * (f.estimate.exp() - 1.0),
+                        f.k
+                    );
+                    if let Some(c) = c {
+                        let _ = write!(
+                            out,
+                            "; clustered by paper {:.4} to {:.4}",
+                            c.ci_lower, c.ci_upper
+                        );
+                    }
+                    out.push_str(
+                        ". The filled SDs are not printed in the papers: use this line only if \
+                         the review's protocol allows it.\n\n",
+                    );
+                }
+                Some(Err(why)) => {
+                    let _ = writeln!(out, "Rows with no spread could not be filled in: {why}.\n");
+                }
+            }
             let _ = writeln!(
                 out,
                 "95% prediction interval, where the true effect of a new site or year is \
@@ -500,6 +610,38 @@ mod tests {
         );
     }
 
+    /// Rows with means and counts but no spread pool in a second line, with each group's mean
+    /// CV: metafor 5.3-7, escalc("ROM", ..., vtype = "AV") gives each row's variance, the filled
+    /// rows' ratio is ln(m1/m2) + (CV̄₁²/n₁ - CV̄₂²/n₂)/2, then rma(yi, vi) and robust(fit,
+    /// cluster = c(1, 1, 2, 2)).
+    #[test]
+    fn rows_with_no_spread_are_pooled_apart_with_a_filled_sd() {
+        let mut none = row("6.20", "5.00");
+        none.spread_type = serde_json::from_value(serde_json::json!("none")).unwrap();
+        none.treatment_spread = None;
+        none.control_spread = None;
+        let mut lsd = row("5.91", "4.87");
+        lsd.spread_type = serde_json::from_value(serde_json::json!("LSD")).unwrap();
+        let a = paper(vec![row("5.42", "4.87"), none], vec![vec![]; 2]);
+        let mut b = paper(vec![row("5.60", "5.10"), lsd], vec![vec![]; 2]);
+        b.paper = "other.pdf".into();
+        let both = [a, b];
+        let (f, c, n) = filled(&both).unwrap().unwrap();
+        assert_eq!((n, f.k), (2, 4));
+        let close = |got: f64, want: f64| assert!((got - want).abs() < 1e-9, "{got} vs {want}");
+        close(f.estimate, FILLED[0]);
+        close(f.ci_lower, FILLED[1]);
+        close(f.ci_upper, FILLED[2]);
+        let c = c.unwrap();
+        close(c.ci_lower, FILLED[3]);
+        close(c.ci_upper, FILLED[4]);
+        let md = markdown("q", &both);
+        assert!(md.contains("With an SD filled in for the 2 rows"), "{md}");
+        // The main line still pools only the rows that print a spread.
+        assert!(md.contains("from 2 rows of 2 papers"), "{md}");
+        assert!(filled(&[paper(vec![row("5.42", "4.87")], vec![vec![]])]).is_none());
+    }
+
     #[test]
     fn a_run_with_nothing_to_pool_says_so() {
         let md = markdown("q", &[paper(vec![], vec![])]);
@@ -519,10 +661,17 @@ mod tests {
         );
     }
 
-    const CI4: [f64; 2] = [0.027817656845252989, 0.19789518694778896];
+    const CI4: [f64; 2] = [0.027_817_656_845_252_99, 0.19789518694778896];
     const ROBUST: [f64; 3] = [
-        -0.61434598663676432,
-        0.84005883042980634,
-        0.29878452980383352,
+        -0.614_345_986_636_764_3,
+        0.840_058_830_429_806_3,
+        0.298_784_529_803_833_5,
+    ];
+    const FILLED: [f64; 5] = [
+        0.15230197697110162,
+        0.074_362_350_576_640_62,
+        0.23024160336556262,
+        0.041_144_767_188_439_83,
+        0.2634591867537634,
     ];
 }
