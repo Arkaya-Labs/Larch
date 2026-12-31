@@ -103,9 +103,12 @@ never used to build it (seeds 5 and 6, 36 charts, 377 bars): 198 values kept, 0 
 0 with the truth outside the range and more than 1% off. The reader before the change kept 143,
 with 71 under a wrong series name and 12 off by more than 1%.
 
-The axis range now covers the offset between an axis number's box and its tick when no tick marks
-are found (measured on generated charts: median 0.04, at most 0.18 of the label height; the old
-1.5-pixel allowance was too small). Such values get a wider range and more are left out.
+When no tick marks are found the scale comes from the axis numbers' centres, which some chart tools
+draw off their ticks (on 27 real axes by about 0.02 of the label height, on generated matplotlib
+charts by up to 0.18). Where a "0" label sits by the x-axis line, the scale is moved onto that line.
+Otherwise the range allows 0.12 of the label height, so more such values are left out. Two bars of
+one series clash only when they stand closer than one group's width, because group labels can run
+together.
 
 The reader needs numpy, opencv-python-headless, pillow, pypdfium2 and rapidocr 3.10 with
 onnxruntime. These are the same packages, at the same versions, as the table-readers runtime

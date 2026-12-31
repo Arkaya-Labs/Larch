@@ -293,6 +293,26 @@ def read_panel(img, texts, diff, bg, ax, right):
     px0 = int(ax["label_right"] + 2)
     top = int(max(0, ax["top"] - 3 * ax["label_h"]))
     bot = int(min(H, ax["bottom"] + 0.6 * ax["label_h"] + 2))
+    if not ax["on_ticks"] and not ax["log"] and 0.0 in ax["labels"]:
+        # no ticks, so the scale came from label centres, which some chart tools draw off their
+        # ticks (by up to a fifth of the label height). The x-axis line under a "0" shows where 0
+        # really is: shift the scale onto it (one offset for all labels, as they share alignment)
+        z = to_row(ax, 0.0)
+        span = max(1, right - px0)
+        r0_, r1_ = int(max(0, z - 0.3 * ax["label_h"])), int(min(H, z + 0.3 * ax["label_h"] + 1))
+        rows_ = [r for r in range(r0_, r1_) if ink[r, px0:right].sum() / span > 0.85]
+        if rows_:
+            runs, cur = [], [rows_[0]]
+            for r in rows_[1:]:
+                if r == cur[-1] + 1:
+                    cur.append(r)
+                else:
+                    runs.append(cur)
+                    cur = [r]
+            runs.append(cur)
+            line = min(runs, key=lambda c: abs(float(np.mean(c)) - z))
+            off = float(np.mean(line)) - z
+            ax = dict(ax, a=ax["a"] - ax["b"] * off, zero_line=True)
     for _pass in range(2):
         area = np.zeros((H, W), bool)
         area[top:bot, px0:right] = True
@@ -461,13 +481,26 @@ def read_panel(img, texts, diff, bg, ax, right):
     # entry names cannot be told from its neighbours, so it keeps its value but no series name and
     # goes out flagged for a person to check, never with a guessed name
     per_group = Counter(r.get("group") for r in res)
-    pairs = Counter((r.get("group"), r.get("series")) for r in res if r.get("series") is not None and r["status"] in ("ok", "check"))
+    # two bars of one series clash only when closer than one group's width: k bars a group stand one
+    # pitch apart, so the same series in the next group is at least k pitches away (group labels can
+    # run together, "Shandaweel Giza 20", and cannot be relied on to split the groups)
+    live = sorted((r for r in res if r.get("series") is not None and r["status"] in ("ok", "check")), key=lambda r: r["px"])
+    steps = [b["px"] - a["px"] for a, b in zip(live, live[1:]) if b["px"] - a["px"] > 1]
+    pitch = float(np.median(steps)) if steps else 0.0
+    k = max(2, len({str(l.get("legend_text")) for l in legend}))
+    clash = set()
+    for i, a in enumerate(live):
+        for b in live[i + 1:]:
+            if b["px"] - a["px"] >= (k - 0.5) * pitch:
+                break
+            if a["series"] == b["series"] and a.get("group") == b.get("group"):
+                clash.update((id(a), id(b)))
     for i, r in enumerate(res):
         if r["status"] not in ("ok", "check"):
             continue
         if r.get("series") is None and (len(legend) >= 2 or per_group[r.get("group")] >= 2):
             why = "not matched to one legend entry"
-        elif r.get("series") is not None and r.get("group") is not None and pairs[(r.get("group"), r.get("series"))] >= 2:
+        elif id(r) in clash:
             # each series stands once in a group: two bars matched to one entry means one is wrong
             why = "another bar in its group matched the same legend entry"
         else:
@@ -973,8 +1006,8 @@ def measure(img, diff, lines, mk, ax, zero_row, bg, texts, tmask_=None):
     upw = walk(-1 if up else 1)
     dnw = walk(1 if up else -1) if mk["kind"] == "point" else None
     b = abs(ax["b"])
-    cal_unc = (ax["max_res_px"] if ax["jitter"] else ax["rms_px"]) if ax["on_ticks"] else max(1.5, ax["max_res_px"], 0.12 * ax["label_h"])
-    # (a label's box can sit up to about an eighth of its height off its tick: measured 4 px on 35 px labels)
+    cal_unc = (ax["max_res_px"] if ax["jitter"] else ax["rms_px"]) if ax["on_ticks"] else max(1.5, ax["max_res_px"], 0 if ax.get("zero_line") else 0.12 * ax["label_h"])
+    # (label boxes sit off their ticks by 0.02 of their height on 27 real axes, up to 0.18 on generated ones)
     if not ax["on_ticks"]:
         r["notes"].append("axis placed from label centres (no tick marks found)")
     val = to_val(ax, y0)
