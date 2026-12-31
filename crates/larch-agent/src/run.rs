@@ -40,7 +40,7 @@ use crate::{
     skills::{
         ask_docs,
         doc::reader::{self, Followup},
-        read_papers, research, web_answer,
+        meta_analysis, read_papers, research, web_answer,
     },
     tool::{self, Permission, Registry, Tool, ToolError, ToolSpec},
     web::fetch::Seen,
@@ -306,6 +306,15 @@ const PLANNED: &str = "research plan";
 const RESEARCH_HOW: &str =
     "Write what to research after /research, such as \"/research deep the history of RISC-V\".";
 
+/// The answer to `/meta-analysis` with no question.
+const META_HOW: &str = "Write the review's question after /meta-analysis, such as \
+\"/meta-analysis biostimulant vs untreated control: harvested yield\", with the folder of papers \
+attached.";
+
+/// The answer to `/meta-analysis` in a chat with nothing attached.
+const META_NO_FOLDER: &str = "Attach the folder of papers to this chat, then ask again: \
+/meta-analysis reads each .pdf, .txt and .md file in it.";
+
 /// The numbers of an answer no model step wrote.
 const NO_STEP: Metrics = Metrics {
     prompt_tokens: 0,
@@ -517,6 +526,22 @@ impl<'a> Turn<'a> {
                 Next::Turn(agent.noted(user))
             }
             None => {
+                // A meta-analysis: only the user's words start it, so Rust makes the call, on the
+                // first folder attached.
+                if let Some(question) = agent.family.and(signals::meta_analysis(user)) {
+                    // A context too small is answered here, so the model never reads the papers
+                    // some other way, unchecked.
+                    let fixed = match question.is_empty() {
+                        true => Some(META_HOW.into()),
+                        false if agent.ctx.allowed.is_empty() => Some(META_NO_FOLDER.into()),
+                        false => meta_analysis::too_small(agent.larch.deployment().ctx_max),
+                    };
+                    if let Some(text) = fixed {
+                        return Turn::fixed(agent, notices, user, text, false);
+                    }
+                    let args = serde_json::json!({ "question": question });
+                    return Turn::call(agent, notices, user, meta_analysis::TOOL, args);
+                }
                 // Research mode: the user's choice, so Rust makes the call (v3 R4).
                 if let Some((effort, request)) = agent.family.and(signals::research(user)) {
                     if request.is_empty() {
@@ -2092,6 +2117,18 @@ impl<'a> Turn<'a> {
                 }),
             }),
             web_answer::TOOL => Box::new(web(tell.clone())),
+            meta_analysis::TOOL => Box::new(meta_analysis::MetaTool {
+                engine: Some((
+                    a.larch.clone(),
+                    workers,
+                    meta_analysis::Review {
+                        family: skill.family,
+                        ..Default::default()
+                    },
+                )),
+                stop: Arc::clone(&stop),
+                progress: Some(tell.clone()),
+            }),
             research::TOOL => Box::new(research::ResearchTool {
                 engine: Some((
                     a.larch.clone(),
@@ -3937,11 +3974,12 @@ fn call_key(call: &ToolCall) -> String {
 }
 
 /// The skills, which run for a while on the chat's engine (`Turn::ask`).
-pub(crate) const SKILLS: [&str; 4] = [
+pub(crate) const SKILLS: [&str; 5] = [
     ask_docs::TOOL,
     web_answer::TOOL,
     read_papers::TOOL,
     research::TOOL,
+    meta_analysis::TOOL,
 ];
 
 /// Follows `NOT_FOUND` when the chat read the folder before: what the user can do.

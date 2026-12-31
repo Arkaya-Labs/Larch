@@ -1,0 +1,1518 @@
+//! One extraction run over a set of papers (`extract`). Each paper's pages go to one worker turn
+//! that fills the form (`extract::Row`, held to its schema by a grammar, thinking off). Code
+//! checks every row against the paper (`extract::check_row`), and the sure failures go back once,
+//! in the same session, as feedback (`extract::feedback`). The model fixes a value or keeps it
+//! with a reason; code checks the second answer again, and what still fails stays on the row as
+//! a flag for the person. Nothing here changes a value the model copied: the SDs and effects
+//! after (`converted`) are code's, and say how they were made.
+
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{LazyLock, atomic::AtomicBool},
+};
+
+use larch::{EngineError, Finish, GenParams, Larch};
+use regex::Regex;
+use serde::Serialize;
+
+use super::{
+    Printed,
+    convert::sd_from_cv,
+    effect::{Arms, log_response_ratio},
+    extract::{
+        Cited, Problem, Row, SpreadType, arms, better, check_row, feedback, flag, label, named,
+        pair_rows, readings_differ, row_schema, sd_of, two_readers,
+    },
+};
+use crate::{
+    config::Thinking,
+    folio::{
+        Doc, Rep,
+        cells::{self, PdfCell, PdfTable, PdfTables},
+        source,
+    },
+    parse::Family,
+    skills::{
+        ask_docs::{self, FactsError},
+        read_papers,
+    },
+    workers::{Answer, Workers},
+};
+
+/// What every paper's worker is told, so the workers of a run share its KV.
+pub const SYSTEM: &str = "You extract data for a meta-analysis from one paper. The user gives the \
+review's question and the paper's pages, each after a [Page N] line.
+
+Answer with a JSON list of rows, one row for each comparison of a treatment with its control that \
+the question asks for. Give a separate row for each outcome, site, year, dose and time point that \
+the paper reports separately. Answer [] when the paper reports none.
+
+Each row is a JSON object with all of these keys, in this order: treatment, control, outcome, site, \
+year, unit, spread_type, treatment_mean, treatment_spread, treatment_n, control_mean, \
+control_spread, control_n, p_value, note. treatment is the product with its dose and method, \
+control what it is compared with and outcome what was measured, as the paper names them; site, \
+year, unit and note are text or null. Each of the seven keys from treatment_mean to p_value is \
+null or an object {\"value\": \"5.40\", \"page\": 7, \"quote\": \"...\"}.
+
+For each number, give three things: value, the number exactly as the paper prints it, with all \
+its decimals (\"5.40\", not \"5.4\"); page, the N of the [Page N] line before it; and quote, a few \
+words copied exactly from that page around the number, such as its table row or its sentence.
+
+Use null for anything the paper does not print. Never compute, round or guess a value. \
+spread_type is what the paper calls both arms' spread values: \"SD\", \"SE\", \"LSD\", \"CV\" (in \
+percent) or \"none\", in double quotes. \
+treatment_n and control_n are the replicates, plots or participants behind each mean. p_value is \
+the p value the paper prints for this comparison (such as \"0.03\" or \"<0.05\"), or its stars or \
+\"ns\". Letters after means (a, b, ab) mark each arm, not a p value: keep them in the means' \
+quotes, and give null for p_value when the paper prints no p, stars or ns for the comparison.";
+
+/// The most tokens one answer takes: a row with its quotes is about 300 to 400, and a field
+/// trial can have two dozen. A smaller context gives a fifth of itself (`answer_tokens`).
+pub const ANSWER_TOKENS: u32 = 12_000;
+
+/// Tokens kept for the feedback message and the chat template's turns around the prompts.
+pub const FEEDBACK_TOKENS: u32 = 2_048;
+
+/// The smallest context a meta-analysis reads its papers in. Every measured run had 32,768 (Mac,
+/// 28 to 30 Dec); at 12,288 a paper's pages got about 3,760 tokens and a wheat trial gave no rows
+/// (Mac, 16 GB setup in process, 30 Dec). Lower it only after a run at a smaller context scores as
+/// well on the development papers.
+pub const MIN_CONTEXT: u32 = 32_768;
+
+/// The most tokens one answer of a run takes, after its thinking, in a context of `ctx` tokens.
+pub fn answer_tokens(ctx: u32) -> u32 {
+    ANSWER_TOKENS.min(ctx / 5)
+}
+
+/// The tokens a paper's pages may take in a context of `ctx`: the session holds the system
+/// prompt (`system` tokens), the pages, the first answer with its `thinking`, the feedback and a
+/// second answer with its thinking, and a worker's session fails rather than drop any of them.
+pub fn page_tokens(ctx: u32, system: u32, thinking: u32) -> u32 {
+    ctx.saturating_sub(system + 2 * (answer_tokens(ctx) + thinking) + FEEDBACK_TOKENS)
+}
+
+/// The fewest tokens worth thinking: with less room a paper is read with thinking off.
+pub const MIN_THINKING: u32 = 1_024;
+
+/// Tokens kept for the sentence and the block's end the facade feeds when a budget cuts the
+/// thinking (`larch::text::THINKING_CLOSE`, about 30).
+const CLOSE_TOKENS: u32 = 64;
+
+/// Tokens each turn may think on a prompt of `prompt` tokens in a context of `ctx`, at most
+/// `most`. The pages are sized as with thinking off (`page_tokens(ctx, system, 0)`), as in the
+/// measured runs (Mac, 28 to 29 Dec): thinking takes the room that the paper's pages leave beside
+/// two answers and the feedback, as the session keeps only an answer's text, not its thinking.
+/// Below `MIN_THINKING` it is 0: a long paper in a small context is read with thinking off rather
+/// than with fewer of its pages. Revisit if a run shows long papers read with thinking off too often:
+/// the second turn's room could then be sized from the first answer.
+pub fn thinking_tokens(ctx: u32, system: u32, prompt: u32, most: u32) -> u32 {
+    let used = system + prompt + 2 * answer_tokens(ctx) + FEEDBACK_TOKENS + CLOSE_TOKENS;
+    match ctx.saturating_sub(used).min(most) {
+        t if t < MIN_THINKING => 0,
+        t => t,
+    }
+}
+
+/// How a run reads its papers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    /// Send each paper's sure failures back once (`retry_for`). Off, a run shows the checks off.
+    pub feedback: bool,
+    /// The most tokens each answer may think before it fills the form, which the room the
+    /// pages leave may lower (`thinking_tokens`); 0 turns thinking off. Inkling 2
+    /// thinks in a message of its own, which the form's grammar cannot follow, so it never thinks
+    /// here.
+    pub thinking: u32,
+    /// `None` decodes greedily; a seed samples as Qwen 4's card says for the mode (thinking:
+    /// temperature 1.0, top_p 0.95; otherwise 0.7 and 0.8; top_k 20), so a second reading of a
+    /// paper is not the first one again.
+    pub seed: Option<u64>,
+}
+
+/// One paper to extract from.
+#[derive(Clone, Debug)]
+pub struct Paper {
+    /// Its text by page.
+    pub doc: Doc,
+    /// For each page from the first, whether its text cannot be checked: a font with no Unicode
+    /// map prints symbols as other characters ("±" as "6"), so a value could match a wrong number.
+    pub cannot_check: Vec<bool>,
+    /// What the review extracts from it: the question, the treatment, control and outcomes.
+    pub question: String,
+    /// The table cells its prompt shows before each page's text (`with_tables`), when the paper
+    /// was read with its tables; else empty.
+    pub cells: Vec<PdfCell>,
+    /// Why its tables were read by one reader, or not at all (`cells::PdfTables::note`).
+    pub tables_note: Option<String>,
+}
+
+impl Paper {
+    /// The file at `file` as paper `index`, read as folio reads a file (through its extract cache
+    /// under `data_dir`), with the question it is read for. A PDF's fonts say which pages cannot
+    /// be checked; a text file's form feeds, if any, split its pages, and every page can be.
+    /// With `tables`, a PDF's tables (`cells::read`: Docling's, each cell compared with Larch's
+    /// own reader) go before each page's text, one line per cell (`with_tables`).
+    pub fn read(
+        data_dir: &Path,
+        file: &Path,
+        index: usize,
+        question: &str,
+        tables: bool,
+        stop: &AtomicBool,
+    ) -> Result<Paper, String> {
+        let mut read = source::text(data_dir, file, stop, None)?;
+        let name = file.file_name().map_or_else(
+            || file.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let cannot_check = match read.rep {
+            Rep::Pdf => read_papers::unmapped_fonts(&read_papers::bytes_of(file)?)
+                .map_err(|e| format!("reading the fonts of {name}: {e}"))?
+                .iter()
+                .map(|f| !f.is_empty())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let (mut cells, mut tables_note) = (Vec::new(), None);
+        if tables && read.rep == Rep::Pdf {
+            let found = cells::read(file, &read.sha256, data_dir, stop)
+                .map_err(|e| format!("reading the tables of {name}: {e}"))?;
+            read.text = with_tables(&read.text, &found);
+            cells = found.tables.into_iter().flat_map(|t| t.cells).collect();
+            tables_note = found.note;
+        }
+        Ok(Paper {
+            doc: source::doc(index, &name, &read.sha256, read.rep, read.text),
+            cannot_check,
+            question: question.to_owned(),
+            cells,
+            tables_note,
+        })
+    }
+}
+
+/// What heads a page's tables in a prompt: how to read a cell line and how to quote one.
+const TABLE_HEAD: &str = "A table, as a table reader read it: its [columns] line gives the column \
+headers, then one line per row gives the row's id, its label and its cells in the columns' order, \
+with | between them. To use a value from it, quote its row's line from the [row id].";
+
+/// One table for a prompt, a line per body row so its headers are said once: its label, page and
+/// caption; "[p7.t0 columns] head | head > head"; "[p7.t0.r2] row label | cell | cell"; its notes.
+/// A row's id with the column's place names a cell (`cells::CellId`), as `two_readers` reads it.
+fn table_lines(t: &PdfTable) -> String {
+    let cols = t.cells.iter().map(|c| c.id.col).max().unwrap_or(0);
+    // Columns before the first cell hold row labels (`cells` joins a second label column in).
+    let first = t.cells.iter().map(|c| c.id.col).min().unwrap_or(1);
+    let mut heads = vec![String::new(); cols + 1];
+    let mut rows: BTreeMap<usize, (&str, Vec<&str>)> = BTreeMap::new();
+    for c in &t.cells {
+        if heads[c.id.col].is_empty() {
+            heads[c.id.col] = c.header.join(" > ");
+        }
+        let row = rows
+            .entry(c.id.row)
+            .or_insert_with(|| (c.row_label.as_str(), vec![""; cols + 1]));
+        row.1[c.id.col] = &c.text;
+    }
+    let name = match t.label.is_empty() {
+        true => "Table",
+        false => &t.label,
+    };
+    let caption = t.grid.caption.join(" ");
+    let mut out = vec![match caption.is_empty() {
+        true => format!("{name}, page {}", t.page),
+        false => format!("{name}, page {}: {caption}", t.page),
+    }];
+    let id = format!("p{}.t{}", t.page, t.index);
+    out.push(format!("[{id} columns] {}", heads[first..].join(" | ")));
+    out.extend(rows.iter().map(|(r, (label, cells))| {
+        format!("[{id}.r{r}] {label} | {}", cells[first..].join(" | "))
+    }));
+    if !t.grid.notes.is_empty() {
+        out.push(format!("Notes: {}", t.grid.notes.join(" ")));
+    }
+    out.join("\n")
+}
+
+/// A table for a prompt with the line that says how to read and quote it (`TABLE_HEAD`).
+fn table_text(t: &PdfTable) -> String {
+    format!("{TABLE_HEAD}\n{}", table_lines(t))
+}
+
+/// The paper's text (pages split by form feeds) with its `tables`: Docling's text of each page
+/// with each of its tables once, where it sits (`PdfTables::page_texts`), when Docling read the
+/// file; else `text` with each page's tables before its own text, so a page's last line, which
+/// holds its printed number, stays last. The receipts check quotes against this same text.
+pub fn with_tables(text: &str, tables: &PdfTables) -> String {
+    let docling = tables.page_texts(table_text);
+    if !docling.is_empty() {
+        return docling.join("\u{c}");
+    }
+    let mut pages: Vec<String> = text.split('\u{c}').map(str::to_owned).collect();
+    for (i, page) in pages.iter_mut().enumerate() {
+        let lines: Vec<String> = (tables.tables.iter())
+            .filter(|t| t.page == i + 1 && !t.cells.is_empty())
+            .map(table_text)
+            .collect();
+        if !lines.is_empty() {
+            *page = format!("{}\n\n{page}", lines.join("\n\n"));
+        }
+    }
+    pages.join("\u{c}")
+}
+
+/// Every check of `row` against `paper`: its receipts and sure checks (`check_row`), then the
+/// soft flag of table cells two readers read differently (`two_readers`).
+pub fn checks(paper: &Paper, row: &Row) -> Vec<Problem> {
+    let mut out = check_row(row, &paper.doc, &paper.cannot_check);
+    out.extend(two_readers(row, &paper.cells));
+    out
+}
+
+/// Two readings of `paper` as one list, as two people extract a paper and compare: the first
+/// reading's rows, each value the second gave otherwise flagged (`Problem::ReadingsDiffer`), then
+/// the second's rows the first lacks, flagged (`Problem::OneReading`), each row with its checks
+/// too. No value changes: a person decides each flagged one.
+pub fn two_readings(paper: &Paper, first: &[Row], second: &[Row]) -> (Vec<Row>, Vec<Vec<Problem>>) {
+    let pairs = pair_rows(first, second);
+    let mut rows = first.to_vec();
+    let mut problems: Vec<Vec<Problem>> = (first.iter().zip(&pairs))
+        .map(|(row, pair)| {
+            let mut out = checks(paper, row);
+            match pair {
+                Some(j) => out.extend(readings_differ(row, &second[*j])),
+                None => out.push(Problem::OneReading),
+            }
+            out
+        })
+        .collect();
+    for (j, row) in second.iter().enumerate() {
+        if !pairs.contains(&Some(j)) {
+            let mut out = checks(paper, row);
+            out.push(Problem::OneReading);
+            rows.push(row.clone());
+            problems.push(out);
+        }
+    }
+    (rows, problems)
+}
+
+/// The numbers with a decimal point in `text`: results and tables have many, an introduction
+/// or a discussion few.
+fn decimals(text: &str) -> usize {
+    let b = text.as_bytes();
+    (1..b.len().saturating_sub(1))
+        .filter(|&i| b[i] == b'.' && b[i - 1].is_ascii_digit() && b[i + 1].is_ascii_digit())
+        .count()
+}
+
+/// Whether `text` describes a trial's design, where its replicates or arm sizes are: such a page
+/// is kept before others with as few decimals.
+fn design(text: &str) -> bool {
+    let text = text.to_lowercase();
+    [
+        "replicat",
+        "randomi",
+        "block design",
+        "plots",
+        "participants",
+        "sample size",
+    ]
+    .iter()
+    .any(|w| text.contains(w))
+}
+
+/// `doc`'s pages, each after its "[Page N]" line, within `tokens` as `count` counts them, and
+/// whether any were left out. A paper that does not fit loses its references first (its tables
+/// can follow them, so they stay when the paper fits). Then the pages with the fewest decimal
+/// numbers go, a page that describes the design (its replicates) after the others and the first
+/// page last of all. Each leaves its "[Page N]" line and a note, so the page numbers stay the
+/// PDF's. A paper still too long is cut in the middle (`read_papers::fit`), which the text says.
+pub fn pages_text(doc: &Doc, tokens: u32, count: &dyn Fn(&str) -> usize) -> (String, bool) {
+    let fits = |text: &str| count(text) <= tokens as usize;
+    let pages = |end: usize| -> Vec<&str> {
+        (doc.pages.iter().enumerate())
+            .take_while(|(i, page)| page.start < end || *i == 0)
+            .map(|(_, page)| doc.text[page.start..page.end.min(end).max(page.start)].trim())
+            .collect()
+    };
+    let render = |pages: &[&str], keep: &[bool]| {
+        let mut out = String::new();
+        for (i, (text, kept)) in pages.iter().zip(keep).enumerate() {
+            let text = match kept {
+                true => text,
+                false => "(Left out to fit: this page has few result numbers.)",
+            };
+            out.push_str(&format!("[Page {}]\n{text}\n\n", i + 1));
+        }
+        out
+    };
+    let all = pages(doc.text.len());
+    let whole = render(&all, &vec![true; all.len()]);
+    if fits(&whole) {
+        return (whole, false);
+    }
+    let pages = pages(read_papers::without_references(&doc.text).len());
+    let mut keep = vec![true; pages.len()];
+    let mut order: Vec<usize> = (1..pages.len()).collect();
+    // Pages that do not describe the design first, then the fewest decimals; of those, the
+    // longest, which frees the most.
+    order.sort_by_key(|&i| {
+        let page = pages[i];
+        (design(page), decimals(page), std::cmp::Reverse(page.len()))
+    });
+    let mut text = render(&pages, &keep);
+    for i in order.into_iter().chain([0]) {
+        if fits(&text) {
+            return (text, true);
+        }
+        keep[i] = false;
+        text = render(&pages, &keep);
+    }
+    // `fit` counts 4 bytes a token; a page of numbers tokenizes near 2 (36 KB of a field trial
+    // took 22.7K tokens), so it gets half the tokens.
+    // ponytail: cut by tokens if a dev-set paper has a page that alone is over the budget
+    (
+        read_papers::fit(&render(&pages, &vec![true; pages.len()]), tokens / 2).0,
+        true,
+    )
+}
+
+/// The user turn for `paper`, within `tokens` as `count` counts them, and whether pages were left
+/// out.
+pub fn prompt(paper: &Paper, tokens: u32, count: &dyn Fn(&str) -> usize) -> (String, bool) {
+    let question = format!("Question: {}\n\n", paper.question.trim());
+    let left = (tokens as usize).saturating_sub(count(&question)) as u32;
+    let (pages, cut) = pages_text(&paper.doc, left, count);
+    (format!("{question}{pages}"), cut)
+}
+
+/// The rows of an answer, or why it gives none, in a row's terms. `parse_list`'s own message
+/// asks for a worker's facts (`[{"line", "claim"}]`), and m18, told that, repeated the same broken
+/// list (Mac, arm A2, 28 Dec), so a syntax error names the line of the list it is on.
+fn rows_of(a: &Answer) -> Result<Vec<Row>, String> {
+    ask_docs::parse_list::<Row>(&a.text, matches!(a.finish, Finish::Length)).map_err(|e| match e {
+        FactsError::Cut => "it was cut off at the token limit before the list was complete".into(),
+        FactsError::Json(e) => {
+            let line = (LIST.find(&a.text))
+                .and_then(|m| a.text[m.start()..].lines().nth(e.line().checked_sub(1)?))
+                .map(str::trim)
+                .filter(|l| !l.is_empty());
+            match line {
+                Some(l) => format!("{e}, in the line {l}"),
+                None => e.to_string(),
+            }
+        }
+    })
+}
+
+/// Where a list of rows starts: a `[` before its first object.
+static LIST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\s*\{").expect("a valid pattern"));
+
+/// The whole rows of a list that the token limit cut off, in order, when `a` was cut and its list
+/// cannot be read whole; `None` if it holds no whole row. A field trial's table can need more
+/// rows than one answer holds: m18 found all 24 of a sugarcane paper's rows and ran out after
+/// about half (Mac, arm B, 28 Dec).
+fn whole_rows(a: &Answer) -> Option<Vec<Row>> {
+    if !matches!(a.finish, Finish::Length) || rows_of(a).is_ok() {
+        return None;
+    }
+    let text = a.text.as_str();
+    let (rows, _) = objects(text, LIST.find(text)?.end() - 1);
+    (!rows.is_empty()).then_some(rows)
+}
+
+/// The rest of a cut list when it does not open with `[`: m18 may go on from the list's next
+/// object (8 rows of an apple trial were lost that way, Mac, arm C, 29 Dec). Its whole rows from
+/// its first object on, and whether nothing but the list's end follows them; `None` if it opens
+/// a list of its own or holds no whole row.
+fn bare_rows(a: &Answer) -> Option<(Vec<Row>, bool)> {
+    let text = a.text.as_str();
+    if LIST.is_match(text) {
+        return None;
+    }
+    let (rows, end) = objects(text, text.find('{')?);
+    let all = text[end..].trim_matches(|c: char| c.is_whitespace() || c == ']' || c == '`');
+    (!rows.is_empty()).then_some((rows, all.is_empty()))
+}
+
+/// The rows of `text` from byte `at`, one object after another with commas between, as far as
+/// they are whole, and the byte after the last.
+fn objects(text: &str, mut at: usize) -> (Vec<Row>, usize) {
+    let (mut rows, mut end) = (Vec::new(), at);
+    loop {
+        let mut one = serde_json::Deserializer::from_str(&text[at..]).into_iter::<Row>();
+        match one.next() {
+            Some(Ok(row)) => rows.push(row),
+            _ => break,
+        }
+        at += one.byte_offset();
+        end = at;
+        let Some(next) = text[at..].trim_start().strip_prefix(',') else {
+            break;
+        };
+        at = text.len() - next.trim_start().len();
+    }
+    (rows, end)
+}
+
+/// The turn that asks for the rest of a list cut off after `rows`.
+fn continue_for(rows: &[Row]) -> String {
+    let n = rows.len();
+    format!(
+        "Your list was cut off at the token limit after {}. Answer with a JSON list of only the \
+         rows after it, from Row {} to the last, with no words before the list.",
+        label(n - 1, &rows[n - 1]),
+        n + 1
+    )
+}
+
+/// What the run made of one paper.
+#[derive(Clone, Debug, Serialize)]
+pub struct Extracted {
+    /// The paper's file name.
+    pub paper: String,
+    /// Whether its pages were cut to fit the prompt.
+    pub cut: bool,
+    /// The first answer's rows, or why they could not be read.
+    pub first: Result<Vec<Row>, String>,
+    /// Each first row's problems.
+    pub first_problems: Vec<Vec<Problem>>,
+    /// What went back to the model after the first answer, if anything did.
+    pub feedback: Option<String>,
+    /// The final rows: the first answer's, with each row named in the feedback replaced by its
+    /// answer after feedback when that answer passes more checks (`extract::better`).
+    pub rows: Vec<Row>,
+    /// The rows, from 0, whose answer after feedback was not better by the checks, so their first
+    /// answer stands.
+    pub kept_first: Vec<usize>,
+    /// Each final row's problems, sure and soft: what the person sees flagged.
+    pub problems: Vec<Vec<Problem>>,
+    /// Why the second answer was not used, or why the paper has no answer.
+    pub error: Option<String>,
+    /// Prompt tokens over both turns.
+    pub prompt_tokens: u32,
+    /// Generated tokens over both turns.
+    pub generated_tokens: u32,
+    /// Tokens each turn could think (`thinking_tokens`); 0 read it with thinking off.
+    pub thinking: u32,
+}
+
+/// The feedback for an answer to `paper`: a list the token limit cut off is asked for its rest
+/// (`whole_rows`), a turn that thought to the limit is asked to think for less, a reply that
+/// cannot be read gets its parse error, and rows get their sure failures (`extract::feedback`);
+/// `None` when nothing failed.
+pub fn retry_for(paper: &Paper, a: &Answer) -> Option<String> {
+    if let Some(rows) = whole_rows(a) {
+        return Some(continue_for(&rows));
+    }
+    // The server sends no thinking back, so the model cannot see that it ran out while thinking:
+    // 5 of 16 papers spent the whole turn thinking and wrote nothing (Mac, arm C, 29 Dec).
+    if matches!(a.finish, Finish::Length) && a.text.trim().is_empty() {
+        return Some(
+            "Your thinking reached the token limit before you wrote the list, so your reply held \
+             no rows. Answer again, thinking for less, with the whole JSON list of rows and no \
+             words before it: each row with every key the instructions list."
+                .into(),
+        );
+    }
+    match rows_of(a) {
+        Err(e) => Some(format!(
+            "Your answer could not be read as a list of rows: {e}. Give the whole list of rows \
+             again as JSON, with no words before it: each row with every key the instructions \
+             list, null where the paper prints nothing, and every text in double quotes."
+        )),
+        Ok(rows) => {
+            let problems: Vec<_> = rows.iter().map(|r| checks(paper, r)).collect();
+            feedback(&rows, &problems)
+        }
+    }
+}
+
+/// Extracts rows from each of `papers`: one worker turn each, and at most one feedback turn.
+/// `family` and `namespace` are the model's, for the parameters (greedy and seeded; a worker's
+/// with thinking off, an answer's with a thinking budget).
+pub fn extract(
+    larch: &Larch,
+    workers: &Workers,
+    (family, namespace): (Option<Family>, u64),
+    papers: &[Paper],
+    options: Options,
+    stop: &AtomicBool,
+) -> Result<Vec<Extracted>, larch::api::GrammarError> {
+    let ctx = larch.deployment().ctx_max;
+    let answer = answer_tokens(ctx);
+    let mut grammar = ask_docs::list_grammar(&row_schema())?;
+    let count = |text: &str| larch.token_ids(text).len();
+    let system = count(SYSTEM) as u32;
+    let (prompts, cuts): (Vec<_>, Vec<_>) = (papers.iter())
+        .map(|x| prompt(x, page_tokens(ctx, system, 0), &count))
+        .unzip();
+    // One budget for every paper of the call: the room the longest prompt leaves.
+    let longest = (prompts.iter()).map(|x| count(x) as u32).max().unwrap_or(0);
+    let thinking = match family {
+        Some(Family::Inkling) => 0,
+        _ => thinking_tokens(ctx, system, longest, options.thinking),
+    };
+    let p = match thinking {
+        0 => GenParams {
+            max_tokens: answer,
+            ..ask_docs::params(family, namespace)
+        },
+        budget => {
+            // The form starts after the think block; a grammar from the first token would forbid it.
+            grammar.trigger = Some("</think>".into());
+            let thinking = Thinking {
+                budget,
+                answer_max_tokens: answer,
+            };
+            ask_docs::answer_params(family, thinking, namespace)
+        }
+    };
+    let mut p = GenParams {
+        grammar: Some(grammar),
+        ..p
+    };
+    if let Some(seed) = options.seed {
+        let (t, top_p) = match thinking {
+            0 => (0.7, 0.8),
+            _ => (1.0, 0.95),
+        };
+        (p.temperature, p.top_p, p.top_k, p.seed) = (Some(t), Some(top_p), Some(20), Some(seed));
+    }
+    let tasks: Vec<_> = (papers.iter())
+        .map(|x| format!("Extracting data from {}", x.doc.name))
+        .collect();
+    let retry = |i: usize, a: &Answer| {
+        (options.feedback)
+            .then(|| retry_for(&papers[i], a))
+            .flatten()
+    };
+    let replies =
+        workers.run_helpers_indexed(larch, SYSTEM, &prompts, &tasks, &p, retry, |_, _| {}, stop);
+    Ok((papers.iter().zip(cuts).zip(replies))
+        .map(|((paper, cut), (answers, error))| Extracted {
+            thinking,
+            ..judged(paper, cut, &answers, error)
+        })
+        .collect())
+}
+
+/// One paper's `Extracted` from its answers: the first, and the one after feedback if any.
+/// `cut` says its pages were left out to fit; `error` is the engine's, if a turn failed.
+pub fn judged(
+    paper: &Paper,
+    cut: bool,
+    answers: &[Answer],
+    error: Option<EngineError>,
+) -> Extracted {
+    let check =
+        |rows: &[Row]| -> Vec<Vec<Problem>> { rows.iter().map(|r| checks(paper, r)).collect() };
+    let sum = |f: fn(&Answer) -> u32| answers.iter().map(f).sum();
+    // A cut list and its rest are one answer: the turn after it was no feedback on checks.
+    if let Some(mut rows) = answers.first().and_then(whole_rows) {
+        let sent = answers.get(1).map(|_| continue_for(&rows));
+        let error = match answers.get(1) {
+            None => Some(
+                error.map_or("the list was cut off at the token limit".into(), |e| {
+                    e.to_string()
+                }),
+            ),
+            Some(a) => match (rows_of(a), whole_rows(a)) {
+                (Ok(rest), _) => {
+                    rows.extend(rest);
+                    error.map(|e| e.to_string())
+                }
+                (Err(_), Some(rest)) => {
+                    rows.extend(rest);
+                    Some("the rest of the list was cut off at the token limit too".into())
+                }
+                (Err(e), None) => match bare_rows(a) {
+                    Some((rest, all)) => {
+                        rows.extend(rest);
+                        match (a.finish, all) {
+                            (Finish::Length, _) => Some(
+                                "the rest of the list was cut off at the token limit too".into(),
+                            ),
+                            (_, true) => error.map(|e| e.to_string()),
+                            (_, false) => Some(format!(
+                                "the rest of the list could be read only in part: {e}"
+                            )),
+                        }
+                    }
+                    None => Some(format!("the rest of the list could not be read: {e}")),
+                },
+            },
+        };
+        let problems = check(&rows);
+        return Extracted {
+            paper: paper.doc.name.clone(),
+            cut,
+            first: Ok(rows.clone()),
+            first_problems: problems.clone(),
+            feedback: sent,
+            rows,
+            kept_first: Vec::new(),
+            problems,
+            error,
+            prompt_tokens: sum(|a| a.usage.prompt_tokens),
+            generated_tokens: sum(|a| a.usage.completion_tokens),
+            thinking: 0,
+        };
+    }
+    let first = answers.first().map_or_else(
+        || Err(error.as_ref().map_or("no answer".into(), |e| e.to_string())),
+        rows_of,
+    );
+    let first_rows = first.as_ref().map_or(&[][..], Vec::as_slice);
+    let first_problems = check(first_rows);
+    let sent = (answers.len() > 1)
+        .then(|| answers.first().and_then(|a| retry_for(paper, a)))
+        .flatten();
+    let mut kept_first = Vec::new();
+    // The whole list after an unreadable first answer, when the token limit cut it too: m18 gave
+    // 29 whole rows of an arthritis trial that way, and all were dropped (Mac, arm C, 29 Dec).
+    let cut_whole = match &first {
+        Err(_) => answers.get(1).and_then(whole_rows),
+        Ok(_) => None,
+    };
+    let (rows, error) = match (answers.get(1).map(rows_of), &first, cut_whole) {
+        // The first answer could not be read, so the second is the whole list.
+        (Some(Ok(rows)), Err(_), _) => (rows, error.map(|e| e.to_string())),
+        (Some(Err(_)), Err(_), Some(rows)) => {
+            let n = rows.len();
+            let why = format!(
+                "the list after feedback was cut off at the token limit after {n} whole rows"
+            );
+            (rows, Some(why))
+        }
+        // The named rows alone, in their order: each takes its row's place.
+        (Some(Ok(again)), Ok(_), _) => {
+            let named = named(&first_problems);
+            match again.len() == named.len() {
+                true => {
+                    let mut rows = first_rows.to_vec();
+                    for (i, row) in named.into_iter().zip(again) {
+                        match better(&first_problems[i], &checks(paper, &row)) {
+                            true => rows[i] = row,
+                            false => kept_first.push(i),
+                        }
+                    }
+                    (rows, error.map(|e| e.to_string()))
+                }
+                false => (
+                    first_rows.to_vec(),
+                    Some(format!(
+                        "after feedback the model gave {} rows for the {} named, so the first \
+                         answer's rows are kept",
+                        again.len(),
+                        named.len()
+                    )),
+                ),
+            }
+        }
+        (Some(Err(e)), ..) => (
+            first_rows.to_vec(),
+            Some(format!("the answer after feedback could not be read: {e}")),
+        ),
+        (None, ..) => (first_rows.to_vec(), error.map(|e| e.to_string())),
+    };
+    let problems = check(&rows);
+    Extracted {
+        paper: paper.doc.name.clone(),
+        cut,
+        first,
+        first_problems,
+        feedback: sent,
+        rows,
+        kept_first,
+        problems,
+        error,
+        prompt_tokens: sum(|a| a.usage.prompt_tokens),
+        generated_tokens: sum(|a| a.usage.completion_tokens),
+        thinking: 0,
+    }
+}
+
+/// Where each of `row`'s values was read: "treatment_mean 5.42, page 7: \"Kelpak 5.42 ± 0.31
+/// a\"", one value after another, so a person can find each number in the paper.
+pub fn receipts(row: &Row) -> String {
+    (super::extract::cited(row).into_iter())
+        .filter_map(|(field, c)| {
+            let c = c?;
+            Some(format!(
+                "{field} {}, page {}: \"{}\"",
+                c.value, c.page, c.quote
+            ))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// One paper as two readings give it (`two_readings`): `first`'s rows with their checks, each
+/// value `second` gives otherwise and each row only one gives flagged, beside `first`'s own first
+/// answer. Without `second`, `first` as it is. The errors of both readings are kept.
+pub fn paired(paper: &Paper, first: &Extracted, second: Option<&Extracted>) -> Extracted {
+    let Some(second) = second else {
+        return first.clone();
+    };
+    let (rows, problems) = two_readings(paper, &first.rows, &second.rows);
+    let error = match (&first.error, &second.error) {
+        (None, None) => None,
+        (a, b) => Some(
+            [("first reading", a), ("second reading", b)]
+                .iter()
+                .filter_map(|(n, e)| e.as_ref().map(|e| format!("{n}: {e}")))
+                .collect::<Vec<_>>()
+                .join("; "),
+        ),
+    };
+    Extracted {
+        rows,
+        problems,
+        error,
+        prompt_tokens: first.prompt_tokens + second.prompt_tokens,
+        generated_tokens: first.generated_tokens + second.generated_tokens,
+        ..first.clone()
+    }
+}
+
+/// A row's numbers as code makes them for pooling: the means, SDs and replicates, how each SD was
+/// made, and the log response ratio with its variance when both means are positive.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Converted {
+    /// Treatment mean, SD and replicates.
+    pub treatment: (f64, f64, f64),
+    /// Control mean, SD and replicates.
+    pub control: (f64, f64, f64),
+    /// How the SDs were made: "SD" as printed, "SE x sqrt(n)", or "CV x mean".
+    pub sd_from: &'static str,
+    /// ln(treatment / control), bias-corrected as metafor's ROM, and its variance.
+    pub lnrr: Option<(f64, f64)>,
+}
+
+/// `row`'s numbers for pooling, or why it has none: a row with an LSD or no spread needs an SD
+/// filled in from the other studies, which is not built yet.
+// ponytail: LSD rows need the error df and no-spread rows a pooled CV (convert.rs has both); add
+// them when the crop dev set shows how many rows lack an SD
+pub fn converted(row: &Row) -> Result<Converted, &'static str> {
+    let (m1, sd1, n1, m2, sd2, n2, sd_from) = match row.spread_type {
+        SpreadType::Sd | SpreadType::Se => {
+            let (t, c) = arms(row).ok_or("a mean, spread or count is missing or not a number")?;
+            let from = match row.spread_type {
+                SpreadType::Sd => "SD",
+                _ => "SE x sqrt(n)",
+            };
+            (
+                t.mean.value,
+                sd_of(&t),
+                t.n,
+                c.mean.value,
+                sd_of(&c),
+                c.n,
+                from,
+            )
+        }
+        SpreadType::Cv => {
+            let num = |c: &Option<Cited>| {
+                c.as_ref()
+                    .and_then(|c| Printed::parse(c.value.trim()))
+                    .map(|p| p.value)
+            };
+            let get = |m, s, n| -> Option<(f64, f64, f64)> {
+                let (m, cv, n) = (num(m)?, num(s)?, num(n)?);
+                Some((m, sd_from_cv(cv, m).ok()?, n))
+            };
+            let (t, c) = (
+                get(&row.treatment_mean, &row.treatment_spread, &row.treatment_n),
+                get(&row.control_mean, &row.control_spread, &row.control_n),
+            );
+            let ((m1, sd1, n1), (m2, sd2, n2)) = t
+                .zip(c)
+                .ok_or("a mean, CV or count is missing or not a number")?;
+            (m1, sd1, n1, m2, sd2, n2, "CV x mean")
+        }
+        SpreadType::Lsd => return Err("the paper gives an LSD, which needs the error df"),
+        SpreadType::None => return Err("the paper prints no spread"),
+    };
+    let lnrr = log_response_ratio(&Arms {
+        m1,
+        sd1,
+        n1,
+        m2,
+        sd2,
+        n2,
+    })
+    .ok()
+    .map(|e| (e.yi, e.vi));
+    Ok(Converted {
+        treatment: (m1, sd1, n1),
+        control: (m2, sd2, n2),
+        sd_from,
+        lnrr,
+    })
+}
+
+/// The CSV a spreadsheet opens: one line per final row of `papers`, with its numbers as printed,
+/// code's conversions, and its flags.
+pub fn csv(papers: &[Extracted]) -> String {
+    let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let value = |c: &Option<Cited>| c.as_ref().map_or("", |c| c.value.as_str()).to_owned();
+    let mut out = String::from(
+        "paper,treatment,control,outcome,site,year,unit,spread_type,treatment_mean,\
+         treatment_spread,treatment_n,control_mean,control_spread,control_n,p_value,treatment_sd,\
+         control_sd,sd_from,lnrr,lnrr_variance,flags,note,receipts\n",
+    );
+    for x in papers {
+        for (row, problems) in x.rows.iter().zip(&x.problems) {
+            let c = converted(row);
+            let (sd1, sd2, from, yi, vi) = match &c {
+                Ok(c) => (
+                    c.treatment.1.to_string(),
+                    c.control.1.to_string(),
+                    c.sd_from.to_owned(),
+                    c.lnrr.map_or(String::new(), |l| l.0.to_string()),
+                    c.lnrr.map_or(String::new(), |l| l.1.to_string()),
+                ),
+                Err(why) => (
+                    String::new(),
+                    String::new(),
+                    (*why).to_owned(),
+                    String::new(),
+                    String::new(),
+                ),
+            };
+            let flags: Vec<_> = problems.iter().map(flag).collect();
+            let spread = serde_json::to_value(row.spread_type)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            let fields = [
+                x.paper.clone(),
+                row.treatment.clone(),
+                row.control.clone(),
+                row.outcome.clone(),
+                row.site.clone().unwrap_or_default(),
+                row.year.clone().unwrap_or_default(),
+                row.unit.clone().unwrap_or_default(),
+                spread,
+                value(&row.treatment_mean),
+                value(&row.treatment_spread),
+                value(&row.treatment_n),
+                value(&row.control_mean),
+                value(&row.control_spread),
+                value(&row.control_n),
+                value(&row.p_value),
+                sd1,
+                sd2,
+                from,
+                yi,
+                vi,
+                flags.join("; "),
+                row.note.clone().unwrap_or_default(),
+                receipts(row),
+            ];
+            let line: Vec<_> = fields.iter().map(|f| quote(f)).collect();
+            out.push_str(&line.join(","));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use larch::{Timings, Usage};
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::folio::Rep;
+
+    /// A three-page paper: methods, a results table, and references.
+    fn paper() -> Paper {
+        let methods = "Materials and methods. Each treatment had four replicate plots, laid out \
+                       in randomized complete blocks at one site in 2021.\n";
+        let results = "Table 2. Grain yield (t ha-1). Values are means \u{b1} SE (n = 4).\n\
+                       Control 4.87 \u{b1} 0.28 b\nKelpak 5.42 \u{b1} 0.31 a\np = 0.23\n";
+        let refs = "References\n1. A. Smith. 2001.\n";
+        let text = format!("{methods}\u{c}{results}\u{c}{refs}\u{c}");
+        Paper {
+            doc: source::doc(0, "trial.pdf", "", Rep::Pdf, text),
+            cannot_check: vec![],
+            cells: vec![],
+            tables_note: None,
+            question: "Biostimulant vs untreated control: grain yield.".into(),
+        }
+    }
+
+    fn cited(value: &str, page: u32, quote: &str) -> Value {
+        json!({"value": value, "page": page, "quote": quote})
+    }
+
+    /// The table's row as a model gives it, with the treatment mean as `mean`.
+    fn row(mean: &str) -> Value {
+        json!({
+            "treatment": "Kelpak", "control": "Control", "outcome": "grain yield",
+            "site": null, "year": "2021", "unit": "t ha-1", "spread_type": "SE",
+            "treatment_mean": cited(mean, 2, "Kelpak 5.42 \u{b1} 0.31 a"),
+            "treatment_spread": cited("0.31", 2, "Kelpak 5.42 \u{b1} 0.31 a"),
+            "treatment_n": cited("4", 2, "(n = 4)"),
+            "control_mean": cited("4.87", 2, "Control 4.87 \u{b1} 0.28 b"),
+            "control_spread": cited("0.28", 2, "Control 4.87 \u{b1} 0.28 b"),
+            "control_n": cited("4", 2, "(n = 4)"),
+            "p_value": cited("0.23", 2, "p = 0.23"),
+            "note": null
+        })
+    }
+
+    fn answer(text: &str) -> Answer {
+        Answer {
+            session: 1,
+            text: text.into(),
+            finish: Finish::Eos,
+            usage: Usage {
+                prompt_tokens: 100,
+                completion_tokens: 50,
+                cached_tokens: 0,
+            },
+            timings: Timings::default(),
+            thinking: None,
+        }
+    }
+
+    #[test]
+    fn pages_are_numbered_from_one_and_references_go_only_when_too_long() {
+        let bytes = |t: &str| t.len() / 4;
+        let p = paper();
+        let (text, cut) = pages_text(&p.doc, 10_000, &bytes);
+        assert!(!cut);
+        assert!(
+            text.starts_with("[Page 1]\nMaterials and methods."),
+            "{text}"
+        );
+        assert!(text.contains("[Page 2]\nTable 2. Grain yield"), "{text}");
+        assert!(text.contains("[Page 3]\nReferences"), "{text}");
+        // Too long for the budget: the references go first.
+        let short = (bytes(&text) - 5) as u32;
+        let (text, cut) = pages_text(&p.doc, short, &bytes);
+        assert!(cut);
+        assert!(!text.contains("A. Smith"), "{text}");
+        assert!(text.contains("Kelpak 5.42"), "{text}");
+        let (prompt, _) = prompt(&p, 10_000, &bytes);
+        assert!(prompt.starts_with("Question: Biostimulant vs untreated control"));
+    }
+
+    #[test]
+    fn the_pages_with_fewest_results_go_next() {
+        let bytes = |t: &str| t.len() / 4;
+        let intro = "Introduction. Biostimulants are used more and more. ".repeat(20);
+        let text = format!(
+            "Title and abstract: yield rose 9.1%.\n\u{c}{intro}\n\u{c}Table 2. Yield 5.42 \u{b1} 0.31 \
+             and 4.87 \u{b1} 0.28.\n\u{c}Methods: four replicates.\n\u{c}References\n1. A. Smith. \
+             2001.\n\u{c}"
+        );
+        let doc = source::doc(0, "t.pdf", "", Rep::Pdf, text);
+        let (all, _) = pages_text(&doc, 100_000, &bytes);
+        let (text, cut) = pages_text(&doc, (bytes(&all) - intro.len() / 4 + 30) as u32, &bytes);
+        assert!(cut);
+        assert!(
+            text.contains("[Page 2]\n(Left out to fit: this page has few result numbers.)"),
+            "{text}"
+        );
+        for kept in ["[Page 1]\nTitle", "[Page 3]\nTable 2", "[Page 4]\nMethods"] {
+            assert!(text.contains(kept), "{kept}: {text}");
+        }
+        assert!(
+            !text.contains("A. Smith") && !text.contains("[Page 5]"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_context_holds_two_answers_with_their_thinking() {
+        let answer = answer_tokens(32_768);
+        assert_eq!(answer, 6_553);
+        assert_eq!(
+            page_tokens(32_768, 300, 0),
+            32_768 - 300 - 2 * answer - FEEDBACK_TOKENS
+        );
+        assert_eq!(
+            page_tokens(32_768, 300, 0) - page_tokens(32_768, 300, 2_048),
+            4_096
+        );
+        assert_eq!(answer_tokens(131_072), ANSWER_TOKENS);
+        assert_eq!(page_tokens(4_096, 300, 4_096), 0);
+    }
+
+    /// Thinking takes what the pages leave and never shrinks them: a short paper thinks up to the
+    /// most, a long one less, and one that leaves too little reads with thinking off.
+    #[test]
+    fn thinking_takes_the_room_the_pages_leave() {
+        let (ctx, system) = (32_768, 300);
+        let pages = page_tokens(ctx, system, 0);
+        let left = |prompt: u32| pages - prompt - CLOSE_TOKENS;
+        assert_eq!(thinking_tokens(ctx, system, 1_000, 16_000), 16_000);
+        assert_eq!(thinking_tokens(ctx, system, 7_000, 16_000), left(7_000));
+        assert_eq!(thinking_tokens(ctx, system, pages - 2_000, 16_000), 1_936);
+        assert_eq!(thinking_tokens(ctx, system, pages - 1_000, 16_000), 0);
+        assert_eq!(thinking_tokens(ctx, system, pages, 16_000), 0);
+        assert_eq!(thinking_tokens(ctx, system, 1_000, 0), 0);
+        // A context that holds the most beside full pages gives it whole.
+        assert_eq!(thinking_tokens(131_072, system, 60_000, 16_000), 16_000);
+    }
+
+    #[test]
+    fn a_right_answer_gets_no_feedback() {
+        let text = serde_json::to_string(&json!([row("5.42")])).unwrap();
+        assert_eq!(retry_for(&paper(), &answer(&text)), None);
+    }
+
+    #[test]
+    fn a_mistyped_value_gets_feedback_with_its_place() {
+        let text = serde_json::to_string(&json!([row("5.24")])).unwrap();
+        let fb = retry_for(&paper(), &answer(&text)).expect("feedback");
+        assert!(fb.contains("Row 1 (Kelpak vs Control, 2021)"), "{fb}");
+        assert!(
+            fb.contains("treatment_mean \"5.24\" is not in your quote on page 2"),
+            "{fb}"
+        );
+    }
+
+    /// A list the token limit cut off is asked for its rest, and the two are one answer.
+    #[test]
+    fn a_cut_list_is_continued_and_joined() {
+        let p = paper();
+        let whole = serde_json::to_string_pretty(&row("5.42")).unwrap();
+        let cut = |rows: usize| {
+            let mut text = String::from("Table 2 holds the yields.\n```json\n[\n");
+            for _ in 0..rows {
+                text.push_str(&whole);
+                text.push_str(",\n");
+            }
+            text.push_str(&whole[..whole.len() / 2]);
+            Answer {
+                finish: Finish::Length,
+                ..answer(&text)
+            }
+        };
+        let fb = retry_for(&p, &cut(2)).expect("a turn for the rest");
+        assert!(fb.starts_with("Your list was cut off"), "{fb}");
+        assert!(fb.contains("after Row 2 (Kelpak vs Control"), "{fb}");
+        assert!(fb.contains("from Row 3 to the last"), "{fb}");
+        let rest = serde_json::to_string(&json!([row("5.42")])).unwrap();
+        let x = judged(&p, false, &[cut(2), answer(&rest)], None);
+        assert_eq!(x.first.as_ref().map(Vec::len), Ok(3));
+        assert_eq!(x.rows.len(), 3);
+        assert!(x.error.is_none(), "{:?}", x.error);
+        assert!(
+            x.feedback
+                .is_some_and(|f| f.starts_with("Your list was cut off"))
+        );
+        // A rest that is cut too keeps its whole rows, and says so.
+        let x = judged(&p, false, &[cut(2), cut(1)], None);
+        assert_eq!(x.rows.len(), 3);
+        assert!(
+            x.error
+                .is_some_and(|e| e.contains("cut off at the token limit too"))
+        );
+        // A rest that goes on with the next object and leaves out the list's `[` is joined too.
+        let bare = format!("```json\n  {whole},\n  {whole}\n]\n```");
+        let x = judged(&p, false, &[cut(2), answer(&bare)], None);
+        assert_eq!(x.rows.len(), 4);
+        assert!(x.error.is_none(), "{:?}", x.error);
+        // A broken object in it keeps the rows before it, and says the rest was read in part.
+        let broken = format!("  {whole},\n  {{\"treatment\": Kelpak}},\n  {whole}\n]");
+        let x = judged(&p, false, &[cut(2), answer(&broken)], None);
+        assert_eq!(x.rows.len(), 3);
+        assert!(
+            x.error
+                .as_deref()
+                .is_some_and(|e| e.contains("only in part")),
+            "{:?}",
+            x.error
+        );
+        let bare_cut = Answer {
+            finish: Finish::Length,
+            ..answer(&format!("  {whole},\n  {}", &whole[..whole.len() / 2]))
+        };
+        let x = judged(&p, false, &[cut(2), bare_cut], None);
+        assert_eq!(x.rows.len(), 3);
+        assert!(
+            x.error
+                .is_some_and(|e| e.contains("cut off at the token limit too"))
+        );
+        // A cut reply with no whole row is still asked for the whole list.
+        let none = Answer {
+            finish: Finish::Length,
+            ..answer("[{\"treatment\": \"Kel")
+        };
+        let fb = retry_for(&p, &none).expect("feedback");
+        assert!(fb.starts_with("Your answer could not be read"), "{fb}");
+    }
+
+    /// A turn that spent its whole limit thinking is told so, and when the whole list it then
+    /// gives is cut too, its whole rows are kept.
+    #[test]
+    fn a_turn_that_thought_to_the_limit_is_asked_again_and_its_cut_list_kept() {
+        let p = paper();
+        let thought = Answer {
+            finish: Finish::Length,
+            thinking: Some("Table 2 has ...".into()),
+            ..answer("")
+        };
+        let fb = retry_for(&p, &thought).expect("feedback");
+        assert!(
+            fb.starts_with("Your thinking reached the token limit"),
+            "{fb}"
+        );
+        let whole = serde_json::to_string_pretty(&row("5.42")).unwrap();
+        let cut = Answer {
+            finish: Finish::Length,
+            ..answer(&format!("[\n{whole},\n{whole},\n{}", &whole[..20]))
+        };
+        let x = judged(&p, false, &[thought.clone(), cut], None);
+        assert!(x.first.is_err());
+        assert_eq!(x.rows.len(), 2);
+        assert!(
+            x.error
+                .as_deref()
+                .is_some_and(|e| e.contains("after 2 whole rows")),
+            "{:?}",
+            x.error
+        );
+        // A whole list after it is used as it is.
+        let list = serde_json::to_string(&json!([row("5.42")])).unwrap();
+        let x = judged(&p, false, &[thought, answer(&list)], None);
+        assert_eq!(x.rows.len(), 1);
+        assert!(x.error.is_none(), "{:?}", x.error);
+    }
+
+    #[test]
+    fn an_unreadable_answer_gets_its_parse_error() {
+        let fb = retry_for(&paper(), &answer("[{\"treatment\": 3}]")).expect("feedback");
+        assert!(fb.starts_with("Your answer could not be read"), "{fb}");
+        assert!(fb.contains("every key the instructions list"), "{fb}");
+        // In a row's terms, never a worker's facts, and naming the broken line.
+        let mut bare = serde_json::to_string_pretty(&json!([row("5.42")])).unwrap();
+        bare = bare.replace("\"spread_type\": \"SE\"", "\"spread_type\": none");
+        let fb = retry_for(
+            &paper(),
+            &answer(&format!("Table 2.\n```json\n{bare}\n```")),
+        )
+        .unwrap();
+        assert!(!fb.contains("claim"), "{fb}");
+        assert!(fb.contains("in the line \"spread_type\": none,"), "{fb}");
+    }
+
+    /// A value given alone, as text or a number, is read with page 0 and kept, and the feedback
+    /// asks for its page and quote: `"treatment_n": "456"` and `"p_value": "<0.001"` lost two
+    /// papers' whole lists (Mac, held-out run, 30 Dec).
+    #[test]
+    fn a_value_given_alone_is_kept_and_asked_for_its_page() {
+        let mut r = row("5.42");
+        r["treatment_n"] = json!("4");
+        r["control_n"] = json!(4);
+        r["p_value"] = json!("<0.001");
+        let a = answer(&serde_json::to_string(&json!([r])).unwrap());
+        let rows = rows_of(&a).expect("the list is read");
+        let alone = |c: &Option<Cited>| {
+            c.as_ref()
+                .map(|c| (c.value.clone(), c.page, c.quote.clone()))
+        };
+        assert_eq!(
+            alone(&rows[0].treatment_n),
+            Some(("4".into(), 0, String::new()))
+        );
+        assert_eq!(
+            alone(&rows[0].control_n),
+            Some(("4".into(), 0, String::new()))
+        );
+        assert_eq!(
+            alone(&rows[0].p_value),
+            Some(("<0.001".into(), 0, String::new()))
+        );
+        // The values the row cites in full still hold.
+        assert_eq!(rows[0].treatment_mean.as_ref().map(|c| c.page), Some(2));
+        let fb = retry_for(&paper(), &a).expect("feedback");
+        assert!(fb.contains("treatment_n \"4\" came alone"), "{fb}");
+        assert!(fb.contains("p_value \"<0.001\" came alone"), "{fb}");
+        let flags: Vec<String> = checks(&paper(), &rows[0]).iter().map(flag).collect();
+        assert!(
+            flags.contains(&"control_n 4 has no page or quote".to_string()),
+            "{flags:?}"
+        );
+        // A value of null in the asked form, or a value of another type, is still unreadable.
+        for bad in [
+            json!({"value": null, "page": 2, "quote": "n = 4"}),
+            json!(true),
+        ] {
+            let mut r = row("5.42");
+            r["treatment_n"] = bad;
+            let a = answer(&serde_json::to_string(&json!([r])).unwrap());
+            assert!(rows_of(&a).is_err());
+        }
+    }
+
+    /// A spread type of null reads as none, so the list is read; a row without the key is not.
+    #[test]
+    fn a_spread_type_of_null_reads_as_none() {
+        let mut r = row("5.42");
+        r["spread_type"] = Value::Null;
+        let rows = rows_of(&answer(&serde_json::to_string(&json!([r])).unwrap()))
+            .expect("the list is read");
+        assert_eq!(rows[0].spread_type, SpreadType::None);
+        assert_eq!(rows[0].treatment_mean.as_ref().map(|c| c.page), Some(2));
+        r.as_object_mut().unwrap().remove("spread_type");
+        let a = answer(&serde_json::to_string(&json!([r])).unwrap());
+        assert!(rows_of(&a).is_err());
+    }
+
+    /// Two readings pair their rows by label, flag each value they give otherwise, and keep the
+    /// rows only one gave, flagged.
+    #[test]
+    fn two_readings_flag_what_they_give_otherwise() {
+        let p = paper();
+        let a: Row = serde_json::from_value(row("5.42")).unwrap();
+        let mut other = a.clone();
+        other.treatment_mean.as_mut().unwrap().value = "5.24".into();
+        other.treatment = "Kelpak (1 L/ha)".into();
+        let mut straw = a.clone();
+        straw.outcome = "straw yield".into();
+        let (rows, problems) = two_readings(&p, std::slice::from_ref(&a), &[straw, other]);
+        assert_eq!(rows.len(), 2);
+        assert!(problems[0].contains(&Problem::ReadingsDiffer {
+            field: "treatment_mean",
+            other: "\"5.24\"".into()
+        }));
+        assert_eq!(rows[1].outcome, "straw yield");
+        assert!(problems[1].contains(&Problem::OneReading));
+        // Readings that agree add no flag.
+        let (_, problems) = two_readings(&p, std::slice::from_ref(&a), std::slice::from_ref(&a));
+        assert_eq!(problems, [checks(&p, &a)]);
+    }
+
+    /// A year given as a number is read as its text.
+    #[test]
+    fn a_year_may_come_as_a_number() {
+        let mut r = row("5.42");
+        r["year"] = json!(2012);
+        let r: Row = serde_json::from_value(r).unwrap();
+        assert_eq!(r.year.as_deref(), Some("2012"));
+        let mut r = row("5.42");
+        r.as_object_mut().unwrap().remove("site");
+        let r: Row = serde_json::from_value(r).unwrap();
+        assert_eq!(r.site, None);
+    }
+
+    /// A model held to no grammar (thinking on, or a server whose format it cannot follow) knows
+    /// a row's keys only from the instructions: without them m18 wrote its own (dose,
+    /// treatment_spread_type, no control) and no row could be read (Mac, 28 Dec).
+    #[test]
+    fn the_instructions_list_every_key_of_a_row_in_its_order() {
+        let schema = row_schema();
+        let keys: Vec<&str> = (schema["required"].as_array().unwrap().iter())
+            .map(|k| k.as_str().unwrap())
+            .collect();
+        let listed = SYSTEM.replace('\n', " ");
+        assert!(listed.contains(&keys.join(", ")), "{listed}");
+    }
+
+    /// Field trials mark each arm's mean with letters (a, b, ab). Told only "p value or
+    /// significance mark", m18 thinking put them in p_value on all 32 such rows of two crop papers
+    /// ("a", "SE1 = b, CK = ba (...)"), so each failed as not a number and cost a feedback turn
+    /// (Mac, arm C, 29 Dec). The letters stay in the means' quotes, where code can read them.
+    #[test]
+    fn the_instructions_keep_letters_out_of_p_value() {
+        let listed = SYSTEM.replace('\n', " ");
+        assert!(listed.contains("Letters after means (a, b, ab) mark each arm, not a p value"));
+        assert!(listed.contains("give null for p_value when the paper prints no p"));
+    }
+
+    #[test]
+    fn judged_keeps_both_answers_and_checks_the_second() {
+        let p = paper();
+        let mut other = row("5.42");
+        other["outcome"] = json!("straw yield");
+        let wrong = serde_json::to_string(&json!([other, row("5.24")])).unwrap();
+        // The feedback names only the second row, and the second answer gives it alone.
+        let right = serde_json::to_string(&json!([row("5.42")])).unwrap();
+        let x = judged(&p, false, &[answer(&wrong), answer(&right)], None);
+        let fb = x.feedback.as_deref().unwrap();
+        assert!(
+            fb.contains("only these 1 rows, in this order: Row 2."),
+            "{fb}"
+        );
+        assert!(x.first_problems[1].iter().any(Problem::sure));
+        assert!(
+            !x.problems.iter().flatten().any(Problem::sure),
+            "{:?}",
+            x.problems
+        );
+        assert_eq!(x.rows.len(), 2);
+        assert_eq!(x.rows[0].outcome, "straw yield");
+        assert_eq!(x.rows[1].treatment_mean.as_ref().unwrap().value, "5.42");
+        assert_eq!((x.prompt_tokens, x.generated_tokens), (200, 100));
+        // A second answer that fails the same check keeps the first's row.
+        let same = serde_json::to_string(&json!([row("5.25")])).unwrap();
+        let x = judged(&p, false, &[answer(&wrong), answer(&same)], None);
+        assert_eq!(x.rows[1].treatment_mean.as_ref().unwrap().value, "5.24");
+        assert_eq!(x.kept_first, [1]);
+        // A second answer of another length keeps the first's rows, and says so.
+        let two = serde_json::to_string(&json!([row("5.42"), row("5.42")])).unwrap();
+        let x = judged(&p, false, &[answer(&wrong), answer(&two)], None);
+        assert_eq!(x.rows[1].treatment_mean.as_ref().unwrap().value, "5.24");
+        assert!(
+            x.error
+                .is_some_and(|e| e.contains("gave 2 rows for the 1 named"))
+        );
+        // A second answer that cannot be read keeps the first's rows, and says so.
+        let x = judged(&p, false, &[answer(&wrong), answer("[{")], None);
+        assert_eq!(x.rows[1].treatment_mean.as_ref().unwrap().value, "5.24");
+        assert!(x.error.is_some_and(|e| e.contains("after feedback")));
+        // A first answer that could not be read: the second is the whole list.
+        let x = judged(&p, false, &[answer("[{"), answer(&right)], None);
+        assert_eq!(x.rows.len(), 1);
+        // No answer at all.
+        let x = judged(&p, false, &[], Some(EngineError::Cancelled));
+        assert!(x.first.is_err() && x.rows.is_empty());
+    }
+
+    #[test]
+    fn conversions_say_how_the_sd_was_made() {
+        let r: Row = serde_json::from_value(row("5.42")).unwrap();
+        let c = converted(&r).unwrap();
+        assert_eq!(c.sd_from, "SE x sqrt(n)");
+        assert!((c.treatment.1 - 0.62).abs() < 1e-12 && (c.control.1 - 0.56).abs() < 1e-12);
+        // ln(5.42 / 4.87) + (0.62²/(4·5.42²) − 0.56²/(4·4.87²)) / 2, as metafor's ROM.
+        let (r1, r2) = (
+            0.62f64.powi(2) / (4.0 * 5.42f64.powi(2)),
+            0.56f64.powi(2) / (4.0 * 4.87f64.powi(2)),
+        );
+        let (yi, vi) = c.lnrr.unwrap();
+        assert!((yi - ((5.42f64 / 4.87).ln() + (r1 - r2) / 2.0)).abs() < 1e-15);
+        assert!((vi - (r1 + r2)).abs() < 1e-15);
+        let mut cv = r.clone();
+        cv.spread_type = SpreadType::Cv;
+        cv.treatment_spread.as_mut().unwrap().value = "10".into();
+        cv.control_spread.as_mut().unwrap().value = "10".into();
+        let c = converted(&cv).unwrap();
+        assert_eq!(c.sd_from, "CV x mean");
+        assert!((c.treatment.1 - 0.542).abs() < 1e-12);
+        let mut lsd = r.clone();
+        lsd.spread_type = SpreadType::Lsd;
+        assert!(converted(&lsd).is_err());
+        let mut missing = r;
+        missing.control_n = None;
+        assert!(converted(&missing).is_err());
+    }
+
+    #[test]
+    fn the_csv_quotes_every_field_and_carries_the_flags() {
+        let p = paper();
+        let wrong = serde_json::to_string(&json!([row("5.24")])).unwrap();
+        let mut x = judged(&p, false, &[answer(&wrong)], None);
+        x.rows[0].note = Some("said \"5.24\"".into());
+        let csv = csv(&[x]);
+        let mut lines = csv.lines();
+        assert!(
+            lines
+                .next()
+                .unwrap()
+                .starts_with("paper,treatment,control,outcome")
+        );
+        let line = lines.next().unwrap();
+        assert!(
+            line.starts_with("\"trial.pdf\",\"Kelpak\",\"Control\""),
+            "{line}"
+        );
+        assert!(
+            line.contains("treatment_mean 5.24 (page 2) is not in its quote"),
+            "{line}"
+        );
+        assert!(line.contains("\"said \"\"5.24\"\"\""), "{line}");
+        assert_eq!(lines.next(), None);
+    }
+
+    #[test]
+    fn a_page_shows_its_tables_before_its_own_text() {
+        use crate::folio::{
+            cells::{CellId, PdfTable, Reader, Second},
+            table::Grid,
+        };
+        let cell = PdfCell {
+            id: CellId {
+                page: 2,
+                table: 0,
+                row: 0,
+                col: 1,
+            },
+            row_label: "Kelpak".into(),
+            header: vec!["Grain yield".into()],
+            text: "5.42 a".into(),
+            second: Second::Same,
+        };
+        let tables = PdfTables {
+            tables: vec![PdfTable {
+                page: 2,
+                index: 0,
+                label: "Table 2".into(),
+                reader: Reader::Docling,
+                grid: Grid {
+                    caption: vec!["Table 2. Grain yield".into()],
+                    header: vec![],
+                    body: vec![],
+                    notes: vec![],
+                },
+                cells: vec![cell],
+            }],
+            fonts: vec![vec![], vec![]],
+            second_reader: Reader::Larch,
+            note: None,
+            pages: vec![],
+        };
+        let text = with_tables("Methods.\n1\u{c}Kelpak 5.42 a\n2", &tables);
+        let pages: Vec<&str> = text.split('\u{c}').collect();
+        assert_eq!(pages[0], "Methods.\n1");
+        assert!(pages[1].starts_with(TABLE_HEAD));
+        assert!(pages[1].contains(
+            "Table 2, page 2: Table 2. Grain yield\n[p2.t0 columns] Grain yield\n\
+             [p2.t0.r0] Kelpak | 5.42 a\n"
+        ));
+        // The page's own text, with its printed number last, follows the tables.
+        assert!(pages[1].ends_with("\n\nKelpak 5.42 a\n2"));
+        let doc = source::doc(0, "t.pdf", "", Rep::Pdf, text.clone());
+        assert_eq!(doc.pages[1].label.as_deref(), Some("2"));
+
+        // When Docling read the file, its page text holds each table once, where it sits.
+        let mark = crate::folio::docling::mark(2, 0);
+        let docling = PdfTables {
+            pages: vec![
+                "Methods.\n".into(),
+                format!("Results.\n{mark}\nDiscussion.\n"),
+            ],
+            ..tables.clone()
+        };
+        let text = with_tables("ignored\u{c}ignored", &docling);
+        let pages: Vec<&str> = text.split('\u{c}').collect();
+        assert_eq!(pages[0], "Methods.\n");
+        assert!(
+            pages[1].starts_with(&format!("Results.\n{TABLE_HEAD}\n")),
+            "{}",
+            pages[1]
+        );
+        assert!(
+            pages[1].contains("[p2.t0.r0] Kelpak | 5.42 a\nDiscussion."),
+            "{}",
+            pages[1]
+        );
+        assert!(!text.contains("ignored") && !text.contains('\u{1}'));
+
+        // Cells from column 2 on, when column 1 is joined into the row labels.
+        let mut joined = tables.tables[0].clone();
+        joined.cells[0].id.col = 2;
+        joined.cells[0].row_label = "Shandaweel, Kelpak".into();
+        assert!(table_lines(&joined).contains("[p2.t0.r0] Shandaweel, Kelpak | 5.42 a"));
+        assert!(table_lines(&joined).contains("[p2.t0 columns] Grain yield\n"));
+    }
+}

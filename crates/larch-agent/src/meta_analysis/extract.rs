@@ -1,0 +1,1468 @@
+//! The form a model fills for each paper, and the checks on what it filled. The model copies each
+//! value as the paper prints it, with the page and a short quote it stands in. Code then checks
+//! that the quote is on that page and the value is in the quote (its receipt), that the spread is
+//! named as the page names it, and that the row's numbers can give the p value the paper prints.
+//! A failure that is sure goes back to the model once, as feedback that names the place, what
+//! the check found and what would pass; the model fixes the value or keeps it with a reason.
+//! Nothing here changes a value.
+
+use std::{collections::BTreeSet, sync::LazyLock};
+
+use regex::Regex;
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
+use serde_json::{Value, json};
+
+use super::{
+    Printed,
+    checks::{PCheck, PrintedArm, ReportedP, SD_RATIO, Spread, TTest, check_arms_p, sd_ratio_flag},
+};
+use crate::folio::{
+    Doc,
+    cells::{PdfCell, Second},
+    cite::compared,
+};
+
+/// What a row's spread values are, as the model reads the paper's words for them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpreadType {
+    /// Standard deviation.
+    #[serde(rename = "SD")]
+    Sd,
+    /// Standard error of the mean.
+    #[serde(rename = "SE")]
+    Se,
+    /// Least significant difference, one value for the whole comparison.
+    #[serde(rename = "LSD")]
+    Lsd,
+    /// Coefficient of variation, in percent.
+    #[serde(rename = "CV")]
+    Cv,
+    /// The paper prints no spread.
+    #[serde(rename = "none")]
+    None,
+}
+
+/// One value as the model copied it: as printed, the 1-based page it is on, and a short quote
+/// from that page that holds it (a table cell or row, or the sentence).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Cited {
+    /// The value exactly as printed ("5.42", "<0.05").
+    pub value: String,
+    /// The page, from 1, as a PDF viewer counts it; 0 when the model gave the value alone.
+    pub page: u32,
+    /// Words copied from the page that hold the value.
+    pub quote: String,
+}
+
+/// A value may also come alone, as text or a number, with no page or quote: m18 wrote
+/// `"treatment_n": "456"` and `"p_value": "<0.001"` with thinking on, and two papers' whole lists
+/// could not be read (Mac, held-out run, 30 Dec). Such a value is kept with page 0 and no quote,
+/// so its receipt fails (`Receipt::NoSuchPage`) and the feedback asks for its page and quote.
+impl<'de> Deserialize<'de> for Cited {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        /// The form the instructions ask for.
+        #[derive(Deserialize)]
+        struct Form {
+            #[serde(deserialize_with = "text_or_number")]
+            value: Option<String>,
+            page: u32,
+            quote: String,
+        }
+        let alone = |value: String| Cited {
+            value,
+            page: 0,
+            quote: String::new(),
+        };
+        match Value::deserialize(d)? {
+            Value::String(s) => Ok(alone(s)),
+            Value::Number(n) => Ok(alone(n.to_string())),
+            form @ Value::Object(_) => {
+                let f = Form::deserialize(form).map_err(D::Error::custom)?;
+                let value = f.value.ok_or_else(|| D::Error::custom("a value of null"))?;
+                Ok(Cited {
+                    value,
+                    page: f.page,
+                    quote: f.quote,
+                })
+            }
+            other => Err(D::Error::custom(format!(
+                "invalid type: {other}, expected a value with its page and quote"
+            ))),
+        }
+    }
+}
+
+/// One comparison of a treatment with its control, as the model extracts it. A value the paper
+/// does not report is `null`, never a guess.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Row {
+    /// The treatment, as the paper names it (product, dose, method).
+    pub treatment: String,
+    /// The control it is compared with.
+    pub control: String,
+    /// The outcome measured ("grain yield").
+    pub outcome: String,
+    /// The site or location, when the paper has several.
+    #[serde(default, deserialize_with = "text_or_number")]
+    pub site: Option<String>,
+    /// The year or season.
+    #[serde(default, deserialize_with = "text_or_number")]
+    pub year: Option<String>,
+    /// The unit as printed ("t ha-1").
+    #[serde(default, deserialize_with = "text_or_number")]
+    pub unit: Option<String>,
+    /// What the spread values are; `null` reads as `none` (`spread_or_null`).
+    #[serde(deserialize_with = "spread_or_null")]
+    pub spread_type: SpreadType,
+    /// The treatment's mean.
+    pub treatment_mean: Option<Cited>,
+    /// The treatment's spread: SD, SE or CV as `spread_type` says; for an LSD, the LSD.
+    pub treatment_spread: Option<Cited>,
+    /// The treatment's replicates (or plants, plots) behind the mean.
+    pub treatment_n: Option<Cited>,
+    /// The control's mean.
+    pub control_mean: Option<Cited>,
+    /// The control's spread.
+    pub control_spread: Option<Cited>,
+    /// The control's replicates.
+    pub control_n: Option<Cited>,
+    /// The p value the paper prints for this comparison ("0.03", "<0.05", "ns").
+    pub p_value: Option<Cited>,
+    /// Why a value stays as it is after feedback, or anything else the reader should know.
+    pub note: Option<String>,
+}
+
+/// A label that may come as a number: m18 wrote `"year": 2012` in both turns, and the whole list
+/// could not be read (Mac, arm A, 28 Dec). A number's text is the label; a value keeps its form.
+fn text_or_number<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(Value::Number(n)) => Ok(Some(n.to_string())),
+        Some(other) => Err(D::Error::custom(format!(
+            "invalid type: {other}, expected a string"
+        ))),
+    }
+}
+
+/// A spread type given as `null` is `none`: the prompt asks for null wherever the paper prints
+/// nothing, and m18 wrote `"spread_type": null` in both turns of two medical trials, so neither
+/// list could be read and 14 right values were lost (Mac, 35B on the 16 GB setup, 30 Dec). A
+/// spread type of none gives no SD, so this cannot make a value wrong. The key itself is still
+/// required.
+fn spread_or_null<'de, D: Deserializer<'de>>(d: D) -> Result<SpreadType, D::Error> {
+    Ok(Option::<SpreadType>::deserialize(d)?.unwrap_or(SpreadType::None))
+}
+
+/// The JSON schema of one row: what the model's grammar holds it to, in this key order.
+pub fn row_schema() -> Value {
+    let cited = json!({
+        "anyOf": [
+            {
+                "type": "object",
+                "properties": {
+                    "value": {"type": "string"},
+                    "page": {"type": "integer"},
+                    "quote": {"type": "string"}
+                },
+                "required": ["value", "page", "quote"]
+            },
+            {"type": "null"}
+        ]
+    });
+    let text_or_null = json!({"type": ["string", "null"]});
+    json!({
+        "type": "object",
+        "properties": {
+            "treatment": {"type": "string"},
+            "control": {"type": "string"},
+            "outcome": {"type": "string"},
+            "site": text_or_null,
+            "year": text_or_null,
+            "unit": text_or_null,
+            "spread_type": {"enum": ["SD", "SE", "LSD", "CV", "none"]},
+            "treatment_mean": cited,
+            "treatment_spread": cited,
+            "treatment_n": cited,
+            "control_mean": cited,
+            "control_spread": cited,
+            "control_n": cited,
+            "p_value": cited,
+            "note": text_or_null
+        },
+        "required": [
+            "treatment", "control", "outcome", "site", "year", "unit", "spread_type",
+            "treatment_mean", "treatment_spread", "treatment_n", "control_mean",
+            "control_spread", "control_n", "p_value", "note"
+        ]
+    })
+}
+
+/// What a value's receipt came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Receipt {
+    /// The quote is on the cited page and the value is in the quote, as printed.
+    Holds,
+    /// The quote is not on the page word for word, but the value is printed on the cited page.
+    /// It passes, with a note: a table's text often comes out of a PDF in another order.
+    OnPage,
+    /// The quote is on the page, but the value is not in it as printed.
+    NotInQuote,
+    /// The quote is on another page (from 1), and the value is not on the cited one.
+    OtherPage(u32),
+    /// Neither the quote nor the value is on the cited page.
+    NotOnPage,
+    /// The page number is not a page of the document.
+    NoSuchPage,
+    /// The value is not a number as printed.
+    NotANumber,
+    /// The page's text cannot show the value: its fonts may print ± or a minus sign as a digit.
+    CannotCheck,
+    /// The quote is on the page and prints the number, but after the other sign: "<0.05" quoted
+    /// from "p > 0.05". For a threshold the sign is the result.
+    OtherSign,
+}
+
+impl Receipt {
+    /// Whether the value passes: it holds, or it is on its page.
+    pub fn passes(self) -> bool {
+        matches!(
+            self,
+            Receipt::Holds | Receipt::OnPage | Receipt::CannotCheck
+        )
+    }
+}
+
+/// Numbers as a page prints them: an optional minus sign (a hyphen, the Unicode minus or an en
+/// dash, as `Printed::parse` reads them), digits with optional thousands commas, and an optional
+/// decimal part (".05" counts). An en dash between two numbers is a range ("0.60–0.94"); its
+/// second number then reads as negative, and `printed_in` matches a positive value to it, as it
+/// does a hyphen's.
+static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"[-\u{2212}\u{2013}]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|[-\u{2212}\u{2013}]?\.\d+",
+    )
+    .expect("a valid pattern")
+});
+
+/// The numbers in `text`, as printed.
+fn numbers_in(text: &str) -> Vec<Printed> {
+    NUMBER
+        .find_iter(text)
+        .filter_map(|m| Printed::parse(m.as_str()))
+        .collect()
+}
+
+/// Counts that papers spell out ("four replicates").
+const SPELLED: [&str; 20] = [
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+    "twenty",
+];
+
+/// Whether `value` is printed in `text`: the same number with the same decimals, or a whole
+/// number up to twenty spelled out. A minus sign in the text that the value does not have is a
+/// hyphen ("ha-1") as often as a sign, so the value without one matches either.
+fn printed_in(value: Printed, text: &str) -> bool {
+    let digits = numbers_in(text).iter().any(|n| {
+        n.decimals == value.decimals
+            && (n.value == value.value || (value.value >= 0.0 && n.value == -value.value))
+    });
+    let spelled = value.decimals == 0
+        && (1.0..=20.0).contains(&value.value)
+        && text
+            .split(|c: char| !c.is_alphabetic())
+            .any(|w| w.eq_ignore_ascii_case(SPELLED[value.value as usize - 1]));
+    digits || spelled
+}
+
+/// Whether `text` prints the negative `value` with its minus sign read as a "2" ("-0.1" as "20.1"):
+/// a font whose minus and ± glyphs come out of the PDF as "2" and "6" ("20.1 6 0.6" for
+/// "−0.1 ± 0.6") though the font has a Unicode map, so `unmapped_fonts` misses it. A right value
+/// was flagged, and feedback then made it wrong (Mac, arm A, 28 Dec).
+fn minus_as_two(value: Printed, text: &str) -> bool {
+    let twin = format!("2{:.*}", value.decimals as usize, -value.value);
+    value.value < 0.0
+        && Printed::parse(&twin).is_some_and(|t| {
+            numbers_in(text)
+                .iter()
+                .any(|n| n.decimals == t.decimals && n.value == t.value)
+        })
+}
+
+/// The text of page `index` (from 0) of `doc`.
+fn page_text(doc: &Doc, index: usize) -> &str {
+    let p = &doc.pages[index];
+    doc.text.get(p.start..p.end).unwrap_or("")
+}
+
+/// The number a p value's text stands for: "0.03", "p = 0.03", "<0.05", "P < .001", "> 0.05",
+/// "ns" (taken as p > 0.05).
+pub fn reported_p(value: &str) -> Option<ReportedP> {
+    let v = value.trim().trim_start_matches(['p', 'P']).trim();
+    if matches!(
+        v.to_ascii_lowercase().as_str(),
+        "ns" | "n.s." | "n.s" | "not significant"
+    ) {
+        return Some(ReportedP::Above(0.05));
+    }
+    let (kind, rest) = match v.chars().next()? {
+        '<' | '\u{2264}' => ('<', &v[v.chars().next()?.len_utf8()..]),
+        '>' | '\u{2265}' => ('>', &v[v.chars().next()?.len_utf8()..]),
+        '=' => ('=', &v[1..]),
+        _ => ('=', v),
+    };
+    let p = Printed::parse(rest.trim())?;
+    Some(match kind {
+        '<' => ReportedP::Below(p.value),
+        '>' => ReportedP::Above(p.value),
+        _ => ReportedP::Equals(p),
+    })
+}
+
+/// The direction of a sign before a number: below ("<", "≤", "⩽") or above (">", "≥", "⩾").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Direction {
+    Below,
+    Above,
+}
+
+/// The direction `c` gives, if it is one of those signs.
+fn direction(c: char) -> Option<Direction> {
+    match c {
+        '<' | '\u{2264}' | '\u{2a7d}' => Some(Direction::Below),
+        '>' | '\u{2265}' | '\u{2a7e}' => Some(Direction::Above),
+        _ => None,
+    }
+}
+
+/// Whether `quote` prints `value` only after a sign of the other direction than `wants`: the sign
+/// right before each place it prints the number, past spaces. A quote that prints it with no sign,
+/// or with the same one too, passes, so a threshold named in words ("the 0.05 level") is no alarm.
+fn other_sign(value: Printed, wants: Direction, quote: &str) -> bool {
+    let signs: Vec<Option<Direction>> = (NUMBER.find_iter(quote))
+        .filter(|m| {
+            Printed::parse(m.as_str()).is_some_and(|n| {
+                n.decimals == value.decimals && (n.value == value.value || n.value == -value.value)
+            })
+        })
+        .map(|m| {
+            quote[..m.start()]
+                .trim_end()
+                .chars()
+                .next_back()
+                .and_then(direction)
+        })
+        .collect();
+    signs.iter().any(|&s| s.is_some_and(|s| s != wants)) && !signs.contains(&Some(wants))
+}
+
+/// The receipt of one cited value in `doc`. `cannot_check` marks the pages (from 0) whose text
+/// cannot show numbers right; a value cited there is not checked. A p value may carry its sign
+/// ("<0.05"): the number after it is the value checked.
+pub fn receipt(c: &Cited, doc: &Doc, cannot_check: &[bool]) -> Receipt {
+    let number = c
+        .value
+        .trim()
+        .trim_start_matches(['p', 'P', '<', '>', '=', ' ', '\u{2264}', '\u{2265}']);
+    let Some(value) = Printed::parse(number) else {
+        return Receipt::NotANumber;
+    };
+    let Some(index) = (c.page as usize)
+        .checked_sub(1)
+        .filter(|&i| i < doc.pages.len())
+    else {
+        return Receipt::NoSuchPage;
+    };
+    if cannot_check.get(index).copied().unwrap_or(false) {
+        return Receipt::CannotCheck;
+    }
+    let page = compared(page_text(doc, index), false).0;
+    let quote = compared(&c.quote, false).0;
+    // The sign the value carries, if any ("<0.05", "P ≥ 0.1").
+    let wants = (c
+        .value
+        .trim()
+        .trim_start_matches(['p', 'P', ' '])
+        .chars()
+        .next())
+    .and_then(direction);
+    if !quote.is_empty() && page.contains(&quote) {
+        return match printed_in(value, &quote) {
+            true if wants.is_some_and(|w| other_sign(value, w, &quote)) => Receipt::OtherSign,
+            true => Receipt::Holds,
+            false if minus_as_two(value, &quote) => Receipt::CannotCheck,
+            false => Receipt::NotInQuote,
+        };
+    }
+    if printed_in(value, &page) {
+        return Receipt::OnPage;
+    }
+    if minus_as_two(value, &page) {
+        return Receipt::CannotCheck;
+    }
+    let elsewhere = (!quote.is_empty())
+        .then(|| {
+            (0..doc.pages.len()).find(|&i| compared(page_text(doc, i), false).0.contains(&quote))
+        })
+        .flatten();
+    match elsewhere {
+        Some(i) => Receipt::OtherPage(i as u32 + 1),
+        None => Receipt::NotOnPage,
+    }
+}
+
+/// A p value printed as a significance mark, not a number: stars, daggers, or "ns".
+fn mark(value: &str) -> Option<&str> {
+    let v = value.trim();
+    let stars = !v.is_empty()
+        && v.chars()
+            .all(|c| matches!(c, '*' | '\u{2020}' | '\u{2021}'));
+    (stars || ns(v)).then_some(v)
+}
+
+/// Whether `word` is "ns" or "n.s.", in any case.
+fn ns(word: &str) -> bool {
+    matches!(
+        word.trim_end_matches('.').to_ascii_lowercase().as_str(),
+        "ns" | "n.s" | "not significant"
+    )
+}
+
+/// Whether `text` prints `mark`: stars anywhere, "ns" only as a word of its own ("means" has none).
+fn prints_mark(text: &str, mark: &str) -> bool {
+    match ns(mark) {
+        true => (text.split(|c: char| c.is_whitespace() || "(),;:[]".contains(c))).any(ns),
+        false => text.contains(mark),
+    }
+}
+
+/// The receipt of a p value printed as a mark (`mark`): its quote is on the page and holds the
+/// mark. A page with U+FFFD in its text may have lost its marks ("-.893**" read as "-.893" and
+/// two U+FFFD), so a mark missing from it cannot be checked.
+fn mark_receipt(c: &Cited, mark: &str, doc: &Doc, cannot_check: &[bool]) -> Receipt {
+    let Some(index) = (c.page as usize)
+        .checked_sub(1)
+        .filter(|&i| i < doc.pages.len())
+    else {
+        return Receipt::NoSuchPage;
+    };
+    if cannot_check.get(index).copied().unwrap_or(false) {
+        return Receipt::CannotCheck;
+    }
+    let text = page_text(doc, index);
+    let lost = text.contains('\u{fffd}');
+    let page = compared(text, false).0;
+    let quote = compared(&c.quote, false).0;
+    let mark = compared(mark, false).0;
+    if !quote.is_empty() && page.contains(&quote) {
+        return match prints_mark(&quote, &mark) {
+            true => Receipt::Holds,
+            false if lost => Receipt::CannotCheck,
+            false => Receipt::NotInQuote,
+        };
+    }
+    match () {
+        _ if prints_mark(&page, &mark) => Receipt::OnPage,
+        _ if lost => Receipt::CannotCheck,
+        _ => Receipt::NotOnPage,
+    }
+}
+
+/// The page's words for each kind of spread.
+static SAYS_SE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bS\.?E\.?M?\b|\bs\.e\.(?:m\.)?|(?i:standard errors?)").expect("a valid pattern")
+});
+static SAYS_SD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bS\.?D\.?\b|\bs\.d\.|(?i:standard deviations?)").expect("a valid pattern")
+});
+static SAYS_LSD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bLSD\b|(?i:least significant difference)").expect("a valid pattern")
+});
+
+/// The spread type a page's words name, when they name exactly one of SD, SE and LSD.
+fn page_names(text: &str) -> Option<SpreadType> {
+    let named = [
+        (SpreadType::Sd, SAYS_SD.is_match(text)),
+        (SpreadType::Se, SAYS_SE.is_match(text)),
+        (SpreadType::Lsd, SAYS_LSD.is_match(text)),
+    ];
+    let mut said = named.iter().filter(|(_, yes)| *yes).map(|(t, _)| *t);
+    match (said.next(), said.next()) {
+        (Some(t), None) => Some(t),
+        _ => None,
+    }
+}
+
+/// One problem a check found in a row, with what it found.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "problem", rename_all = "snake_case")]
+pub enum Problem {
+    /// A value's receipt failed.
+    Receipt {
+        /// The field ("treatment_mean").
+        field: &'static str,
+        /// The value as the model gave it.
+        value: String,
+        /// The page it cited, from 1.
+        page: u32,
+        /// What the receipt came to.
+        receipt: Receipt,
+    },
+    /// The row names its spreads one way, and the page of a spread value names only another.
+    SpreadNamed {
+        /// What the row says.
+        said: SpreadType,
+        /// What the page says.
+        page_says: SpreadType,
+        /// The page, from 1.
+        page: u32,
+    },
+    /// A count of replicates is not a whole number of at least 1.
+    NotACount {
+        /// The field.
+        field: &'static str,
+        /// The value as given.
+        value: String,
+    },
+    /// Soft: a t test on the row's means, spreads and replicates disagrees on significance (at
+    /// 0.05) with the p value the paper prints. Papers often test otherwise (adjusted, change
+    /// scores, rank tests): on the Mac (arm A, 28 Dec) the 19 medicine rows that any p mismatch
+    /// flagged held 104 right fields and 4 wrong ones, so a mismatch is only shown, and only when
+    /// significance differs. Revisit when a row can say which test its p is from.
+    PMismatch {
+        /// The p a t test gives on the row's values.
+        computed: f64,
+        /// The p as the paper prints it.
+        printed: String,
+    },
+    /// Soft: the two arms' SDs differ more than `SD_RATIO` times. Shown to the person only.
+    SdRatio,
+    /// Soft: a value's quote is not on its page word for word, though the value is.
+    QuoteLoose {
+        /// The field.
+        field: &'static str,
+    },
+    /// Soft: the value is quoted from a table cell that two PDF readers read differently
+    /// (`folio::cells::Second::Differs`), so a person should look at the cell.
+    ReadersDiffer {
+        /// The field.
+        field: &'static str,
+        /// The cell, as "p7.t0.r2.c1".
+        cell: String,
+        /// The cell's text as the prompt showed it (Docling's).
+        text: String,
+        /// The other reader's text.
+        other: String,
+    },
+    /// Soft: a second reading of the paper gave this value otherwise (`other`, "none" when it gave
+    /// none), so a person should look: on the Mac (28 Dec), of the values two readings of a paper
+    /// gave differently, 21 of 22 (same text twice) and 37 of 41 (PDF and publisher text) held a
+    /// wrong one, while 91 to 95% of the values they agreed on were right.
+    ReadingsDiffer {
+        /// The field ("treatment_mean", or "spread_type").
+        field: &'static str,
+        /// What the other reading gave.
+        other: String,
+    },
+    /// Soft: only one of two readings of the paper gave this row.
+    OneReading,
+}
+
+impl Problem {
+    /// Whether the check is sure, so the model gets feedback on it. Soft ones are only shown.
+    pub fn sure(&self) -> bool {
+        !matches!(
+            self,
+            Problem::SdRatio
+                | Problem::PMismatch { .. }
+                | Problem::QuoteLoose { .. }
+                | Problem::ReadersDiffer { .. }
+                | Problem::ReadingsDiffer { .. }
+                | Problem::OneReading
+        )
+    }
+}
+
+/// Every cited value of `row`, by field.
+pub(crate) fn cited(row: &Row) -> [(&'static str, Option<&Cited>); 7] {
+    [
+        ("treatment_mean", row.treatment_mean.as_ref()),
+        ("treatment_spread", row.treatment_spread.as_ref()),
+        ("treatment_n", row.treatment_n.as_ref()),
+        ("control_mean", row.control_mean.as_ref()),
+        ("control_spread", row.control_spread.as_ref()),
+        ("control_n", row.control_n.as_ref()),
+        ("p_value", row.p_value.as_ref()),
+    ]
+}
+
+/// A count as printed, when it is a whole number of at least 1.
+fn count(c: &Cited) -> Option<f64> {
+    let p = Printed::parse(c.value.trim())?;
+    (p.value >= 1.0 && p.value.fract() == 0.0).then_some(p.value)
+}
+
+/// Every check on one row against its paper, sure ones first in field order, then the soft
+/// ones. `cannot_check` as for [`receipt`].
+pub fn check_row(row: &Row, doc: &Doc, cannot_check: &[bool]) -> Vec<Problem> {
+    let mut out = Vec::new();
+    let mut loose = Vec::new();
+    for (field, c) in cited(row) {
+        let Some(c) = c else { continue };
+        let r = match (field, mark(&c.value)) {
+            ("p_value", Some(m)) => mark_receipt(c, m, doc, cannot_check),
+            _ => receipt(c, doc, cannot_check),
+        };
+        match r {
+            Receipt::Holds | Receipt::CannotCheck => {}
+            Receipt::OnPage => loose.push(Problem::QuoteLoose { field }),
+            _ => out.push(Problem::Receipt {
+                field,
+                value: c.value.clone(),
+                page: c.page,
+                receipt: r,
+            }),
+        }
+    }
+    for (field, c) in [
+        ("treatment_n", row.treatment_n.as_ref()),
+        ("control_n", row.control_n.as_ref()),
+    ] {
+        if let Some(c) = c
+            && count(c).is_none()
+        {
+            out.push(Problem::NotACount {
+                field,
+                value: c.value.clone(),
+            });
+        }
+    }
+    // The spread's name, on the page of the treatment's spread (the control's is most often on
+    // the same page).
+    if matches!(
+        row.spread_type,
+        SpreadType::Sd | SpreadType::Se | SpreadType::Lsd
+    ) && let Some(c) = row
+        .treatment_spread
+        .as_ref()
+        .or(row.control_spread.as_ref())
+        && let Some(index) = (c.page as usize)
+            .checked_sub(1)
+            .filter(|&i| i < doc.pages.len())
+        && !cannot_check.get(index).copied().unwrap_or(false)
+        && let Some(page_says) = page_names(page_text(doc, index))
+        && page_says != row.spread_type
+    {
+        out.push(Problem::SpreadNamed {
+            said: row.spread_type,
+            page_says,
+            page: c.page,
+        });
+    }
+    if let Some((a, b)) = arms(row) {
+        if let Some(p) = row.p_value.as_ref()
+            && let Some(reported) = reported_p(&p.value)
+            && let Ok(check) = check_arms_p(&a, &b, TTest::Either, reported, 0.05)
+            && let PCheck::DecisionError { computed } = check
+        {
+            loose.push(Problem::PMismatch {
+                computed,
+                printed: p.value.clone(),
+            });
+        }
+        if sd_ratio_flag(sd_of(&a), sd_of(&b)) {
+            loose.push(Problem::SdRatio);
+        }
+    }
+    out.extend(loose);
+    out
+}
+
+/// The row's two arms as printed, when both have a mean, an SD or SE, and a count.
+pub fn arms(row: &Row) -> Option<(PrintedArm, PrintedArm)> {
+    let arm = |mean: Option<&Cited>, spread: Option<&Cited>, n: Option<&Cited>| {
+        let spread = Printed::parse(spread?.value.trim())?;
+        Some(PrintedArm {
+            mean: Printed::parse(mean?.value.trim())?,
+            spread: match row.spread_type {
+                SpreadType::Sd => Spread::Sd(spread),
+                SpreadType::Se => Spread::Se(spread),
+                _ => return None,
+            },
+            n: count(n?)?,
+        })
+    };
+    Some((
+        arm(
+            row.treatment_mean.as_ref(),
+            row.treatment_spread.as_ref(),
+            row.treatment_n.as_ref(),
+        )?,
+        arm(
+            row.control_mean.as_ref(),
+            row.control_spread.as_ref(),
+            row.control_n.as_ref(),
+        )?,
+    ))
+}
+
+/// An arm's SD from its printed spread.
+pub fn sd_of(a: &PrintedArm) -> f64 {
+    match a.spread {
+        Spread::Sd(p) => p.value,
+        Spread::Se(p) => p.value * a.n.sqrt(),
+    }
+}
+
+/// The name a spread type has in the form and in feedback.
+fn name(t: SpreadType) -> &'static str {
+    match t {
+        SpreadType::Sd => "SD",
+        SpreadType::Se => "SE",
+        SpreadType::Lsd => "LSD",
+        SpreadType::Cv => "CV",
+        SpreadType::None => "none",
+    }
+}
+
+/// How the feedback names a row: its number from 1 and what it compares.
+pub fn label(i: usize, row: &Row) -> String {
+    let mut out = format!("Row {} ({} vs {}", i + 1, row.treatment, row.control);
+    for part in [&row.site, &row.year].into_iter().flatten() {
+        out.push_str(", ");
+        out.push_str(part);
+    }
+    out.push(')');
+    out
+}
+
+/// One line of feedback for a sure problem: the place, what the check found, and what passes.
+fn line(problem: &Problem) -> Option<String> {
+    Some(match problem {
+        Problem::Receipt {
+            field,
+            value,
+            page,
+            receipt,
+        } => match receipt {
+            Receipt::NotInQuote => format!(
+                "{field} \"{value}\" is not in your quote on page {page}. Copy the number \
+                 exactly as printed, with all its decimals, and quote the words around it."
+            ),
+            Receipt::OtherPage(p) => format!(
+                "{field} \"{value}\": your quote is on page {p}, not page {page}. Give the page \
+                 the value is on."
+            ),
+            Receipt::NotOnPage => format!(
+                "{field} \"{value}\" is not printed on page {page}. Find the page that prints \
+                 it and copy it from there, or give null if the paper does not report it."
+            ),
+            Receipt::NoSuchPage if *page == 0 => format!(
+                "{field} \"{value}\" came alone. Give it as {{\"value\", \"page\", \"quote\"}}: \
+                 the page it is printed on and the words around it, or null if the paper does not \
+                 report it."
+            ),
+            Receipt::NoSuchPage => format!(
+                "{field} \"{value}\": the paper has no page {page}. Give the page as a PDF \
+                 viewer counts it, from 1."
+            ),
+            Receipt::NotANumber => format!(
+                "{field} \"{value}\" is not a number as printed. Give the number alone, as the \
+                 paper prints it."
+            ),
+            Receipt::OtherSign => format!(
+                "{field} \"{value}\": your quote on page {page} prints this number after the other \
+                 sign. Give the sign as the paper prints it."
+            ),
+            Receipt::Holds | Receipt::OnPage | Receipt::CannotCheck => return None,
+        },
+        Problem::SpreadNamed {
+            said,
+            page_says,
+            page,
+        } => format!(
+            "spread_type is \"{}\", but page {page} names only {} for its spreads. Read what the \
+             table or its note says the ± values are.",
+            name(*said),
+            name(*page_says)
+        ),
+        Problem::NotACount { field, value } => format!(
+            "{field} \"{value}\" is not a whole count. Give the number of replicates (plots, \
+             plants) behind each mean."
+        ),
+        Problem::SdRatio
+        | Problem::PMismatch { .. }
+        | Problem::QuoteLoose { .. }
+        | Problem::ReadersDiffer { .. }
+        | Problem::ReadingsDiffer { .. }
+        | Problem::OneReading => {
+            return None;
+        }
+    })
+}
+
+/// A table row's id as the prompt's table lines print it, "[p7.t0.r2]", or a cell's,
+/// "[p7.t0.r2.c1]".
+static CELL_ID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\[p(\d+)\.t(\d+)\.r(\d+)(?:\.c(\d+))?\]").expect("a valid pattern")
+});
+
+/// The soft problems of `row` that two PDF readers show: a value quoted from a table row (by the
+/// row's or cell's id its quote starts with) whose one cell holding the value the two readers
+/// read differently. A cell both read the same, or only one read, gives none. On 52 crop papers
+/// Docling's text was right in 97.7% of the cells the readers read differently, against 98.1%
+/// where they agreed, so this is a note for the person, not a failure. Revisit with a stronger
+/// second reader.
+pub fn two_readers(row: &Row, cells: &[PdfCell]) -> Vec<Problem> {
+    let mut out = Vec::new();
+    for (field, c) in cited(row) {
+        let Some(c) = c else { continue };
+        let Some(m) = CELL_ID.captures(&c.quote) else {
+            continue;
+        };
+        let n = |i: usize| m.get(i).and_then(|g| g.as_str().parse::<usize>().ok());
+        let (Some(page), Some(table), Some(r)) = (n(1), n(2), n(3)) else {
+            continue;
+        };
+        let Some(value) = Printed::parse(c.value.trim()) else {
+            continue;
+        };
+        // The one cell of that row (or the cell named) that holds the value.
+        let mut holding = cells.iter().filter(|cell| {
+            (cell.id.page, cell.id.table, cell.id.row) == (page, table, r)
+                && n(4).is_none_or(|col| cell.id.col == col)
+                && printed_in(value, &cell.text)
+        });
+        if let (Some(cell), None) = (holding.next(), holding.next())
+            && let Second::Differs(other) = &cell.second
+        {
+            out.push(Problem::ReadersDiffer {
+                field,
+                cell: cell.id.to_string(),
+                text: cell.text.clone(),
+                other: other.clone(),
+            });
+        }
+    }
+    out
+}
+
+/// Words of two letters or more and numbers of `text`, lower case: what two readings of one label
+/// share.
+fn tokens(text: &str) -> BTreeSet<String> {
+    static TOKEN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[a-z]{2,}|\d+(?:\.\d+)?").expect("a valid pattern"));
+    let text = text.to_lowercase();
+    (TOKEN.find_iter(&text))
+        .map(|m| m.as_str().to_owned())
+        .collect()
+}
+
+/// How alike two labels are, from 0 to 1: the share of the shorter one's words in the other, so
+/// "CZP 200" and "CZP 200 mg" are alike. Two empty labels are alike, and an empty one is half
+/// like any other (one reading may leave a site out).
+fn alike(a: &str, b: &str) -> f64 {
+    let (a, b) = (tokens(a), tokens(b));
+    match a.len().min(b.len()) {
+        0 if a.len() == b.len() => 1.0,
+        0 => 0.5,
+        n => a.intersection(&b).count() as f64 / n as f64,
+    }
+}
+
+/// How alike two rows' labels are: treatment, control, outcome, and site with year, each from 0
+/// to 1; `None` unless their treatments and outcomes are more than half alike ("grain yield" and
+/// "straw yield" are not).
+fn rows_alike(a: &Row, b: &Row) -> Option<f64> {
+    let place = |r: &Row| {
+        format!(
+            "{} {}",
+            r.site.as_deref().unwrap_or(""),
+            r.year.as_deref().unwrap_or("")
+        )
+    };
+    let (treatment, outcome) = (
+        alike(&a.treatment, &b.treatment),
+        alike(&a.outcome, &b.outcome),
+    );
+    (treatment > 0.5 && outcome > 0.5)
+        .then(|| treatment + outcome + alike(&a.control, &b.control) + alike(&place(a), &place(b)))
+}
+
+/// For each row of `first`, the row of `second` that reads the same comparison, each used once:
+/// pairs go best first by how alike their labels are (`rows_alike`), then by nearness in the
+/// lists. Values play no part, so a value two readings gave differently still pairs its rows.
+pub fn pair_rows(first: &[Row], second: &[Row]) -> Vec<Option<usize>> {
+    let mut pairs = Vec::new();
+    for (i, a) in first.iter().enumerate() {
+        for (j, b) in second.iter().enumerate() {
+            if let Some(score) = rows_alike(a, b) {
+                pairs.push((score, i.abs_diff(j), i, j));
+            }
+        }
+    }
+    pairs.sort_by(|p, q| {
+        q.0.total_cmp(&p.0)
+            .then((p.1, p.2, p.3).cmp(&(q.1, q.2, q.3)))
+    });
+    let (mut out, mut used) = (vec![None; first.len()], vec![false; second.len()]);
+    for (_, _, i, j) in pairs {
+        if out[i].is_none() && !used[j] {
+            out[i] = Some(j);
+            used[j] = true;
+        }
+    }
+    out
+}
+
+/// A cited value for comparing two readings: its number, or its text when it is none.
+fn reading_of(c: Option<&Cited>) -> Option<Result<f64, String>> {
+    c.map(|c| {
+        let v = c.value.trim().replace('\u{2212}', "-");
+        Printed::parse(&v).map(|p| p.value).ok_or(v)
+    })
+}
+
+/// The values a second reading `other` of `row` gives otherwise: each cited field whose number
+/// (or text) differs, or that only one gives, and the spreads' name.
+pub fn readings_differ(row: &Row, other: &Row) -> Vec<Problem> {
+    let mut out = Vec::new();
+    for ((field, a), (_, b)) in cited(row).into_iter().zip(cited(other)) {
+        if reading_of(a) != reading_of(b) {
+            out.push(Problem::ReadingsDiffer {
+                field,
+                other: b.map_or("none".into(), |c| format!("\"{}\"", c.value)),
+            });
+        }
+    }
+    if row.spread_type != other.spread_type {
+        out.push(Problem::ReadingsDiffer {
+            field: "spread_type",
+            other: format!("\"{}\"", name(other.spread_type)),
+        });
+    }
+    out
+}
+
+/// A problem's check and the field it is on, if any: two problems with the same key are the same
+/// check failing on the same value, whatever they found.
+fn key(problem: &Problem) -> (&'static str, Option<&'static str>) {
+    match problem {
+        Problem::Receipt { field, .. } => ("receipt", Some(*field)),
+        Problem::SpreadNamed { .. } => ("spread_named", None),
+        Problem::NotACount { field, .. } => ("not_a_count", Some(*field)),
+        Problem::PMismatch { .. } => ("p_mismatch", None),
+        Problem::SdRatio => ("sd_ratio", None),
+        Problem::QuoteLoose { field } => ("quote_loose", Some(*field)),
+        Problem::ReadersDiffer { field, .. } => ("readers_differ", Some(*field)),
+        Problem::ReadingsDiffer { field, .. } => ("readings_differ", Some(*field)),
+        Problem::OneReading => ("one_reading", None),
+    }
+}
+
+/// Whether a row's answer after feedback, with problems `new`, may take the place of the first
+/// answer's row, with problems `old`: it fails no sure check the first row passed, and passes at
+/// least one that it failed. Else the first row stands, so feedback never makes a row worse by
+/// the checks. On the Mac (arm A, 28 Dec), rows taken as they came back fixed none of 41 wrong
+/// values and made 3 right ones wrong.
+pub fn better(old: &[Problem], new: &[Problem]) -> bool {
+    let sure =
+        |ps: &[Problem]| -> BTreeSet<_> { ps.iter().filter(|p| p.sure()).map(key).collect() };
+    let (old, new) = (sure(old), sure(new));
+    new.is_subset(&old) && new.len() < old.len()
+}
+
+/// The rows, from 0, that feedback names: those with a sure problem it has a line for.
+pub fn named(problems: &[Vec<Problem>]) -> Vec<usize> {
+    (problems.iter().enumerate())
+        .filter(|(_, ps)| ps.iter().any(|p| p.sure() && line(p).is_some()))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The feedback turn's message for one paper, or `None` when no row has a sure problem. It asks
+/// for the named rows (`named`) alone, in order, so a second answer costs only what failed.
+pub fn feedback(rows: &[Row], problems: &[Vec<Problem>]) -> Option<String> {
+    let named = named(problems);
+    if named.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::new();
+    for &i in &named {
+        for l in problems[i].iter().filter(|p| p.sure()).filter_map(line) {
+            lines.push(format!("- {}: {l}", label(i, &rows[i])));
+        }
+    }
+    let which: Vec<_> = named.iter().map(|i| format!("Row {}", i + 1)).collect();
+    Some(format!(
+        "Code checked your rows against the paper, and these values did not pass:\n{}\n\nRead \
+         those places in the paper again. Then answer with a JSON list of only these {} rows, in \
+         this order: {}. In each, fix every value that was wrong, or keep it and say why in the \
+         row's note. Change nothing else in the row.",
+        lines.join("\n"),
+        named.len(),
+        which.join(", ")
+    ))
+}
+
+/// A soft problem's note for the person.
+pub fn soft_note(problem: &Problem) -> Option<String> {
+    match problem {
+        Problem::SdRatio => Some(format!(
+            "The two arms' SDs differ more than {SD_RATIO:.0}-fold."
+        )),
+        Problem::PMismatch { computed, printed } => Some(format!(
+            "A t test on the row's numbers gives p = {computed:.3}, but the paper prints p \
+             {printed}: check the test the paper used and the row's values."
+        )),
+        Problem::QuoteLoose { field } => Some(format!(
+            "{field}: the value is on its page, but the quote is not word for word."
+        )),
+        Problem::ReadersDiffer {
+            field,
+            cell,
+            text,
+            other,
+        } => Some(format!(
+            "{field}: two PDF readers read table cell {cell} as \"{text}\" and \"{other}\"."
+        )),
+        Problem::ReadingsDiffer { field, other } => Some(format!(
+            "{field}: a second reading of the paper gave {other}."
+        )),
+        Problem::OneReading => Some("Only one of two readings of the paper gave this row.".into()),
+        _ => None,
+    }
+}
+
+/// A problem as the person sees it flagged beside its row, sure or soft.
+pub fn flag(problem: &Problem) -> String {
+    match problem {
+        Problem::Receipt {
+            field,
+            value,
+            page,
+            receipt,
+        } => {
+            let what = match receipt {
+                Receipt::NotInQuote => "is not in its quote".to_owned(),
+                Receipt::OtherPage(p) => format!("is quoted from page {p}"),
+                Receipt::NotOnPage => "is not on its page".to_owned(),
+                Receipt::NoSuchPage if *page == 0 => {
+                    return format!("{field} {value} has no page or quote");
+                }
+                Receipt::NoSuchPage => "cites a page the paper does not have".to_owned(),
+                Receipt::NotANumber => "is not a number".to_owned(),
+                Receipt::OtherSign => "has the other sign than its quote".to_owned(),
+                Receipt::Holds | Receipt::OnPage | Receipt::CannotCheck => "passed".to_owned(),
+            };
+            format!("{field} {value} (page {page}) {what}")
+        }
+        Problem::SpreadNamed {
+            said,
+            page_says,
+            page,
+        } => format!(
+            "spread named {}, but page {page} names only {}",
+            name(*said),
+            name(*page_says)
+        ),
+        Problem::NotACount { field, value } => format!("{field} {value} is not a count"),
+        Problem::SdRatio
+        | Problem::PMismatch { .. }
+        | Problem::QuoteLoose { .. }
+        | Problem::ReadersDiffer { .. }
+        | Problem::ReadingsDiffer { .. }
+        | Problem::OneReading => soft_note(problem).unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::folio::{Page, Rep};
+
+    /// A two-page document: a results table on page 2.
+    fn doc() -> Doc {
+        let p1 = "Materials and methods. Each treatment had four replicate plots.\n";
+        let p2 = "Table 2. Grain yield (t ha-1). Values are means \u{b1} SE (n = 4).\n\
+                  Control 4.87 \u{b1} 0.28 b\nKelpak 5.42 \u{b1} 0.31 a\np = 0.23\n";
+        let text = format!("{p1}{p2}");
+        Doc {
+            index: 0,
+            name: "trial.pdf".into(),
+            sha256: String::new(),
+            rep: Rep::Pdf,
+            pages: vec![
+                Page {
+                    start: 0,
+                    end: p1.len(),
+                    label: None,
+                },
+                Page {
+                    start: p1.len(),
+                    end: text.len(),
+                    label: None,
+                },
+            ],
+            text,
+        }
+    }
+
+    /// A threshold's sign is the result: the other one fails even when the number is in the
+    /// quote; no sign, or the same one, holds (the PR 115 review, 29 Dec).
+    #[test]
+    fn a_threshold_needs_the_sign_its_quote_prints() {
+        let mut d = doc();
+        d.text
+            .push_str("Protein did not differ (p > 0.05); yield did (p<0.05) at the 0.05 level.\n");
+        d.pages[1].end = d.text.len();
+        let r = |v: &str, q: &str| receipt(&c(v, 2, q).unwrap(), &d, &[]);
+        assert_eq!(r("<0.05", "did not differ (p > 0.05)"), Receipt::OtherSign);
+        assert_eq!(
+            r("P \u{2265} 0.05", "yield did (p<0.05)"),
+            Receipt::OtherSign
+        );
+        assert_eq!(r("<0.05", "yield did (p<0.05)"), Receipt::Holds);
+        assert_eq!(r("\u{2264}0.05", "yield did (p<0.05)"), Receipt::Holds);
+        assert_eq!(r(">0.05", "did not differ (p > 0.05)"), Receipt::Holds);
+        assert_eq!(r("<0.05", "at the 0.05 level"), Receipt::Holds);
+        assert_eq!(r("0.23", "p = 0.23"), Receipt::Holds);
+        assert!(!Receipt::OtherSign.passes());
+    }
+
+    fn c(value: &str, page: u32, quote: &str) -> Option<Cited> {
+        Some(Cited {
+            value: value.into(),
+            page,
+            quote: quote.into(),
+        })
+    }
+
+    fn row() -> Row {
+        Row {
+            treatment: "Kelpak".into(),
+            control: "Control".into(),
+            outcome: "grain yield".into(),
+            site: None,
+            year: None,
+            unit: Some("t ha-1".into()),
+            spread_type: SpreadType::Se,
+            treatment_mean: c("5.42", 2, "Kelpak 5.42 \u{b1} 0.31 a"),
+            treatment_spread: c("0.31", 2, "Kelpak 5.42 \u{b1} 0.31 a"),
+            treatment_n: c("4", 2, "(n = 4)"),
+            control_mean: c("4.87", 2, "Control 4.87 \u{b1} 0.28 b"),
+            control_spread: c("0.28", 2, "Control 4.87 \u{b1} 0.28 b"),
+            control_n: c("4", 1, "four replicate plots"),
+            p_value: c("0.23", 2, "p = 0.23"),
+            note: None,
+        }
+    }
+
+    #[test]
+    fn receipts() {
+        let d = doc();
+        let r = |v: &str, page: u32, q: &str| receipt(&c(v, page, q).unwrap(), &d, &[]);
+        assert_eq!(r("5.42", 2, "Kelpak 5.42 \u{b1} 0.31"), Receipt::Holds);
+        // Typed with a digit swapped: the quote is the page's, the value is not in it.
+        assert_eq!(r("5.24", 2, "Kelpak 5.42 \u{b1} 0.31"), Receipt::NotInQuote);
+        // A retyped decimal is not the printed number.
+        assert_eq!(r("5.420", 2, "Kelpak 5.42"), Receipt::NotInQuote);
+        // A loose quote, but the value is printed on the page.
+        assert_eq!(r("5.42", 2, "Kelpak yield 5.42"), Receipt::OnPage);
+        // A count spelled out holds.
+        assert_eq!(r("4", 1, "four replicate plots"), Receipt::Holds);
+        assert_eq!(r("3", 2, "four replicate plots"), Receipt::OtherPage(1));
+        assert_eq!(r("6.10", 2, "Kelpak 6.10"), Receipt::NotOnPage);
+        assert_eq!(r("5.42", 3, "Kelpak 5.42"), Receipt::NoSuchPage);
+        assert_eq!(r("high", 2, "Kelpak"), Receipt::NotANumber);
+        assert_eq!(r("<0.05", 2, "p = 0.23"), Receipt::NotInQuote);
+        // A minus set as an en dash, copied as printed or typed as a hyphen, holds, and the end
+        // of a range with an en dash still holds a positive value.
+        let mut d = doc();
+        d.text
+            .push_str("Subsidence \u{2013}0.38 (0.37) mm; CI 0.60\u{2013}0.94.\n");
+        d.pages[1].end = d.text.len();
+        let r = |v: &str, q: &str| receipt(&c(v, 2, q).unwrap(), &d, &[]);
+        assert_eq!(
+            r("\u{2013}0.38", "Subsidence \u{2013}0.38 (0.37)"),
+            Receipt::Holds
+        );
+        assert_eq!(r("-0.38", "Subsidence \u{2013}0.38 (0.37)"), Receipt::Holds);
+        assert_eq!(r("0.94", "CI 0.60\u{2013}0.94"), Receipt::Holds);
+        // A page whose fonts may misprint numbers is not checked.
+        assert_eq!(
+            receipt(&c("6.10", 2, "x").unwrap(), &d, &[false, true]),
+            Receipt::CannotCheck
+        );
+    }
+
+    #[test]
+    fn reads_p_values() {
+        assert_eq!(reported_p("<0.05"), Some(ReportedP::Below(0.05)));
+        assert_eq!(reported_p("P < .001"), Some(ReportedP::Below(0.001)));
+        assert_eq!(reported_p("ns"), Some(ReportedP::Above(0.05)));
+        assert!(matches!(reported_p("p = 0.23"), Some(ReportedP::Equals(p)) if p.value == 0.23));
+        assert_eq!(reported_p("high"), None);
+    }
+
+    #[test]
+    fn a_right_row_passes() {
+        let problems = check_row(&row(), &doc(), &[]);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(feedback(&[row()], &[problems]), None);
+    }
+
+    #[test]
+    fn an_se_named_as_sd_is_caught_twice() {
+        let bad = Row {
+            spread_type: SpreadType::Sd,
+            ..row()
+        };
+        let problems = check_row(&bad, &doc(), &[]);
+        // The page says SE only, and the SEs taken as SDs cannot give the printed p.
+        assert!(problems.contains(&Problem::SpreadNamed {
+            said: SpreadType::Sd,
+            page_says: SpreadType::Se,
+            page: 2
+        }));
+        assert!(
+            problems
+                .iter()
+                .any(|p| matches!(p, Problem::PMismatch { .. })),
+            "{problems:?}"
+        );
+        let text = feedback(std::slice::from_ref(&bad), &[problems]).unwrap();
+        assert!(text.contains("Row 1 (Kelpak vs Control)"), "{text}");
+        assert!(text.contains("page 2 names only SE"), "{text}");
+    }
+
+    /// "−0.1 ± 0.6" as one font's text reads it: the minus as "2", the ± as "6".
+    #[test]
+    fn a_minus_printed_as_a_two_cannot_be_checked() {
+        let page = "Change from baseline to 26 weeks 20.1 6 0.6 20.1 6 0.6\n";
+        let doc = Doc {
+            index: 0,
+            name: "trial.pdf".into(),
+            sha256: String::new(),
+            rep: Rep::Pdf,
+            pages: vec![Page {
+                start: 0,
+                end: page.len(),
+                label: None,
+            }],
+            text: page.into(),
+        };
+        let quoted = |value: &str, quote: &str| Cited {
+            value: value.into(),
+            page: 1,
+            quote: quote.into(),
+        };
+        let quote = "Change from baseline to 26 weeks 20.1 6 0.6";
+        assert_eq!(
+            receipt(&quoted("-0.1", quote), &doc, &[]),
+            Receipt::CannotCheck
+        );
+        assert_eq!(
+            receipt(&quoted("-0.1", "26 weeks -0.1"), &doc, &[]),
+            Receipt::CannotCheck
+        );
+        // Another negative value is still caught, and so is a positive one.
+        assert_eq!(
+            receipt(&quoted("-0.2", quote), &doc, &[]),
+            Receipt::NotInQuote
+        );
+        assert_eq!(
+            receipt(&quoted("0.3", quote), &doc, &[]),
+            Receipt::NotInQuote
+        );
+    }
+
+    /// Rows pair by label, not by value: the same dose with other words, never another dose or
+    /// another outcome when the right one is there.
+    #[test]
+    fn rows_pair_by_their_labels() {
+        let with = |treatment: &str, outcome: &str| Row {
+            treatment: treatment.into(),
+            outcome: outcome.into(),
+            ..row()
+        };
+        let first = [
+            with("Kelpak 2 L/ha", "grain yield"),
+            with("Kelpak 4 L/ha", "grain yield"),
+            with("Kelpak 2 L/ha", "straw yield"),
+        ];
+        let second = [
+            with("Kelpak SL 4 L/ha", "Grain yield, t/ha"),
+            with("Kelpak SL 2 L/ha", "Grain yield, t/ha"),
+            with("Terra Sorb 1 L/ha", "Grain yield, t/ha"),
+        ];
+        assert_eq!(pair_rows(&first, &second), [Some(1), Some(0), None]);
+        assert_eq!(pair_rows(&first, &[]), [None, None, None]);
+    }
+
+    /// A retried row takes the first's place only when it fails fewer sure checks and none new.
+    #[test]
+    fn a_retried_row_must_pass_more_checks() {
+        let receipt = |field| Problem::Receipt {
+            field,
+            value: "1".into(),
+            page: 1,
+            receipt: Receipt::NotOnPage,
+        };
+        let old = [receipt("treatment_mean"), Problem::SdRatio];
+        assert!(better(&old, &[]));
+        assert!(better(&old, &[Problem::SdRatio]));
+        assert!(!better(&old, &[receipt("treatment_mean")]));
+        assert!(!better(&old, &[receipt("control_mean")]));
+        assert!(!better(&[], &[]));
+        let two = [receipt("treatment_mean"), receipt("control_mean")];
+        assert!(better(&two, &[receipt("control_mean")]));
+        assert!(!better(
+            &two,
+            &[receipt("control_mean"), receipt("treatment_n")]
+        ));
+    }
+
+    #[test]
+    fn a_count_that_is_not_one() {
+        let bad = Row {
+            treatment_n: c("4.5", 2, "x"),
+            ..row()
+        };
+        assert!(check_row(&bad, &doc(), &[]).contains(&Problem::NotACount {
+            field: "treatment_n",
+            value: "4.5".into()
+        }));
+    }
+
+    /// A one-page document of `text`.
+    fn page(text: &str) -> Doc {
+        crate::folio::source::doc(0, "t.pdf", "", Rep::Pdf, text.into())
+    }
+
+    #[test]
+    fn a_p_value_printed_as_a_mark_is_checked_as_text() {
+        let p = |value: &str, quote: &str, text: &str| {
+            let at = |c: Option<Cited>| c.map(|c| Cited { page: 1, ..c });
+            let r = Row {
+                treatment_mean: None,
+                treatment_spread: None,
+                treatment_n: None,
+                control_mean: None,
+                control_spread: None,
+                control_n: None,
+                p_value: at(c(value, 1, quote)),
+                ..row()
+            };
+            check_row(&r, &page(text), &[])
+        };
+        let table = "Yield 5.42 4.87 **\nHeight 101 99 ns\n";
+        assert_eq!(p("**", "Yield 5.42 4.87 **", table), vec![]);
+        assert_eq!(p("ns", "Height 101 99 ns", table), vec![]);
+        let failed = |r: Vec<Problem>| {
+            r.iter().any(|x| {
+                matches!(
+                    x,
+                    Problem::Receipt {
+                        field: "p_value",
+                        ..
+                    }
+                ) && x.sure()
+            })
+        };
+        // Quoted from another row of the table: the quote is on the page, the mark is not in it.
+        assert!(failed(p("ns", "Yield 5.42", table)));
+        // A quote not word for word, on a page that prints the mark, passes loosely.
+        assert_eq!(
+            p("ns", "Height: 101, 99 (ns)", table),
+            vec![Problem::QuoteLoose { field: "p_value" }]
+        );
+        // "means" holds no "ns", and the page prints no stars.
+        let plain = "Values are means of four replicates.\n";
+        assert!(failed(p("ns", "means of four", plain)));
+        assert!(failed(p("*", "Values are means", plain)));
+        // The PDF's text lost its stars to U+FFFD: a mark not found there cannot be checked.
+        let lost = "Yield -.893\u{fffd}\u{fffd}\n";
+        assert_eq!(p("**", "Yield -.893", lost), vec![]);
+        assert_eq!(p("**", "something else", lost), vec![]);
+    }
+
+    #[test]
+    fn the_schema_makes_a_grammar_and_parses_back() {
+        let item = row_schema();
+        crate::skills::ask_docs::list_grammar(&item).expect("the row schema has a regex");
+        let text = serde_json::to_string(&vec![row()]).unwrap();
+        let back: Vec<Row> = crate::skills::ask_docs::parse_list(&text, false).unwrap();
+        assert_eq!(back, vec![row()]);
+    }
+
+    #[test]
+    fn a_value_from_a_cell_two_readers_read_differently_is_flagged_for_the_person() {
+        use crate::folio::cells::CellId;
+        let cell = |row: usize, text: &str, second: Second| PdfCell {
+            id: CellId {
+                page: 2,
+                table: 0,
+                row,
+                col: 1,
+            },
+            row_label: ["Control", "Kelpak"][row].into(),
+            header: vec!["Grain yield".into()],
+            text: text.into(),
+            second,
+        };
+        let cells = [
+            cell(0, "4.87 \u{b1} 0.28 b", Second::Same),
+            cell(
+                1,
+                "5.42 \u{b1} 0.31 a",
+                Second::Differs("5.47 \u{b1} 0.31 a".into()),
+            ),
+        ];
+        let line = "[p2.t0.r1] Kelpak | 5.42 \u{b1} 0.31 a";
+        let mut r = row();
+        r.treatment_mean = c("5.42", 2, line);
+        r.control_mean = c("4.87", 2, "[p2.t0.r0] Control | 4.87 \u{b1} 0.28 b");
+        let flagged = two_readers(&r, &cells);
+        assert_eq!(
+            flagged,
+            vec![Problem::ReadersDiffer {
+                field: "treatment_mean",
+                cell: "p2.t0.r1.c1".into(),
+                text: "5.42 \u{b1} 0.31 a".into(),
+                other: "5.47 \u{b1} 0.31 a".into(),
+            }]
+        );
+        assert!(!flagged[0].sure());
+        assert!(flag(&flagged[0]).contains("two PDF readers"));
+        // A cell's own id names it too.
+        r.treatment_mean = c("5.42", 2, "[p2.t0.r1.c1] 5.42 \u{b1} 0.31 a");
+        assert_eq!(two_readers(&r, &cells), flagged);
+        // The same cell, but the value is not in it: the receipt says so, not this check.
+        r.treatment_mean = c("6.10", 2, line);
+        assert!(two_readers(&r, &cells).is_empty());
+        // No cell id in the quote, or no such cell: nothing.
+        r.treatment_mean = c("5.42", 2, "Kelpak 5.42 \u{b1} 0.31 a");
+        assert!(two_readers(&r, &cells).is_empty());
+        r.treatment_mean = c("5.42", 2, "[p9.t0.r1] Kelpak | 5.42");
+        assert!(two_readers(&r, &cells).is_empty());
+    }
+}

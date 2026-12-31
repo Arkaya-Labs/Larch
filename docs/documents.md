@@ -79,6 +79,36 @@ row and column, against 25 to 34% for Larch's own reader with poppler. Set `LARC
 `docling` program, or `LARCH_INDRA` to an `indra-ocr` program, to use one installed elsewhere.
 Larch runs both offline and never downloads their models.
 
+## Data for a meta-analysis
+
+Larch can pull the numbers for a meta-analysis out of a folder of trial papers. Attach the folder of
+papers (`.pdf`, `.txt` or `.md` files) to a chat, then write `/meta-analysis` and the review's
+question, for example:
+
+```text
+/meta-analysis biostimulant vs untreated control: harvested yield
+```
+
+For each comparison of a treatment with its control, the model gives the means, spreads and counts,
+each with its page and a quote. Code then checks every value against the page, the spread's name
+against the paper's words, the counts, and the p value that the numbers give against the printed
+one. A value that is not on its page or not in its quote goes back to the model once, with what
+failed. Larch reads each paper two times, first with thinking off and then with thinking on, and
+it flags each value where the two readings differ. What still fails is flagged, never changed.
+
+The run writes its files to `meta-analysis/<folder>-<id>/` in your data directory:
+
+- `report.md`: the pooled effect (log response ratio, random effects), each paper's rows with their
+  pages, and the values to check with their quotes.
+- `rows.csv`: one row per comparison, with its flags and receipts.
+- `audit.jsonl`: each paper's two readings, the checks, its seconds and tokens, and the time it was done.
+- `runs.jsonl`: the model, quantization, context and device of each run.
+
+A run takes minutes per paper, and on a 16 GB Mac it can take hours. Each paper is saved when it is
+done. If you stop the run, ask the same question again in a chat with the same folder, and the run
+continues from the next paper. The model never starts a meta-analysis by itself: only the
+`/meta-analysis` command starts one. The run reads the page text, not the table reader above.
+
 ## Limits
 
 - Answers are only as good as the model. A small model on a long, technical document will miss

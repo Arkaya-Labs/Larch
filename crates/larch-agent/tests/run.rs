@@ -5247,6 +5247,156 @@ fn an_empty_research_command_asks_for_the_request() {
     assert!(!log.unwrap_or_default().contains(r#""kind":"turn""#));
 }
 
+/// `/meta-analysis` without its question, or in a chat with no folder, says what it needs, with
+/// no model step: only these words start the skill, which the model is never shown.
+#[test]
+fn a_meta_analysis_command_without_its_question_or_a_folder_says_what_it_needs() {
+    let fake = Fake::new(32768);
+    let mut agent = fake.agent();
+    let got = events(agent.turn("/meta-analysis   ").unwrap());
+    assert!(calls(&got).is_empty(), "{got:?}");
+    assert!(
+        text(&got).starts_with("Write the review's question after /meta-analysis"),
+        "{got:?}"
+    );
+    let bare = AgentOptions {
+        allowed: Vec::new(),
+        ..fake.opts()
+    };
+    let mut bare = Agent::new(&fake.larch, bare).unwrap();
+    let got = events(
+        bare.turn("/meta-analysis Kelpak vs control: grain yield")
+            .unwrap(),
+    );
+    assert!(calls(&got).is_empty(), "{got:?}");
+    assert!(
+        text(&got).starts_with("Attach the folder of papers to this chat"),
+        "{got:?}"
+    );
+    let log = fs::read_to_string(fake.data().join(format!("agent/log/{}.jsonl", today())));
+    assert!(!log.unwrap_or_default().contains(r#""kind":"turn""#));
+    assert!(!larch_agent::CHAT_TOOLS.contains(&"meta_analysis"));
+}
+
+/// A model loaded with too small a context gets the setting to change, and no turn of its own: a
+/// 16 GB Mac at 12,288 read the papers itself after the tool refused, with no checks (30 Dec).
+#[test]
+fn a_meta_analysis_command_in_too_small_a_context_says_what_to_set() {
+    let fake = Fake::new(12288);
+    fs::create_dir_all(fake.files()).unwrap();
+    fs::write(fake.files().join("trial.txt"), "Table 2. Grain yield.\n").unwrap();
+    let mut agent = fake.agent();
+    let got = events(
+        agent
+            .turn("/meta-analysis Kelpak vs control: grain yield")
+            .unwrap(),
+    );
+    assert!(calls(&got).is_empty(), "{got:?}");
+    assert!(
+        text(&got).starts_with("The model is loaded with a context of 12288 tokens"),
+        "{got:?}"
+    );
+    assert!(text(&got).contains("Context window to 32768"), "{got:?}");
+    let log = fs::read_to_string(fake.data().join(format!("agent/log/{}.jsonl", today())));
+    assert!(!log.unwrap_or_default().contains(r#""kind":"turn""#));
+}
+
+/// The command reads each paper of the attached folder twice on the chat's engine, shows which
+/// reading it is on, and writes the report, the CSV and the audit into the data folder; its
+/// summary is the reply, with the files' paths.
+#[test]
+fn a_meta_analysis_command_reads_each_paper_twice_and_writes_its_files() {
+    let fake = Fake::new(32768);
+    fs::create_dir_all(fake.files()).unwrap();
+    let page = "Field trial, 2021.\nTable 2. Grain yield (t ha-1), mean \u{b1} SE (n = 4).\n\
+                Kelpak 5.42 \u{b1} 0.31 a\nControl 4.87 \u{b1} 0.28 b\np = 0.23\n";
+    fs::write(fake.files().join("trial.txt"), page).unwrap();
+    let cited = |value: &str, quote: &str| json!({"value": value, "page": 1, "quote": quote});
+    let row = json!({
+        "treatment": "Kelpak", "control": "Control", "outcome": "grain yield",
+        "site": null, "year": "2021", "unit": "t ha-1", "spread_type": "SE",
+        "treatment_mean": cited("5.42", "Kelpak 5.42 \u{b1} 0.31 a"),
+        "treatment_spread": cited("0.31", "Kelpak 5.42 \u{b1} 0.31 a"),
+        "treatment_n": cited("4", "(n = 4)"),
+        "control_mean": cited("4.87", "Control 4.87 \u{b1} 0.28 b"),
+        "control_spread": cited("0.28", "Control 4.87 \u{b1} 0.28 b"),
+        "control_n": cited("4", "(n = 4)"),
+        "p_value": cited("0.23", "p = 0.23"),
+        "note": null
+    });
+    let rows = json!([row]).to_string();
+    fake.say(&rows);
+    fake.say(&rows);
+    let mut agent = fake.agent();
+    let question = "Kelpak vs untreated control: grain yield";
+    let got = events(agent.turn(&format!("/meta-analysis {question}")).unwrap());
+    assert_eq!(
+        calls(&got),
+        [("meta_analysis".to_string(), json!({ "question": question }))]
+    );
+    assert_eq!(fake.unsaid(), 0);
+    let progress: Vec<&str> = (got.iter())
+        .filter_map(|e| match e {
+            AgentEvent::Progress(p) => Some(p.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        progress,
+        [
+            "Paper 1 of 1, trial.txt: reading 1 of 2",
+            "Paper 1 of 1, trial.txt: reading 2 of 2"
+        ]
+    );
+    let runs: Vec<PathBuf> = fs::read_dir(fake.data().join("meta-analysis"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let [out] = &runs[..] else { panic!("{runs:?}") };
+    let shown = text(&got);
+    assert!(
+        shown.contains(&format!("{}/report.md", out.display())),
+        "{shown}"
+    );
+    let audit = fs::read_to_string(out.join("audit.jsonl")).unwrap();
+    let lines: Vec<Value> = audit
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let [line] = &lines[..] else {
+        panic!("{audit}")
+    };
+    assert_eq!(line["paper"], "trial.txt");
+    assert!(
+        line["finished"].as_str().unwrap().starts_with(&today()),
+        "{audit}"
+    );
+    assert_eq!(line["readings"].as_array().unwrap().len(), 2);
+    // The first reading thinks not. In the second, a short paper in a 32K context thinks, in the
+    // room its pages leave, at most 16,000 tokens.
+    assert_eq!(line["readings"][0]["thinking"], 0, "{audit}");
+    let thinking = line["readings"][1]["thinking"].as_u64().unwrap();
+    assert!((1_024..=16_000).contains(&thinking), "{thinking}");
+    let csv = fs::read_to_string(out.join("rows.csv")).unwrap();
+    assert!(csv.contains("5.42") && csv.contains("4.87"), "{csv}");
+    let report = fs::read_to_string(out.join("report.md")).unwrap();
+    assert!(report.contains("Kelpak"), "{report}");
+    let runs = fs::read_to_string(out.join("runs.jsonl")).unwrap();
+    let run: Value = serde_json::from_str(runs.trim()).unwrap();
+    assert_eq!(
+        (run["papers"].clone(), run["readings"].clone()),
+        (json!(1), json!(2))
+    );
+    assert_eq!(run["ctx_max"], 32768, "{runs}");
+    // Asked again, the run goes on from its audit: no paper is read again.
+    let got = events(agent.turn(&format!("/meta-analysis {question}")).unwrap());
+    assert_eq!(fake.unsaid(), 0);
+    assert!(
+        text(&got).contains("1 of the 1 papers were read by an earlier run"),
+        "{got:?}"
+    );
+}
+
 #[test]
 fn a_reopened_chat_shows_the_research_report_whole_that_the_live_chat_keeps_as_its_outline() {
     let fake = Fake::new(32768);
