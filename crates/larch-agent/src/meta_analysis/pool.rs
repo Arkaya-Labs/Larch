@@ -55,6 +55,12 @@ pub struct Pooled {
     pub q: f64,
     /// The p value of Q on k - 1 degrees of freedom.
     pub q_p: f64,
+    /// The lower end of the prediction interval at the same level: where the true effect of a
+    /// new study (for a field trial, a new site or year) is expected to fall, estimate ± crit ×
+    /// √(SE² + τ²), as metafor's `predict` gives it.
+    pub pi_lower: f64,
+    /// The upper end of the prediction interval.
+    pub pi_upper: f64,
 }
 
 /// REML stops when τ² moves no more than this in a Fisher scoring step (metafor's default
@@ -246,6 +252,72 @@ pub fn random_effects(
         h2,
         q,
         q_p,
+        pi_lower: estimate - crit * (se * se + tau2).sqrt(),
+        pi_upper: estimate + crit * (se * se + tau2).sqrt(),
+    })
+}
+
+/// The pooled effect's test and interval made robust to studies that are not independent, such
+/// as several rows of one paper sharing a control, a site or a year.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Clustered {
+    /// Number of clusters (papers).
+    pub clusters: usize,
+    /// The cluster-robust standard error.
+    pub se: f64,
+    /// The lower end of its interval.
+    pub ci_lower: f64,
+    /// The upper end of its interval.
+    pub ci_upper: f64,
+    /// The t statistic.
+    pub statistic: f64,
+    /// Its two-sided p value.
+    pub p: f64,
+    /// The degrees of freedom of the t test: clusters - 1.
+    pub df: f64,
+}
+
+/// The cluster-robust (sandwich) standard error of `fit`'s pooled effect, with `cluster[i]`
+/// naming the cluster of `studies[i]`, the way metafor's `robust(fit, cluster)` does it by
+/// default (`adjust = TRUE`, `clubSandwich = FALSE`): with w = 1/(v + τ²) and e = y - estimate,
+/// SE² = m/(m - 1) × Σ_clusters (Σ w e)² / (Σ w)², and a t test on m - 1 degrees of freedom, for
+/// m clusters. The estimate stays `fit`'s. Needs at least two clusters.
+pub fn clustered(
+    studies: &[Effect],
+    cluster: &[usize],
+    fit: &Pooled,
+    level: f64,
+) -> Result<Clustered, Invalid> {
+    validate(studies)?;
+    if cluster.len() != studies.len() {
+        return Err(Invalid::new("each study needs its cluster"));
+    }
+    let mut sums: std::collections::BTreeMap<usize, f64> = std::collections::BTreeMap::new();
+    let mut sw = 0.0;
+    for (s, c) in studies.iter().zip(cluster) {
+        let w = 1.0 / (s.vi + fit.tau2);
+        sw += w;
+        *sums.entry(*c).or_default() += w * (s.yi - fit.estimate);
+    }
+    let m = sums.len();
+    if m < 2 {
+        return Err(Invalid::new(
+            "a clustered interval needs at least two clusters",
+        ));
+    }
+    let df = (m - 1) as f64;
+    let meat: f64 = sums.values().map(|v| v * v).sum();
+    let se = (meat / (sw * sw) * m as f64 / df).sqrt();
+    let crit = t_quantile(1.0 - (1.0 - level) / 2.0, df);
+    let t = fit.estimate / se;
+    Ok(Clustered {
+        clusters: m,
+        se,
+        ci_lower: fit.estimate - crit * se,
+        ci_upper: fit.estimate + crit * se,
+        statistic: t,
+        p: t_two_sided(t, df),
+        df,
     })
 }
 
@@ -346,6 +418,24 @@ mod tests {
         close(p.tau2, 6.468476717343714e-06, 1e-9);
         close(p.estimate, 0.08873665233993155, 1e-12);
         close(p.se, 0.031619814609709605, 1e-12);
+    }
+
+    /// metafor 5.3-7 on R 4.3: f <- rma(yi, vi) on STUDIES; robust(f, cluster = c(1, 1, 1, 2,
+    /// 2, 3, 4, 4, 4, 4)) and predict(f).
+    #[test]
+    fn clustered_and_prediction_intervals_match_metafor() {
+        let s = studies();
+        let fit = random_effects(&s, Tau2::Reml, Test::Wald, 0.95).unwrap();
+        close(fit.pi_lower, -0.22230496130695626, 1e-12);
+        close(fit.pi_upper, 0.63712110923766163, 1e-12);
+        let r = clustered(&s, &[1, 1, 1, 2, 2, 3, 4, 4, 4, 4], &fit, 0.95).unwrap();
+        assert_eq!((r.clusters, r.df), (4, 3.0));
+        close(r.se, 0.043691385028751334, 1e-12);
+        close(r.ci_lower, 0.068362587107875072, 1e-12);
+        close(r.ci_upper, 0.34645356082283035, 1e-12);
+        close(r.statistic, 4.7471160236478376, 1e-12);
+        close(r.p, 0.017734312764988065, 1e-10);
+        assert!(clustered(&s, &[7; 10], &fit, 0.95).is_err());
     }
 
     #[test]
