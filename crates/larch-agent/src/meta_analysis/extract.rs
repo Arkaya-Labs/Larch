@@ -190,9 +190,37 @@ pub(crate) fn text_or_number<'de, D: Deserializer<'de>>(d: D) -> Result<Option<S
 /// nothing, and m18 wrote `"spread_type": null` in both turns of two medical trials, so neither
 /// list could be read and 14 right values were lost (Mac, 35B on the 16 GB setup, 30 Dec). A
 /// spread type of none gives no SD, so this cannot make a value wrong. The key itself is still
-/// required.
+/// required. A name is read as `spread_named` reads it.
 fn spread_or_null<'de, D: Deserializer<'de>>(d: D) -> Result<SpreadType, D::Error> {
-    Ok(Option::<SpreadType>::deserialize(d)?.unwrap_or(SpreadType::None))
+    match Option::<String>::deserialize(d)? {
+        None => Ok(SpreadType::None),
+        Some(s) => spread_named(&s).ok_or_else(|| {
+            D::Error::custom(format!(
+                "unknown spread_type \"{s}\", expected one of {}",
+                spread_types().join(", ")
+            ))
+        }),
+    }
+}
+
+/// A spread type from its name in any case, its long name or a mark around it ("s.d.", "± SD",
+/// "SEM", "standard error"), and "95% CI" for CI: m18 wrote `"spread_type": "95% CI"` in both
+/// turns of a trial, so neither list could be read and its 12 values were lost (Mac, MED-FULL,
+/// 31 Dec). An interval of another level is not read: code makes an SD only from a 95% interval
+/// (`convert::sd_from_ci`).
+fn spread_named(s: &str) -> Option<SpreadType> {
+    let words: String = (s.to_lowercase().replace("95%", "").chars())
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    Some(match words.as_str() {
+        "sd" | "standarddeviation" => SpreadType::Sd,
+        "se" | "sem" | "standarderror" | "standarderrorofthemean" => SpreadType::Se,
+        "lsd" | "leastsignificantdifference" => SpreadType::Lsd,
+        "cv" | "coefficientofvariation" => SpreadType::Cv,
+        "ci" | "confidenceinterval" => SpreadType::Ci,
+        "none" => SpreadType::None,
+        _ => return None,
+    })
 }
 
 /// The JSON schema of one row for this run's prompt (`run::pick_values`): what the model's

@@ -740,11 +740,22 @@ pub fn prompt_parts(
 
 /// The rows of an answer, or why it gives none, in a row's terms. `parse_list`'s own message
 /// asks for a worker's facts (`[{"line", "claim"}]`), and m18, told that, repeated the same broken
-/// list (Mac, arm A2, 28 Dec), so a syntax error names the line of the list it is on.
+/// list (Mac, arm A2, 28 Dec), so a syntax error names the line of the list it is on. The error is
+/// the list of rows' own (`LIST`): `parse_list` names the parse that read furthest, which can start
+/// at a `[` inside a quote, and m18, told "floating point `0.58`, expected struct Row" for the
+/// "[0.58–0.68]" of a cost row, kept the unknown spread type that broke its list (PMC1574360, Mac,
+/// MED-FULL, 31 Dec).
 fn rows_of(a: &Answer) -> Result<Vec<Row>, String> {
     ask_docs::parse_list::<Row>(&a.text, matches!(a.finish, Finish::Length)).map_err(|e| match e {
         FactsError::Cut => "it was cut off at the token limit before the list was complete".into(),
         FactsError::Json(e) => {
+            let e = (LIST.find(&a.text))
+                .and_then(|m| {
+                    let mut list = serde_json::Deserializer::from_str(&a.text[m.start()..])
+                        .into_iter::<Vec<Row>>();
+                    list.next()?.err()
+                })
+                .unwrap_or(e);
             let line = (LIST.find(&a.text))
                 .and_then(|m| a.text[m.start()..].lines().nth(e.line().checked_sub(1)?))
                 .map(str::trim)
@@ -1773,6 +1784,40 @@ mod tests {
         r.as_object_mut().unwrap().remove("spread_type");
         let a = answer(&serde_json::to_string(&json!([r])).unwrap());
         assert!(rows_of(&a).is_err());
+    }
+
+    /// A spread type reads by its usual names; an interval of another level or an unknown name
+    /// does not, and the error names the list's own failure, not a bracket in a quote before it.
+    #[test]
+    fn spread_types_read_by_their_usual_names() {
+        for (name, want) in [
+            ("95% CI", SpreadType::Ci),
+            ("sd", SpreadType::Sd),
+            ("± SD", SpreadType::Sd),
+            ("s.d.", SpreadType::Sd),
+            ("SEM", SpreadType::Se),
+            ("standard error", SpreadType::Se),
+            ("None", SpreadType::None),
+        ] {
+            let mut r = row("5.42");
+            r["spread_type"] = json!(name);
+            let rows = rows_of(&answer(&serde_json::to_string(&json!([r])).unwrap()))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(rows[0].spread_type, want, "{name}");
+        }
+        for name in ["90% CI", "IQR"] {
+            let mut r = row("5.42");
+            r["spread_type"] = json!(name);
+            let mut cost = row("5.42");
+            cost["note"] = json!("cost AUD$0.63 [0.58–0.67]/100 g");
+            let list = serde_json::to_string_pretty(&json!([r, cost])).unwrap();
+            let text = format!("The cost was AUD$0.63 [0.58–0.68]/100 g.\n\n```json\n{list}\n```");
+            let e = rows_of(&answer(&text)).expect_err(name);
+            assert!(
+                e.contains(&format!("unknown spread_type \"{name}\"")),
+                "{e}"
+            );
+        }
     }
 
     /// Two readings pair their rows by label, flag each value they give otherwise, and keep the
