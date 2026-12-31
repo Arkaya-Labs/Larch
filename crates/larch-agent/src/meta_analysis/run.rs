@@ -118,8 +118,10 @@ headers, the figure's legend or the statistics section: \"SD\", \"SE\" (also SEM
 alone does not say which: when nothing in the paper names it, give \"none\", never a guess.
 - treatment_n and control_n are the replicates, plots or participants behind each arm's mean, as \
 the paper's statistics used them (blocks or replicates of a field trial; participants analysed \
-in each arm), the n of the same analysis as the means. null when the paper gives only a total \
-for several arms.
+in each arm), the n of the same analysis as the means. A replicate count the methods give once \
+for every treatment (\"four replicates\", \"three blocks\", \"each plot was replicated 4 \
+times\") is each arm's n: quote that sentence. null only when the paper gives one total that \
+several arms share (\"120 plots in all\") and no count per arm.
 - When the paper gives an arm's result in more than one defensible form (a score at the time \
 point and its change from baseline, an adjusted and an unadjusted mean, the n randomised and the \
 n analysed), copy the form the question names, else the form the paper presents as its main \
@@ -1396,6 +1398,17 @@ mod tests {
         assert!(checks(&paper(), &row).contains(&Problem::AlsoGiven {
             what: "change from baseline, Table 2".into()
         }));
+    }
+
+    #[test]
+    fn a_replicate_count_given_once_is_each_arms_n() {
+        // With "null when the paper gives only a total", m18 left the replicate n empty on two
+        // new crop studies whose methods give it once for all plots (Mac, wider dev set, 30 Dec).
+        let listed = SYSTEM_PICK.replace('\n', " ");
+        assert!(listed.contains("A replicate count the methods give once for every treatment"));
+        assert!(
+            listed.contains("null only when the paper gives one total that several arms share")
+        );
     }
 
     #[test]
