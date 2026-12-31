@@ -427,13 +427,13 @@ mod tests {
         let s = studies();
         let fit = random_effects(&s, Tau2::Reml, Test::Wald, 0.95).unwrap();
         close(fit.pi_lower, -0.22230496130695626, 1e-12);
-        close(fit.pi_upper, 0.63712110923766163, 1e-12);
+        close(fit.pi_upper, 0.637_121_109_237_661_6, 1e-12);
         let r = clustered(&s, &[1, 1, 1, 2, 2, 3, 4, 4, 4, 4], &fit, 0.95).unwrap();
         assert_eq!((r.clusters, r.df), (4, 3.0));
         close(r.se, 0.043691385028751334, 1e-12);
-        close(r.ci_lower, 0.068362587107875072, 1e-12);
+        close(r.ci_lower, 0.068_362_587_107_875_07, 1e-12);
         close(r.ci_upper, 0.34645356082283035, 1e-12);
-        close(r.statistic, 4.7471160236478376, 1e-12);
+        close(r.statistic, 4.747_116_023_647_838, 1e-12);
         close(r.p, 0.017734312764988065, 1e-10);
         assert!(clustered(&s, &[7; 10], &fit, 0.95).is_err());
     }
