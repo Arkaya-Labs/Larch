@@ -5314,7 +5314,8 @@ fn a_meta_analysis_command_reads_each_paper_twice_and_writes_its_files() {
     let cited = |value: &str, quote: &str| json!({"value": value, "page": 1, "quote": quote});
     let row = json!({
         "treatment": "Kelpak", "control": "Control", "outcome": "grain yield",
-        "site": null, "year": "2021", "unit": "t ha-1", "spread_type": "SE",
+        "site": null, "year": "2021", "unit": "t ha-1",
+        "time_point": null, "measure": "mean", "spread_type": "SE",
         "treatment_mean": cited("5.42", "Kelpak 5.42 \u{b1} 0.31 a"),
         "treatment_spread": cited("0.31", "Kelpak 5.42 \u{b1} 0.31 a"),
         "treatment_n": cited("4", "(n = 4)"),

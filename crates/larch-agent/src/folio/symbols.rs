@@ -12,7 +12,7 @@
 //! by eye from the rendered glyphs of 404 open-access papers from 168 journals (30 Dec 2026),
 //! none of them a paper the PDF checks score as held out.
 //!
-//! Off unless `LARCH_PDF_SYMBOLS=1` (`enabled`), until the meta-analysis checks have measured it.
+//! On unless `LARCH_PDF_SYMBOLS=0` (`enabled`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,11 +21,11 @@ use pdf_extract::{Dictionary, Document, Object, Stream};
 /// Bumped when the table or the copy changes, so text and tables read before are read again.
 pub const VERSION: u32 = 1;
 
-/// Whether reading a PDF repairs its symbol fonts first: `LARCH_PDF_SYMBOLS=1`.
-// ponytail: a switch while the meta-analysis checks measure it; on by default (and this goes)
-// once they keep it
+/// Whether reading a PDF repairs its symbol fonts first: on unless `LARCH_PDF_SYMBOLS=0`. The meta-analysis checks kept it (every
+/// Mac run since 30 Dec read with it), and the app, opened from Finder, gets no environment, so it
+/// is on by default. Revisit (drop the switch) once no comparison run needs it off.
 pub fn enabled() -> bool {
-    std::env::var_os("LARCH_PDF_SYMBOLS").is_some_and(|v| v == "1")
+    std::env::var_os("LARCH_PDF_SYMBOLS").is_none_or(|v| v != "0")
 }
 
 /// The positions of TeX's math symbol font (OMS, `cmsy`), which Elsevier's AdvP4C4E74 and the

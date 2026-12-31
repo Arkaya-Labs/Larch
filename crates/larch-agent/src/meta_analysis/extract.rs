@@ -1806,7 +1806,7 @@ mod tests {
 
     #[test]
     fn the_schema_makes_a_grammar_and_parses_back() {
-        let item = row_schema();
+        let item = row_schema_for(false);
         crate::skills::ask_docs::list_grammar(&item).expect("the row schema has a regex");
         let pick = row_schema_for(true);
         crate::skills::ask_docs::list_grammar(&pick).expect("the picking schema has a regex");

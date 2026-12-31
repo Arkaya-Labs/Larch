@@ -91,10 +91,12 @@ question, for example:
 
 Say in the question which outcome, time point and measure you want when the paper could offer
 more than one, for example
-`/meta-analysis biostimulant vs untreated control: grain yield at final harvest`. With the test
-switch `LARCH_META_PICK=1`, each row also names its time point and what its means are (each arm's
+`/meta-analysis biostimulant vs untreated control: grain yield at final harvest`. Each row also
+names its time point and what its means are (each arm's
 mean, a change from baseline, a percent of the control, a median), and rows of changes, percents
-or medians stay in the CSV but are not pooled.
+or medians stay in the CSV but are not pooled (`LARCH_META_PICK=0` turns this off, for comparison
+runs). Values printed only in a bar or point chart are read from the chart, flagged, when the chart
+reader is installed in Larch's data folder as `charts/` (`LARCH_CHARTS=0` turns it off).
 
 For each comparison of a treatment with its control, the model gives the means, spreads and counts,
 each with its page and a quote. Code then checks every value against the page, the spread's name

@@ -2120,14 +2120,13 @@ mod tests {
             stream("BT /F1 9 Tf 72 720 Td (82.20) Tj /F3 9 Tf (6 \\(xy\\) <=>) Tj ET"),
         ]);
         let pages = unmapped_fonts(&pdf).unwrap();
-        assert_eq!(
-            pages,
-            [
-                vec!["AdvP3D3256".to_owned()],
-                vec![],
-                vec!["AdvPi2".to_owned()]
-            ]
-        );
+        // With the symbol repair on (the default), the repair maps every code AdvP3D3256 draws
+        // here, so only AdvPi2, which the repair does not know, is named.
+        let first = match crate::folio::symbols::enabled() {
+            true => vec![],
+            false => vec!["AdvP3D3256".to_owned()],
+        };
+        assert_eq!(pages, [first, vec![], vec!["AdvPi2".to_owned()]]);
         // All of the readers here read it as the digit.
         assert!(pdf_text(&pdf).unwrap().contains("8.9161.19"));
         assert!(unmapped_fonts(b"%PDF-1.7 not a pdf").is_err());

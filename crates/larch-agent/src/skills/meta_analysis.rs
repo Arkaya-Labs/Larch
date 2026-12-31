@@ -321,6 +321,12 @@ impl Review {
             "ctx_max": d.ctx_max,
             "device": d.device_name.as_str(),
             "larch_agent": env!("CARGO_PKG_VERSION"),
+            // How the papers were read, which the app's defaults set when no environment
+            // does: the chart reader (null = no charts), the PDF fixes and the picking rules.
+            "charts": crate::meta_analysis::charts::reader(&ctx.data_dir),
+            "pdf_symbols": crate::folio::symbols::enabled(),
+            "pdf_upright": crate::folio::upright::enabled(),
+            "pick": run::pick_values(),
         });
         let runs = out.join("runs.jsonl");
         (fs::OpenOptions::new().create(true).append(true).open(&runs))
@@ -361,6 +367,9 @@ impl Review {
                 }
             };
             let at = format!("Paper {} of {}, {}", i + 1, files.len(), paper.doc.name);
+            if let Some(note) = &paper.charts_note {
+                progress(&format!("{at}: {note}"));
+            }
             let kept = kept_line(
                 &before,
                 (&paper.doc.name, &paper.doc.sha256),
