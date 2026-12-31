@@ -23,9 +23,11 @@
 #include "tests/testdata.h"
 
 using dtypes = uint32_t;  // a set: bit t for larch_dtype t, bit NUL for a NULL tensor
-constexpr int NUL = LARCH_IQ3_S + 1;
+constexpr int NUL = LARCH_IQ1_M + 1;
 constexpr dtypes F32 = 1u << LARCH_F32, F16 = 1u << LARCH_F16, I32 = 1u << LARCH_I32, OPT = 1u << NUL;
-constexpr dtypes IQ = 1u << LARCH_IQ4_NL | 1u << LARCH_IQ4_XS | 1u << LARCH_IQ3_S;
+constexpr dtypes IQ = 1u << LARCH_IQ4_NL | 1u << LARCH_IQ4_XS | 1u << LARCH_IQ3_S |
+                      1u << LARCH_IQ3_XXS | 1u << LARCH_IQ2_S | 1u << LARCH_IQ2_XXS | 1u << LARCH_IQ2_XS |
+                      1u << LARCH_IQ1_S | 1u << LARCH_IQ1_M;
 constexpr dtypes QUANT = 1u << LARCH_NVFP4 | 1u << LARCH_Q2_K | 1u << LARCH_Q3_K | 1u << LARCH_Q4_K | 1u << LARCH_Q5_K | 1u << LARCH_Q6_K | 1u << LARCH_Q8_0 |
                          1u << LARCH_Q4_0 | 1u << LARCH_Q5_0 | IQ;
 constexpr dtypes I8_QUANT = QUANT & ~(1u << LARCH_Q2_K | 1u << LARCH_NVFP4 | IQ);  // the quants with an INT8 policy (quant_gemm_i8's, Q3_K)
@@ -38,7 +40,7 @@ constexpr dtypes PLANES = 1u << LARCH_PL_Q4_K | 1u << LARCH_PL_Q5_K | 1u << LARC
 const char* const NAMES[] = {"f32",  "f16",  "bf16", "i32",  "q4_k",     "q5_k",
                              "q6_k", "q8_0", "q4_0", "q5_0", "fp8_e4m3", "q3_k", "q2_k", "nvfp4",
                              "pl_q4_k", "pl_q5_k", "pl_q6_k", "pl_q3_k", "pl_q8_0", "iq4_nl",
-                             "iq4_xs", "iq3_s", "NULL"};
+                             "iq4_xs", "iq3_s", "iq3_xxs", "iq2_s", "iq2_xxs", "iq2_xs", "iq1_s", "iq1_m", "NULL"};
 constexpr uint32_t DIM0 = 1, DIM1 = 2, DIM2 = 4, POOL = ~0u;
 
 struct arg {
@@ -939,8 +941,7 @@ static larch_tensor tensor(larch_buffer* b, int dtype, const std::vector<int64_t
   const int64_t block = dtype == LARCH_NVFP4 ? 64
                         : dtype == LARCH_PL_Q8_0 || dtype == LARCH_IQ4_NL ? 32
                         : (dtype >= LARCH_Q4_K && dtype <= LARCH_Q6_K) || dtype == LARCH_Q3_K || dtype == LARCH_Q2_K ||
-                                (dtype >= LARCH_PL_Q4_K && dtype <= LARCH_PL_Q3_K) || dtype == LARCH_IQ4_XS ||
-                                dtype == LARCH_IQ3_S
+                                (dtype >= LARCH_PL_Q4_K && dtype <= LARCH_PL_Q3_K) || dtype >= LARCH_IQ4_XS
                             ? 256
                         : dtype >= LARCH_Q8_0 && dtype <= LARCH_FP8_E4M3 ? 32
                                                                          : 1;

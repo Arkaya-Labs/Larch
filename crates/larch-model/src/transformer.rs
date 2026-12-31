@@ -1502,7 +1502,17 @@ impl<'a> Experts<'a> {
         // mmvq_id_i8 takes only dtypes with an INT8 policy (larch.h): Q2_K, NVFP4 and the i-quants have none.
         let policy = !matches!(
             self.hot.dtype(),
-            DType::Q2K | DType::Nvfp4 | DType::IQ4NL | DType::IQ4XS | DType::IQ3S
+            DType::Q2K
+                | DType::Nvfp4
+                | DType::IQ4NL
+                | DType::IQ4XS
+                | DType::IQ3S
+                | DType::IQ3XXS
+                | DType::IQ2S
+                | DType::IQ2XXS
+                | DType::IQ2XS
+                | DType::IQ1S
+                | DType::IQ1M
         );
         if self.i8 && policy && x.shape()[0] >= FUSED_ID_ROWS {
             match ops::mmvq_id_i8(s, &self.hot, cold, x, ids, weights, out) {
@@ -3386,7 +3396,18 @@ impl Transformer {
                 Ffn::Dense { .. } => false,
             })
         };
-        for dt in [DType::Q2K, DType::IQ4NL, DType::IQ4XS, DType::IQ3S] {
+        for dt in [
+            DType::Q2K,
+            DType::IQ4NL,
+            DType::IQ4XS,
+            DType::IQ3S,
+            DType::IQ3XXS,
+            DType::IQ2S,
+            DType::IQ2XXS,
+            DType::IQ2XS,
+            DType::IQ1S,
+            DType::IQ1M,
+        ] {
             let of = |w: &W| w.dtype == dt && !w.side;
             let dense = of(&self.output)
                 || (dt != DType::Q2K && self.tok_embd.as_ref().is_some_and(of))

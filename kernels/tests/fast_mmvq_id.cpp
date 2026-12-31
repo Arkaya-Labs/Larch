@@ -151,7 +151,8 @@ void check(const dev& ref, const dev& dut, larch_dtype q, int64_t experts, int64
 // rounds its product and difference apart (x86); where its compiler fuses them (clang on ARM64), within an ulp
 // of the row's largest weight.
 void decode_rows() {
-  for (const larch_dtype q : {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0}) {
+  for (const larch_dtype q : {LARCH_Q3_K, LARCH_Q4_K, LARCH_Q5_K, LARCH_Q6_K, LARCH_Q8_0, LARCH_IQ4_NL, LARCH_IQ4_XS, LARCH_IQ3_S,
+                              LARCH_IQ3_XXS, LARCH_IQ2_S, LARCH_IQ2_XXS, LARCH_IQ2_XS, LARCH_IQ1_S, LARCH_IQ1_M}) {
     rng g(5);
     const int64_t k = 2048;
     const bytes w = quant(q, 1, k, g);

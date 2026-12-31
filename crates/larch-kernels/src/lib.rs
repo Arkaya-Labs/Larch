@@ -239,6 +239,13 @@ pub enum DType {
     IQ4NL,
     IQ4XS,
     IQ3S,
+    /// More of them (ABI 18): the CPU devices, CUDA and HIP.
+    IQ3XXS,
+    IQ2S,
+    IQ2XXS,
+    IQ2XS,
+    IQ1S,
+    IQ1M,
 }
 
 impl DType {
@@ -251,7 +258,13 @@ impl DType {
             | DType::Q5K
             | DType::Q6K
             | DType::IQ4XS
-            | DType::IQ3S => 256,
+            | DType::IQ3S
+            | DType::IQ3XXS
+            | DType::IQ2S
+            | DType::IQ2XXS
+            | DType::IQ2XS
+            | DType::IQ1S
+            | DType::IQ1M => 256,
             DType::PlQ3K | DType::PlQ4K | DType::PlQ5K | DType::PlQ6K => 256,
             DType::Nvfp4 => 64,
             DType::Q8_0 | DType::Q4_0 | DType::Q5_0 | DType::PlQ8_0 | DType::IQ4NL => 32,
@@ -276,6 +289,12 @@ impl DType {
             DType::IQ4NL => 18,
             DType::IQ4XS => 136,
             DType::IQ3S => 110,
+            DType::IQ3XXS => 98,
+            DType::IQ2S => 82,
+            DType::IQ2XXS => 66,
+            DType::IQ2XS => 74,
+            DType::IQ1S => 50,
+            DType::IQ1M => 56,
         }
     }
 
@@ -327,6 +346,12 @@ impl DType {
             DType::IQ4NL => T::LARCH_IQ4_NL,
             DType::IQ4XS => T::LARCH_IQ4_XS,
             DType::IQ3S => T::LARCH_IQ3_S,
+            DType::IQ3XXS => T::LARCH_IQ3_XXS,
+            DType::IQ2S => T::LARCH_IQ2_S,
+            DType::IQ2XXS => T::LARCH_IQ2_XXS,
+            DType::IQ2XS => T::LARCH_IQ2_XS,
+            DType::IQ1S => T::LARCH_IQ1_S,
+            DType::IQ1M => T::LARCH_IQ1_M,
         }
     }
 }

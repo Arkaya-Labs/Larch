@@ -34,6 +34,12 @@ type_info info(larch_dtype t) {
     case LARCH_IQ4_NL: return {32, 18};
     case LARCH_IQ4_XS: return {256, 136};
     case LARCH_IQ3_S: return {256, 110};
+    case LARCH_IQ3_XXS: return {256, 98};
+    case LARCH_IQ2_S: return {256, 82};
+    case LARCH_IQ2_XXS: return {256, 66};
+    case LARCH_IQ2_XS: return {256, 74};
+    case LARCH_IQ1_S: return {256, 50};
+    case LARCH_IQ1_M: return {256, 56};
   }
   throw bad_arg("unknown dtype " + std::to_string(int(t)));
 }
@@ -212,6 +218,11 @@ static void q3_k(const uint8_t* b, float* y) {
 
 static constexpr int8_t KVALUES_IQ4NL[16] = {LARCH_KVALUES_IQ4NL};
 static constexpr uint32_t IQ3S_GRID[512] = {LARCH_IQ3S_GRID};
+static constexpr uint32_t IQ3XXS_GRID[256] = {LARCH_IQ3XXS_GRID};
+static constexpr uint64_t IQ2XXS_GRID[256] = {LARCH_IQ2XXS_GRID};
+static constexpr uint64_t IQ2S_GRID[1024] = {LARCH_IQ2S_GRID};
+static constexpr uint64_t IQ2XS_GRID[512] = {LARCH_IQ2XS_GRID};
+static constexpr uint64_t IQ1S_GRID[2048] = {LARCH_IQ1S_GRID};
 
 // d, then 16 bytes: low nibbles index elements 0-15, high ones 16-31.
 static void iq4_nl(const uint8_t* b, float* y) {
@@ -251,6 +262,98 @@ static void iq3_s(const uint8_t* b, float* y) {
         for (int j = 0; j < 4; ++j) y[j] = db * float(g >> 8 * j & 0xFF) * (signs[l] >> (4 * h + j) & 1 ? -1.0f : 1.0f);
       }
   }
+}
+
+// The 8 weights of grid point g (byte j the magnitude of weight j) at scale db, negative where bit j of signs is set.
+static void grid8(uint64_t g, uint8_t signs, float db, float* y) {
+  for (int j = 0; j < 8; ++j) y[j] = db * float(g >> 8 * j & 0xFF) * (signs >> j & 1 ? -1.0f : 1.0f);
+}
+
+// ggml's kmask signs of 8 weights from 7 stored bits: the eighth makes the count of negative weights even.
+static uint8_t even_signs(uint32_t v) {
+  v &= 127;
+  const uint32_t p = v ^ v >> 4;
+  return uint8_t(v | ((0x6996 >> (p & 15)) & 1) << 7);
+}
+
+static uint32_t u32(const uint8_t* p) { return uint32_t(u16(p)) | uint32_t(u16(p + 2)) << 16; }
+
+// d, qs[64], then a word s a sub-block i (32 weights): its scale d (0.5 + (s >> 28)) / 2, and 7 sign bits for each 8
+// weights l, whose grid points are qs[8 i + 2 l] and the next.
+static void iq3_xxs(const uint8_t* b, float* y) {
+  const float d = half(b);
+  for (int i = 0; i < 8; ++i) {
+    const uint32_t s = u32(b + 66 + 4 * i);
+    const float db = d * (0.5f + float(s >> 28)) * 0.5f;
+    for (int l = 0; l < 4; ++l, y += 8) {
+      const uint8_t* q = b + 2 + 8 * i + 2 * l;
+      grid8(IQ3XXS_GRID[q[0]] | uint64_t(IQ3XXS_GRID[q[1]]) << 32, even_signs(s >> 7 * l), db, y);
+    }
+  }
+}
+
+// d, qs[32], signs[32], qh[8], scales[8]. Weights 8 l + [0, 8) of sub-block i: grid point qs[4 i + l] | bits 2 l of
+// qh[i] << 8, signs[4 i + l], at d (0.5 + nibble l / 2 of scales[i]) / 4.
+static void iq2_s(const uint8_t* b, float* y) {
+  const float d = half(b);
+  for (int i = 0; i < 8; ++i)
+    for (int l = 0; l < 4; ++l, y += 8) {
+      const float db = d * (0.5f + float(b[74 + i] >> 4 * (l / 2) & 0xF)) * 0.25f;
+      grid8(IQ2S_GRID[b[2 + 4 * i + l] | (b[66 + i] >> 2 * l & 3) << 8], b[34 + 4 * i + l], db, y);
+    }
+}
+
+// d, then 8 bytes a sub-block i: 4 grid points, 8 weights each, and IQ3_XXS's word s, at d (0.5 + (s >> 28)) / 4.
+static void iq2_xxs(const uint8_t* b, float* y) {
+  const float d = half(b);
+  for (int i = 0; i < 8; ++i) {
+    const uint8_t* q = b + 2 + 8 * i;
+    const uint32_t s = u32(q + 4);
+    const float db = d * (0.5f + float(s >> 28)) * 0.25f;
+    for (int l = 0; l < 4; ++l, y += 8) grid8(IQ2XXS_GRID[q[l]], even_signs(s >> 7 * l), db, y);
+  }
+}
+
+// d, 32 2-byte words, scales[8]. Weights 8 l + [0, 8) of sub-block i: word 4 i + l, its low 9 bits the grid point and
+// the rest 7 sign bits, at IQ2_S's scale.
+static void iq2_xs(const uint8_t* b, float* y) {
+  const float d = half(b);
+  for (int i = 0; i < 8; ++i)
+    for (int l = 0; l < 4; ++l, y += 8) {
+      const uint32_t q = u16(b + 2 + 8 * i + 2 * l);
+      const float db = d * (0.5f + float(b[66 + i] >> 4 * (l / 2) & 0xF)) * 0.25f;
+      grid8(IQ2XS_GRID[q & 511], even_signs(q >> 9), db, y);
+    }
+}
+
+// The 8 weights of IQ1 grid point g (byte j of -1, 0 or 1) at scale dl, all shifted by an eighth, down where neg.
+static void ternary8(uint64_t g, bool neg, float dl, float* y) {
+  for (int j = 0; j < 8; ++j) y[j] = dl * (float(int8_t(g >> 8 * j & 0xFF)) + (neg ? -0.125f : 0.125f));
+}
+
+// d, qs[32], then a 2-byte word h a sub-block i: bits 3 l the top 3 of the index qs[4 i + l], bits 12 to 14 the scale
+// d (2 s + 1), bit 15 the shift down.
+static void iq1_s(const uint8_t* b, float* y) {
+  const float d = half(b);
+  for (int i = 0; i < 8; ++i) {
+    const uint32_t h = u16(b + 34 + 2 * i);
+    const float dl = d * float(2 * (h >> 12 & 7) + 1);
+    for (int l = 0; l < 4; ++l, y += 8) ternary8(IQ1S_GRID[b[2 + 4 * i + l] | (h >> 3 * l & 7) << 8], h >> 15, dl, y);
+  }
+}
+
+// qs[32], then a nibble for each: the top 3 bits of its index and the shift down; then 4 2-byte words, word i / 2 the
+// 3-bit scales of sub-block i's two runs of 16 (bits 6 (i % 2) and 3 on), whose top nibbles are d, lowest first.
+static void iq1_m(const uint8_t* b, float* y) {
+  uint8_t db[2] = {};
+  for (int i = 0; i < 4; ++i) db[i / 2] = uint8_t(db[i / 2] | (b[49 + 2 * i] >> 4) << 4 * (i % 2));
+  const float d = half(db);
+  for (int i = 0; i < 8; ++i)
+    for (int l = 0; l < 4; ++l, y += 8) {
+      const uint32_t h = b[32 + 2 * i + l / 2] >> 4 * (l % 2) & 0xFu;
+      const float dl = d * float(2 * (u16(b + 48 + i / 2 * 2) >> (6 * (i % 2) + 3 * (l / 2)) & 7) + 1);
+      ternary8(IQ1S_GRID[b[4 * i + l] | (h & 7) << 8], h >> 3, dl, y);
+    }
 }
 
 static void q6_k(const uint8_t* b, float* y) {
@@ -324,6 +427,12 @@ void to_f32(larch_dtype t, const uint8_t* src, int64_t n, float* dst) {
     case LARCH_IQ4_NL: block = iq4_nl; break;
     case LARCH_IQ4_XS: block = iq4_xs; break;
     case LARCH_IQ3_S: block = iq3_s; break;
+    case LARCH_IQ3_XXS: block = iq3_xxs; break;
+    case LARCH_IQ2_S: block = iq2_s; break;
+    case LARCH_IQ2_XXS: block = iq2_xxs; break;
+    case LARCH_IQ2_XS: block = iq2_xs; break;
+    case LARCH_IQ1_S: block = iq1_s; break;
+    case LARCH_IQ1_M: block = iq1_m; break;
   }
   const type_info ti = info(t);
   for (int64_t i = 0; i < n / ti.block; ++i) block(src + i * ti.bytes, dst + i * ti.block);

@@ -4076,8 +4076,8 @@ fn trunk(g: &Gguf) -> impl Fn(&TensorInfo) -> bool + use<> {
     }
 }
 
-/// Every tensor is of a type the engine loads; one other (an IQ quant but IQ4_NL, IQ4_XS and IQ3_S,
-/// one of those three on Metal or HIP, or Q2_K outside the routed experts) fails the load.
+/// Every tensor is of a type the engine loads; one other (an IQ quant GGML has and Larch lacks, such
+/// as TQ1_0, any IQ quant on Metal, or Q2_K outside the routed experts) fails the load.
 fn known_types<'a>(tensors: impl IntoIterator<Item = &'a TensorInfo>) -> bool {
     tensors.into_iter().all(loads)
 }
@@ -4088,18 +4088,25 @@ fn loads(t: &TensorInfo) -> bool {
 }
 
 /// Whether the engine built for `backend` loads tensor `t`'s type: Q2_K only as routed experts
-/// (`larch repack`'s) and only where CUDA or the CPU runs them; no GPU has a Q2_K kernel for the
-/// other matrices, and Metal and HIP refuse Q2_K at load (`no_weights`). The IQ quants load where
-/// CUDA or the CPU runs them: Metal and HIP have no IQ kernels. NVFP4 on the CPU and Metal, which
+/// (`larch repack`'s) and not on Metal, which refuses Q2_K at load (`no_weights`); no GPU has a Q2_K
+/// kernel for the other matrices. The IQ quants load everywhere but on Metal, which has no IQ kernels. NVFP4 on the CPU and Metal, which
 /// decode it (CUDA refuses it at load, `no_weights`). bf16 only where the loader copies it
 /// ([`gguf::loads_bf16`]).
 fn loads_on(t: &TensorInfo, backend: &str) -> bool {
     use larch_kernels::DType;
-    let has_kernels = matches!(backend, "cuda" | "cpu");
+    let has_kernels = matches!(backend, "cuda" | "hip" | "cpu");
     let bf16 = t.ggml_type == gguf::BF16 && gguf::loads_bf16(&t.name);
     bf16 || gguf::dtype(t.ggml_type).is_ok_and(|d| match d {
         DType::Q2K => t.name.ends_with("_exps.weight") && has_kernels,
-        DType::IQ4NL | DType::IQ4XS | DType::IQ3S => has_kernels,
+        DType::IQ4NL
+        | DType::IQ4XS
+        | DType::IQ3S
+        | DType::IQ3XXS
+        | DType::IQ2S
+        | DType::IQ2XXS
+        | DType::IQ2XS
+        | DType::IQ1S
+        | DType::IQ1M => has_kernels,
         DType::Nvfp4 => matches!(backend, "cpu" | "metal"),
         _ => true,
     })
@@ -5337,10 +5344,10 @@ mod tests {
         assert_eq!(unloadable(&g.tensors), ["Q2_K", "BF16", "type 139"]);
     }
 
-    /// An Unsloth UD file's IQ4_NL, IQ4_XS and IQ3_S tensors load on CUDA and the CPU, anywhere in
-    /// the model; Metal and HIP refuse them, and IQ3_XXS stays unloadable everywhere.
+    /// An Unsloth UD file's IQ tensors load on CUDA, HIP and the CPU, anywhere in the model; Metal
+    /// refuses them, and TQ1_0 stays unloadable everywhere.
     #[test]
-    fn iq_quants_are_runnable_on_cuda_and_the_cpu() {
+    fn iq_quants_are_runnable_everywhere_but_on_metal() {
         let mut g = Gguf::parse(&larch_model::tiny::gguf(larch_model::Arch::Qwen3Moe, 3)).unwrap();
         let embd = g
             .tensors
@@ -5355,7 +5362,7 @@ mod tests {
         {
             t.ggml_type = if t.name.contains("down") { 23 } else { 21 };
         }
-        let here = matches!(larch_kernels::BACKEND, "cuda" | "cpu");
+        let here = larch_kernels::BACKEND != "metal";
         assert_eq!(runnable(&g), here);
         let refused: &[&str] = if here {
             &[]
@@ -5363,23 +5370,24 @@ mod tests {
             &["IQ4_NL", "IQ3_S", "IQ4_XS"]
         };
         assert_eq!(unloadable(&g.tensors), refused);
-        for ty in [20, 21, 23] {
-            let t = g.tensors.iter().find(|t| t.ggml_type == ty).unwrap();
+        for ty in [16, 17, 18, 19, 20, 21, 22, 23, 29] {
+            let mut t = g.tensors[embd].clone();
+            t.ggml_type = ty;
             for (backend, runs) in [
                 ("cuda", true),
                 ("cpu", true),
                 ("metal", false),
-                ("hip", false),
+                ("hip", true),
             ] {
-                assert_eq!(loads_on(t, backend), runs, "{ty} on {backend}");
+                assert_eq!(loads_on(&t, backend), runs, "{ty} on {backend}");
             }
         }
-        g.tensors[embd].ggml_type = 18;
-        assert_eq!(unloadable(&g.tensors)[0], "IQ3_XXS");
+        g.tensors[embd].ggml_type = 34;
+        assert_eq!(unloadable(&g.tensors).last().unwrap(), "TQ1_0");
     }
 
-    /// Q2_K routed experts (`larch repack`'s) load on CUDA and the CPU, so the file stays runnable
-    /// there; a Metal or HIP build refuses them, so it lists the file as unsupported.
+    /// Q2_K routed experts (`larch repack`'s) load on CUDA, HIP and the CPU, so the file stays runnable
+    /// there; a Metal build refuses them, so it lists the file as unsupported.
     #[test]
     fn q2_k_experts_are_runnable() {
         let mut g = Gguf::parse(&larch_model::tiny::gguf(larch_model::Arch::Qwen3Moe, 3)).unwrap();
@@ -5391,7 +5399,7 @@ mod tests {
             t.ggml_type = 10;
         }
         // This build's backend decides, as for any file.
-        let here = matches!(larch_kernels::BACKEND, "cuda" | "cpu");
+        let here = larch_kernels::BACKEND != "metal";
         assert_eq!(runnable(&g), here);
         let refused: &[&str] = if here { &[] } else { &["Q2_K"] };
         assert_eq!(unloadable(&g.tensors), refused);
@@ -5400,7 +5408,7 @@ mod tests {
             ("cuda", true),
             ("cpu", true),
             ("metal", false),
-            ("hip", false),
+            ("hip", true),
         ] {
             assert_eq!(loads_on(exps, backend), runs, "{backend}");
         }

@@ -2843,7 +2843,8 @@ int main() {
   // A GPU backend may lack Q3_K or IQ quant kernels (vv_ops::no_weights) and refuse their valid calls UNSUPPORTED;
   // those cases are dropped and counted as not run. Malformed calls still must be INVALID_ARG. CUDA has them, so a
   // refusal there is a failure, not a skip.
-  for (const larch_dtype q : {LARCH_Q3_K, LARCH_IQ4_NL, LARCH_IQ4_XS, LARCH_IQ3_S}) {
+  for (const larch_dtype q : {LARCH_Q3_K, LARCH_IQ4_NL, LARCH_IQ4_XS, LARCH_IQ3_S, LARCH_IQ3_XXS, LARCH_IQ2_S,
+                              LARCH_IQ2_XXS, LARCH_IQ2_XS, LARCH_IQ1_S, LARCH_IQ1_M}) {
     if (!lacks_kernels(dut.dev, dut.s, q)) continue;
     if (props.backend == LARCH_BACKEND_CUDA)
       return std::fprintf(stderr, "ops: CUDA refused a valid %s mmvq\n", DTYPE[q]), 1;
@@ -2872,6 +2873,8 @@ int main() {
   wrong += store_route_order(dut, props.backend == LARCH_BACKEND_METAL || props.backend == LARCH_BACKEND_CPU);
   if (props.backend == LARCH_BACKEND_CUDA)
     wrong += mixed_bytes(dut) + mixed_wrapped(dut) + pairs_alone(dut);
+  else if (props.backend == LARCH_BACKEND_HIP)  // no page-locked host buffers to wrap
+    wrong += mixed_bytes(dut) + pairs_alone(dut);
   else
     std::printf("ops: mixed bytes against mmvq_id not run on this device (%s): NOT RUN\n", props.name);
   // The expert store's layout: the fast CPU device's mmvq_id has its own sums, so it runs on the reference only.

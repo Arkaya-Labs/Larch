@@ -215,7 +215,10 @@ static const struct {
               {LARCH_Q6_K, 0x00bcaabfeec14d38, 0xa3a457a8e870e841}, {LARCH_Q8_0, 0x29d2da5daccdfbaa, 0},
               {LARCH_Q4_0, 0xeab42025f3dbff53, 0},                  {LARCH_Q5_0, 0x7ef2c12c95676d7c, 0},
               {LARCH_Q3_K, 0, 0},                                    {LARCH_IQ4_NL, 0, 0},
-              {LARCH_IQ4_XS, 0, 0},                                  {LARCH_IQ3_S, 0, 0}};
+              {LARCH_IQ4_XS, 0, 0},                                  {LARCH_IQ3_S, 0, 0},
+              {LARCH_IQ3_XXS, 0, 0},                                 {LARCH_IQ2_S, 0, 0},
+              {LARCH_IQ2_XXS, 0, 0},                                 {LARCH_IQ2_XS, 0, 0},
+              {LARCH_IQ1_S, 0, 0},                                   {LARCH_IQ1_M, 0, 0}};
 
 // larch_mmvq at one row must keep its bytes across kernel rewrites. A: 4096x4096, f32, no bias, x aligned.
 // B: 128x4096, f16, bias, w and x 2 bytes off 16-byte alignment (the K quants' raised KS, and the unaligned loops).

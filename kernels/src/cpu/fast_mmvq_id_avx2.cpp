@@ -3,6 +3,8 @@
 #include <immintrin.h>
 
 #include "larch.h"
+#define LARCH_FAST_IQ 1  // the i-quants below
+#include "common/iq_tables.h"
 #include "cpu/fast_mmvq_id.inc"
 
 namespace {
@@ -259,6 +261,229 @@ void decode_q8_0(const uint8_t* w, int64_t k, float* y) {
     put8<false>(y + 24, _mm_srli_si128(hi, 8), d, zero);
   }
 }
+
+
+// GGML's i-quants. Each type's each() calls f(q, s0, s1) for every 32 weights of a block at w: q the signed bytes, s0
+// the scale of the first 16 and s1 of the rest, rounded as the reference's.
+constexpr uint32_t IQ3S_GRID[512] = {LARCH_IQ3S_GRID}, IQ3XXS_GRID[256] = {LARCH_IQ3XXS_GRID};
+constexpr uint64_t IQ2S_GRID[1024] = {LARCH_IQ2S_GRID}, IQ2XXS_GRID[256] = {LARCH_IQ2XXS_GRID};
+constexpr uint64_t IQ2XS_GRID[512] = {LARCH_IQ2XS_GRID}, IQ1S_GRID[2048] = {LARCH_IQ1S_GRID};
+
+uint32_t le32(const uint8_t* p) {
+  uint32_t v;
+  std::memcpy(&v, p, 4);
+  return v;
+}
+
+// q with byte j negated where bit j of signs is set.
+__m256i signed32(__m256i q, uint32_t signs) {
+  const __m256i at = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3,
+                                      3, 3, 3, 3);
+  const __m256i bit = _mm256_set1_epi64x(int64_t(0x8040201008040201u));
+  const __m256i b = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(int(signs)), at), bit);
+  const __m256i neg = _mm256_cmpeq_epi8(b, bit);
+  return _mm256_sub_epi8(_mm256_xor_si256(q, neg), neg);
+}
+
+// The 32 signs of an XXS type's word: four 7-bit fields, each with an eighth bit that makes its count of ones even.
+uint32_t signs_xxs(uint32_t s) {
+  const uint32_t v = (s & 0x7F) | (s << 1 & 0x7F00) | (s << 2 & 0x7F0000) | (s << 3 & 0x7F000000);
+  uint32_t p = v ^ v >> 4;  // bits 0 to 3 of each byte, then 0 and 1, then 0 alone hold its parity
+  p ^= p >> 2;
+  p ^= p >> 1;
+  return v | (p & 0x01010101) << 7;
+}
+
+// 16 bytes of 4-bit indices into kvalues_iq4nl: the low nibbles, then the high ones.
+__m256i nl32(const uint8_t* q) {
+  const __m256i table = _mm256_broadcastsi128_si256(_mm_setr_epi8(LARCH_KVALUES_IQ4NL));
+  const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q));
+  const __m256i nib = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(v, 4), v), _mm256_set1_epi8(0x0F));
+  return _mm256_shuffle_epi8(table, nib);
+}
+
+struct iq4_nl {
+  static constexpr int BYTES = 18, WEIGHTS = 32;
+  template <class F>
+  static void each(const uint8_t* w, F f) {
+    const float d = h2f(w);
+    f(nl32(w + 2), d, d);
+  }
+};
+
+struct iq4_xs {
+  static constexpr int BYTES = 136, WEIGHTS = 256;
+  template <class F>
+  static void each(const uint8_t* w, F f) {
+    const float d = h2f(w);
+    const int sh = w[2] | w[3] << 8;
+    for (int i = 0; i < 8; ++i) {
+      const float s = d * float(((w[4 + i / 2] >> 4 * (i % 2) & 0xF) | (sh >> 2 * i & 3) << 4) - 32);
+      f(nl32(w + 8 + 16 * i), s, s);
+    }
+  }
+};
+
+struct iq3_s {
+  static constexpr int BYTES = 110, WEIGHTS = 256;
+  template <class F>
+  static void each(const uint8_t* w, F f) {
+    const float d = h2f(w);
+    for (int i = 0; i < 8; ++i) {
+      const float s = d * float(1 + 2 * (w[106 + i / 2] >> 4 * (i % 2) & 0xF));
+      const uint8_t* q = w + 2 + 8 * i;
+      const uint32_t qh = w[66 + i];
+      const auto g = [&](int l) { return int(IQ3S_GRID[q[l] | (qh >> l & 1) << 8]); };
+      f(signed32(_mm256_setr_epi32(g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7)), le32(w + 74 + 4 * i)), s, s);
+    }
+  }
+};
+
+struct iq3_xxs {
+  static constexpr int BYTES = 98, WEIGHTS = 256;
+  template <class F>
+  static void each(const uint8_t* w, F f) {
+    const float d = h2f(w);
+    for (int i = 0; i < 8; ++i) {
+      const uint8_t* q = w + 2 + 8 * i;
+      const uint32_t v = le32(w + 66 + 4 * i);
+      const float s = d * (0.5f + float(v >> 28)) * 0.5f;
+      const auto g = [&](int l) { return int(IQ3XXS_GRID[q[l]]); };
+      f(signed32(_mm256_setr_epi32(g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7)), signs_xxs(v)), s, s);
+    }
+  }
+};
+
+struct iq2_s {
+  static constexpr int BYTES = 82, WEIGHTS = 256;
+  template <class F>
+  static void each(const uint8_t* w, F f) {
+    const float d = h2f(w);
+    for (int i = 0; i < 8; ++i) {
+      const uint8_t *q = w + 2 + 4 * i, qh = w[66 + i], sc = w[74 + i];
+      const auto g = [&](int l) { return int64_t(IQ2S_GRID[q[l] | (qh >> 2 * l & 3) << 8]); };
+      f(signed32(_mm256_setr_epi64x(g(0), g(1), g(2), g(3)), le32(w + 34 + 4 * i)),
+        d * (0.5f + float(sc & 0xF)) * 0.25f, d * (0.5f + float(sc >> 4)) * 0.25f);
+    }
+  }
+};
+
+struct iq2_xxs {
+  static constexpr int BYTES = 66, WEIGHTS = 256;
+  template <class F>
+  static void each(const uint8_t* w, F f) {
+    const float d = h2f(w);
+    for (int i = 0; i < 8; ++i) {
+      const uint8_t* q = w + 2 + 8 * i;
+      const uint32_t v = le32(q + 4);
+      const float s = d * (0.5f + float(v >> 28)) * 0.25f;
+      const auto g = [&](int l) { return int64_t(IQ2XXS_GRID[q[l]]); };
+      f(signed32(_mm256_setr_epi64x(g(0), g(1), g(2), g(3)), signs_xxs(v)), s, s);
+    }
+  }
+};
+
+struct iq2_xs {
+  static constexpr int BYTES = 74, WEIGHTS = 256;
+  template <class F>
+  static void each(const uint8_t* w, F f) {
+    const float d = h2f(w);
+    for (int i = 0; i < 8; ++i) {
+      const uint32_t q[2] = {le32(w + 2 + 8 * i), le32(w + 6 + 8 * i)};
+      const uint8_t sc = w[66 + i];
+      const uint32_t v = (q[0] >> 9 & 0x7F) | (q[0] >> 25) << 7 | (q[1] >> 9 & 0x7F) << 14 | (q[1] >> 25) << 21;
+      const auto g = [&](int l) { return int64_t(IQ2XS_GRID[q[l / 2] >> 16 * (l % 2) & 511]); };
+      f(signed32(_mm256_setr_epi64x(g(0), g(1), g(2), g(3)), signs_xxs(v)), d * (0.5f + float(sc & 0xF)) * 0.25f,
+        d * (0.5f + float(sc >> 4)) * 0.25f);
+    }
+  }
+};
+
+// The IQ1 types' 32 weights as 8 g + 1 or 8 g - 1 (bit l of neg: weights 8 l + [0, 8) shift down), so at an eighth of
+// their scale: g the grid points' -1, 0 and 1. Exact, as the reference's.
+__m256i ternary32(const int64_t (&g)[4], uint32_t neg) {
+  const auto one = [&](int l) { return int64_t(neg >> l & 1 ? ~uint64_t(0) : 0x0101010101010101u); };
+  __m256i v = _mm256_setr_epi64x(g[0], g[1], g[2], g[3]);
+  for (int i = 0; i < 3; ++i) v = _mm256_add_epi8(v, v);
+  return _mm256_add_epi8(v, _mm256_setr_epi64x(one(0), one(1), one(2), one(3)));
+}
+
+struct iq1_s {
+  static constexpr int BYTES = 50, WEIGHTS = 256;
+  template <class F>
+  static void each(const uint8_t* w, F f) {
+    const float d = h2f(w);
+    for (int i = 0; i < 8; ++i) {
+      const uint8_t* q = w + 2 + 4 * i;
+      const uint32_t h = uint32_t(w[34 + 2 * i] | w[35 + 2 * i] << 8);
+      const float s = d * float(2 * (h >> 12 & 7) + 1) * 0.125f;
+      const auto g = [&](int l) { return int64_t(IQ1S_GRID[q[l] | (h >> 3 * l & 7) << 8]); };
+      f(ternary32({g(0), g(1), g(2), g(3)}, h >> 15 ? 0xF : 0), s, s);
+    }
+  }
+};
+
+struct iq1_m {
+  static constexpr int BYTES = 56, WEIGHTS = 256;
+  template <class F>
+  static void each(const uint8_t* w, F f) {
+    const uint8_t db[2] = {uint8_t(w[49] >> 4 | (w[51] & 0xF0)), uint8_t(w[53] >> 4 | (w[55] & 0xF0))};
+    const float d = h2f(db);
+    for (int i = 0; i < 8; ++i) {
+      const uint8_t* q = w + 4 * i;
+      const uint32_t h = uint32_t(w[32 + 2 * i] | w[33 + 2 * i] << 8);
+      const int sc = (w[48 + i / 2 * 2] | w[49 + i / 2 * 2] << 8) >> 6 * (i % 2);
+      const auto g = [&](int l) { return int64_t(IQ1S_GRID[q[l] | (h >> 4 * l & 7) << 8]); };
+      f(ternary32({g(0), g(1), g(2), g(3)}, (h >> 3 & 1) | (h >> 6 & 2) | (h >> 9 & 4) | (h >> 12 & 8)),
+        d * float(2 * (sc & 7) + 1) * 0.125f, d * float(2 * (sc >> 3 & 7) + 1) * 0.125f);
+    }
+  }
+};
+
+template <class T>
+float dot_iq(const uint8_t* w, const float* x, int64_t k) {
+  __m256 a = _mm256_setzero_ps(), next = a;  // two chains, as dot_k4
+  for (int64_t b = 0; b < k / T::WEIGHTS; ++b, w += T::BYTES)
+    T::each(w, [&](__m256i q, float s0, float s1) {
+      const __m256 sum = dot32x2(q, x, s0, s1, a);
+      a = next, next = sum, x += 32;
+    });
+  return hsum(_mm256_add_ps(a, next));
+}
+
+template <class T>
+void decode_iq(const uint8_t* w, int64_t k, float* y) {
+  const __m256 zero = _mm256_setzero_ps();
+  for (int64_t b = 0; b < k / T::WEIGHTS; ++b, w += T::BYTES)
+    T::each(w, [&](__m256i q, float s0, float s1) {
+      const __m128i lo = _mm256_castsi256_si128(q), hi = _mm256_extracti128_si256(q, 1);
+      const __m256 v0 = _mm256_set1_ps(s0), v1 = _mm256_set1_ps(s1);
+      put8<false>(y, lo, v0, zero);
+      put8<false>(y + 8, _mm_srli_si128(lo, 8), v0, zero);
+      put8<false>(y + 16, hi, v1, zero);
+      put8<false>(y + 24, _mm_srli_si128(hi, 8), v1, zero);
+      y += 32;
+    });
+}
+
+float dot_iq4_nl(const uint8_t* w, const float* x, int64_t k) { return dot_iq<iq4_nl>(w, x, k); }
+void decode_iq4_nl(const uint8_t* w, int64_t k, float* y) { decode_iq<iq4_nl>(w, k, y); }
+float dot_iq4_xs(const uint8_t* w, const float* x, int64_t k) { return dot_iq<iq4_xs>(w, x, k); }
+void decode_iq4_xs(const uint8_t* w, int64_t k, float* y) { decode_iq<iq4_xs>(w, k, y); }
+float dot_iq3_s(const uint8_t* w, const float* x, int64_t k) { return dot_iq<iq3_s>(w, x, k); }
+void decode_iq3_s(const uint8_t* w, int64_t k, float* y) { decode_iq<iq3_s>(w, k, y); }
+float dot_iq3_xxs(const uint8_t* w, const float* x, int64_t k) { return dot_iq<iq3_xxs>(w, x, k); }
+void decode_iq3_xxs(const uint8_t* w, int64_t k, float* y) { decode_iq<iq3_xxs>(w, k, y); }
+float dot_iq2_s(const uint8_t* w, const float* x, int64_t k) { return dot_iq<iq2_s>(w, x, k); }
+void decode_iq2_s(const uint8_t* w, int64_t k, float* y) { decode_iq<iq2_s>(w, k, y); }
+float dot_iq2_xxs(const uint8_t* w, const float* x, int64_t k) { return dot_iq<iq2_xxs>(w, x, k); }
+void decode_iq2_xxs(const uint8_t* w, int64_t k, float* y) { decode_iq<iq2_xxs>(w, k, y); }
+float dot_iq2_xs(const uint8_t* w, const float* x, int64_t k) { return dot_iq<iq2_xs>(w, x, k); }
+void decode_iq2_xs(const uint8_t* w, int64_t k, float* y) { decode_iq<iq2_xs>(w, k, y); }
+float dot_iq1_s(const uint8_t* w, const float* x, int64_t k) { return dot_iq<iq1_s>(w, x, k); }
+void decode_iq1_s(const uint8_t* w, int64_t k, float* y) { decode_iq<iq1_s>(w, k, y); }
+float dot_iq1_m(const uint8_t* w, const float* x, int64_t k) { return dot_iq<iq1_m>(w, x, k); }
+void decode_iq1_m(const uint8_t* w, int64_t k, float* y) { decode_iq<iq1_m>(w, k, y); }
 
 }  // namespace
 

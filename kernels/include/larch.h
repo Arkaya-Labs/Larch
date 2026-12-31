@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define LARCH_ABI_VERSION 17
+#define LARCH_ABI_VERSION 18
 
 typedef enum {
   LARCH_OK = 0,
@@ -82,7 +82,14 @@ typedef enum {
    * fused_proj_add), which refuse them. Their ids are explicit, after the planes' 18. */
   LARCH_IQ4_NL = 19, /* 32 weights in 18 bytes: f16 d, 16 bytes of 4-bit indices into GGML's kvalues_iq4nl */
   LARCH_IQ4_XS,      /* 256 weights in 136 bytes: f16 d, 6-bit scales per 32 (scales_h, scales_l), IQ4_NL's indices */
-  LARCH_IQ3_S        /* 256 weights in 110 bytes: f16 d, 9-bit indices into GGML's iq3s_grid, signs, 4-bit scales */
+  LARCH_IQ3_S,       /* 256 weights in 110 bytes: f16 d, 9-bit indices into GGML's iq3s_grid, signs, 4-bit scales */
+  /* ABI 18, weights only, more of GGML's i-quants, taken wherever IQ3_S is; the CPU, CUDA and HIP have them. */
+  LARCH_IQ3_XXS,     /* 256 weights in 98 bytes: f16 d, 8-bit indices into iq3xxs_grid, 8 words of signs and a scale */
+  LARCH_IQ2_S,       /* 256 weights in 82 bytes: f16 d, 10-bit indices into iq2s_grid, signs, 4-bit scales per 16 */
+  LARCH_IQ2_XXS,     /* 256 weights in 66 bytes: f16 d, 8 of (4 8-bit indices into iq2xxs_grid, signs and a scale) */
+  LARCH_IQ2_XS,      /* 256 weights in 74 bytes: f16 d, 32 of (9-bit index into iq2xs_grid, 7 signs), 4-bit scales per 16 */
+  LARCH_IQ1_S,       /* 256 weights in 50 bytes: f16 d, 32 low index bytes into iq1s_grid, 8 of (high bits, scale, shift) */
+  LARCH_IQ1_M        /* 256 weights in 56 bytes: 32 low index bytes, 32 nibbles of (high bits, shift), 3-bit scales and d */
 } larch_dtype;
 
 /* larch_device_props.flags */
@@ -320,7 +327,8 @@ larch_status larch_rope_multi(larch_stream*, const larch_tensor* qk, const larch
                                 const larch_rope_multi_params* p);
 /* The decode GEMV, its own op and not gemm with alpha 1 and beta 0: out[r, n] = sum_k w[n, k] x[r, k]
  * + bias[n], reading w once for all rows; out is written, never read.
- * w_quant: [n, k] in Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q5_0, NVFP4, IQ4_NL, IQ4_XS or IQ3_S.
+ * w_quant: [n, k] in Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q5_0, NVFP4, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XXS,
+ * IQ2_XS, IQ1_S or IQ1_M.
  * x_f16: f16 [rows, k] with rows <= 16 (more rows go through dequant + gemm). bias_or_null: f32 [n] or NULL.
  * out: f16 [rows, n]; f32 only for the lm_head. On CUDA sm_86 and sm_89, one row, the rows routed to
  * larch_mmvq_verify's kernel (2 to 8 rows on sm_89, 2 to 4 on sm_86, where the route takes the format) and

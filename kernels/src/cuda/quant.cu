@@ -41,9 +41,51 @@ __device__ __forceinline__ int q3_sc(int lo, int hi, int i) {
   return ((i < 8 ? lo & 0xF : lo >> 4) | (hi >> 2 * (i / 4) & 3) << 4) - 32;
 }
 
-#if !defined(__HIP_PLATFORM_AMD__)  // HIP refuses the IQ quants (backend.cu's no_weights)
-// GGML's iq3s_grid, read through L1 (__ldg): a gather of 32 lanes serializes on constant memory.
+// GGML's i-quant grids, read through L1 (__ldg): a gather of 32 lanes serializes on constant memory. A 64-bit entry is
+// read as two words.
 __device__ const uint32_t IQ3S_GRID[512] = {LARCH_IQ3S_GRID};
+__device__ const uint32_t IQ3XXS_GRID[256] = {LARCH_IQ3XXS_GRID};
+__device__ const uint64_t IQ2XXS_GRID[256] = {LARCH_IQ2XXS_GRID};
+__device__ const uint64_t IQ2S_GRID[1024] = {LARCH_IQ2S_GRID};
+__device__ const uint64_t IQ2XS_GRID[512] = {LARCH_IQ2XS_GRID};
+__device__ const uint64_t IQ1S_GRID[2048] = {LARCH_IQ1S_GRID};
+
+// The i-quants whose weights are -1, 0 or 1, all 8 of a grid point shifted by an eighth up or down.
+template <int T>
+constexpr bool IQ1 = T == LARCH_IQ1_S || T == LARCH_IQ1_M;
+
+// The i-quants whose weights are grid points: 32-weight sub-blocks of 8 4-weight words, magnitudes with signs apart but
+// for the IQ1 types'.
+template <int T>
+constexpr bool IQ_GRID = T == LARCH_IQ3_S || T == LARCH_IQ3_XXS || T == LARCH_IQ2_S || T == LARCH_IQ2_XXS ||
+                         T == LARCH_IQ2_XS || IQ1<T>;
+// Those with a scale for each run of 16 weights, not 32.
+template <int T>
+constexpr bool IQ_TWO_RUNS = T == LARCH_IQ2_S || T == LARCH_IQ2_XS || T == LARCH_IQ1_M;
+template <int T>
+constexpr bool IS_IQ = IQ_GRID<T> || T == LARCH_IQ4_NL || T == LARCH_IQ4_XS;
+
+// The 32 signs of an XXS type's word: four 7-bit fields, each with an eighth bit that makes its count of ones even.
+__device__ __forceinline__ uint32_t signs_xxs(uint32_t s) {
+  const uint32_t v = (s & 0x7F) | (s << 1 & 0x7F00) | (s << 2 & 0x7F0000) | (s << 3 & 0x7F000000);
+  uint32_t p = v ^ v >> 4;  // bits 0 to 3 of each byte, then 0 and 1, then 0 alone hold its parity
+  p ^= p >> 2;
+  p ^= p >> 1;
+  return v | (p & 0x01010101) << 7;
+}
+
+// Four weights of an IQ1 grid word (bytes -1, 0 and 1), eight times each and biased: byte e is 128 + 8 g + 1, or - 1 where
+// neg. 120 to 137, so no byte carries into the next.
+__device__ __forceinline__ uint32_t iq1_bytes(uint32_t grid, uint32_t neg) {
+  const uint32_t v = 0x80808080 + ((grid & 0x01010101) << 3) - ((grid >> 7 & 0x01010101) << 4);  // -1 is 0xFF: 8 - 16
+  return neg ? v - 0x01010101 : v + 0x01010101;
+}
+
+// An IQ1_M block's d, whose nibbles top its four scale words (at b + 48, given as two).
+__device__ __forceinline__ float iq1m_d(uint2 sc) {
+  return __half2float(__ushort_as_half(
+      uint16_t((sc.x >> 12 & 0xF) | (sc.x >> 24 & 0xF0) | (sc.y >> 4 & 0xF00) | (sc.y >> 16 & 0xF000))));
+}
 
 // kvalues_iq4nl + 128 (1-241, a byte each), four to a word: entry i is byte i % 4 of KV4_(i / 4).
 constexpr int8_t KVALUES_IQ4NL[16] = {LARCH_KVALUES_IQ4NL};
@@ -55,8 +97,21 @@ constexpr uint32_t kv4(int w) {
 constexpr uint32_t KV4_0 = kv4(0), KV4_1 = kv4(1), KV4_2 = kv4(2), KV4_3 = kv4(3);
 
 // The biased kvalues (KV4_*) of the 8 nibbles of q, a word of IQ4 qs (byte j: element j low, j + 16 high): lo holds
-// the low nibbles' in byte order, hi the high ones'. __byte_perm selects with a selector nibble's low 3 bits, so one
-// pair of PRMTs reads entries 0-7 and the other 8-15, and bit 3 of each nibble picks between them.
+// the low nibbles' in byte order, hi the high ones'.
+#if defined(__HIP_PLATFORM_AMD__)
+// V_PERM_B32 takes a selector byte a result byte: 0-3 from its second operand, 4-7 from its first. One reads entries
+// 0-7, one 8-15, and bit 3 of each nibble picks between them (V_BFI_B32).
+__device__ __forceinline__ uint32_t kv4_at(uint32_t nib) {
+  const uint32_t sel = nib & 0x07070707, up = (nib >> 3 & 0x01010101) * 0xFF;
+  return (__builtin_amdgcn_perm(KV4_3, KV4_2, sel) & up) | (__builtin_amdgcn_perm(KV4_1, KV4_0, sel) & ~up);
+}
+__device__ __forceinline__ void iq4_bytes(uint32_t q, uint32_t& lo, uint32_t& hi) {
+  lo = kv4_at(q & 0x0F0F0F0F);
+  hi = kv4_at(q >> 4 & 0x0F0F0F0F);
+}
+#else
+// __byte_perm selects with a selector nibble's low 3 bits, so one pair of PRMTs reads entries 0-7 and the other 8-15,
+// and bit 3 of each nibble picks between them.
 __device__ __forceinline__ void iq4_bytes(uint32_t q, uint32_t& lo, uint32_t& hi) {
   const uint32_t pick = 0x32103210 | (q & 0x88888888) >> 1;
   uint32_t t[2];
@@ -81,6 +136,12 @@ __device__ __forceinline__ uint2 ld8(const uint8_t* p, bool a8) {
   return {uint32_t(__ldg(h)) | uint32_t(__ldg(h + 1)) << 16, uint32_t(__ldg(h + 2)) | uint32_t(__ldg(h + 3)) << 16};
 }
 
+// 4 bytes at a 2-byte aligned p.
+__device__ __forceinline__ uint32_t ld4(const uint8_t* p) {
+  const uint16_t* h = reinterpret_cast<const uint16_t*>(p);
+  return uint32_t(__ldg(h)) | uint32_t(__ldg(h + 1)) << 16;
+}
+
 // Byte e of an 8-byte load: a register pick, as every caller's e is constant once its loop unrolls.
 __device__ __forceinline__ int byte8(const uint2& v, int e) { return int((e < 4 ? v.x : v.y) >> 8 * (e % 4) & 0xFF); }
 
@@ -90,6 +151,9 @@ __device__ __forceinline__ int byte8(const uint2& v, int e) { return int((e < 4 
 // blocks (144 and 176 bytes) keep; the other quants' blocks (Q3_K's 110) are only ever 2-byte aligned.
 template <int T>
 __device__ __forceinline__ void decode8(const uint8_t* row, int64_t c, int n, bool a8, float (&w)[8]) {
+#if defined(__HIP_PLATFORM_AMD__)
+#pragma clang fp contract(off)  // HIP's __fsub_rn is a plain subtraction, which would fuse with the product before it
+#endif
   if constexpr (T == LARCH_F32 || T == LARCH_F16) {  // embed's plain tables, a few rows: one load each
 #pragma unroll
     for (int e = 0; e < 8; ++e)
@@ -147,7 +211,6 @@ __device__ __forceinline__ void decode8(const uint8_t* row, int64_t c, int n, bo
 #pragma unroll
     for (int e = 0; e < 8; ++e)
       w[e] = dl * float((byte8(q, e) >> 2 * u & 3) - (byte8(hm, e) >> (4 * n + u) & 1 ? 0 : 4));
-#if !defined(__HIP_PLATFORM_AMD__)
   } else if constexpr (T == LARCH_IQ4_NL || T == LARCH_IQ4_XS) {
     // IQ4_NL: d, then Q4_0's 16 bytes of nibbles, each an index into kvalues_iq4nl. IQ4_XS: d, scales_h, scales_l[4],
     // then 8 sub-blocks of IQ4_NL's 16 bytes, sub-block i at d (ls - 32), ls = nibble i of scales_l | bits 2 i of
@@ -183,7 +246,65 @@ __device__ __forceinline__ void decode8(const uint8_t* row, int64_t c, int n, bo
         w[4 * g + e] = sb >> (4 * g + e) & 1 ? -v : v;
       }
     }
-#endif
+  } else if constexpr (IQ1<T>) {
+    // The 8 weights l of sub-block i, one grid point. IQ1_S: d, 32 index bytes, 8 words of 3 more bits an index, a scale
+    // and a shift; IQ1_M: 32 index bytes, 32 nibbles of 3 more bits and a shift, 4 words of scales and d (iq1m_d).
+    constexpr bool m = T == LARCH_IQ1_M;
+    const uint8_t* b = row + c / 256 * (m ? 56 : 50);
+    const int i = int(c % 256) / 32, l = int(c % 32) / 8;
+    int at, neg, sc;
+    float d;
+    if constexpr (m) {
+      const uint2 s = ld8(b + 48, false);
+      const int h = b[32 + 2 * i + l / 2] >> 4 * (l % 2);
+      at = b[4 * i + l] | (h & 7) << 8, neg = h >> 3 & 1;
+      sc = (i < 4 ? s.x : s.y) >> (16 * (i / 2 % 2) + 6 * (i % 2) + 3 * (l / 2)) & 7;
+      d = iq1m_d(s);
+    } else {
+      const int h = b[34 + 2 * i] | b[35 + 2 * i] << 8;
+      at = b[2 + 4 * i + l] | (h >> 3 * l & 7) << 8, neg = h >> 15, sc = h >> 12 & 7;
+      d = ld_half(b);
+    }
+    const uint32_t* e = reinterpret_cast<const uint32_t*>(IQ1S_GRID + at);
+    const uint32_t v[2] = {iq1_bytes(__ldg(e), neg), iq1_bytes(__ldg(e + 1), neg)};
+    const float s = d * float(2 * sc + 1) * 0.125f;  // exact, and so is each weight
+#pragma unroll
+    for (int j = 0; j < 8; ++j) w[j] = s * float(int(v[j / 4] >> 8 * (j % 4) & 0xFF) - 128);
+  } else if constexpr (IQ_GRID<T>) {
+    // The 8 weights l of sub-block i, negated by the bits of sb. IQ3_XXS: d, 64 indices, 8 words of signs (signs_xxs)
+    // and a scale nibble (the top one), two 4-weight grid entries; IQ2_XXS: d, then 8 times 4 indices and such a word, an
+    // 8-weight entry; IQ2_S: d, 32 indices, 32 sign bytes, the indices' bits 8 and 9, a scale nibble per 16 weights;
+    // IQ2_XS: d, 32 words of an index (9 bits) and signs (7), IQ2_S's scales.
+    constexpr bool xxs3 = T == LARCH_IQ3_XXS, s2 = T == LARCH_IQ2_S, xs2 = T == LARCH_IQ2_XS;
+    const uint8_t* b = row + c / 256 * (xxs3 ? 98 : s2 ? 82 : xs2 ? 74 : 66);
+    const int i = int(c % 256) / 32, l = int(c % 32) / 8;
+    uint32_t g[2];
+    int nib, sb;
+    if constexpr (s2) {
+      const uint32_t* e = reinterpret_cast<const uint32_t*>(IQ2S_GRID + (b[2 + 4 * i + l] | (b[66 + i] >> 2 * l & 3) << 8));
+      g[0] = __ldg(e), g[1] = __ldg(e + 1);
+      sb = b[34 + 4 * i + l], nib = b[74 + i] >> 4 * (l / 2) & 0xF;
+    } else if constexpr (xs2) {
+      const uint32_t q = __ldg(reinterpret_cast<const uint16_t*>(b + 2 + 8 * i + 2 * l));
+      const uint32_t* e = reinterpret_cast<const uint32_t*>(IQ2XS_GRID + (q & 511));
+      g[0] = __ldg(e), g[1] = __ldg(e + 1);
+      sb = signs_xxs(q >> 9) & 0xFF, nib = b[66 + i] >> 4 * (l / 2) & 0xF;
+    } else {
+      const uint32_t v = ld4(b + (xxs3 ? 66 + 4 * i : 6 + 8 * i));
+      sb = signs_xxs(v) >> 8 * l & 0xFF, nib = v >> 28;
+      if constexpr (xxs3) {
+        g[0] = __ldg(IQ3XXS_GRID + b[2 + 8 * i + 2 * l]), g[1] = __ldg(IQ3XXS_GRID + b[3 + 8 * i + 2 * l]);
+      } else {
+        const uint32_t* e = reinterpret_cast<const uint32_t*>(IQ2XXS_GRID + b[2 + 8 * i + l]);
+        g[0] = __ldg(e), g[1] = __ldg(e + 1);
+      }
+    }
+    const float db = ld_half(b) * (0.5f + float(nib)) * (xxs3 ? 0.5f : 0.25f);  // exact, as the CPU's
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const float v = db * float(g[e / 4] >> 8 * (e % 4) & 0xFF);
+      w[e] = sb >> e & 1 ? -v : v;
+    }
   } else {  // Q6_K: 128 low-nibble bytes, 64 high-bit bytes, 16 int8 scales, d; two halves of 128
     static_assert(T == LARCH_Q6_K);
     const uint8_t* b = row + c / 256 * 210;
@@ -212,12 +333,11 @@ __device__ __forceinline__ void store8(float* out, const float (&w)[8]) {
   reinterpret_cast<float4*>(out)[1] = make_float4(w[4], w[5], w[6], w[7]);
 }
 
-// Calls f with t as a compile-time dtype: the seven quant formats, the three IQ quants, f16 and f32, and Q2_K where Q2
+// Calls f with t as a compile-time dtype: the seven quant formats, the IQ quants, f16 and f32, and Q2_K where Q2
 // (the ops with Q2_K kernels: embed, dequant and mmvq_id); another op answers a Q2_K call UNSUPPORTED.
 template <bool Q2 = false, class F>
 static void with_dtype(larch_dtype t, F&& f) {
   switch (t) {
-#if !defined(__HIP_PLATFORM_AMD__)  // HIP refuses Q3_K, Q2_K and the IQ quants (backend.cu's no_weights)
     case LARCH_Q3_K: return f(std::integral_constant<int, LARCH_Q3_K>());
     case LARCH_Q2_K:
       if constexpr (Q2) return f(std::integral_constant<int, LARCH_Q2_K>());
@@ -225,7 +345,12 @@ static void with_dtype(larch_dtype t, F&& f) {
     case LARCH_IQ4_NL: return f(std::integral_constant<int, LARCH_IQ4_NL>());
     case LARCH_IQ4_XS: return f(std::integral_constant<int, LARCH_IQ4_XS>());
     case LARCH_IQ3_S: return f(std::integral_constant<int, LARCH_IQ3_S>());
-#endif
+    case LARCH_IQ3_XXS: return f(std::integral_constant<int, LARCH_IQ3_XXS>());
+    case LARCH_IQ2_S: return f(std::integral_constant<int, LARCH_IQ2_S>());
+    case LARCH_IQ2_XXS: return f(std::integral_constant<int, LARCH_IQ2_XXS>());
+    case LARCH_IQ2_XS: return f(std::integral_constant<int, LARCH_IQ2_XS>());
+    case LARCH_IQ1_S: return f(std::integral_constant<int, LARCH_IQ1_S>());
+    case LARCH_IQ1_M: return f(std::integral_constant<int, LARCH_IQ1_M>());
     case LARCH_Q4_K: return f(std::integral_constant<int, LARCH_Q4_K>());
     case LARCH_Q5_K: return f(std::integral_constant<int, LARCH_Q5_K>());
     case LARCH_Q6_K: return f(std::integral_constant<int, LARCH_Q6_K>());
@@ -391,6 +516,18 @@ __device__ __forceinline__ void nib4(uint32_t v, uint32_t mask, float (&f)[4]) {
   f[2] = lo.y;
   f[3] = hi.y;
 }
+#endif
+
+// Bytes 0-3 of v as f32 over BYTE_UP: nib4's pairs on CUDA, V_CVT_F32_UBYTE on HIP, which takes one instruction a byte.
+#if defined(__HIP_PLATFORM_AMD__)
+constexpr float BYTE_UP = 1.0f;
+__device__ __forceinline__ void bytes4(uint32_t v, float (&f)[4]) {
+#pragma unroll
+  for (int e = 0; e < 4; ++e) f[e] = byte_f(v, e);
+}
+#else
+constexpr float BYTE_UP = 0x1p24f;
+__device__ __forceinline__ void bytes4(uint32_t v, float (&f)[4]) { nib4(v, 0x00FF00FF, f); }
 #endif
 
 // d sc and dmin m of the sub-block run r of lane u decodes, from its Q4_K/Q5_K block's 16-byte header h:
@@ -672,19 +809,18 @@ struct unit<LARCH_Q5_0> {
   }
 };
 
-#if !defined(__HIP_PLATFORM_AMD__)
 // Piece p (weights 8 (p & 1) + 16 (p >> 1) + [0, 8)) of a 32-weight IQ4 run, its 16 qs bytes q laid out as an IQ4_NL
-// block's, at scale s: s kv rounded once, as the CPU's s * float(kv), by fmaf of s 2^24 and the biased entry's field
-// 2^-24 (the exact s (kv + 128)) less 128 s (exact).
+// block's, at scale s: s kv rounded once, as the CPU's s * float(kv), by fmaf of s BYTE_UP and the biased entry over
+// BYTE_UP (the exact s (kv + 128)) less 128 s (exact).
 __device__ __forceinline__ void iq4_piece(const uint4& q, float s, int p, float (&w)[8]) {
 #pragma unroll
   for (int i = 0; i < 2; ++i) {
     uint32_t lo, hi;
     iq4_bytes(word(q, 2 * (p & 1) + i), lo, hi);
     float f[4];
-    nib4(p >> 1 ? hi : lo, 0x00FF00FF, f);
+    bytes4(p >> 1 ? hi : lo, f);
 #pragma unroll
-    for (int e = 0; e < 4; ++e) w[4 * i + e] = fmaf(s * 0x1p24f, f[e], -128 * s);
+    for (int e = 0; e < 4; ++e) w[4 * i + e] = fmaf(s * BYTE_UP, f[e], -128 * s);
   }
 }
 
@@ -728,16 +864,32 @@ struct unit<LARCH_IQ4_XS> {
   __device__ void piece(int p, int u, float (&w)[8]) const { iq4_piece(q, scale(u), p, w); }
 };
 
-// Weights 4 g + [0, 4) of an IQ3_S sub-block from its grid entry and sign bits t (bit e: weight 4 g + e): a times
-// each magnitude 2^-24 with its sign, an f16 subnormal field that widens exactly, two a word; a = db 2^24, so each
-// product is the exact +-db g rounded once, as the CPU's (db g) (+-1).
-__device__ __forceinline__ void iq3_quad(uint32_t grid, uint32_t t, float a, float* w) {
+// Weights 4 g + [0, 4) of a grid i-quant's sub-block from its grid entry and sign bits t (bit e: weight 4 g + e), at
+// scale db = a / BYTE_UP: each the exact +-db g rounded once, as the CPU's (db g) (+-1). CUDA's magnitudes 2^-24 carry
+// their signs as f16 subnormal fields that widen exactly, two a word.
+__device__ __forceinline__ void iq_quad(uint32_t grid, uint32_t t, float a, float* w) {
+#if defined(__HIP_PLATFORM_AMD__)
+#pragma unroll
+  for (int e = 0; e < 4; ++e) {
+    const float g = byte_f(grid, e);
+    w[e] = a * (t >> e & 1 ? -g : g);
+  }
+#else
   const float2 lo = h2f((grid & 0x00FF00FF) | (t & 1) << 15 | (t & 4) << 29),
                hi = h2f((grid >> 8 & 0x00FF00FF) | (t & 2) << 14 | (t & 8) << 28);
   w[0] = a * lo.x;
   w[1] = a * hi.x;
   w[2] = a * lo.y;
   w[3] = a * hi.y;
+#endif
+}
+
+// Piece p of a grid i-quant's unit, weights 8 p + [0, 8): grid entries 2 p and 2 p + 1 of run p >> 1.
+template <class U>
+__device__ __forceinline__ void iq_piece(const U& un, int p, int u, float (&w)[8]) {
+  const float a = un.scale(u, p >> 1);
+#pragma unroll
+  for (int i = 0; i < 2; ++i) iq_quad(un.grid(2 * p + i), un.signs >> 4 * (2 * p + i), a, w + 4 * i);
 }
 
 // Lane u: sub-block i = u % 8 of block u / 8 (decode8's layout): its 8 qs bytes, qh byte, 32 sign bits and the scale
@@ -763,19 +915,177 @@ struct unit<LARCH_IQ3_S> {
     qh = b[66 + i];
     sc = b[106 + i / 2];
   }
-  // The CPU's db = d (1 + 2 nibble), times iq3_quad's 2^24.
-  __device__ float scale(int u) const { return __half2float(d) * float(1 + 2 * (sc >> 4 * (u % 2) & 0xF)) * 0x1p24f; }
+  // The CPU's db = d (1 + 2 nibble), times iq_quad's BYTE_UP.
+  __device__ float scale(int u, int) const {
+    return __half2float(d) * float(1 + 2 * (sc >> 4 * (u % 2) & 0xF)) * BYTE_UP;
+  }
   // iq3s_grid's entry for grid index g (0-7) of the sub-block.
   __device__ uint32_t grid(int g) const {
     return __ldg(IQ3S_GRID + (((g < 4 ? qs.x : qs.y) >> 8 * (g % 4) & 0xFF) | (qh >> g & 1u) << 8));
   }
-  __device__ void piece(int p, int u, float (&w)[8]) const {  // weights 8 p + [0, 8): grid entries 2 p and 2 p + 1
-    const float a = scale(u);
-#pragma unroll
-    for (int i = 0; i < 2; ++i) iq3_quad(grid(2 * p + i), signs >> 4 * (2 * p + i), a, w + 4 * i);
+  __device__ void piece(int p, int u, float (&w)[8]) const { iq_piece(*this, p, u, w); }
+};
+
+// The XXS types' lane u: sub-block u % 8 of block u / 8 (decode8's layouts), its indices and its word of signs and scale.
+template <int T>
+struct unit_xxs {
+  static constexpr int HI = 16, P = 4;
+  uint32_t signs;
+  uint8_t nib;
+  __half d;
+
+  __device__ static int k(int u) { return u * 32; }
+  __device__ void take(const uint8_t* b, uint32_t v) {
+    d = *reinterpret_cast<const __half*>(b);
+    signs = signs_xxs(v);
+    nib = uint8_t(v >> 28);
+  }
+  // The CPU's db = d (0.5 + nibble) / 2 (IQ2_XXS / 4), exact, times iq_quad's BYTE_UP.
+  __device__ float scale(int, int) const {
+    return __half2float(d) * (0.5f + float(nib)) * ((T == LARCH_IQ3_XXS ? 0.5f : 0.25f) * BYTE_UP);
   }
 };
-#endif
+
+// qs by ld8_win, whose reads end by byte 71 of the 98-byte block.
+template <>
+struct unit<LARCH_IQ3_XXS> : unit_xxs<LARCH_IQ3_XXS> {
+  uint2 qs;
+  __device__ void load(const uint8_t* row, int u, bool) {
+    const uint8_t* b = row + int64_t(u / 8) * 98;
+    qs = ld8_win(b + 2 + 8 * (u % 8));
+    take(b, ld4(b + 66 + 4 * (u % 8)));
+  }
+  __device__ uint32_t grid(int g) const { return __ldg(IQ3XXS_GRID + byte8(qs, g)); }
+  __device__ void piece(int p, int u, float (&w)[8]) const { iq_piece(*this, p, u, w); }
+};
+
+// 2-byte loads: ld8_win would read past the last sub-block's bytes, which end the block.
+template <>
+struct unit<LARCH_IQ2_XXS> : unit_xxs<LARCH_IQ2_XXS> {
+  uint32_t qs;
+  __device__ void load(const uint8_t* row, int u, bool) {
+    const uint8_t* b = row + int64_t(u / 8) * 66;
+    qs = ld4(b + 2 + 8 * (u % 8));
+    take(b, ld4(b + 6 + 8 * (u % 8)));
+  }
+  __device__ uint32_t grid(int g) const {  // half g % 2 of the 8-weight entry g / 2
+    return __ldg(reinterpret_cast<const uint32_t*>(IQ2XXS_GRID + (qs >> 8 * (g / 2) & 0xFF)) + g % 2);
+  }
+  __device__ void piece(int p, int u, float (&w)[8]) const { iq_piece(*this, p, u, w); }
+};
+
+// Lane u: sub-block u % 8 of block u / 8 (decode8's layout), whose two runs of 16 have a scale nibble each.
+template <>
+struct unit<LARCH_IQ2_S> {
+  static constexpr int HI = 16, P = 4;
+  uint32_t qs, signs;
+  uint8_t qh, sc;
+  __half d;
+
+  __device__ static int k(int u) { return u * 32; }
+  __device__ void load(const uint8_t* row, int u, bool) {
+    const uint8_t* b = row + int64_t(u / 8) * 82;
+    const int i = u % 8;
+    d = *reinterpret_cast<const __half*>(b);
+    qs = ld4(b + 2 + 4 * i);
+    signs = ld4(b + 34 + 4 * i);
+    qh = b[66 + i];
+    sc = b[74 + i];
+  }
+  // The CPU's db = d (0.5 + nibble) / 4 of run r, exact, times iq_quad's BYTE_UP.
+  __device__ float scale(int, int r) const {
+    return __half2float(d) * (0.5f + float(sc >> 4 * r & 0xF)) * (0.25f * BYTE_UP);
+  }
+  __device__ uint32_t grid(int g) const {  // half g % 2 of the 8-weight entry g / 2
+    const uint32_t at = (qs >> 8 * (g / 2) & 0xFF) | (qh >> g / 2 * 2 & 3u) << 8;
+    return __ldg(reinterpret_cast<const uint32_t*>(IQ2S_GRID + at) + g % 2);
+  }
+  __device__ void piece(int p, int u, float (&w)[8]) const { iq_piece(*this, p, u, w); }
+};
+
+// As IQ2_S's, its indices and signs in one word each 8 weights. qs by ld8_win, whose reads end by byte 71 of the 74-byte
+// block.
+template <>
+struct unit<LARCH_IQ2_XS> {
+  static constexpr int HI = 16, P = 4;
+  uint2 qs;
+  uint32_t signs;
+  uint8_t sc;
+  __half d;
+
+  __device__ static int k(int u) { return u * 32; }
+  __device__ void load(const uint8_t* row, int u, bool) {
+    const uint8_t* b = row + int64_t(u / 8) * 74;
+    const int i = u % 8;
+    d = *reinterpret_cast<const __half*>(b);
+    qs = ld8_win(b + 2 + 8 * i);
+    signs = signs_xxs((qs.x >> 9 & 0x7F) | qs.x >> 25 << 7 | (qs.y >> 9 & 0x7F) << 14 | qs.y >> 25 << 21);
+    sc = b[66 + i];
+  }
+  __device__ float scale(int, int r) const {
+    return __half2float(d) * (0.5f + float(sc >> 4 * r & 0xF)) * (0.25f * BYTE_UP);
+  }
+  __device__ uint32_t grid(int g) const {  // half g % 2 of the 8-weight entry g / 2
+    const uint32_t at = (g < 4 ? qs.x : qs.y) >> 16 * (g / 2 % 2) & 511;
+    return __ldg(reinterpret_cast<const uint32_t*>(IQ2XS_GRID + at) + g % 2);
+  }
+  __device__ void piece(int p, int u, float (&w)[8]) const { iq_piece(*this, p, u, w); }
+};
+
+// The IQ1 types' lane u: sub-block u % 8 of block u / 8 (decode8's layouts). grid() gives biased words (iq1_bytes), which
+// piece takes as iq4_piece its kvalues: every weight is exact.
+template <int T>
+struct unit_iq1 {
+  static constexpr int HI = 16, P = 4;
+  uint32_t qs;
+  uint16_t qh, sc;  // sc: run r's 3-bit scale at bit 3 r (IQ1_S: one, at bit 0)
+  float d;
+
+  __device__ static int k(int u) { return u * 32; }
+  // An eighth of the CPU's dl = d (2 s + 1).
+  __device__ float scale(int, int r) const {
+    return d * float(2 * (sc >> (T == LARCH_IQ1_M ? 3 * r : 0) & 7) + 1) * 0.125f;
+  }
+  __device__ uint32_t grid(int g) const {  // half g % 2 of the 8-weight entry l
+    const int l = g / 2, up = T == LARCH_IQ1_M ? qh >> 4 * l : qh >> 3 * l, neg = T == LARCH_IQ1_M ? up >> 3 & 1 : qh >> 15;
+    const uint32_t at = (qs >> 8 * l & 0xFF) | (up & 7) << 8;
+    return iq1_bytes(__ldg(reinterpret_cast<const uint32_t*>(IQ1S_GRID + at) + g % 2), neg);
+  }
+  __device__ void piece(int p, int u, float (&w)[8]) const {
+    const float a = scale(u, p >> 1);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      float f[4];
+      bytes4(grid(2 * p + i), f);
+#pragma unroll
+      for (int e = 0; e < 4; ++e) w[4 * i + e] = fmaf(a * BYTE_UP, f[e], -128 * a);
+    }
+  }
+};
+
+template <>
+struct unit<LARCH_IQ1_S> : unit_iq1<LARCH_IQ1_S> {
+  __device__ void load(const uint8_t* row, int u, bool) {
+    const uint8_t* b = row + int64_t(u / 8) * 50;
+    d = ld_half(b);
+    qs = ld4(b + 2 + 4 * (u % 8));
+    qh = __ldg(reinterpret_cast<const uint16_t*>(b + 34 + 2 * (u % 8)));
+    sc = qh >> 12;
+  }
+};
+
+template <>
+struct unit<LARCH_IQ1_M> : unit_iq1<LARCH_IQ1_M> {
+  __device__ void load(const uint8_t* row, int u, bool) {
+    const uint8_t* b = row + int64_t(u / 8) * 56;
+    const int i = u % 8;
+    const uint2 s = ld8(b + 48, false);
+    d = iq1m_d(s);
+    qs = ld4(b + 4 * i);
+    qh = __ldg(reinterpret_cast<const uint16_t*>(b + 32 + 2 * i));
+    sc = uint16_t((i < 4 ? s.x : s.y) >> (16 * (i / 2 % 2) + 6 * (i % 2)) & 0x3F);
+  }
+};
 
 // One-row mmvq_k's and mmvq_rows_k's decoder: unit<T>::piece's f32 values, bit for bit, in fewer instructions a weight
 // (HIP, multi-row mmvq_k and quant_gemm_k keep piece: quant_gemm_k's piece<true> Q4_K rounds twice, one fmaf once).
@@ -948,17 +1258,17 @@ struct fast<LARCH_Q5_0> {
 
 // The IQ4 quants' fast<T>: iq4_piece's values, the unit's 8 lookups done once.
 struct iq4_fast {
-  float a, b;     // s 2^24 and -128 s
+  float a, b;     // s BYTE_UP and -128 s
   uint32_t v[8];  // the biased kvalues, v[i] of elements 4 i + [0, 4) and v[4 + i] of 16 + 4 i + [0, 4)
   __device__ void take(const uint4& q, float s) {
-    a = s * 0x1p24f;
+    a = s * BYTE_UP;
     b = -128 * s;
 #pragma unroll
     for (int i = 0; i < 4; ++i) iq4_bytes(word(q, i), v[i], v[4 + i]);
   }
   __device__ void quad(int p, int i, float* w) const {
     float f[4];
-    nib4(v[4 * (p >> 1) + 2 * (p & 1) + i], 0x00FF00FF, f);
+    bytes4(v[4 * (p >> 1) + 2 * (p & 1) + i], f);
 #pragma unroll
     for (int e = 0; e < 4; ++e) w[e] = fmaf(a, f[e], b);
   }
@@ -974,19 +1284,55 @@ struct fast<LARCH_IQ4_XS> : iq4_fast {
   __device__ void set(const unit<LARCH_IQ4_XS>& un, int u) { take(un.q, un.scale(u)); }
 };
 
-// unit<IQ3_S>::piece's values, the 8 grid entries gathered once.
-template <>
-struct fast<LARCH_IQ3_S> {
-  float a;
+// The grid i-quants' fast<T>: unit<T>::piece's values, the 8 grid entries gathered once.
+template <int T>
+struct iq_grid_fast {
+  float a[2];  // run r's scale: one value but where IQ_TWO_RUNS
   uint32_t signs, grid[8];
-  __device__ void set(const unit<LARCH_IQ3_S>& un, int u) {
-    a = un.scale(u);
+  __device__ void set(const unit<T>& un, int u) {
+    a[0] = un.scale(u, 0);
+    a[1] = IQ_TWO_RUNS<T> ? un.scale(u, 1) : a[0];
     signs = un.signs;
 #pragma unroll
     for (int g = 0; g < 8; ++g) grid[g] = un.grid(g);
   }
-  __device__ void quad(int p, int i, float* w) const { iq3_quad(grid[2 * p + i], signs >> 4 * (2 * p + i), a, w); }
+  __device__ void quad(int p, int i, float* w) const {
+    iq_quad(grid[2 * p + i], signs >> 4 * (2 * p + i), a[IQ_TWO_RUNS<T> ? p >> 1 : 0], w);
+  }
 };
+template <>
+struct fast<LARCH_IQ3_S> : iq_grid_fast<LARCH_IQ3_S> {};
+template <>
+struct fast<LARCH_IQ3_XXS> : iq_grid_fast<LARCH_IQ3_XXS> {};
+template <>
+struct fast<LARCH_IQ2_S> : iq_grid_fast<LARCH_IQ2_S> {};
+template <>
+struct fast<LARCH_IQ2_XXS> : iq_grid_fast<LARCH_IQ2_XXS> {};
+template <>
+struct fast<LARCH_IQ2_XS> : iq_grid_fast<LARCH_IQ2_XS> {};
+
+template <int T>
+struct iq1_fast {
+  float a[2];     // run r's scale(), an eighth of the CPU's
+  uint32_t v[8];  // the biased words of weights 4 g + [0, 4)
+  __device__ void set(const unit<T>& un, int u) {
+    a[0] = un.scale(u, 0);
+    a[1] = IQ_TWO_RUNS<T> ? un.scale(u, 1) : a[0];
+#pragma unroll
+    for (int g = 0; g < 8; ++g) v[g] = un.grid(g);
+  }
+  __device__ void quad(int p, int i, float* w) const {
+    const float s = a[IQ_TWO_RUNS<T> ? p >> 1 : 0];
+    float f[4];
+    bytes4(v[2 * p + i], f);
+#pragma unroll
+    for (int e = 0; e < 4; ++e) w[e] = fmaf(s * BYTE_UP, f[e], -128 * s);
+  }
+};
+template <>
+struct fast<LARCH_IQ1_S> : iq1_fast<LARCH_IQ1_S> {};
+template <>
+struct fast<LARCH_IQ1_M> : iq1_fast<LARCH_IQ1_M> {};
 
 // S = the sum of a 16-weight run's q x' products: pairs (q of word wi's bytes 0 and 2, then 1 and 3, wi = 0..3, each
 // against x' word 2 wi + (0, 1) of xw, mmvq_h2_prep_k's (x0, x2, x1, x3) order) in 8 HFMA2 into one half2 from 0, then
@@ -1142,14 +1488,14 @@ constexpr bool KEEPS_ALIGN = T == LARCH_Q4_K || T == LARCH_Q5_K || T == LARCH_IQ
 // shows multi-row decode in the serving bench. Q3_K takes Q6_K's CW (its unit holds as many words), untuned; on
 // sm_120 every Q3_K row routes to mmvq_rows_k (mmvq_route), so its mmvq_k at 2-16 rows runs on sm_86/89 past
 // arch::mmvq_rows_up_to only, spilling 12-470 B at rows 7-16 (nvcc 13.3): tune it with the other formats there.
-// ponytail: the IQ quants by analogy, untuned: IQ4_NL Q4_0's shape, IQ4_XS Q4_K's, IQ3_S Q3_K's (its fast<T> holds
-// as many words); they route like Q3_K. Tune them when an Unsloth UD model's dense mmvq shows in the serving bench.
+// ponytail: the IQ quants by analogy, untuned: IQ4_NL Q4_0's shape, IQ4_XS Q4_K's, the grid ones Q3_K's (their fast<T>
+// holds as many words); they route like Q3_K. Tune them when an Unsloth UD model's dense mmvq shows in the serving bench.
 template <int T>
 constexpr bool MMVQ_B32 = T == LARCH_Q8_0 || T == LARCH_Q4_0 || T == LARCH_Q5_0 || T == LARCH_IQ4_NL;  // 32-weight
 template <int T, int R>
 constexpr int MMVQ_CW =
     MMVQ_B32<T> ? (R <= 2 ? 1 : R <= 12 ? 2 : 4)
-                : R == 1 || R >= (T == LARCH_Q6_K || T == LARCH_Q3_K || T == LARCH_IQ3_S ? 7 : 4) ? 4 : 2;
+                : R == 1 || R >= (T == LARCH_Q6_K || T == LARCH_Q3_K || IQ_GRID<T> ? 7 : 4) ? 4 : 2;
 template <int T, int R>
 constexpr int MMVQ_KS = R == 1 || (MMVQ_B32<T> && R <= 6) ? 2 : 1;
 
@@ -1161,7 +1507,7 @@ constexpr bool H2_IMAGE = arch::mmvq_h2_arch(IMAGE / 10);
 // mmvq for T with R rows of x: a block of warps, each CW consecutive columns over a 1 / KS share of k (KS 0:
 // split, the raised KS of a small-n launch), summed through shared memory. w16 and x16 say w's blocks and x's
 // rows are 16-byte aligned (w16 only read where KEEPS_ALIGN: Q6_K's, Q8_0's, Q4_0's and Q5_0's blocks, 210, 34,
-// 18 and 22 bytes, never are; Q3_K's and IQ3_S's 110 and IQ4_NL's 18 neither). H2 (Q4_K, Q6_K and Q3_K at R 1,
+// 18 and 22 bytes, never are; Q3_K's 110, IQ4_NL's 18 and the grid i-quants' neither). H2 (Q4_K, Q6_K and Q3_K at R 1,
 // sm_86/89): x is mmvq_h2_prep_k's x', meta its run sums.
 template <int T, int R, int KS, bool H2 = false>
 __global__ void __launch_bounds__(MMVQ_THREADS)
@@ -1371,7 +1717,7 @@ constexpr bool PAIR_DOT =
     false;
 #else
     T == LARCH_Q4_K || T == LARCH_Q5_K || T == LARCH_Q6_K || T == LARCH_Q3_K || T == LARCH_Q8_0 || T == LARCH_Q4_0 ||
-    T == LARCH_Q5_0 || T == LARCH_IQ4_NL || T == LARCH_IQ4_XS || T == LARCH_IQ3_S;
+    T == LARCH_Q5_0 || IS_IQ<T>;
 #endif
 
 // A (row, slot) pair's dot of expert row w with x row x by a group of G lanes (gl: the lane's place in it), on
@@ -1684,13 +2030,13 @@ __device__ __forceinline__ void warp_sums(float (&v)[M], int lane) {
 // The shape table's column for T: the formats from Q4_K in dtype order, then Q3_K; the IQ quants take their analogue's
 // (MMVQ_CW's ponytail).
 template <int T>
-constexpr int MMVQ_COL = T == LARCH_Q3_K || T == LARCH_IQ3_S ? 6
-                         : T == LARCH_IQ4_XS                 ? 0
-                         : T == LARCH_IQ4_NL                 ? 4
-                                                             : T - LARCH_Q4_K;
+constexpr int MMVQ_COL = T == LARCH_Q3_K || IQ_GRID<T> ? 6
+                         : T == LARCH_IQ4_XS         ? 0
+                         : T == LARCH_IQ4_NL         ? 4
+                                                     : T - LARCH_Q4_K;
 // The formats mmvq_route sends every row of to mmvq_rows_k (within arch::mmvq_rows_up_to), outside MMVQ_ROUTE's table.
 template <int T>
-constexpr bool MMVQ_ALL_ROWS = T == LARCH_Q3_K || T == LARCH_IQ4_NL || T == LARCH_IQ4_XS || T == LARCH_IQ3_S;
+constexpr bool MMVQ_ALL_ROWS = T == LARCH_Q3_K || IS_IQ<T>;
 
 __host__ __device__ constexpr int pow2_at_least(int n) { return n <= 1 ? 1 : 2 * pow2_at_least((n + 1) / 2); }
 
@@ -3007,7 +3353,7 @@ larch_status fused_moe_down(larch_stream* vs, const larch_tensor* down_w, const 
         with_dtype(sw.dtype, [&](auto ts) {
           constexpr int TS = decltype(ts)::value;
           // ponytail: no IQ shared down (make_proj's rule; ~60 more kernels to build): add it when a GGUF ships one.
-          if constexpr (TS == LARCH_IQ4_NL || TS == LARCH_IQ4_XS || TS == LARCH_IQ3_S) {
+          if constexpr (IS_IQ<TS>) {
             throw failure{LARCH_ERR_UNSUPPORTED, "a shared down dtype without a fused decoder"};
           } else if constexpr (TS != LARCH_F16 && TS != LARCH_F32) {
             with_rows(int(x.rows), [&](auto r) { sh.splits = mmvq_row_split<TS, decltype(r)::value>(s, sw, s.compute_units); });
