@@ -15,8 +15,10 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use std::fmt::Write as _;
+
 use super::{
-    extract::{Measure, Problem, Row, note_after},
+    extract::{Measure, Problem, Row, SpreadType, note_after},
     units::YieldUnit,
 };
 
@@ -147,6 +149,51 @@ const KEYS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     ("Studies", &[]),
+    (
+        "Spread",
+        &[
+            ("yes", "a bare ± the paper never names is taken as an SD"),
+            ("no", "a bare ± the paper never names is not pooled"),
+        ],
+    ),
+];
+
+/// Keys code alone acts on, so `Rules::block` leaves them out of the prompt: "Spread" changes only
+/// which rows are pooled (`bare_spread_as_sd`), never what the model reads.
+const CODE_ONLY: &[&str] = &["Spread"];
+
+/// What the chat asks for each key, in `KEYS` order, and what a key left at "default" does: Larch's
+/// own instructions decide it, paper by paper, as before the rules (a "default" line adds nothing
+/// to the prompt). From the design doc's 14 questions (31 Dec).
+pub const QUESTIONS: &[(&str, &str)] = &[
+    (
+        "Comparison",
+        "What is compared with what, and what counts as the control?",
+    ),
+    ("Outcome", "What was measured, and how?"),
+    ("Basis", "Per area or per plant?"),
+    ("Weight", "Fresh or dry weight?"),
+    (
+        "Time point",
+        "When was it measured? When a trial reports both, the end of treatment or the end of \
+         follow-up?",
+    ),
+    ("Other times", "Rows for other times the paper reports?"),
+    ("Form", "Final value or change from baseline?"),
+    (
+        "Years and sites",
+        "Each year and site its own row, or a mean over years?",
+    ),
+    ("Doses", "Each dose its own row, or the best dose only?"),
+    ("Count", "Which count is each arm's n?"),
+    (
+        "Spread",
+        "When a paper prints a mean ± a number and never says whether it is an SD or an SE, take \
+         it as an SD?",
+    ),
+    ("Adjusted", "Adjusted or unadjusted results?"),
+    ("Charts", "Use values read from charts?"),
+    ("Studies", "Which studies count (field, greenhouse, pot)?"),
 ];
 
 /// What a row's note starts with when the paper cannot give the row within the rules.
@@ -220,10 +267,13 @@ impl Rules {
     /// the words it tells the model, then what to do with a row the paper cannot give within them.
     /// Empty when no rule is set.
     pub fn block(&self) -> String {
-        if self.rules.is_empty() {
+        let prompted: Vec<_> = (self.rules.iter())
+            .filter(|(k, ..)| !CODE_ONLY.contains(k))
+            .collect();
+        if prompted.is_empty() {
             return String::new();
         }
-        let lines: Vec<String> = (self.rules.iter())
+        let lines: Vec<String> = (prompted.into_iter())
             .map(|(key, value, comment)| {
                 let choices = KEYS
                     .iter()
@@ -252,6 +302,178 @@ impl Rules {
     }
 }
 
+impl Rules {
+    /// Whether no rule is set: every key is left to Larch.
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// The rules as "Key: value" lines (with " - comment"), in the file's order: what a run is
+    /// keyed by, and what is saved as the person's answers. Empty when no rule is set.
+    pub fn lines(&self) -> String {
+        (self.rules.iter())
+            .map(|(k, v, c)| match c {
+                Some(c) => format!("{k}: {v} - {c}\n"),
+                None => format!("{k}: {v}\n"),
+            })
+            .collect()
+    }
+
+    /// The keys no rule sets, in `QUESTIONS` order: those Larch decides itself, paper by paper.
+    pub fn left_to_larch(&self) -> Vec<&'static str> {
+        (QUESTIONS.iter())
+            .map(|(k, _)| *k)
+            .filter(|k| self.get(k).is_none())
+            .collect()
+    }
+
+    /// The rules with the person's `changes` applied, each a line of a protocol ("Form: final
+    /// value"); a line set to "default" takes its rule away. An unknown key or choice is an error
+    /// naming the line, as in `parse`.
+    pub fn changed(&self, changes: &str) -> Result<Rules, String> {
+        let mut rules = self.rules.clone();
+        for (i, line) in changes.lines().enumerate() {
+            let line = line.trim().trim_start_matches(['-', '*', '•']).trim();
+            if line.is_empty() {
+                continue;
+            }
+            let one = Rules::parse(line)
+                .map_err(|e| e.replacen("line 1", &format!("line {}", i + 1), 1))?;
+            let key = line.split_once(':').map_or("", |(k, _)| k.trim());
+            let name = (KEYS.iter())
+                .map(|(k, _)| *k)
+                .find(|k| k.eq_ignore_ascii_case(key))
+                .unwrap_or_default();
+            rules.retain(|(k, ..)| *k != name);
+            rules.extend(one.rules);
+        }
+        rules.sort_by_key(|(k, ..)| QUESTIONS.iter().position(|(q, _)| q == k));
+        Ok(Rules { rules })
+    }
+
+    /// Whether `text` is only lines of a protocol ("Key: value" with a known key), as a reply that
+    /// changes rules is.
+    pub fn is_changes(text: &str) -> bool {
+        let mut lines = (text.lines())
+            .map(|l| l.trim().trim_start_matches(['-', '*', '•']).trim())
+            .filter(|l| !l.is_empty())
+            .peekable();
+        lines.peek().is_some()
+            && lines.all(|l| {
+                l.split_once(':').is_some_and(|(k, _)| {
+                    (KEYS.iter()).any(|(name, _)| name.eq_ignore_ascii_case(k.trim()))
+                })
+            })
+    }
+
+    /// The protocol file for these rules: a note on how to answer, then for each key its question
+    /// and choices as a note line, and its "Key: value" line ("default" where no rule is set), so a
+    /// scientist can edit it and `parse` reads it back as the same rules.
+    pub fn file(&self, question: &str) -> String {
+        let mut out = format!(
+            "# The review's rules (its protocol) for: {}\n# Larch reads this file before it reads \
+             any paper. Write your answer after each key, or leave \"default\" to let Larch\n# \
+             decide that rule itself, paper by paper. Add a comment after \" - \". Lines \
+             starting with # are notes.\n\n",
+            question.trim()
+        );
+        for (key, ask) in QUESTIONS {
+            let choices = choices_of(key);
+            let _ = match choices.is_empty() {
+                true => writeln!(out, "# {ask} (your words)"),
+                false => writeln!(out, "# {ask} ({})", choices.join(" | ")),
+            };
+            let line = (self.rules.iter()).find(|(k, ..)| k == key);
+            let _ = match line {
+                Some((k, v, Some(c))) => writeln!(out, "{k}: {v} - {c}\n"),
+                Some((k, v, None)) => writeln!(out, "{k}: {v}\n"),
+                None => writeln!(out, "{key}: default\n"),
+            };
+        }
+        out
+    }
+
+    /// The rules as the chat shows them: one numbered line per question, with the answer or
+    /// "default (Larch decides)".
+    pub fn shown(&self) -> String {
+        let mut out = String::new();
+        for (i, (key, ask)) in QUESTIONS.iter().enumerate() {
+            let choices = choices_of(key);
+            let answer = match (self.rules.iter()).find(|(k, ..)| k == key) {
+                Some((_, v, Some(c))) => format!("**{v}** ({c})"),
+                Some((_, v, None)) => format!("**{v}**"),
+                None => "default (Larch decides)".into(),
+            };
+            let _ = match choices.is_empty() {
+                true => writeln!(out, "{}. {key}: {ask} {answer}", i + 1),
+                false => writeln!(
+                    out,
+                    "{}. {key}: {ask} [{}] {answer}",
+                    i + 1,
+                    choices.join(" | ")
+                ),
+            };
+        }
+        out
+    }
+
+    /// The report's section on the rules: those set and where they came from, and the keys Larch
+    /// decided itself; `None` when the run had no rules (`report_section_none`).
+    pub fn report_section(&self, from: &str) -> String {
+        let mut out =
+            format!("## The review's rules\n\nSet before any paper was read, from {from}:\n\n");
+        for (k, v, c) in &self.rules {
+            let _ = match c {
+                Some(c) => writeln!(out, "- {k}: {v} ({c})"),
+                None => writeln!(out, "- {k}: {v}"),
+            };
+        }
+        let left = self.left_to_larch();
+        if !left.is_empty() {
+            let _ = writeln!(
+                out,
+                "\nLarch decided the rest itself, paper by paper: {}. Each paper's \"Larch took\" \
+                 line says what it chose.",
+                left.join(", ")
+            );
+        }
+        out.push('\n');
+        out
+    }
+}
+
+/// The report's section for a run with no rules: Larch decided every one itself.
+pub fn report_section_none() -> String {
+    format!(
+        "## The review's rules\n\nNo rules were given, so Larch decided each one itself, paper by \
+         paper: {}. Each paper's \"Larch took\" line says what it chose.\n\n",
+        Rules::default().left_to_larch().join(", ")
+    )
+}
+
+/// The choices `key` takes, empty for free text.
+fn choices_of(key: &str) -> Vec<&'static str> {
+    (KEYS.iter())
+        .find(|(k, _)| *k == key)
+        .map_or_else(Vec::new, |(_, c)| c.iter().map(|(c, _)| *c).collect())
+}
+
+/// With "Spread: yes", takes `row`'s unnamed spreads as SDs: a row whose type is "none" but that
+/// gives both arms' spreads (the paper prints a bare "±", 12 right values unpooled in one practice
+/// trial, 31 Dec) becomes an SD row, and the change is returned so it is flagged
+/// (`Problem::SpreadTakenAsSd`). Without that rule, nothing changes: such a row stays unpooled, as
+/// before. Beside `run::converted`, not in it, so the scorer's SDs are scored as before.
+pub fn bare_spread_as_sd(rules: Option<&Rules>, row: &mut Row) -> bool {
+    let yes = rules.is_some_and(|r| r.get("Spread") == Some("yes"));
+    let bare = row.spread_type == SpreadType::None
+        && row.treatment_spread.is_some()
+        && row.control_spread.is_some();
+    if yes && bare {
+        row.spread_type = SpreadType::Sd;
+    }
+    yes && bare
+}
+
 /// This run's rules: the file `LARCH_META_PROTOCOL` names, `None` when it is unset, or why the file
 /// cannot be read. Read once, so every paper of a run has the same rules.
 pub fn rules() -> &'static Result<Option<Rules>, String> {
@@ -264,15 +486,6 @@ pub fn rules() -> &'static Result<Option<Rules>, String> {
         Rules::parse(&text).map(Some)
     });
     &RULES
-}
-
-/// This run's rules for the user turn (`Rules::block`); empty without rules. A protocol that cannot
-/// be read gives none here: the runner refuses to start on it first (`rules`).
-pub fn block() -> String {
-    match rules() {
-        Ok(Some(r)) => r.block(),
-        _ => String::new(),
-    }
 }
 
 /// A unit with no area in it that names a plant, a fruit or another part ("g plant-1", "g/fruit"),
@@ -291,14 +504,6 @@ static POOLED: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("a valid pattern")
 });
-
-/// The sure problems of `row` against this run's rules (`check`); none without rules.
-pub fn checks(row: &Row) -> Vec<Problem> {
-    match rules() {
-        Ok(Some(r)) => check(r, row),
-        _ => Vec::new(),
-    }
-}
 
 /// The problems of `row` against `rules`: for a row whose note says it is outside the rules, only
 /// that soft flag; else a sure problem for each rule the row's own words show it breaks, so the
@@ -461,5 +666,84 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    /// The file the chat writes reads back as the same rules, a key left at "default" sets
+    /// nothing, and every question is in it.
+    #[test]
+    fn a_protocol_file_reads_back_as_its_rules() {
+        let r = Rules::parse(CROP).expect("rules");
+        let text = r.file("Biostimulant vs control: yield");
+        assert_eq!(Rules::parse(&text).expect("the file"), r);
+        for (key, _) in QUESTIONS {
+            assert!(text.contains(&format!("\n{key}: ")), "{key}");
+        }
+        assert!(text.contains("Weight: default"), "{text}");
+        let none = Rules::default().file("q");
+        assert!(Rules::parse(&none).expect("defaults").is_empty());
+        assert_eq!(QUESTIONS.len(), KEYS.len());
+        assert_eq!(Rules::default().left_to_larch().len(), 14);
+    }
+
+    /// A reply's lines change the rules they name, "default" takes one away, and only lines with
+    /// known keys are a change.
+    #[test]
+    fn a_reply_changes_the_rules_it_names() {
+        let r = Rules::parse(CROP).expect("rules");
+        let c = r
+            .changed("Form: change from baseline\n- Basis: default\nSpread: yes")
+            .expect("changed");
+        assert_eq!(c.get("Form"), Some("change from baseline"));
+        assert_eq!(c.get("Basis"), None);
+        assert_eq!(c.get("Spread"), Some("yes"));
+        assert_eq!(c.get("Count"), Some("replicates per treatment"));
+        assert!(r.changed("Form: final\n").unwrap_err().contains("takes"));
+        assert!(Rules::is_changes(
+            "Form: final value\nCount: participants analysed"
+        ));
+        assert!(!Rules::is_changes("yes"));
+        assert!(!Rules::is_changes("Note: what is this?"));
+        assert!(!Rules::is_changes("Form: final value\nwhat about yield?"));
+    }
+
+    /// "Spread" acts in code only: it never adds a line to the prompt.
+    #[test]
+    fn the_spread_rule_never_reaches_the_prompt() {
+        assert_eq!(Rules::parse("Spread: yes").expect("rules").block(), "");
+        let both = Rules::parse("Spread: no\nForm: final value").expect("rules");
+        assert!(!both.block().contains("Spread") && both.block().contains("Form"));
+    }
+
+    /// A bare "±" becomes an SD only with "Spread: yes"; with no answer, or "no", or a named
+    /// spread, the row is as read, so pooling is as before.
+    #[test]
+    fn a_bare_spread_is_an_sd_only_when_the_rules_say_so() {
+        let bare = || {
+            row(serde_json::json!({
+                "spread_type": "none",
+                "treatment_spread": {"value": "0.3", "page": 1, "quote": "5.1 ± 0.3"},
+                "control_spread": {"value": "0.2", "page": 1, "quote": "4.2 ± 0.2"}
+            }))
+        };
+        for rules in [
+            None,
+            Some(Rules::parse("Spread: no").expect("rules")),
+            Some(Rules::default()),
+        ] {
+            let mut r = bare();
+            assert!(!bare_spread_as_sd(rules.as_ref(), &mut r));
+            assert_eq!(r, bare());
+        }
+        let yes = Rules::parse("Spread: yes").expect("rules");
+        let mut r = bare();
+        assert!(bare_spread_as_sd(Some(&yes), &mut r));
+        assert_eq!(r.spread_type, SpreadType::Sd);
+        // A row with no spreads, or a named one, is left as it is.
+        let mut none = row(serde_json::json!({"spread_type": "none"}));
+        assert!(!bare_spread_as_sd(Some(&yes), &mut none));
+        let mut se = bare();
+        se.spread_type = SpreadType::Se;
+        assert!(!bare_spread_as_sd(Some(&yes), &mut se));
+        assert_eq!(se.spread_type, SpreadType::Se);
     }
 }

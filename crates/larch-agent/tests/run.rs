@@ -5312,17 +5312,24 @@ fn a_meta_analysis_lists_a_scanned_paper_as_not_read_without_reading_it() {
         .join("tests/fixtures/pages/image-only.pdf");
     fs::copy(scanned, fake.files().join("scanned.pdf")).unwrap();
     let mut agent = fake.agent();
-    let got = events(
+    // The review's rules come first; skipped, the run reads the folder.
+    let asked = events(
         agent
             .turn("/meta-analysis Kelpak vs control: grain yield")
             .unwrap(),
     );
+    assert!(
+        text(&asked).contains("set your review's rules"),
+        "{asked:?}"
+    );
+    let got = events(agent.turn("skip").unwrap());
     let reading =
         (got.iter()).any(|e| matches!(e, AgentEvent::Progress(p) if p.contains("reading")));
     assert!(!reading, "{got:?}");
     let runs: Vec<PathBuf> = fs::read_dir(fake.data().join("meta-analysis"))
         .unwrap()
         .map(|e| e.unwrap().path())
+        .filter(|p| !p.ends_with("asked"))
         .collect();
     let [out] = &runs[..] else { panic!("{runs:?}") };
     let report = fs::read_to_string(out.join("report.md")).unwrap();
@@ -5362,10 +5369,26 @@ fn a_meta_analysis_command_reads_each_paper_twice_and_writes_its_files() {
     fake.say(&rows);
     let mut agent = fake.agent();
     let question = "Kelpak vs untreated control: grain yield";
+    // The review's rules come first, written into the folder for one yes; no model step runs.
     let got = events(agent.turn(&format!("/meta-analysis {question}")).unwrap());
+    assert!(calls(&got).is_empty(), "{got:?}");
+    let asked = text(&got);
+    assert!(asked.contains("set your review's rules"), "{asked}");
+    let protocol = fake.files().join("protocol.md");
+    assert!(
+        fs::read_to_string(&protocol)
+            .unwrap()
+            .contains("Form: default")
+    );
+    // Skipped, Larch decides every rule itself; the rules file is not read as a paper.
+    let got = events(agent.turn("skip").unwrap());
+    let folder = fake.files().display().to_string();
     assert_eq!(
         calls(&got),
-        [("meta_analysis".to_string(), json!({ "question": question }))]
+        [(
+            "meta_analysis".to_string(),
+            json!({ "question": question, "folder": folder, "protocol": "" })
+        )]
     );
     assert_eq!(fake.unsaid(), 0);
     let progress: Vec<&str> = (got.iter())
@@ -5381,9 +5404,11 @@ fn a_meta_analysis_command_reads_each_paper_twice_and_writes_its_files() {
             "Paper 1 of 1, trial.txt: reading 2 of 2"
         ]
     );
+    // The run's folder, beside the chat's wait for its rules.
     let runs: Vec<PathBuf> = fs::read_dir(fake.data().join("meta-analysis"))
         .unwrap()
         .map(|e| e.unwrap().path())
+        .filter(|p| !p.ends_with("asked"))
         .collect();
     let [out] = &runs[..] else { panic!("{runs:?}") };
     let shown = text(&got);
@@ -5414,6 +5439,11 @@ fn a_meta_analysis_command_reads_each_paper_twice_and_writes_its_files() {
     assert!(csv.contains("5.42") && csv.contains("4.87"), "{csv}");
     let report = fs::read_to_string(out.join("report.md")).unwrap();
     assert!(report.contains("Kelpak"), "{report}");
+    assert!(report.contains("No rules were given"), "{report}");
+    assert!(
+        report.contains("Larch took: values mean; spread "),
+        "{report}"
+    );
     let runs = fs::read_to_string(out.join("runs.jsonl")).unwrap();
     let run: Value = serde_json::from_str(runs.trim()).unwrap();
     assert_eq!(
@@ -5421,8 +5451,11 @@ fn a_meta_analysis_command_reads_each_paper_twice_and_writes_its_files() {
         (json!(1), json!(2))
     );
     assert_eq!(run["ctx_max"], 32768, "{runs}");
-    // Asked again, the run goes on from its audit: no paper is read again.
+    // Asked again, the folder's rules are shown for a yes; all at default, the run goes on from
+    // its audit: no paper is read again.
     let got = events(agent.turn(&format!("/meta-analysis {question}")).unwrap());
+    assert!(text(&got).contains("rules in protocol.md"), "{got:?}");
+    let got = events(agent.turn("yes").unwrap());
     assert_eq!(fake.unsaid(), 0);
     assert!(
         text(&got).contains("1 of the 1 papers were read by an earlier run"),

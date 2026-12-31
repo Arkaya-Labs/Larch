@@ -427,6 +427,9 @@ pub struct Paper {
     /// Its tables for the check of other measures (`measures::other_measures`), as
     /// `gaps::tables_of` reads them, when `measures::on`; else empty.
     pub tables: Vec<PageTable>,
+    /// The review's rules it is read and checked by (`protocol`): those `LARCH_META_PROTOCOL`
+    /// names, as `read` sets them, or a chat's, set after it; `None` reads it as before the rules.
+    pub rules: Option<protocol::Rules>,
 }
 
 impl Paper {
@@ -493,6 +496,7 @@ impl Paper {
             tables_note,
             charts_note,
             tables: Vec::new(),
+            rules: protocol::rules().as_ref().ok().cloned().flatten(),
         };
         // Off by default: `LARCH_META_MEASURES=1` (`measures::on`).
         if measures::on() && read.rep == Rep::Pdf {
@@ -595,7 +599,7 @@ pub fn checks(paper: &Paper, row: &Row) -> Vec<Problem> {
     out.extend(two_readers(row, &paper.cells));
     out.extend(charts::from_chart(row));
     out.extend(measures::other_measures(row, &paper.tables));
-    out.extend(protocol::checks(row));
+    out.extend((paper.rules.as_ref()).map_or_else(Vec::new, |r| protocol::check(r, row)));
     out.extend(unsure(row));
     out
 }
@@ -743,7 +747,11 @@ pub fn prompt_parts(
     let question = format!(
         "Question: {}\n\n{}",
         paper.question.trim(),
-        protocol::block()
+        paper
+            .rules
+            .as_ref()
+            .map(protocol::Rules::block)
+            .unwrap_or_default()
     );
     let left = (tokens as usize).saturating_sub(count(&question)) as u32;
     let (pages, cut) = pages_text(&paper.doc, left, count);
@@ -1471,6 +1479,7 @@ mod tests {
             tables_note: None,
             charts_note: None,
             tables: vec![],
+            rules: None,
             question: "Biostimulant vs untreated control: grain yield.".into(),
         }
     }
@@ -2203,6 +2212,7 @@ mod tests {
             tables_note: None,
             charts_note: None,
             tables: vec![],
+            rules: None,
             question: "Advice vs general advice: saturated fat.".into(),
         }
     }

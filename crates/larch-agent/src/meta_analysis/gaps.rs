@@ -537,7 +537,11 @@ pub fn prompt(
     let head = format!(
         "Question: {}\n\n{}{GAPS_HEAD}\n{}\n\n{GAPS_TAIL}{counts}\n\n",
         paper.question.trim(),
-        super::protocol::block(),
+        paper
+            .rules
+            .as_ref()
+            .map(super::protocol::Rules::block)
+            .unwrap_or_default(),
         gaps.iter().map(ask).collect::<Vec<_>>().join("\n")
     );
     let page = |p: u32| {
@@ -800,6 +804,7 @@ mod tests {
             tables_note: None,
             charts_note: None,
             tables: Vec::new(),
+            rules: None,
         }
     }
 

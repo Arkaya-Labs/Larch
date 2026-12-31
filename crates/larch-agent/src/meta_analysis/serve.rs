@@ -572,6 +572,7 @@ mod tests {
             tables_note: None,
             charts_note: None,
             tables: Vec::new(),
+            rules: None,
         };
         let sketch = r#"{"arms": [{"name": "Kelpak"}], "n_per_arm": {"Kelpak": 4}}"#;
         let (url, bodies) = server(vec![sketch, "[]"]);
@@ -627,6 +628,7 @@ mod tests {
             tables_note: None,
             charts_note: None,
             tables: Vec::new(),
+            rules: None,
         };
         let cite = |v: &str, q: &str| serde_json::json!({"value": v, "page": 1, "quote": q});
         let read = serde_json::json!([{

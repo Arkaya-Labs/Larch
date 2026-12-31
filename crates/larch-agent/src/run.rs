@@ -311,6 +311,21 @@ const META_HOW: &str = "Write the review's question after /meta-analysis, such a
 \"/meta-analysis biostimulant vs untreated control: harvested yield\", with the folder of papers \
 attached.";
 
+/// The turn for a meta-analysis step: the chat's text, or the tool's call.
+fn meta_turn<'a>(
+    agent: &'a mut Agent,
+    notices: Vec<String>,
+    user: &str,
+    next: meta_analysis::Next,
+) -> Turn<'a> {
+    match next {
+        meta_analysis::Next::Say(text) => Turn::fixed(agent, notices, user, text, false),
+        meta_analysis::Next::Run(args) => {
+            Turn::call(agent, notices, user, meta_analysis::TOOL, args)
+        }
+    }
+}
+
 /// The answer to `/meta-analysis` in a chat with nothing attached.
 const META_NO_FOLDER: &str = "Attach the folder of papers to this chat, then ask again: \
 /meta-analysis reads each .pdf, .txt and .md file in it.";
@@ -539,8 +554,18 @@ impl<'a> Turn<'a> {
                     if let Some(text) = fixed {
                         return Turn::fixed(agent, notices, user, text, false);
                     }
-                    let args = serde_json::json!({ "question": question });
-                    return Turn::call(agent, notices, user, meta_analysis::TOOL, args);
+                    // The review's rules first, for one yes (`meta_analysis::ask`).
+                    let folder = agent.ctx.allowed[0].clone();
+                    let next =
+                        meta_analysis::ask(&agent.ctx.data_dir, &agent.chat_id, &folder, question);
+                    return meta_turn(agent, notices, user, next);
+                }
+                // The reply to the rules a `/meta-analysis` asked: yes, skip or a changed rule.
+                if agent.family.is_some()
+                    && let Some(next) =
+                        meta_analysis::answer(&agent.ctx.data_dir, &agent.chat_id, user)
+                {
+                    return meta_turn(agent, notices, user, next);
                 }
                 // Research mode: the user's choice, so Rust makes the call (v3 R4).
                 if let Some((effort, request)) = agent.family.and(signals::research(user)) {
