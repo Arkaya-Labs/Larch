@@ -173,17 +173,37 @@ pub fn papers_in(folder: &Path) -> Result<Vec<PathBuf>, ToolError> {
         .filter_map(Result::ok)
         .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
         .map(|e| e.path())
-        .filter(|p| p.is_file())
-        .filter(|p| {
-            let ext = p
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(str::to_lowercase);
-            matches!(ext.as_deref(), Some("pdf" | "txt" | "md"))
-        })
+        .filter(|p| is_paper(p))
         .collect();
     files.sort();
     Ok(files)
+}
+
+/// Whether `path` is a file a run reads: a .pdf, .txt or .md.
+fn is_paper(path: &Path) -> bool {
+    let ext = (path.extension())
+        .and_then(|e| e.to_str())
+        .map(str::to_lowercase);
+    path.is_file() && matches!(ext.as_deref(), Some("pdf" | "txt" | "md"))
+}
+
+/// The papers a chat attached and the folder their run is kept by: the first folder attached and
+/// its papers, or with none, the papers attached one by one, kept by the first one's folder.
+fn attached(allowed: &[PathBuf]) -> Result<(PathBuf, Vec<PathBuf>), ToolError> {
+    if let Some(folder) = allowed.iter().find(|a| a.is_dir()) {
+        return Ok((folder.clone(), papers_in(folder)?));
+    }
+    let mut files: Vec<PathBuf> = allowed.iter().filter(|a| is_paper(a)).cloned().collect();
+    files.sort();
+    let folder = (files.first())
+        .and_then(|f| f.parent())
+        .map(Path::to_path_buf)
+        .ok_or_else(|| {
+            ToolError::Invalid(
+                "no folder of papers, and no .pdf, .txt or .md file, is attached".into(),
+            )
+        })?;
+    Ok((folder, files))
 }
 
 /// The audit's lines for `question`, by file name, as an earlier run wrote them. A line that
@@ -199,7 +219,8 @@ fn earlier(audit: &Path, question: &str) -> Vec<Line> {
 }
 
 impl Review {
-    /// Reads every paper in `folder` for `question` on `larch` and writes `<folder>/meta-analysis`.
+    /// Reads `files`, the papers in `folder`, for `question` on `larch` and writes the run's files
+    /// (`out_dir`).
     /// A paper an earlier run read for the same question, and that has not changed, is taken from
     /// its audit. `stop` ends the run between turns; what it read stays in the audit.
     pub fn run(
@@ -207,7 +228,7 @@ impl Review {
         larch: &Larch,
         workers: &Workers,
         ctx: &ToolCtx,
-        (folder, question): (&Path, &str),
+        (folder, files, question): (&Path, &[PathBuf], &str),
         stop: &AtomicBool,
         progress: &mut dyn FnMut(&str),
     ) -> Result<Outcome, ToolError> {
@@ -215,7 +236,6 @@ impl Review {
         if question.is_empty() {
             return Err(ToolError::Invalid("the question is empty".into()));
         }
-        let files = papers_in(folder)?;
         if files.is_empty() {
             return Err(ToolError::Invalid(format!(
                 "{} has no .pdf, .txt or .md papers",
@@ -517,13 +537,14 @@ impl crate::tool::Tool for MetaTool {
             )));
         };
         let question = crate::tool::str_arg(args, "question")?;
-        let first = ctx
-            .allowed
-            .first()
-            .map(|a| a.display().to_string())
-            .ok_or_else(|| ToolError::Invalid("no folder is attached".into()))?;
-        let folder = args["folder"].as_str().unwrap_or(&first);
-        let folder = crate::tool::plain(ctx.resolve(folder, false)?);
+        let (folder, files) = match args["folder"].as_str() {
+            Some(folder) => {
+                let folder = crate::tool::plain(ctx.resolve(folder, false)?);
+                let files = papers_in(&folder)?;
+                (folder, files)
+            }
+            None => attached(&ctx.allowed)?,
+        };
         // Hours of reading: idle sleep would pause it until someone woke the Mac (an Air's
         // default sleeps a few minutes after the screen goes dark).
         let _awake = larch_fetch::Awake::new();
@@ -537,7 +558,7 @@ impl crate::tool::Tool for MetaTool {
             larch,
             workers,
             ctx,
-            (&folder, question),
+            (&folder, &files, question),
             &self.stop,
             &mut tell,
         )?;

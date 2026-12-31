@@ -5301,6 +5301,50 @@ fn a_meta_analysis_command_in_too_small_a_context_says_what_to_set() {
     assert!(!log.unwrap_or_default().contains(r#""kind":"turn""#));
 }
 
+/// Papers attached one by one, not as their folder, are what the run reads: with each file the
+/// first thing attached, the run read it as a folder and failed "Not a directory".
+#[test]
+fn a_meta_analysis_reads_the_papers_attached_one_by_one() {
+    let fake = Fake::new(32768);
+    fs::create_dir_all(fake.files()).unwrap();
+    let page = "Field trial, 2021.\nTable 2. Grain yield (t ha-1), mean \u{b1} SE (n = 4).\n\
+                Kelpak 5.42 \u{b1} 0.31 a\nControl 4.87 \u{b1} 0.28 b\n";
+    let files = [fake.files().join("a.txt"), fake.files().join("b.txt")];
+    for f in &files {
+        fs::write(f, page).unwrap();
+    }
+    fs::write(fake.files().join("not-attached.txt"), page).unwrap();
+    for _ in 0..4 {
+        fake.say("[]");
+    }
+    let opts = AgentOptions {
+        allowed: files.to_vec(),
+        ..fake.opts()
+    };
+    let mut agent = Agent::new(&fake.larch, opts).unwrap();
+    let got = events(
+        agent
+            .turn("/meta-analysis Kelpak vs control: grain yield")
+            .unwrap(),
+    );
+    let progress: Vec<&str> = (got.iter())
+        .filter_map(|e| match e {
+            AgentEvent::Progress(p) => Some(p.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        progress,
+        [
+            "Paper 1 of 2, a.txt: reading 1 of 2",
+            "Paper 1 of 2, a.txt: reading 2 of 2",
+            "Paper 2 of 2, b.txt: reading 1 of 2",
+            "Paper 2 of 2, b.txt: reading 2 of 2",
+        ],
+        "{got:?}"
+    );
+}
+
 /// A scanned PDF, with no text layer, is listed as a paper not read, with why, and the model is
 /// never asked to read its empty pages: two readings of nothing gave no rows, which the report
 /// showed as a paper with no data.
