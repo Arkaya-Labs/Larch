@@ -16,7 +16,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::{
-    extract::{Measure, Problem, Row},
+    extract::{Measure, Problem, Row, note_after},
     units::YieldUnit,
 };
 
@@ -60,8 +60,9 @@ const KEYS: &[(&str, &[(&str, &str)])] = &[
         &[
             (
                 "final value",
-                "each arm's value at the time point (measure \"mean\" or \"adjusted mean\"), not a \
-                 change from baseline and not a percent of the control",
+                "each arm's value at the time point (measure \"mean\" or \"adjusted mean\"), also \
+                 when the question names the outcome as an improvement or a change; a change from \
+                 baseline or a percent only when the paper prints no value at the time point",
             ),
             (
                 "change from baseline",
@@ -106,9 +107,9 @@ const KEYS: &[(&str, &[(&str, &str)])] = &[
         &[
             (
                 "replicates per treatment",
-                "each arm's n is its replicates (blocks or plots) per treatment, as the methods \
-                 state them, not the plants or samples measured and not replicates added up over \
-                 years or sites",
+                "each arm's n, the control's too, is its replicates (blocks or plots) as the \
+                 methods state them, and a count they give once is every arm's n; not the plants or \
+                 samples measured, and not replicates added up over years or sites",
             ),
             (
                 "participants analysed",
@@ -240,10 +241,12 @@ impl Rules {
             .collect();
         format!(
             "The review's rules, set before any paper was read. Where they differ from the rules \
-             in your instructions, follow these:\n{}\nIf the paper gives a row's values only in a \
-             form these rules leave out (such as only change scores, only weights per plant or \
-             only a mean over years), still give the row with the values as printed, and start its \
-             note with \"{OUTSIDE}\" and the rule it breaks.\n\n",
+             in your instructions, follow these:\n{}\nThe rules choose among the values the paper \
+             prints: look in its tables, figures and text for values that fit before you decide \
+             that none do. If none do (such as only change scores, only weights per plant or only \
+             a mean over years), still give the row with the values as printed, and start its note \
+             with \"{OUTSIDE}\" and the rule it breaks. Never leave out a row, or leave a value \
+             empty, because of a rule.\n\n",
             lines.join("\n")
         )
     }
@@ -302,13 +305,9 @@ pub fn checks(row: &Row) -> Vec<Problem> {
 /// model is asked again (`extract::feedback`). Only what the row states is checked: its measure
 /// against the form, its unit against the basis, and its year and site against the row level.
 pub fn check(rules: &Rules, row: &Row) -> Vec<Problem> {
-    if let Some(why) = (row.note.as_deref()).map(str::trim_start).and_then(|n| {
-        n.get(..OUTSIDE.len())
-            .filter(|h| h.eq_ignore_ascii_case(OUTSIDE))
-            .map(|_| n)
-    }) {
+    if let Some(why) = note_after(row, OUTSIDE) {
         return vec![Problem::OutsideRules {
-            why: why[OUTSIDE.len()..].trim().to_owned(),
+            why: why.to_owned(),
         }];
     }
     let mut out = Vec::new();
@@ -379,9 +378,9 @@ mod tests {
         );
         assert!(block.contains("- Form: final value: each arm's value at the time point"));
         assert!(
-            block.contains("- Count: replicates per treatment: each arm's n is its replicates")
+            block.contains("- Count: replicates per treatment: each arm's n, the control's too")
         );
-        assert!(block.contains(OUTSIDE));
+        assert!(block.contains(OUTSIDE) && block.contains("Never leave out a row"));
         assert_eq!(Rules::default().block(), "");
     }
 

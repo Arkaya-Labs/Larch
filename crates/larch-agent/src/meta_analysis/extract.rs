@@ -785,6 +785,12 @@ pub enum Problem {
         /// The note's words after the marker.
         why: String,
     },
+    /// Soft: the row's note says the reading was not sure of a value it gave (`run::UNSURE`), as
+    /// the prompt asks with `LARCH_META_NULLS=soft` in place of leaving the value empty.
+    Unsure {
+        /// The note's words after the marker.
+        why: String,
+    },
 }
 
 impl Problem {
@@ -804,8 +810,18 @@ impl Problem {
                 | Problem::CiLevel { .. }
                 | Problem::OtherMeasure { .. }
                 | Problem::OutsideRules { .. }
+                | Problem::Unsure { .. }
         )
     }
+}
+
+/// The words of `row`'s note after `marker`, when the note starts with it (case ignored): how a
+/// model marks a row for the person ("outside the rules:", "unsure:").
+pub(crate) fn note_after<'a>(row: &'a Row, marker: &str) -> Option<&'a str> {
+    let note = row.note.as_deref()?.trim_start();
+    let head = note.get(..marker.len())?;
+    head.eq_ignore_ascii_case(marker)
+        .then(|| note[marker.len()..].trim())
 }
 
 /// Every cited value of `row`, by field.
@@ -1057,7 +1073,8 @@ fn line(problem: &Problem) -> Option<String> {
         | Problem::CiUnnamed { .. }
         | Problem::CiLevel { .. }
         | Problem::OtherMeasure { .. }
-        | Problem::OutsideRules { .. } => {
+        | Problem::OutsideRules { .. }
+        | Problem::Unsure { .. } => {
             return None;
         }
     })
@@ -1244,6 +1261,7 @@ fn key(problem: &Problem) -> (&'static str, Option<&'static str>) {
         Problem::OtherMeasure { field, .. } => ("other_measure", Some(*field)),
         Problem::Rule { rule, .. } => ("rule", Some(*rule)),
         Problem::OutsideRules { .. } => ("outside_rules", None),
+        Problem::Unsure { .. } => ("unsure", None),
     }
 }
 
@@ -1343,6 +1361,9 @@ pub fn soft_note(problem: &Problem) -> Option<String> {
         Problem::OutsideRules { why } => Some(format!(
             "Outside the review's rules: {why}. Decide whether the row goes in."
         )),
+        Problem::Unsure { why } => Some(format!(
+            "The reading was not sure of a value: {why}. Check it against the paper."
+        )),
         _ => None,
     }
 }
@@ -1394,7 +1415,8 @@ pub fn flag(problem: &Problem) -> String {
         | Problem::CiUnnamed { .. }
         | Problem::CiLevel { .. }
         | Problem::OtherMeasure { .. }
-        | Problem::OutsideRules { .. } => soft_note(problem).unwrap_or_default(),
+        | Problem::OutsideRules { .. }
+        | Problem::Unsure { .. } => soft_note(problem).unwrap_or_default(),
     }
 }
 

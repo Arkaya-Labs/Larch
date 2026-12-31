@@ -393,7 +393,8 @@ fn bears_on(problem: &Problem, field: &str) -> bool {
         | Problem::OneReading
         | Problem::FoundLate { field: None }
         | Problem::Rule { .. }
-        | Problem::OutsideRules { .. } => true,
+        | Problem::OutsideRules { .. }
+        | Problem::Unsure { .. } => true,
     }
 }
 

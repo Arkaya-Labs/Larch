@@ -9,7 +9,7 @@
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::{LazyLock, atomic::AtomicBool},
+    sync::{LazyLock, OnceLock, atomic::AtomicBool},
 };
 
 use larch::{EngineError, Finish, GenParams, Larch};
@@ -22,7 +22,8 @@ use super::{
     effect::{Arms, log_response_ratio},
     extract::{
         Cited, Measure, Problem, Row, SpreadType, arms, better, check_row, ci_level, feedback,
-        flag, interval, label, named, pair_rows, readings_differ, row_schema, sd_of, two_readers,
+        flag, interval, label, named, note_after, pair_rows, readings_differ, row_schema, sd_of,
+        two_readers,
     },
     gaps::{self, PageTable},
     measures, protocol,
@@ -168,14 +169,84 @@ static WITH_CI: LazyLock<[String; 2]> = LazyLock::new(|| {
     [plain, pick]
 });
 
-/// The system prompt of this run's workers: `SYSTEM_PICK` when `pick_values`, else `SYSTEM`,
-/// each with the interval rule when `ci_spreads`.
-pub fn system() -> &'static str {
-    match (pick_values(), ci_spreads()) {
+/// What both prompts say of a value the model is not sure of (`Nulls`).
+const NULL_RULE: &str =
+    "Use null for anything the paper does not print. Never compute, round or guess a value.";
+
+/// What a row's note starts with when the reading was not sure of a value it gave
+/// (`Nulls::Soft`).
+pub const UNSURE: &str = "unsure:";
+
+/// `NULL_RULE` with `Nulls::Soft`: give the value with a mark instead of leaving it empty.
+const SOFT_NULL_RULE: &str = "Use null only when the paper prints no value for a key. When it \
+prints one you are not sure is the right one (such as a count it gives once for the whole trial, or \
+a spread it does not name), give it with its quote, and start the row's note with \"unsure:\", \
+the key and why. Never compute or round a value.";
+
+/// How the prompt says to treat a value the model is not sure of: `LARCH_META_NULLS`. The models
+/// left values empty that the paper prints, under "never guess": the 35B and the gap reading saw a
+/// trial's group sizes printed once and gave null (dev, 30 Dec), and a reading gave the treatment's
+/// replicate count but not the control's from the same sentence (lx042, Mac, 31 Dec). Open models
+/// swing between answering almost nothing and almost everything on such a line, rather than
+/// following a stated threshold (arXiv 2611.14661), so the soft form asks for the value and a mark,
+/// and code's checks and the person decide. Strict until a run on the development papers shows
+/// that a form fills more values right without more wrong ones unflagged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nulls {
+    /// `NULL_RULE`, as measured: null for anything not printed, never a guess.
+    Strict,
+    /// `plain`: the rule left out; the schema still allows null.
+    Plain,
+    /// `soft`: `SOFT_NULL_RULE`, with the note's mark flagged (`Problem::Unsure`).
+    Soft,
+}
+
+/// This run's `Nulls`; any value but `plain` or `soft` is `Strict`.
+pub fn nulls() -> Nulls {
+    match std::env::var("LARCH_META_NULLS").as_deref() {
+        Ok("plain") => Nulls::Plain,
+        Ok("soft") => Nulls::Soft,
+        _ => Nulls::Strict,
+    }
+}
+
+/// The system prompt for these switches: `SYSTEM_PICK` when `pick`, else `SYSTEM`, with the
+/// interval rule when `ci`, and the null rule as `nulls` says.
+fn system_with(pick: bool, ci: bool, nulls: Nulls) -> String {
+    let base = match (pick, ci) {
         (true, false) => SYSTEM_PICK,
         (false, false) => SYSTEM,
         (pick, true) => WITH_CI[usize::from(pick)].as_str(),
+    };
+    let at = base
+        .find(NULL_RULE)
+        .expect("both prompts state the null rule");
+    let (head, rest) = (&base[..at], &base[at + NULL_RULE.len()..]);
+    match nulls {
+        Nulls::Strict => base.to_owned(),
+        Nulls::Plain => format!("{head}{}", rest.trim_start()),
+        Nulls::Soft => format!("{head}{SOFT_NULL_RULE}{rest}"),
     }
+}
+
+/// The system prompt of this run's workers (`system_with`), for `pick_values`, `ci_spreads` and
+/// `nulls`.
+pub fn system() -> &'static str {
+    static PROMPTS: [OnceLock<String>; 12] = [const { OnceLock::new() }; 12];
+    let (pick, ci, nulls) = (pick_values(), ci_spreads(), nulls());
+    let i = usize::from(pick) * 6 + usize::from(ci) * 3 + nulls as usize;
+    PROMPTS[i].get_or_init(|| system_with(pick, ci, nulls))
+}
+
+/// The soft flag of a row whose note says the reading was not sure of a value (`UNSURE`), with
+/// `Nulls::Soft` only, so the measured runs flag nothing new.
+fn unsure(row: &Row) -> Option<Problem> {
+    (nulls() == Nulls::Soft)
+        .then(|| note_after(row, UNSURE))
+        .flatten()
+        .map(|why| Problem::Unsure {
+            why: why.to_owned(),
+        })
 }
 
 /// The most tokens one answer takes: a row with its quotes is about 300 to 400, and a field
@@ -429,6 +500,7 @@ pub fn checks(paper: &Paper, row: &Row) -> Vec<Problem> {
     out.extend(charts::from_chart(row));
     out.extend(measures::other_measures(row, &paper.tables));
     out.extend(protocol::checks(row));
+    out.extend(unsure(row));
     out
 }
 
@@ -2049,6 +2121,30 @@ mod tests {
         }
         assert!(!system().contains(CI_RULE.trim()));
         assert!(!super::super::extract::spread_types().contains(&"CI"));
+    }
+
+    /// The null rule's forms: as measured, left out with no gap left behind, or soft with its mark.
+    #[test]
+    fn the_null_rule_is_kept_left_out_or_softened() {
+        assert_eq!(system_with(false, false, Nulls::Strict), SYSTEM);
+        assert_eq!(system_with(true, false, Nulls::Strict), SYSTEM_PICK);
+        assert_eq!(system_with(true, true, Nulls::Strict), WITH_CI[1]);
+        for (pick, ci) in [(false, false), (true, false), (false, true), (true, true)] {
+            let plain = system_with(pick, ci, Nulls::Plain);
+            assert!(
+                !plain.contains("guess") && !plain.contains("Use null"),
+                "{plain}"
+            );
+            assert!(
+                !plain.contains("\n\n ") && !plain.contains("\n\n\n\n"),
+                "{plain}"
+            );
+            let soft = system_with(pick, ci, Nulls::Soft);
+            assert!(soft.contains(SOFT_NULL_RULE) && !soft.contains(NULL_RULE));
+            assert!(soft.contains(UNSURE));
+        }
+        assert!(system_with(true, false, Nulls::Plain).contains("sentence.\n\nHow to pick"));
+        assert!(system_with(false, false, Nulls::Plain).contains("sentence.\n\nspread_type"));
     }
 
     #[test]
