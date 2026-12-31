@@ -276,45 +276,66 @@ pub fn page_tokens(ctx: u32, system: u32, thinking: u32) -> u32 {
     )
 }
 
-/// Whether a reading first outlines the study in a turn of its own (`OUTLINE_ASK`), and then
-/// gives the rows (`ROWS_ASK`): `LARCH_META_OUTLINE=1`, over a server only
-/// (`serve::extract`). Blank counts and wrong arms were most of the 35B's misses (dev, 30 Dec),
-/// and published extraction pipelines outline arms, counts and tables before any number (LUMEN,
-/// arXiv 2606.28362; TrialMind). Off until a run on the development papers shows a gain; port it
-/// to the in-process reading then.
+/// Whether a reading first gets a study skeleton from a call of its own, LUMEN's round 1
+/// (`SKELETON_SYSTEM`), and reads the rows with it before the pages, as LUMEN's round 2 does:
+/// `LARCH_META_OUTLINE=1`, over a server only (`serve::extract`). Blank counts and wrong arms were
+/// most of the 35B's misses (dev, 30 Dec), and LUMEN (arXiv 2606.28362) outlines arms, counts and
+/// tables before any number. Only LUMEN's whole four rounds were measured, so this is the first
+/// test of round 1 alone. Off until a run on the development papers shows a gain; port it to the
+/// in-process reading then.
 pub fn outline() -> bool {
     std::env::var("LARCH_META_OUTLINE").is_ok_and(|v| v == "1")
 }
 
-/// The most tokens the outline turn may take.
-pub const OUTLINE_TOKENS: u32 = 1_200;
+/// The most tokens the skeleton call may answer with.
+pub const OUTLINE_TOKENS: u32 = 1_500;
 
-/// The room the outline's turns take from the pages: its answer and the two asks.
+/// The room the skeleton takes from the pages of the rows' reading: the skeleton and its head.
 fn outline_room() -> u32 {
     match outline() {
-        true => OUTLINE_TOKENS + 384,
+        true => OUTLINE_TOKENS + 64,
         false => 0,
     }
 }
 
-/// What the outline turn asks, after the question and the pages.
-pub const OUTLINE_ASK: &str = "Before giving any numbers, outline the study in plain text, in at \
-most 300 words, one short line per item, quoting the paper's words where it states them:
-- each arm, as the paper names it: every product, dose and level, and the control;
-- each arm's n and what kind of count it is (participants randomised, analysed or completed; \
-replicates, blocks or plots per treatment, and what one replicate is), with the sentence that \
-gives it;
-- how the doses or codes in the tables map to the treatment names;
-- the sites, years or seasons, and cultivars;
-- the time points;
-- which tables and figures hold the question's outcome, and what they call its spread (SD, SE, \
-LSD).
-Give no means or spreads yet.";
+/// The skeleton call's system prompt: LUMEN's `prompts/extractor_round1.yaml` word for word
+/// (github.com/YHHuan/LUMEN, MIT; see THIRD_PARTY_NOTICES), and, for field trials, two rules from
+/// Halpern's extraction skill, rules 2 and 5 (github.com/halpernmoshe/Meta-analysis-extractor-
+/// agriculture, MIT, Copyright (c) 2026 Moshe Halpern), the second word for word, the first with
+/// "observation" read as "arm". The user turn is the pages alone, as LUMEN sends the PDF's text.
+pub const SKELETON_SYSTEM: &str =
+    "You are a data extraction agent for systematic reviews. This is \
+Round 1: Study Skeleton.
 
-/// What the rows turn asks after the outline.
-pub const ROWS_ASK: &str = "Now give the JSON list of rows as your instructions say, with no \
-words before it. Take each row's arms, counts, doses, sites, years and time points from your \
-outline.";
+Extract the high-level structure of this study from the PDF content.
+
+Respond with valid JSON:
+{
+  \"design\": \"<RCT|quasi-experimental|cohort|cross-sectional|other>\",
+  \"arms\": [{\"name\": \"<arm name>\", \"description\": \"<brief>\"}],
+  \"n_per_arm\": {\"<arm_name>\": <int>},
+  \"primary_outcomes\": [\"<outcome1>\", \"<outcome2>\"],
+  \"secondary_outcomes\": [\"<outcome1>\"],
+  \"key_tables_location\": [\"Table 1: baseline\", \"Table 2: outcomes\"],
+  \"follow_up_duration\": \"<e.g., 12 weeks>\",
+  \"setting\": \"<e.g., hospital, community>\",
+  \"country\": \"<country>\"
+}
+
+Rules:
+- Be precise with numbers — extract exactly what the paper reports.
+- If information is not found, use null (not a guess).
+- List ALL reported outcomes, not just those matching PICO.
+- Many papers use factorial designs (e.g., CO2 level x nitrogen level x cultivar). Extract ALL \
+relevant combinations: each unique combination of treatment x cultivar x tissue x time point is a \
+separate arm.
+- Sample size is critical for meta-analysis weighting. Look in: the Methods section (\"n = X per \
+treatment\" or \"X replicates\"); table footnotes (\"Each value is the mean of n \
+determinations\"); the experimental design section (\"randomized block with X replications\"); \
+figure legends (\"n = X\").";
+
+/// What heads the skeleton in the rows' reading, between the question and the pages.
+pub const SKELETON_HEAD: &str = "Study skeleton, from a first reading of this paper:";
 
 /// Whether a reading that thinks keeps its thinking budget in a context bigger than
 /// `MIN_CONTEXT`, its pages taking only what that budget leaves (`reading_pages`):
@@ -677,6 +698,16 @@ pub fn pages_text(doc: &Doc, tokens: u32, count: &dyn Fn(&str) -> usize) -> (Str
 /// The user turn for `paper`, within `tokens` as `count` counts them, and whether pages were left
 /// out.
 pub fn prompt(paper: &Paper, tokens: u32, count: &dyn Fn(&str) -> usize) -> (String, bool) {
+    let (question, pages, cut) = prompt_parts(paper, tokens, count);
+    (format!("{question}{pages}"), cut)
+}
+
+/// `prompt` in its two parts: the question with the review's rules, and the pages.
+pub fn prompt_parts(
+    paper: &Paper,
+    tokens: u32,
+    count: &dyn Fn(&str) -> usize,
+) -> (String, String, bool) {
     let question = format!(
         "Question: {}\n\n{}",
         paper.question.trim(),
@@ -684,7 +715,7 @@ pub fn prompt(paper: &Paper, tokens: u32, count: &dyn Fn(&str) -> usize) -> (Str
     );
     let left = (tokens as usize).saturating_sub(count(&question)) as u32;
     let (pages, cut) = pages_text(&paper.doc, left, count);
-    (format!("{question}{pages}"), cut)
+    (question, pages, cut)
 }
 
 /// The rows of an answer, or why it gives none, in a row's terms. `parse_list`'s own message

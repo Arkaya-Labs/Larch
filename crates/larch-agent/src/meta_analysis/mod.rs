@@ -18,6 +18,7 @@ pub mod effect;
 pub mod extract;
 pub mod gaps;
 pub mod measures;
+pub mod method;
 pub mod pool;
 pub mod protocol;
 pub mod report;

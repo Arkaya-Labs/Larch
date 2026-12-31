@@ -23,6 +23,7 @@ use serde::Serialize;
 
 use super::{
     extract::row_schema,
+    method::{self, Method},
     run::{self, Extracted, Paper},
 };
 use crate::workers::Answer;
@@ -191,16 +192,115 @@ pub fn extract(
     count: &dyn Fn(&str) -> usize,
 ) -> (Extracted, Vec<TurnStat>) {
     let pages = run::page_tokens(ctx, count(run::system()) as u32, 0);
-    let (prompt, cut) = run::prompt(paper, pages, count);
-    extract_turns(
+    if method::method() == Some(Method::Halpern) {
+        return halpern(url, paper, (pages, ctx), count);
+    }
+    let (prompt, cut, sketch) = match outlined(url, paper, pages, count) {
+        Ok(x) => x,
+        Err(failed) => return (*failed, Vec::new()),
+    };
+    let (x, stats) = extract_prompt(
         url,
         paper,
         (prompt, cut),
         ctx,
         (sampling, format, feedback),
-        (THINK_TURN_TOKENS, run::outline()),
         count,
-    )
+    );
+    (x, sketch.into_iter().chain(stats).collect())
+}
+
+/// `paper` read whole by Halpern's method (`method`): his skill and schema as the system prompt,
+/// Larch's user turn within `pages` tokens as the user turn, one greedy turn with no format and
+/// at most `run::answer_tokens(ctx)`, and his observations read as rows (`method::rows`). There is
+/// no feedback turn. A reply that cannot be read is the paper's error, and stays in its stat.
+fn halpern(
+    url: &str,
+    paper: &Paper,
+    (pages, ctx): (u32, u32),
+    count: &dyn Fn(&str) -> usize,
+) -> (Extracted, Vec<TurnStat>) {
+    let (prompt, cut) = run::prompt(paper, pages, count);
+    let messages = [
+        serde_json::json!({"role": "system", "content": method::halpern_system()}),
+        serde_json::json!({"role": "user", "content": prompt}),
+    ];
+    let reply = turn(
+        url,
+        &messages,
+        (Sampling::Greedy, false),
+        run::answer_tokens(ctx),
+        count,
+    );
+    let (mut answer, stat) = match reply {
+        Ok(x) => x,
+        Err(e) => {
+            let mut x = run::judged(paper, cut, &[], None);
+            x.error = Some(e.to_string());
+            return (x, Vec::new());
+        }
+    };
+    let read = method::rows(&answer.text);
+    if let Ok(rows) = &read {
+        answer.text = serde_json::to_string(rows).unwrap_or_default();
+    }
+    let mut x = run::judged(paper, cut, &[answer], None);
+    if let Err(e) = read {
+        x.error = Some(format!("Halpern's JSON could not be read: {e}"));
+    }
+    (x, vec![stat])
+}
+
+/// `paper`'s user turn within `pages` tokens (`run::prompt`), and with `run::outline` the study
+/// skeleton before its pages, from a greedy call of its own (`skeleton`), whose stat comes back
+/// beside it. A failed skeleton call is the paper's error: the `Err` is the paper's `Extracted`.
+fn outlined(
+    url: &str,
+    paper: &Paper,
+    pages: u32,
+    count: &dyn Fn(&str) -> usize,
+) -> Result<(String, bool, Option<TurnStat>), Box<Extracted>> {
+    if !run::outline() {
+        let (prompt, cut) = run::prompt(paper, pages, count);
+        return Ok((prompt, cut, None));
+    }
+    let (question, text, cut) = run::prompt_parts(paper, pages, count);
+    match skeleton(url, &text, count) {
+        Ok((sketch, stat)) => {
+            let prompt = format!(
+                "{question}{}\n{}\n\n{text}",
+                run::SKELETON_HEAD,
+                sketch.trim()
+            );
+            Ok((prompt, cut, Some(stat)))
+        }
+        Err(e) => {
+            let mut x = run::judged(paper, cut, &[], None);
+            x.error = Some(format!("the skeleton call failed: {e}"));
+            Err(Box::new(x))
+        }
+    }
+}
+
+/// LUMEN's round 1 over `url`: `run::SKELETON_SYSTEM` and the paper's `pages`, greedy, with no
+/// format and at most `run::OUTLINE_TOKENS`. The skeleton is its reply as written.
+pub fn skeleton(
+    url: &str,
+    pages: &str,
+    count: &dyn Fn(&str) -> usize,
+) -> anyhow::Result<(String, TurnStat)> {
+    let messages = [
+        serde_json::json!({"role": "system", "content": run::SKELETON_SYSTEM}),
+        serde_json::json!({"role": "user", "content": pages}),
+    ];
+    let (answer, stat) = turn(
+        url,
+        &messages,
+        (Sampling::Greedy, false),
+        run::OUTLINE_TOKENS,
+        count,
+    )?;
+    Ok((answer.text, stat))
 }
 
 /// `paper` read over `url` as the app reads it in process (`run::extract`), for a run that
@@ -219,7 +319,13 @@ pub fn extract_as_app(
 ) -> (Extracted, Vec<TurnStat>) {
     let system = count(run::system()) as u32;
     let pages = run::reading_pages(ctx, system, thinking);
-    let (prompt, cut) = run::prompt(paper, pages, count);
+    if method::method() == Some(Method::Halpern) {
+        return halpern(url, paper, (pages, ctx), count);
+    }
+    let (prompt, cut, sketch) = match outlined(url, paper, pages, count) {
+        Ok(x) => x,
+        Err(failed) => return (*failed, Vec::new()),
+    };
     let budget = run::thinking_tokens(ctx, system, count(&prompt) as u32, thinking);
     let sampling = match (thinking, budget) {
         (0, _) => Sampling::Greedy,
@@ -233,16 +339,15 @@ pub fn extract_as_app(
         (prompt, cut),
         ctx,
         (sampling, format, true),
-        (most, run::outline()),
+        most,
         count,
     );
     x.0.thinking = budget;
-    x
+    (x.0, sketch.into_iter().chain(x.1).collect())
 }
 
-/// `extract` with the paper's user turn given (`prompt`, and whether pages were left out of it),
-/// and no outline turn: the extra reading of what the readings missed (`gaps::prompt`) reads this
-/// way.
+/// `extract` with the paper's user turn given (`prompt`, and whether pages were left out of it):
+/// the extra reading of what the readings missed (`gaps::prompt`) reads this way.
 pub fn extract_prompt(
     url: &str,
     paper: &Paper,
@@ -257,48 +362,26 @@ pub fn extract_prompt(
         (prompt, cut),
         ctx,
         (sampling, format, feedback),
-        (THINK_TURN_TOKENS, false),
+        THINK_TURN_TOKENS,
         count,
     )
 }
 
-/// `extract_prompt` with a thinking turn's tokens at most `think_most` (thinking and answer),
-/// and, with `outline`, a first turn that outlines the study (`run::OUTLINE_ASK`, greedy, no
-/// format, at most `run::OUTLINE_TOKENS`) before the rows are asked for (`run::ROWS_ASK`). The
-/// outline turn's stat comes first; only the rows' answers are judged. A failed outline turn is
-/// the paper's error.
+/// `extract_prompt` with a thinking turn's tokens at most `think_most` (thinking and answer).
 fn extract_turns(
     url: &str,
     paper: &Paper,
     (prompt, cut): (String, bool),
     ctx: u32,
     (sampling, format, feedback): (Sampling, bool, bool),
-    (think_most, outline): (u32, bool),
+    think_most: u32,
     count: &dyn Fn(&str) -> usize,
 ) -> (Extracted, Vec<TurnStat>) {
     let answer = run::answer_tokens(ctx);
-    let mut messages = vec![serde_json::json!({"role": "system", "content": run::system()})];
-    let (mut answers, mut stats, mut error) = (Vec::new(), Vec::new(), None);
-    match outline {
-        false => messages.push(serde_json::json!({"role": "user", "content": prompt})),
-        true => {
-            let ask = format!("{prompt}\n\n{}", run::OUTLINE_ASK);
-            messages.push(serde_json::json!({"role": "user", "content": ask}));
-            let first = (Sampling::Greedy, false);
-            match turn(url, &messages, first, run::OUTLINE_TOKENS, count) {
-                Ok((sketch, stat)) => {
-                    messages.push(serde_json::json!({"role": "assistant", "content": sketch.text}));
-                    messages.push(serde_json::json!({"role": "user", "content": run::ROWS_ASK}));
-                    stats.push(stat);
-                }
-                Err(e) => {
-                    let mut x = run::judged(paper, cut, &answers, None);
-                    x.error = Some(format!("the outline turn failed: {e}"));
-                    return (x, stats);
-                }
-            }
-        }
-    }
+    let mut messages = vec![
+        serde_json::json!({"role": "system", "content": run::system()}),
+        serde_json::json!({"role": "user", "content": prompt}),
+    ];
     let thinking = sampling.thinks();
     let max = |messages: &[serde_json::Value]| -> u32 {
         if !thinking {
@@ -309,6 +392,7 @@ fn extract_turns(
             .sum();
         think_most.min(ctx.saturating_sub(used as u32 + 512))
     };
+    let (mut answers, mut stats, mut error) = (Vec::new(), Vec::new(), None);
     match turn(url, &messages, (sampling, format), max(&messages), count) {
         Ok((first, stat)) => {
             let again = feedback.then(|| run::retry_for(paper, &first)).flatten();
@@ -391,10 +475,10 @@ mod tests {
         (url, handle)
     }
 
-    /// With the outline on, the first turn asks for the outline with no format, the second has it
-    /// in the history and asks for the rows, and only the rows are judged.
+    /// With the skeleton on, a call of its own reads the pages under LUMEN's round-1 prompt with no
+    /// format, and the reading has the skeleton between the question and the pages.
     #[test]
-    fn an_outline_turn_comes_before_the_rows() {
+    fn a_skeleton_call_comes_before_the_reading() {
         let paper = Paper {
             doc: source::doc(
                 0,
@@ -409,39 +493,37 @@ mod tests {
             tables_note: None,
             tables: Vec::new(),
         };
-        let (url, bodies) = server(vec![
-            "Arms: Kelpak; control. n: four replicate plots.",
-            "[]",
-        ]);
+        let sketch = r#"{"arms": [{"name": "Kelpak"}], "n_per_arm": {"Kelpak": 4}}"#;
+        let (url, bodies) = server(vec![sketch, "[]"]);
         let count = |t: &str| t.len() / 4;
-        let (x, stats) = extract_turns(
+        let (question, text, _) = run::prompt_parts(&paper, 10_000, &count);
+        let (got, stat) = skeleton(&url, &text, &count).expect("a skeleton");
+        assert_eq!(
+            (got.as_str(), stat.max_tokens),
+            (sketch, run::OUTLINE_TOKENS)
+        );
+        let prompt = format!("{question}{}\n{got}\n\n{text}", run::SKELETON_HEAD);
+        let (x, stats) = extract_prompt(
             &url,
             &paper,
-            (
-                "Question: q\n\n[Page 1]\nFour replicate plots.".into(),
-                false,
-            ),
+            (prompt, false),
             32_768,
             (Sampling::Greedy, true, true),
-            (THINK_TURN_TOKENS, true),
             &count,
         );
         let bodies = bodies.join().expect("the server");
-        assert_eq!((bodies.len(), stats.len()), (2, 2));
+        assert_eq!((bodies.len(), stats.len()), (2, 1));
         let first = &bodies[0];
         assert!(first.get("response_format").is_none());
-        assert_eq!(first["max_tokens"], run::OUTLINE_TOKENS);
-        let ask = first["messages"][1]["content"]
+        assert_eq!(first["messages"][0]["content"], run::SKELETON_SYSTEM);
+        assert_eq!(first["messages"][1]["content"], text.as_str());
+        let reading = bodies[1]["messages"][1]["content"]
             .as_str()
             .expect("a user turn");
-        assert!(ask.ends_with(run::OUTLINE_ASK) && ask.starts_with("Question: q"));
-        let roles: Vec<_> = (bodies[1]["messages"].as_array().expect("messages").iter())
-            .map(|m| m["role"].as_str().unwrap_or_default().to_owned())
-            .collect();
-        assert_eq!(roles, ["system", "user", "assistant", "user"]);
-        assert_eq!(bodies[1]["messages"][3]["content"], run::ROWS_ASK);
+        assert!(reading.starts_with("Question: Biostimulant"));
+        let at = |part: &str| reading.find(part).expect(part);
+        assert!(at(run::SKELETON_HEAD) < at(sketch) && at(sketch) < at("[Page 1]"));
         assert!(bodies[1].get("response_format").is_some());
-        assert_eq!(x.first, Ok(Vec::new()));
-        assert_eq!(x.error, None);
+        assert_eq!((x.first, x.error), (Ok(Vec::new()), None));
     }
 }

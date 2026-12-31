@@ -750,10 +750,13 @@ fn main() -> anyhow::Result<()> {
     if let Err(e) = larch_agent::meta_analysis::protocol::rules() {
         bail!("{e}");
     }
-    // The outline turn is read over a server only (`serve::extract`), so an in-process run would
-    // only lose its pages' room to it.
-    if run::outline() && serve.is_none() && pair.is_none() && !prompts_only {
-        bail!("LARCH_META_OUTLINE=1 reads over a server only: give --serve <url>");
+    // The skeleton call and a published method read over a server only (`serve::extract`); an
+    // in-process run would only lose its pages' room to the skeleton.
+    let methods = run::outline() || larch_agent::meta_analysis::method::method().is_some();
+    if methods && serve.is_none() && pair.is_none() && !prompts_only {
+        bail!(
+            "LARCH_META_OUTLINE and LARCH_META_METHOD read over a server only: give --serve <url>"
+        );
     }
     if tables && clean {
         bail!("--tables reads a PDF's tables, so it needs --text pdf");
