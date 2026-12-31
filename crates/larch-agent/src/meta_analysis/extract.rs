@@ -1256,10 +1256,36 @@ fn alike(a: &str, b: &str) -> f64 {
     }
 }
 
+/// The numbers of `text` ("Kelpak 4 L/ha" has 4, "2012/2013" has 2012 and 2013).
+fn label_numbers(text: &str) -> BTreeSet<String> {
+    (tokens(text).into_iter())
+        .filter(|t| t.starts_with(|c: char| c.is_ascii_digit()))
+        .collect()
+}
+
+/// Whether two labels name different things by their numbers: both have numbers and share none,
+/// as two doses ("Kelpak 2 L/ha" and "Kelpak 4 L/ha") or two years ("2012" and "2013") do.
+fn numbers_differ(a: &str, b: &str) -> bool {
+    let (a, b) = (label_numbers(a), label_numbers(b));
+    !a.is_empty() && !b.is_empty() && a.is_disjoint(&b)
+}
+
 /// How alike two rows' labels are: treatment, control, outcome, and site with year, each from 0
 /// to 1; `None` unless their treatments and outcomes are more than half alike ("grain yield" and
-/// "straw yield" are not).
+/// "straw yield" are not), and when their treatments or years name different numbers or their
+/// sites share no word: another dose, year or site is another comparison, never the same one read
+/// otherwise. Without that, a row the gap reading found for a dose or year no reading gave took
+/// the place of the dose or year read, filled its empty values with its own and was never added.
 fn rows_alike(a: &Row, b: &Row) -> Option<f64> {
+    let year = |r: &Row| r.year.clone().unwrap_or_default();
+    let sites_differ = matches!((&a.site, &b.site), (Some(x), Some(y))
+        if !tokens(x).is_empty() && !tokens(y).is_empty() && alike(x, y) == 0.0);
+    if numbers_differ(&a.treatment, &b.treatment)
+        || numbers_differ(&year(a), &year(b))
+        || sites_differ
+    {
+        return None;
+    }
     let place = |r: &Row| {
         format!(
             "{} {} {}",
