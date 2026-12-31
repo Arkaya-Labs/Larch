@@ -2453,9 +2453,12 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
 
 /// [`Placement::stream_rows`] for a load onto `before`.
 fn stream_rows_for(before: &DeviceProps) -> u32 {
-    // CUDA is the one backend measured; unified memory reads the host experts in place anyway.
-    if before.backend == larch_kernels::Backend::Cuda
-        && before.flags & DeviceProps::CAP_UNIFIED == 0
+    // The crossover is CUDA's; unified memory reads the host experts in place anyway.
+    // ponytail: HIP takes it without a sweep of its own; sweep LARCH_PREFILL_STREAM_ROWS on an RDNA card.
+    if matches!(
+        before.backend,
+        larch_kernels::Backend::Cuda | larch_kernels::Backend::Hip
+    ) && before.flags & DeviceProps::CAP_UNIFIED == 0
     {
         larch_kernels::routes()
             .prefill_stream_rows
@@ -4691,9 +4694,9 @@ mod tests {
         assert_eq!(n, host);
     }
 
-    /// Prefill streaming runs on the one backend it was measured on, and never on unified memory.
+    /// Prefill streaming runs on a discrete CUDA or HIP device, and never on unified memory.
     #[test]
-    fn only_discrete_cuda_streams() {
+    fn only_a_discrete_gpu_streams() {
         use larch_kernels::{Backend, CPU, Device};
         let mut props = Device::open(CPU).unwrap().props().unwrap();
         let on = larch_kernels::routes()
@@ -4702,7 +4705,8 @@ mod tests {
         for (backend, flags, rows) in [
             (Backend::Cuda, 0, on),
             (Backend::Cuda, super::DeviceProps::CAP_UNIFIED, 0),
-            (Backend::Hip, 0, 0),
+            (Backend::Hip, 0, on),
+            (Backend::Hip, super::DeviceProps::CAP_UNIFIED, 0),
             (Backend::Metal, 0, 0),
             (Backend::Cpu, 0, 0),
         ] {

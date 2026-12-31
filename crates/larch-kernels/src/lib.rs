@@ -619,7 +619,7 @@ impl Buffer {
     }
 
     /// Bytes `range` of a file map as a read-only buffer, without a copy: Metal's zero-copy weights
-    /// (6.4); CUDA and the CPU reference answer `Unsupported`. `range` is not empty, ends inside the
+    /// (6.4), and on [`CPU_COMPUTE`] a GPU's host experts; CUDA and the CPU reference answer `Unsupported`. `range` is not empty, ends inside the
     /// file and starts on a page boundary, so a GGUF wrapped from 0 addresses each tensor by its file
     /// offset. Uploads to the buffer and op outputs on it are `InvalidArg`, and the backend's
     /// `maxBufferLength` is its `Oom`. The device keeps the map until it closes, after every stream

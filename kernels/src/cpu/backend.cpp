@@ -151,8 +151,15 @@ static larch_status buffer_alloc_host(larch_device* d, uint64_t bytes, larch_buf
   return st;
 }
 
-static larch_status buffer_wrap_host(larch_device*, void*, uint64_t, larch_buffer**) {
-  return vv_fail(LARCH_ERR_UNSUPPORTED, "buffer_wrap_host: Metal only");
+// The caller's memory read in place, not owned: a GPU's host experts in the model file's map. The reference keeps its
+// own copies.
+static larch_status buffer_wrap_host(larch_device* d, void* host, uint64_t bytes, larch_buffer** out) {
+  if (d->ops == vv_cpu_ops()) return vv_fail(LARCH_ERR_UNSUPPORTED, "buffer_wrap_host: not on the CPU reference");
+  if (!host || !bytes) return vv_fail(LARCH_ERR_INVALID_ARG, "buffer_wrap_host: empty range");
+  auto* b = new buffer{{d->ops, bytes, nullptr}, nullptr};
+  b->host = static_cast<uint8_t*>(host);
+  *out = b;
+  return LARCH_OK;
 }
 
 static void buffer_free(larch_buffer* b) { delete static_cast<buffer*>(b); }

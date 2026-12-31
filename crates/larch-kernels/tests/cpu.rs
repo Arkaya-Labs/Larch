@@ -677,6 +677,23 @@ fn mapped(name: &str, len: usize) -> Mmap {
 #[cfg(unix)]
 const PAGE: u64 = 1 << 16;
 
+/// The compute CPU device reads a file map in place: a wrapped range holds the file's bytes, and
+/// nothing uploads to it.
+#[cfg(unix)]
+#[test]
+fn the_compute_cpu_wraps_a_file_map() {
+    let map = mapped("wrap-cpu", 3 * PAGE as usize + 100);
+    let dev = Device::open(CPU_COMPUTE).unwrap();
+    let s = Stream::new(&dev).unwrap();
+    let w = Buffer::wrap_host(&dev, &map, PAGE..map.bytes()).unwrap();
+    assert_eq!(w.bytes(), map.bytes() - PAGE);
+    let mut got = vec![0u8; 200];
+    s.download(&w, w.bytes() - 200, &mut got).unwrap();
+    let from = map.bytes() - 200;
+    assert!((got.iter().zip(from..)).all(|(&b, i)| u64::from(b) == i % 251));
+    assert_eq!(s.upload(&w, 0, &got), Err(KError::InvalidArg));
+}
+
 /// wrap_host's own checks run before the backend (last_error stays empty on a fresh thread); a valid
 /// range reaches it, and the CPU reference answers Unsupported.
 #[cfg(unix)]
