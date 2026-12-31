@@ -284,6 +284,14 @@ static NOT_PER_AREA: LazyLock<Regex> = LazyLock::new(|| {
     .expect("a valid pattern")
 });
 
+/// A unit that is per area by its last part, whatever names the crop before it: "t ha-1 of
+/// tubers", "fresh fruit yield (t ha-1)", "kg fruits plot-1", "heads/m²". The crop's word in such
+/// a unit is what is weighed, not what it is per.
+static PER_AREA: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:/|\bper\s+|\s|·)\s*(?:ha|hectares?|m2|m²|acres?|plots?)\b(?:\s*[-−⁻]?\s*[12¹²])?|\b(?:ha|m|plot)\s*[-−⁻]\s*[12¹²]")
+        .expect("a valid pattern")
+});
+
 /// Words or a second year that make a row's year or site a mean over several.
 static POOLED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -355,6 +363,7 @@ pub fn check(rules: &Rules, row: &Row) -> Vec<Problem> {
         && let Some(unit) = row.unit.as_deref()
         && YieldUnit::parse(unit, None).is_none()
         && NOT_PER_AREA.is_match(unit)
+        && !PER_AREA.is_match(unit)
     {
         out.push(broke("Basis", format!("unit \"{unit}\"")));
     }
@@ -483,6 +492,31 @@ mod tests {
             assert!(
                 !found(serde_json::json!({"year": pooled})).is_empty(),
                 "{pooled}"
+            );
+        }
+        // A unit per area that names what is weighed stays per area.
+        for unit in [
+            "t ha-1 of tubers",
+            "fresh fruit yield (t ha-1)",
+            "t/ha fresh fruits",
+            "kg fruits plot-1",
+            "heads ha\u{207b}\u{b9}",
+            "bunches/ha",
+        ] {
+            assert!(
+                found(serde_json::json!({"unit": unit})).is_empty(),
+                "{unit}"
+            );
+        }
+        for unit in [
+            "kg tree-1",
+            "fruits per plant",
+            "g per pot",
+            "kg fruit per tree",
+        ] {
+            assert!(
+                !found(serde_json::json!({"unit": unit})).is_empty(),
+                "{unit}"
             );
         }
         // What the rules take passes.
