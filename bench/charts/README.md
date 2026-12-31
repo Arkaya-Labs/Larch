@@ -104,3 +104,13 @@ python -I chart_text.py paper.pdf            # whole paper -> lines for the prom
 Licenses: everything here is new code. The packages are numpy (BSD), OpenCV (Apache 2.0),
 pypdfium2/PDFium (Apache 2.0 / BSD), RapidOCR (Apache 2.0), PP-OCR models (Apache 2.0) and
 matplotlib (PSF-style, used only to make test charts).
+
+## The chart folder for the app (`build-charts.sh`)
+
+`bash build-charts.sh <out>` builds `<out>/charts` on an Apple-silicon Mac: python-build-standalone
+3.12.13+20260718 (the table readers' build), the reader's 21 wheels pinned by hash, RapidOCR's three
+models fetched once into it, `chart_text.py` and `read_chart.py`, then a smoke test with
+`PATH=/usr/bin:/bin` on a chart it carries. The script holds those files inline (base64, SHA-256
+checked); regenerate it when either reader file changes. Copy the folder to
+`~/Library/Application Support/larch/charts`: `/meta-analysis` then reads charts with no settings
+(`meta_analysis::charts`), and each run's `runs.jsonl` names the reader under `charts`.
