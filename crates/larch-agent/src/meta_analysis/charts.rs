@@ -27,7 +27,11 @@ use regex::Regex;
 use serde::Deserialize;
 
 use super::extract::{Problem, Row, cited};
-use crate::{skills::read_papers::output_until, tool::no_window};
+use crate::{
+    folio::{Doc, cite::compared},
+    skills::read_papers::output_until,
+    tool::no_window,
+};
 
 /// The environment variable that names the chart reader, the path of `chart_text.py`, or turns
 /// chart reading off with `0`.
@@ -179,26 +183,46 @@ pub fn panels(page: &str) -> Vec<&str> {
 static MARK_ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[p(\d+)\.c(\d+)\.(\d+)\.m(\d+)\]").expect("a valid pattern"));
 
-/// The soft problems of `row` for values quoted from a chart line: each such value was read from
-/// a picture, not printed, so a person should look at the chart.
-pub fn from_chart(row: &Row) -> Vec<Problem> {
+/// The soft problems of `row` for values quoted from a chart line of `doc`: each such value was
+/// read from a picture, not printed, so a person should look at the chart. A quote is from a chart
+/// when it names a mark ("[p3.c0.0.m1]") or, as the model often leaves the id out ("2016 / Kelpak
+/// SL | HDS: 337.8 ± 1.9", Mac, 31 Dec), when it is in a chart line of its page and not in the
+/// page's printed text.
+pub fn from_chart(row: &Row, doc: &Doc) -> Vec<Problem> {
     let mut out = Vec::new();
     for (field, c) in cited(row) {
-        if let Some(c) = c
-            && let Some(m) = MARK_ID.find(&c.quote)
-        {
-            out.push(Problem::FromChart {
-                field,
-                mark: m.as_str().trim_matches(['[', ']']).to_owned(),
-            });
+        let Some(c) = c else { continue };
+        let mark = match MARK_ID.find(&c.quote) {
+            Some(m) => Some(m.as_str().trim_matches(['[', ']']).to_owned()),
+            None => chart_line_of(&c.quote, c.page, doc),
+        };
+        if let Some(mark) = mark {
+            out.push(Problem::FromChart { field, mark });
         }
     }
     out
 }
 
+/// The id of the chart line of page `page` (from 1) of `doc` that holds `quote`: "p3.c0.0.m1" for
+/// a mark, "p3.c0.0" for a chart's own line. None when the page's printed text holds it too.
+fn chart_line_of(quote: &str, page: u32, doc: &Doc) -> Option<String> {
+    let quote = compared(quote, false).0;
+    let p = doc.pages.get((page as usize).checked_sub(1)?)?;
+    let text = doc.text.get(p.start..p.end)?.trim_start();
+    if quote.is_empty() || compared(without_charts(text), false).0.contains(&quote) {
+        return None;
+    }
+    let line = (text.lines())
+        .take_while(|l| CHART_LINE.is_match(l))
+        .find(|l| compared(l, false).0.contains(&quote))?;
+    let id = &line[1..line.find(']')?];
+    Some(id.trim_end_matches(" chart").to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::folio::{Rep, source};
     use crate::meta_analysis::extract::{Cited, SpreadType};
     use std::fs;
 
@@ -317,13 +341,38 @@ mod tests {
             p_value: None,
             note: None,
         };
+        let charts = ChartLines::from([(
+            3,
+            vec![
+                "[p3.c0.0 chart] Values below were READ FROM A CHART.".to_owned(),
+                "[p3.c0.0.m0] 2016 | C: 248.3 ± 1.9".to_owned(),
+                "[p3.c0.0.m1] 2016 | LSS: 319.8 ± 2.0".to_owned(),
+            ],
+        )]);
+        let text = with_charts("one\u{c}two\u{c}Fig. 1. Yield.\nTable 2 | 319.8", &charts);
+        let doc = source::doc(0, "t.pdf", "", Rep::Pdf, text);
         row.control_mean = cite("[p3.c0.0.m0] 2016 | C: 248.3 ± 1.9");
         row.treatment_mean = cite("Table 2 | 319.8");
-        let found = from_chart(&row);
+        let found = from_chart(&row, &doc);
         assert_eq!(found.len(), 1);
         assert!(
             matches!(&found[0], Problem::FromChart { field: "control_mean", mark } if mark == "p3.c0.0.m0")
         );
         assert!(!found[0].sure());
+        // The model left the mark's id out of its quote: still from the chart.
+        row.control_mean = cite("2016 | C:  248.3 ± 1.9");
+        let found = from_chart(&row, &doc);
+        assert!(
+            matches!(&found[..], [Problem::FromChart { field: "control_mean", mark }] if mark == "p3.c0.0.m0"),
+            "{found:?}"
+        );
+        // A quote the page also prints is not from the chart; one on another page is not checked.
+        row.control_mean = cite("319.8");
+        assert!(from_chart(&row, &doc).is_empty());
+        row.control_mean = Some(Cited {
+            page: 2,
+            ..cite("2016 | C: 248.3").unwrap()
+        });
+        assert!(from_chart(&row, &doc).is_empty());
     }
 }

@@ -597,7 +597,7 @@ fn tables_before(text: &str, tables: &PdfTables) -> String {
 pub fn checks(paper: &Paper, row: &Row) -> Vec<Problem> {
     let mut out = check_row(row, &paper.doc, &paper.cannot_check);
     out.extend(two_readers(row, &paper.cells));
-    out.extend(charts::from_chart(row));
+    out.extend(charts::from_chart(row, &paper.doc));
     out.extend(measures::other_measures(row, &paper.tables));
     out.extend((paper.rules.as_ref()).map_or_else(Vec::new, |r| protocol::check(r, row)));
     out.extend(unsure(row));
