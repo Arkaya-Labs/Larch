@@ -458,7 +458,11 @@ impl Paper {
         if tables && read.rep == Rep::Pdf {
             let found = cells::read(file, &read.sha256, data_dir, stop)
                 .map_err(|e| format!("reading the tables of {name}: {e}"))?;
-            read.text = with_tables(&read.text, &found);
+            read.text = if tables_keep_text() {
+                tables_before(&read.text, &found)
+            } else {
+                with_tables(&read.text, &found)
+            };
             cells = found.tables.into_iter().flat_map(|t| t.cells).collect();
             tables_note = found.note;
         }
@@ -534,15 +538,31 @@ fn table_text(t: &PdfTable) -> String {
     format!("{TABLE_HEAD}\n{}", table_lines(t))
 }
 
+/// Whether `--tables` keeps the paper's own page text and puts each page's tables before it
+/// (`tables_before`) even when Docling read the file, instead of Docling's page text
+/// (`with_tables`): `LARCH_META_TABLES_KEEP_TEXT=1`. Off by default. The first tables test
+/// changed the page text and the tables at once (Docling's text of every page in place of
+/// Larch's), so its result could not say which change hurt; with this switch only the tables
+/// change. Revisit (drop the switch, or keep one form only) once a test on the development crop
+/// papers says which form reads better.
+pub fn tables_keep_text() -> bool {
+    std::env::var("LARCH_META_TABLES_KEEP_TEXT").is_ok_and(|v| v == "1")
+}
+
 /// The paper's text (pages split by form feeds) with its `tables`: Docling's text of each page
 /// with each of its tables once, where it sits (`PdfTables::page_texts`), when Docling read the
-/// file; else `text` with each page's tables before its own text, so a page's last line, which
-/// holds its printed number, stays last. The receipts check quotes against this same text.
+/// file; else `tables_before`. The receipts check quotes against this same text.
 pub fn with_tables(text: &str, tables: &PdfTables) -> String {
     let docling = tables.page_texts(table_text);
     if !docling.is_empty() {
         return docling.join("\u{c}");
     }
+    tables_before(text, tables)
+}
+
+/// `text` with each page's tables before its own text, so a page's last line, which holds its
+/// printed number, stays last.
+fn tables_before(text: &str, tables: &PdfTables) -> String {
     let mut pages: Vec<String> = text.split('\u{c}').map(str::to_owned).collect();
     for (i, page) in pages.iter_mut().enumerate() {
         let lines: Vec<String> = (tables.tables.iter())
@@ -2033,6 +2053,14 @@ mod tests {
             pages[1]
         );
         assert!(!text.contains("ignored") && !text.contains('\u{1}'));
+        // `tables_before` keeps the paper's own text though Docling read the file, so a run with
+        // `LARCH_META_TABLES_KEEP_TEXT=1` changes only the tables.
+        let kept = tables_before("Methods.\n1\u{c}Kelpak 5.42 a\n2", &docling);
+        let pages: Vec<&str> = kept.split('\u{c}').collect();
+        assert_eq!(pages[0], "Methods.\n1");
+        assert!(pages[1].starts_with(TABLE_HEAD));
+        assert!(pages[1].ends_with("\n\nKelpak 5.42 a\n2"));
+        assert!(!kept.contains("Results.") && !kept.contains("Discussion."));
 
         // Cells from column 2 on, when column 1 is joined into the row labels.
         let mut joined = tables.tables[0].clone();
