@@ -252,10 +252,13 @@ fn kept_line<'a>(
 }
 
 impl Review {
-    /// This run's `fingerprint` on the loaded model: its name, quant, size in bytes and context.
+    /// This run's `fingerprint` on the loaded model: its name, quant, size in bytes and context;
+    /// and the chart reader `data_dir` has, since installing one adds chart lines to the text
+    /// the readings read.
     fn fingerprint(
         &self,
         (model, quant, weights_bytes, ctx_max): (&str, &str, u64, u32),
+        data_dir: &Path,
     ) -> String {
         let parts = [
             ("model", model.to_string()),
@@ -274,6 +277,18 @@ impl Review {
             ("readings", self.readings.to_string()),
             ("thinking", self.thinking.to_string()),
             ("gaps", self.gaps.to_string()),
+            (
+                "charts",
+                format!("{:?}", crate::meta_analysis::charts::reader(data_dir)),
+            ),
+            (
+                "pdf",
+                format!(
+                    "symbols {} upright {}",
+                    crate::folio::symbols::enabled(),
+                    crate::folio::upright::enabled()
+                ),
+            ),
         ];
         fingerprint(&parts, &switches())
     }
@@ -337,12 +352,15 @@ impl Review {
             .map_err(|e| ToolError::Io(runs.display().to_string(), e))?;
         let audit_path = out.join("audit.jsonl");
         let before = earlier(&audit_path, question);
-        let fp = self.fingerprint((
-            d.model.as_str(),
-            d.quant.as_str(),
-            d.weights_bytes,
-            d.ctx_max,
-        ));
+        let fp = self.fingerprint(
+            (
+                d.model.as_str(),
+                d.quant.as_str(),
+                d.weights_bytes,
+                d.ctx_max,
+            ),
+            &ctx.data_dir,
+        );
         let mut audit = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -755,6 +773,23 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].readings[0].error.as_deref(), Some("no rows"));
         assert!(earlier(&dir.path().join("none.jsonl"), "yield").is_empty());
+    }
+
+    /// Installing the chart reader changes the text a run reads, so it changes the fingerprint.
+    #[test]
+    fn installing_the_chart_reader_reads_the_papers_again() {
+        if std::env::var_os(crate::meta_analysis::charts::ENV).is_some() {
+            return;
+        }
+        let data = tempfile::tempdir().unwrap();
+        let model = ("m18", "Q3_K", 1, 32768);
+        let review = Review::default();
+        let before = review.fingerprint(model, data.path());
+        assert_eq!(before, review.fingerprint(model, data.path()));
+        let dir = data.path().join(crate::meta_analysis::charts::DIR);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("chart_text.py"), "").unwrap();
+        assert_ne!(before, review.fingerprint(model, data.path()));
     }
 
     /// A paper is kept from an earlier run only when its readings had this run's fingerprint: a
