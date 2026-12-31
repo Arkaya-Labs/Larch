@@ -654,6 +654,9 @@ impl crate::tool::Tool for MetaTool {
             .ok_or_else(|| ToolError::Invalid("no folder is attached".into()))?;
         let folder = args["folder"].as_str().unwrap_or(&first);
         let folder = crate::tool::plain(ctx.resolve(folder, false)?);
+        // Hours of reading: idle sleep would pause it until someone woke the Mac (an Air's
+        // default sleeps a few minutes after the screen goes dark).
+        let _awake = larch_fetch::Awake::new();
         let mut tell = |line: &str| {
             if let Some(p) = &self.progress {
                 // A chat that is gone has no one to show it to.
