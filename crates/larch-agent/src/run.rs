@@ -1802,6 +1802,7 @@ impl<'a> Turn<'a> {
             return self.planned(*ask, plan);
         }
         let ok = ran.is_ok();
+        let why = ran.as_ref().err().map(ToString::to_string);
         let mut content = self.took(&ask.call, ran, false, None);
         // Each of a reply's searches is a call the turn ran, and a row of the app's steps, which
         // says what that search found.
@@ -1856,6 +1857,14 @@ impl<'a> Turn<'a> {
             if ask.again {
                 return State::Ask(ask);
             }
+        }
+        // A meta-analysis that could not run says why as the reply: a model step after it could
+        // read the papers some other way, unchecked (a 16 GB Mac did after a refusal, 30 Dec).
+        if let (Some(why), meta_analysis::TOOL) = (&why, ask.call.name.as_str()) {
+            let answer = format!("The meta-analysis could not run: {why}");
+            let ids = ask.ids();
+            return (self.answer_with(ids, &content, answer, None, ask.spoke, &ask.streamed))
+                .unwrap_or_else(|e| self.fail(e));
         }
         if !ok {
             if ask.more {
