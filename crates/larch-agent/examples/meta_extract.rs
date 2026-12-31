@@ -168,9 +168,29 @@ fn num(c: &Option<larch_agent::meta_analysis::extract::Cited>) -> Option<f64> {
         .map(|p| p.value)
 }
 
+/// Whether an SD the row names as an SD is scored as printed when the row cannot be pooled
+/// (`LARCH_SCORE_SD_ALONE=1`). An SD is otherwise scored as `run::converted` makes it for
+/// pooling, which needs both arms' mean, spread and count, so a row with an empty count scored
+/// its printed SDs missing as well as the count: 61 of med-B's 135 missed values were SDs the
+/// model gave, 32 of them within 5% of the people's (Mac, MED-FULL, 31 Dec). The count is still
+/// scored missing on its own. Off, the scores are as before.
+fn sd_alone() -> bool {
+    std::env::var("LARCH_SCORE_SD_ALONE").is_ok_and(|v| v == "1")
+}
+
 /// Each scored field of `gold` as `row` gives it, by name.
 fn marks(gold: &Gold, row: &Row) -> Vec<(&'static str, Mark)> {
+    marks_as(gold, row, sd_alone())
+}
+
+/// [`marks`], with a printed SD scored alone when `sd_alone`.
+fn marks_as(gold: &Gold, row: &Row, sd_alone: bool) -> Vec<(&'static str, Mark)> {
     let converted = run::converted(row).ok();
+    let printed_sd = |c| {
+        (sd_alone && row.spread_type == larch_agent::meta_analysis::extract::SpreadType::Sd)
+            .then(|| num(c))
+            .flatten()
+    };
     let mut out = Vec::new();
     let mut count = |name, want: Option<f64>, got: Option<f64>| {
         if let Some(w) = want {
@@ -184,8 +204,19 @@ fn marks(gold: &Gold, row: &Row) -> Vec<(&'static str, Mark)> {
             let fields = [
                 ("t_mean", gold.t_mean, num(&row.treatment_mean), MEAN_TOL),
                 ("c_mean", gold.c_mean, num(&row.control_mean), MEAN_TOL),
-                ("t_sd", gold.t_sd, converted.map(|c| c.treatment.1), SD_TOL),
-                ("c_sd", gold.c_sd, converted.map(|c| c.control.1), SD_TOL),
+                (
+                    "t_sd",
+                    gold.t_sd,
+                    (converted.map(|c| c.treatment.1))
+                        .or_else(|| printed_sd(&row.treatment_spread)),
+                    SD_TOL,
+                ),
+                (
+                    "c_sd",
+                    gold.c_sd,
+                    (converted.map(|c| c.control.1)).or_else(|| printed_sd(&row.control_spread)),
+                    SD_TOL,
+                ),
             ];
             for (name, want, got, tol) in fields {
                 if let Some(w) = want {
@@ -1217,6 +1248,36 @@ mod tests {
             ),
             vec![Some(1)]
         );
+    }
+
+    /// With a count empty, a printed SD is missing for pooling, and right when scored alone; the
+    /// count is missing either way, and an SE is never scored alone.
+    #[test]
+    fn a_printed_sd_is_scored_alone_when_a_count_is_empty() {
+        let g = Gold {
+            t_sd: Some(82.0),
+            c_sd: Some(75.0),
+            t_n: Some(30.0),
+            ..gold("Volume of drainage", 187.9, 230.8)
+        };
+        let mut r = row("Volume of drainage", "Drain", "187.9", "230.8");
+        r.spread_type = larch_agent::meta_analysis::extract::SpreadType::Sd;
+        let cited = |v: &str| {
+            serde_json::from_value(serde_json::json!({"value": v, "page": 3,
+            "quote": v}))
+            .unwrap()
+        };
+        (r.treatment_spread, r.control_spread) = (Some(cited("82")), Some(cited("75")));
+        let get = |r: &Row, alone: bool, name: &str| {
+            let marks = marks_as(&g, r, alone);
+            marks.into_iter().find(|(f, _)| *f == name).map(|(_, m)| m)
+        };
+        assert_eq!(get(&r, false, "t_sd"), Some(Mark::Missing));
+        assert_eq!(get(&r, true, "t_sd"), Some(Mark::Right));
+        assert_eq!(get(&r, true, "c_sd"), Some(Mark::Right));
+        assert_eq!(get(&r, true, "t_n"), Some(Mark::Missing));
+        r.spread_type = larch_agent::meta_analysis::extract::SpreadType::Se;
+        assert_eq!(get(&r, true, "t_sd"), Some(Mark::Missing));
     }
 
     #[test]
