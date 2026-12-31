@@ -441,6 +441,21 @@ const SPELLED: [&str; 20] = [
     "twenty",
 ];
 
+/// A value as a number: as `Printed::parse` reads it, or a whole number up to twenty spelled out as
+/// the methods print a count ("four replicates"; five of the six dev crop papers spell theirs).
+/// The prompt asks for each value exactly as printed, so "four" is a count like "4", not a value
+/// that is no number.
+pub fn printed_value(s: &str) -> Option<Printed> {
+    let s = s.trim();
+    Printed::parse(s).or_else(|| {
+        let i = SPELLED.iter().position(|w| w.eq_ignore_ascii_case(s))?;
+        Some(Printed {
+            value: (i + 1) as f64,
+            decimals: 0,
+        })
+    })
+}
+
 /// Whether `value` is printed in `text`: the same number with the same decimals, or a whole
 /// number up to twenty spelled out. A minus sign in the text that the value does not have is a
 /// hyphen ("ha-1") as often as a sign, so the value without one matches either.
@@ -588,7 +603,7 @@ pub fn receipt(c: &Cited, doc: &Doc, cannot_check: &[bool]) -> Receipt {
         .value
         .trim()
         .trim_start_matches(['p', 'P', '<', '>', '=', ' ', '\u{2264}', '\u{2265}']);
-    let Some(value) = Printed::parse(number) else {
+    let Some(value) = printed_value(number) else {
         return Receipt::NotANumber;
     };
     let Some(index) = (c.page as usize)
@@ -931,7 +946,7 @@ pub(crate) fn cited(row: &Row) -> [(&'static str, Option<&Cited>); 7] {
 
 /// A count as printed, when it is a whole number of at least 1.
 fn count(c: &Cited) -> Option<f64> {
-    let p = Printed::parse(c.value.trim())?;
+    let p = printed_value(&c.value)?;
     (p.value >= 1.0 && p.value.fract() == 0.0).then_some(p.value)
 }
 
@@ -1291,7 +1306,7 @@ pub fn pair_rows(first: &[Row], second: &[Row]) -> Vec<Option<usize>> {
 fn reading_of(c: Option<&Cited>) -> Option<Result<f64, String>> {
     c.map(|c| {
         let v = c.value.trim().replace('\u{2212}', "-");
-        Printed::parse(&v).map(|p| p.value).ok_or(v)
+        printed_value(&v).map(|p| p.value).ok_or(v)
     })
 }
 
@@ -1813,6 +1828,33 @@ mod tests {
         assert!(check_row(&bad, &doc(), &[]).contains(&Problem::NotACount {
             field: "treatment_n",
             value: "4.5".into()
+        }));
+    }
+
+    /// A count copied as the methods spell it ("four replicate plots"), as the prompt asks for
+    /// each value exactly as printed, is the count 4: its receipt holds, the row has its arms, and
+    /// a second reading that gave "4" agrees.
+    #[test]
+    fn a_count_spelled_out_is_a_count() {
+        let spelled = Row {
+            treatment_n: c("four", 1, "four replicate plots"),
+            control_n: c("Four", 1, "four replicate plots"),
+            ..row()
+        };
+        assert_eq!(
+            check_row(&spelled, &doc(), &[]),
+            check_row(&row(), &doc(), &[])
+        );
+        assert_eq!(arms(&spelled).map(|(t, _)| t.n), Some(4.0));
+        assert!(readings_differ(&spelled, &row()).is_empty());
+        // A word that is no count stays no number.
+        let bad = Row {
+            treatment_n: c("several", 1, "four replicate plots"),
+            ..row()
+        };
+        assert!(check_row(&bad, &doc(), &[]).contains(&Problem::NotACount {
+            field: "treatment_n",
+            value: "several".into()
         }));
     }
 

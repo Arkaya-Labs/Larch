@@ -653,7 +653,7 @@ pub fn merge(
 /// A cited value's number, or its text.
 fn number(c: &Cited) -> Result<f64, String> {
     let v = c.value.trim().replace('\u{2212}', "-");
-    Printed::parse(&v).map(|p| p.value).ok_or(v)
+    super::extract::printed_value(&v).map(|p| p.value).ok_or(v)
 }
 
 /// A row's seven cited values, in `extract::cited`'s order, to change.

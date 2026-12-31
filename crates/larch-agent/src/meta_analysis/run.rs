@@ -1227,7 +1227,7 @@ fn converted_as(row: &Row, ci: bool) -> Result<Converted, &'static str> {
         SpreadType::Cv => {
             let num = |c: &Option<Cited>| {
                 c.as_ref()
-                    .and_then(|c| Printed::parse(c.value.trim()))
+                    .and_then(|c| super::extract::printed_value(&c.value))
                     .map(|p| p.value)
             };
             let get = |m, s, n| -> Option<(f64, f64, f64)> {
@@ -1249,7 +1249,7 @@ fn converted_as(row: &Row, ci: bool) -> Result<Converted, &'static str> {
         SpreadType::Ci => {
             let num = |c: &Option<Cited>| {
                 c.as_ref()
-                    .and_then(|c| Printed::parse(&c.value.trim().replace('\u{2212}', "-")))
+                    .and_then(|c| super::extract::printed_value(&c.value.replace('\u{2212}', "-")))
                     .map(|p| p.value)
             };
             let ends = |c: &Option<Cited>| {
