@@ -28,7 +28,7 @@ use super::{
     Printed, charts,
     extract::{
         Cited, Problem, Row, SpreadType, cited, interval_receipt, name, pair_rows, printed_in,
-        receipt,
+        receipt, same_reading,
     },
     run::{self, Extracted, Paper},
 };
@@ -621,7 +621,7 @@ pub fn merge(
                             late.push(Problem::FoundLate { field: Some(field) });
                             filled += 1;
                         }
-                        (Some(a), Some(b)) if number(a) != number(b) => {
+                        (Some(a), Some(b)) if !same_reading(field, Some(a), Some(b)) => {
                             late.push(Problem::ReadingsDiffer {
                                 field,
                                 other: format!("\"{}\" (extra reading)", b.value),
@@ -648,12 +648,6 @@ pub fn merge(
         }
     }
     (filled, added)
-}
-
-/// A cited value's number, or its text.
-fn number(c: &Cited) -> Result<f64, String> {
-    let v = c.value.trim().replace('\u{2212}', "-");
-    super::extract::printed_value(&v).map(|p| p.value).ok_or(v)
 }
 
 /// A row's seven cited values, in `extract::cited`'s order, to change.

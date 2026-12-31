@@ -1310,12 +1310,34 @@ fn reading_of(c: Option<&Cited>) -> Option<Result<f64, String>> {
     })
 }
 
+/// Whether two readings give the same value of `field`: the same number, or for a p value the
+/// same sign and number however it is spaced or prefixed ("<0.05", "< 0.05", "P<0.05"; "ns" and
+/// "NS"), or the same text.
+pub(crate) fn same_reading(field: &str, a: Option<&Cited>, b: Option<&Cited>) -> bool {
+    let p = |c: Option<&Cited>| {
+        let v = c?.value.replace('\u{2212}', "-");
+        let v = v.trim();
+        reported_p(v).or_else(|| reported_p(&v.replace(' ', "")))
+    };
+    match (field, a, b) {
+        ("p_value", Some(_), Some(_)) if p(a).is_some() && p(b).is_some() => {
+            let num = |r: ReportedP| match r {
+                ReportedP::Equals(p) => ('=', p.value),
+                ReportedP::Below(v) => ('<', v),
+                ReportedP::Above(v) => ('>', v),
+            };
+            p(a).map(num) == p(b).map(num)
+        }
+        _ => reading_of(a) == reading_of(b),
+    }
+}
+
 /// The values a second reading `other` of `row` gives otherwise: each cited field whose number
-/// (or text) differs, or that only one gives, and the spreads' name.
+/// (or text) differs, or that only one gives (`same_reading`), and the spreads' name.
 pub fn readings_differ(row: &Row, other: &Row) -> Vec<Problem> {
     let mut out = Vec::new();
     for ((field, a), (_, b)) in cited(row).into_iter().zip(cited(other)) {
-        if reading_of(a) != reading_of(b) {
+        if !same_reading(field, a, b) {
             out.push(Problem::ReadingsDiffer {
                 field,
                 other: b.map_or("none".into(), |c| format!("\"{}\"", c.value)),
@@ -1829,6 +1851,45 @@ mod tests {
             field: "treatment_n",
             value: "4.5".into()
         }));
+    }
+
+    /// Two readings that write one p value two ways ("<0.05" and "P < 0.05", "ns" and "NS") agree;
+    /// another sign or number still differs.
+    #[test]
+    fn a_p_value_written_two_ways_is_one_reading() {
+        let with_p = |p: &str| Row {
+            p_value: c(p, 2, "p = 0.23"),
+            ..row()
+        };
+        for (a, b) in [
+            ("<0.05", "< 0.05"),
+            ("<0.05", "P < 0.05"),
+            ("p<0.001", "<0.001"),
+            ("ns", "NS"),
+            ("0.23", "p = 0.23"),
+            ("\u{2264}0.05", "≤ 0.05"),
+            ("**", "**"),
+        ] {
+            assert!(
+                readings_differ(&with_p(a), &with_p(b)).is_empty(),
+                "{a} {b}"
+            );
+        }
+        for (a, b) in [
+            ("<0.05", ">0.05"),
+            ("<0.05", "<0.01"),
+            ("0.23", "0.32"),
+            ("*", "**"),
+        ] {
+            assert_eq!(
+                readings_differ(&with_p(a), &with_p(b)),
+                [Problem::ReadingsDiffer {
+                    field: "p_value",
+                    other: format!("\"{b}\"")
+                }],
+                "{a} {b}"
+            );
+        }
     }
 
     /// A count copied as the methods spell it ("four replicate plots"), as the prompt asks for
