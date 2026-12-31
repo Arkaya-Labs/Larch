@@ -535,8 +535,9 @@ pub fn prompt(
         false => String::new(),
     };
     let head = format!(
-        "Question: {}\n\n{GAPS_HEAD}\n{}\n\n{GAPS_TAIL}{counts}\n\n",
+        "Question: {}\n\n{}{GAPS_HEAD}\n{}\n\n{GAPS_TAIL}{counts}\n\n",
         paper.question.trim(),
+        super::protocol::block(),
         gaps.iter().map(ask).collect::<Vec<_>>().join("\n")
     );
     let page = |p: u32| {

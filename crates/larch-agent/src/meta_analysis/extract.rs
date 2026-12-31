@@ -768,6 +768,23 @@ pub enum Problem {
         /// What else the table gives, as "Mean change from BL; % MCID".
         other: String,
     },
+    /// The row's own words break a rule of the review's protocol (`protocol::check`): a change
+    /// score where the rules take final values, a weight per plant where they take yields per
+    /// area, a mean over years where they take each year.
+    Rule {
+        /// The protocol's key ("Form").
+        rule: &'static str,
+        /// What the rule takes ("final value").
+        want: String,
+        /// What the row gives instead ("measure \"change\"").
+        found: String,
+    },
+    /// Soft: the row's note says the paper gives it only outside the review's rules
+    /// (`protocol::OUTSIDE`), so a person decides whether it goes in.
+    OutsideRules {
+        /// The note's words after the marker.
+        why: String,
+    },
 }
 
 impl Problem {
@@ -786,6 +803,7 @@ impl Problem {
                 | Problem::CiUnnamed { .. }
                 | Problem::CiLevel { .. }
                 | Problem::OtherMeasure { .. }
+                | Problem::OutsideRules { .. }
         )
     }
 }
@@ -1022,6 +1040,12 @@ fn line(problem: &Problem) -> Option<String> {
             "{field} \"{value}\" is not a whole count. Give the number of replicates (plots, \
              plants) behind each mean."
         ),
+        Problem::Rule { rule, want, found } => format!(
+            "the row gives {found}, but the review's rules take {rule}: {want}. Give the values \
+             the rules take where the paper prints them. If it prints none, keep the values and \
+             start the row's note with \"{}\" and the rule.",
+            super::protocol::OUTSIDE
+        ),
         Problem::SdRatio
         | Problem::PMismatch { .. }
         | Problem::QuoteLoose { .. }
@@ -1032,7 +1056,8 @@ fn line(problem: &Problem) -> Option<String> {
         | Problem::FromChart { .. }
         | Problem::CiUnnamed { .. }
         | Problem::CiLevel { .. }
-        | Problem::OtherMeasure { .. } => {
+        | Problem::OtherMeasure { .. }
+        | Problem::OutsideRules { .. } => {
             return None;
         }
     })
@@ -1217,6 +1242,8 @@ fn key(problem: &Problem) -> (&'static str, Option<&'static str>) {
         Problem::CiUnnamed { .. } => ("ci_unnamed", None),
         Problem::CiLevel { .. } => ("ci_level", None),
         Problem::OtherMeasure { field, .. } => ("other_measure", Some(*field)),
+        Problem::Rule { rule, .. } => ("rule", Some(*rule)),
+        Problem::OutsideRules { .. } => ("outside_rules", None),
     }
 }
 
@@ -1313,6 +1340,9 @@ pub fn soft_note(problem: &Problem) -> Option<String> {
         Problem::OtherMeasure { field, other } => Some(format!(
             "{field}: the table also gives {other} for this arm: check which the question wants."
         )),
+        Problem::OutsideRules { why } => Some(format!(
+            "Outside the review's rules: {why}. Decide whether the row goes in."
+        )),
         _ => None,
     }
 }
@@ -1350,6 +1380,9 @@ pub fn flag(problem: &Problem) -> String {
             name(*page_says)
         ),
         Problem::NotACount { field, value } => format!("{field} {value} is not a count"),
+        Problem::Rule { rule, want, found } => {
+            format!("{found} breaks the review's rule {rule}: {want}")
+        }
         Problem::SdRatio
         | Problem::PMismatch { .. }
         | Problem::QuoteLoose { .. }
@@ -1360,7 +1393,8 @@ pub fn flag(problem: &Problem) -> String {
         | Problem::FromChart { .. }
         | Problem::CiUnnamed { .. }
         | Problem::CiLevel { .. }
-        | Problem::OtherMeasure { .. } => soft_note(problem).unwrap_or_default(),
+        | Problem::OtherMeasure { .. }
+        | Problem::OutsideRules { .. } => soft_note(problem).unwrap_or_default(),
     }
 }
 

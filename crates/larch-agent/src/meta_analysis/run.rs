@@ -25,7 +25,7 @@ use super::{
         flag, interval, label, named, pair_rows, readings_differ, row_schema, sd_of, two_readers,
     },
     gaps::{self, PageTable},
-    measures,
+    measures, protocol,
 };
 use crate::{
     config::Thinking,
@@ -428,6 +428,7 @@ pub fn checks(paper: &Paper, row: &Row) -> Vec<Problem> {
     out.extend(two_readers(row, &paper.cells));
     out.extend(charts::from_chart(row));
     out.extend(measures::other_measures(row, &paper.tables));
+    out.extend(protocol::checks(row));
     out
 }
 
@@ -561,7 +562,11 @@ pub fn pages_text(doc: &Doc, tokens: u32, count: &dyn Fn(&str) -> usize) -> (Str
 /// The user turn for `paper`, within `tokens` as `count` counts them, and whether pages were left
 /// out.
 pub fn prompt(paper: &Paper, tokens: u32, count: &dyn Fn(&str) -> usize) -> (String, bool) {
-    let question = format!("Question: {}\n\n", paper.question.trim());
+    let question = format!(
+        "Question: {}\n\n{}",
+        paper.question.trim(),
+        protocol::block()
+    );
     let left = (tokens as usize).saturating_sub(count(&question)) as u32;
     let (pages, cut) = pages_text(&paper.doc, left, count);
     (format!("{question}{pages}"), cut)

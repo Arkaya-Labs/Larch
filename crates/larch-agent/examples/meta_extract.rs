@@ -389,9 +389,11 @@ fn bears_on(problem: &Problem, field: &str) -> bool {
         | Problem::CiUnnamed { .. }
         | Problem::CiLevel { .. } => from.contains(&"spread_type"),
         Problem::FoundLate { field: Some(f) } => from.contains(f),
-        Problem::PMismatch { .. } | Problem::OneReading | Problem::FoundLate { field: None } => {
-            true
-        }
+        Problem::PMismatch { .. }
+        | Problem::OneReading
+        | Problem::FoundLate { field: None }
+        | Problem::Rule { .. }
+        | Problem::OutsideRules { .. } => true,
     }
 }
 
@@ -742,6 +744,11 @@ fn main() -> anyhow::Result<()> {
         }
     }
     let model = model.context(usage)?;
+    // A protocol that cannot be read stops the run before any paper, so no reading runs without
+    // the rules it was asked for (`LARCH_META_PROTOCOL`).
+    if let Err(e) = larch_agent::meta_analysis::protocol::rules() {
+        bail!("{e}");
+    }
     if tables && clean {
         bail!("--tables reads a PDF's tables, so it needs --text pdf");
     }
