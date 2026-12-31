@@ -538,7 +538,7 @@ pub fn pdf_text(bytes: &[u8]) -> Result<String, String> {
             let mut page = String::new();
             pdf_extract::output_doc_page(
                 &doc,
-                &mut Across(pdf_extract::PlainTextOutput::new(&mut page)),
+                &mut Across::new(pdf_extract::PlainTextOutput::new(&mut page)),
                 n,
             )?;
             out.push_str(&page);
@@ -563,7 +563,24 @@ pub fn pdf_text(bytes: &[u8]) -> Result<String, String> {
 /// up or down the page came out as one line with no spaces ("70.07.01.223.05.5", PMC6160664).
 /// Turned back, each run of text lays out as if set across: rows on lines, cells apart. A turn
 /// is a rotation, so sizes and the spacing between characters stay as they are.
-struct Across<O>(O);
+///
+/// It also puts a space before a character drawn more than an em left of the one before it on
+/// the same line, which the layout ran into it: a file whose CID fonts give pdf-extract no widths
+/// (each glyph then a whole em) moves the pen too far after each glyph, so a table's next cell,
+/// placed where it belongs, starts left of where the last cell seemed to end ("1.795.51" for
+/// "1.79" and "5.51", PMC5498715). Text within a word only moves right, and an accent drawn back
+/// over its letter moves back less than an em.
+struct Across<O> {
+    out: O,
+    /// The last character's origin and size, as laid out (after its turn).
+    last: Option<(f64, f64, f64)>,
+}
+
+impl<O> Across<O> {
+    fn new(out: O) -> Self {
+        Across { out, last: None }
+    }
+}
 
 impl<O: pdf_extract::OutputDev> pdf_extract::OutputDev for Across<O> {
     fn begin_page(
@@ -572,10 +589,11 @@ impl<O: pdf_extract::OutputDev> pdf_extract::OutputDev for Across<O> {
         media_box: &pdf_extract::MediaBox,
         art_box: Option<(f64, f64, f64, f64)>,
     ) -> Result<(), pdf_extract::OutputError> {
-        self.0.begin_page(n, media_box, art_box)
+        self.last = None;
+        self.out.begin_page(n, media_box, art_box)
     }
     fn end_page(&mut self) -> Result<(), pdf_extract::OutputError> {
-        self.0.end_page()
+        self.out.end_page()
     }
     fn output_character(
         &mut self,
@@ -594,25 +612,37 @@ impl<O: pdf_extract::OutputDev> pdf_extract::OutputDev for Across<O> {
             false if y > 0.0 => Some(pdf_extract::Transform::row_major(0., -1., 1., 0., 0., 0.)),
             false => Some(pdf_extract::Transform::row_major(0., 1., -1., 0., 0., 0.)),
         };
-        match turn {
-            None => self
-                .0
-                .output_character(trm, width, spacing, font_size, text),
-            Some(turn) => {
-                let across = trm.post_transform(&turn);
-                self.0
-                    .output_character(&across, width, spacing, font_size, text)
+        let across = match turn {
+            None => *trm,
+            Some(turn) => trm.post_transform(&turn),
+        };
+        // The character's size on the page, as the layout takes it (`PlainTextOutput`: the
+        // square root of its matrix's (size, size) vector's area).
+        let (vx, vy) = (
+            font_size * (across.m11 + across.m21),
+            font_size * (across.m12 + across.m22),
+        );
+        let size = (vx * vy).abs().sqrt();
+        let (x, y) = (across.m31, across.m32);
+        if let Some((last_x, last_y, last_size)) = self.last {
+            let em = size.max(last_size);
+            if (y - last_y).abs() <= 0.5 * em && x < last_x - em && !text.trim().is_empty() {
+                self.out
+                    .output_character(&across, 0.0, spacing, font_size, " ")?;
             }
         }
+        self.last = Some((x, y, size));
+        self.out
+            .output_character(&across, width, spacing, font_size, text)
     }
     fn begin_word(&mut self) -> Result<(), pdf_extract::OutputError> {
-        self.0.begin_word()
+        self.out.begin_word()
     }
     fn end_word(&mut self) -> Result<(), pdf_extract::OutputError> {
-        self.0.end_word()
+        self.out.end_word()
     }
     fn end_line(&mut self) -> Result<(), pdf_extract::OutputError> {
-        self.0.end_line()
+        self.out.end_line()
     }
 }
 
@@ -2196,6 +2226,34 @@ mod tests {
         for page in &pages {
             assert_eq!(page, &["Control 4.87 0.28", "Kelpak 5.42 0.31"], "{text:?}");
         }
+    }
+
+    /// A cell drawn left of the text before it on the same line is set apart by a space. A file
+    /// whose CID fonts give pdf-extract no widths (every glyph a whole em) moves its pen too far
+    /// after each glyph, so the next cell, placed where it belongs, starts left of where the last
+    /// one seemed to end, and the two cells ran together: "13.50 ± 1.795.51 ± 2.39" for
+    /// "1.79 | 5.51" and "854 ± 271.60470 ± 80.46" (PMC5498715 Table 3, cloud, 31 Dec).
+    #[test]
+    fn a_cell_drawn_left_of_the_last_on_its_line_is_set_apart() {
+        let stream = |s: &str| format!("<< /Length {} >>\nstream\n{s}\nendstream", s.len());
+        let pdf = pdf_of(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R \
+             /Resources << /Font << /F1 3 0 R >> >> >>"
+                .into(),
+            // The second cell is drawn first, then the first: back to the left on one line.
+            stream(
+                "BT /F1 9 Tf 1 0 0 1 200 700 Tm (5.51) Tj 1 0 0 1 100 700 Tm (1.79) Tj \
+                 1 0 0 1 100 680 Tm (Next line) Tj ET",
+            ),
+        ]);
+        let text = pdf_text(&pdf).unwrap();
+        let lines: Vec<&str> = (text.lines().map(str::trim))
+            .filter(|l| !l.is_empty() && *l != "\u{c}")
+            .collect();
+        assert_eq!(lines, ["5.51 1.79", "Next line"], "{text:?}");
     }
 
     #[test]

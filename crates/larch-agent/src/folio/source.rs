@@ -20,8 +20,9 @@ use crate::{skills::read_papers, web::fetch};
 
 /// The extractors' version, in every extract cache key: a change to the text they give bumps it,
 /// so older entries are not used. 2 keeps a form feed after each page, and a page with no text;
-/// 3 lays out text set up or down a page in rows (`read_papers::pdf_text`).
-pub const EXTRACTOR: u32 = 3;
+/// 3 lays out text set up or down a page in rows (`read_papers::pdf_text`); 4 sets apart a cell
+/// drawn left of the text before it.
+pub const EXTRACTOR: u32 = 4;
 
 /// The version of a web page's text, which fetch's Markdown gives and its cache does not version.
 pub const FETCHED: u32 = 1;
