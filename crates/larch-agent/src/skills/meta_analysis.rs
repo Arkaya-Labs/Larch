@@ -1284,6 +1284,7 @@ mod tests {
             generated_tokens: 0,
             thinking: 0,
             missing: Vec::new(),
+            engine_failed: false,
         };
         let real = summary(&Outcome {
             markdown: report::markdown("q", &[x]),
