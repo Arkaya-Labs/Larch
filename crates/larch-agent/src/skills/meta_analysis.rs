@@ -130,6 +130,11 @@ struct Line {
     /// The extra reading of what the readings missed (`Review::gaps`), when one ran.
     #[serde(default)]
     extra: Option<Reading>,
+    /// What the readings depended on besides the paper (`fingerprint`): a line whose readings
+    /// were made by another model, build, prompt, protocol or switch is not reused. Empty in
+    /// lines written before it existed, which are never reused.
+    #[serde(default)]
+    fingerprint: String,
 }
 
 /// One reading of a paper, as the audit keeps it.
@@ -196,7 +201,83 @@ fn earlier(audit: &Path, question: &str) -> Vec<Line> {
         .collect()
 }
 
+/// The `LARCH_META_*` and `LARCH_PDF_*` switches that are set, by name, as they change what a
+/// reading is.
+fn switches() -> Vec<(String, String)> {
+    let mut set: Vec<(String, String)> = (std::env::vars_os())
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        })
+        .filter(|(k, _)| k.starts_with("LARCH_META_") || k.starts_with("LARCH_PDF_"))
+        .collect();
+    set.sort();
+    set
+}
+
+/// A hash of what a paper's readings depend on besides the paper itself: the model (name, quant,
+/// size) and context, the build, the instructions and form the model is given, the protocol, the
+/// readings and thinking, and the switches. A run reuses an earlier reading only when this is the
+/// same, so a new build, a swapped model or an edited protocol reads the papers again rather than
+/// keeping old answers. Google's Harness² has this bug open: its resume reused outputs after the
+/// task's inputs changed (github.com/google-research/harness2/issues/65).
+fn fingerprint(parts: &[(&str, String)], switches: &[(String, String)]) -> String {
+    let mut text = String::new();
+    for (k, v) in parts {
+        text.push_str(&format!("{k}={}\n{v}\n", v.len()));
+    }
+    for (k, v) in switches {
+        text.push_str(&format!("switch {k}={}\n{v}\n", v.len()));
+    }
+    larch::bench::hex(&larch::bench::sha256(text.as_bytes()))
+}
+
+/// The newest of `before` for the paper named `name` with contents `sha256` that was read
+/// `readings` times with `fingerprint`; a line without a fingerprint never matches.
+fn kept_line<'a>(
+    before: &'a [Line],
+    (name, sha256): (&str, &str),
+    readings: u8,
+    fingerprint: &str,
+) -> Option<&'a Line> {
+    (before.iter()).rev().find(|l| {
+        l.paper == name
+            && l.sha256 == sha256
+            && l.readings.len() == usize::from(readings)
+            && !l.fingerprint.is_empty()
+            && l.fingerprint == fingerprint
+    })
+}
+
 impl Review {
+    /// This run's `fingerprint` on the loaded model: its name, quant, size in bytes and context.
+    fn fingerprint(
+        &self,
+        (model, quant, weights_bytes, ctx_max): (&str, &str, u64, u32),
+    ) -> String {
+        let parts = [
+            ("model", model.to_string()),
+            ("quant", quant.to_string()),
+            ("weights_bytes", weights_bytes.to_string()),
+            ("ctx_max", ctx_max.to_string()),
+            ("family", format!("{:?}", self.family)),
+            ("larch", larch::VERSION.to_string()),
+            ("larch_agent", env!("CARGO_PKG_VERSION").to_string()),
+            ("system", run::system().to_string()),
+            (
+                "schema",
+                crate::meta_analysis::extract::row_schema().to_string(),
+            ),
+            ("protocol", crate::meta_analysis::protocol::block()),
+            ("readings", self.readings.to_string()),
+            ("thinking", self.thinking.to_string()),
+            ("gaps", self.gaps.to_string()),
+        ];
+        fingerprint(&parts, &switches())
+    }
+
     /// Reads every paper in `folder` for `question` on `larch` and writes `<folder>/meta-analysis`.
     /// A paper an earlier run read for the same question, and that has not changed, is taken from
     /// its audit. `stop` ends the run between turns; what it read stays in the audit.
@@ -250,6 +331,12 @@ impl Review {
             .map_err(|e| ToolError::Io(runs.display().to_string(), e))?;
         let audit_path = out.join("audit.jsonl");
         let before = earlier(&audit_path, question);
+        let fp = self.fingerprint((
+            d.model.as_str(),
+            d.quant.as_str(),
+            d.weights_bytes,
+            d.ctx_max,
+        ));
         let mut audit = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -274,11 +361,12 @@ impl Review {
                 }
             };
             let at = format!("Paper {} of {}, {}", i + 1, files.len(), paper.doc.name);
-            let kept = (before.iter()).rev().find(|l| {
-                l.paper == paper.doc.name
-                    && l.sha256 == paper.doc.sha256
-                    && l.readings.len() == usize::from(self.readings)
-            });
+            let kept = kept_line(
+                &before,
+                (&paper.doc.name, &paper.doc.sha256),
+                self.readings,
+                &fp,
+            );
             let readings: Vec<Extracted> = match kept {
                 Some(line) => {
                     progress(&format!("{at}: kept from the earlier run"));
@@ -336,6 +424,7 @@ impl Review {
                         seconds: start.elapsed().as_secs_f64(),
                         finished: larch::bench::utc_now(),
                         extra: None,
+                        fingerprint: fp.clone(),
                     };
                     append(&mut audit, &audit_path, &line)?;
                     readings
@@ -383,6 +472,7 @@ impl Review {
                                 + start.elapsed().as_secs_f64(),
                             finished: larch::bench::utc_now(),
                             extra: Some(reading(&e)),
+                            fingerprint: fp.clone(),
                         };
                         append(&mut audit, &audit_path, &line)?;
                         Some((text, e))
@@ -643,6 +733,7 @@ mod tests {
                 seconds: 3.0,
                 finished: String::new(),
                 extra: None,
+                fingerprint: "fp".into(),
             })
             .unwrap()
         };
@@ -655,6 +746,76 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].readings[0].error.as_deref(), Some("no rows"));
         assert!(earlier(&dir.path().join("none.jsonl"), "yield").is_empty());
+    }
+
+    /// A paper is kept from an earlier run only when its readings had this run's fingerprint: a
+    /// changed model, build, prompt, protocol or switch reads it again, and a line written before
+    /// fingerprints existed is never kept.
+    #[test]
+    fn a_changed_fingerprint_reads_the_paper_again() {
+        let line = |fingerprint: &str| Line {
+            question: "yield".into(),
+            paper: "a.pdf".into(),
+            sha256: "abc".into(),
+            readings: vec![Reading {
+                rows: Vec::new(),
+                error: None,
+                prompt_tokens: 1,
+                generated_tokens: 2,
+                thinking: 0,
+                extracted: None,
+            }],
+            seconds: 3.0,
+            finished: String::new(),
+            extra: None,
+            fingerprint: fingerprint.into(),
+        };
+        let parts = |protocol: &str| {
+            fingerprint(
+                &[("model", "m18".into()), ("protocol", protocol.into())],
+                &[("LARCH_META_PICK".into(), "1".into())],
+            )
+        };
+        let fp = parts("Time point: end of treatment");
+        let before = vec![line(&fp)];
+        let paper = ("a.pdf", "abc");
+        assert!(kept_line(&before, paper, 1, &fp).is_some());
+        assert_eq!(fp, parts("Time point: end of treatment"));
+        // An edited protocol, another switch or another model reads the paper again.
+        let edited = parts("Time point: end of follow-up");
+        assert_ne!(edited, fp);
+        assert!(kept_line(&before, paper, 1, &edited).is_none());
+        let other_switch = fingerprint(
+            &[
+                ("model", "m18".into()),
+                ("protocol", "Time point: end of treatment".into()),
+            ],
+            &[("LARCH_META_PICK".into(), "0".into())],
+        );
+        assert!(kept_line(&before, paper, 1, &other_switch).is_none());
+        let other_model = fingerprint(
+            &[
+                ("model", "m19".into()),
+                ("protocol", "Time point: end of treatment".into()),
+            ],
+            &[("LARCH_META_PICK".into(), "1".into())],
+        );
+        assert!(kept_line(&before, paper, 1, &other_model).is_none());
+        // A part's text cannot run into the next part's name and give the same hash.
+        assert_ne!(
+            fingerprint(&[("a", "xb=".into()), ("c", String::new())], &[]),
+            fingerprint(&[("a", "x".into()), ("b=c", String::new())], &[])
+        );
+        // Another file, another count of readings, or a line from before fingerprints: read again.
+        assert!(kept_line(&before, ("a.pdf", "abd"), 1, &fp).is_none());
+        assert!(kept_line(&before, paper, 2, &fp).is_none());
+        let old = vec![line("")];
+        assert!(kept_line(&old, paper, 1, "").is_none());
+        // An audit line written before the field existed reads back with an empty fingerprint.
+        let mut v = serde_json::to_value(line(&fp)).unwrap();
+        v.as_object_mut().unwrap().remove("fingerprint");
+        let back: Line = serde_json::from_value(v).unwrap();
+        assert!(back.fingerprint.is_empty());
     }
 
     /// The same folder and question find the same folder of files; another question does not.
