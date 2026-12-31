@@ -192,12 +192,13 @@ pub fn extract(
 ) -> (Extracted, Vec<TurnStat>) {
     let pages = run::page_tokens(ctx, count(run::system()) as u32, 0);
     let (prompt, cut) = run::prompt(paper, pages, count);
-    extract_prompt(
+    extract_turns(
         url,
         paper,
         (prompt, cut),
         ctx,
         (sampling, format, feedback),
+        (THINK_TURN_TOKENS, run::outline()),
         count,
     )
 }
@@ -232,15 +233,16 @@ pub fn extract_as_app(
         (prompt, cut),
         ctx,
         (sampling, format, true),
-        most,
+        (most, run::outline()),
         count,
     );
     x.0.thinking = budget;
     x
 }
 
-/// `extract` with the paper's user turn given (`prompt`, and whether pages were left out of it):
-/// the extra reading of what the readings missed (`gaps::prompt`) reads this way.
+/// `extract` with the paper's user turn given (`prompt`, and whether pages were left out of it),
+/// and no outline turn: the extra reading of what the readings missed (`gaps::prompt`) reads this
+/// way.
 pub fn extract_prompt(
     url: &str,
     paper: &Paper,
@@ -255,26 +257,48 @@ pub fn extract_prompt(
         (prompt, cut),
         ctx,
         (sampling, format, feedback),
-        THINK_TURN_TOKENS,
+        (THINK_TURN_TOKENS, false),
         count,
     )
 }
 
-/// `extract_prompt` with a thinking turn's tokens at most `think_most` (thinking and answer).
+/// `extract_prompt` with a thinking turn's tokens at most `think_most` (thinking and answer),
+/// and, with `outline`, a first turn that outlines the study (`run::OUTLINE_ASK`, greedy, no
+/// format, at most `run::OUTLINE_TOKENS`) before the rows are asked for (`run::ROWS_ASK`). The
+/// outline turn's stat comes first; only the rows' answers are judged. A failed outline turn is
+/// the paper's error.
 fn extract_turns(
     url: &str,
     paper: &Paper,
     (prompt, cut): (String, bool),
     ctx: u32,
     (sampling, format, feedback): (Sampling, bool, bool),
-    think_most: u32,
+    (think_most, outline): (u32, bool),
     count: &dyn Fn(&str) -> usize,
 ) -> (Extracted, Vec<TurnStat>) {
     let answer = run::answer_tokens(ctx);
-    let mut messages = vec![
-        serde_json::json!({"role": "system", "content": run::system()}),
-        serde_json::json!({"role": "user", "content": prompt}),
-    ];
+    let mut messages = vec![serde_json::json!({"role": "system", "content": run::system()})];
+    let (mut answers, mut stats, mut error) = (Vec::new(), Vec::new(), None);
+    match outline {
+        false => messages.push(serde_json::json!({"role": "user", "content": prompt})),
+        true => {
+            let ask = format!("{prompt}\n\n{}", run::OUTLINE_ASK);
+            messages.push(serde_json::json!({"role": "user", "content": ask}));
+            let first = (Sampling::Greedy, false);
+            match turn(url, &messages, first, run::OUTLINE_TOKENS, count) {
+                Ok((sketch, stat)) => {
+                    messages.push(serde_json::json!({"role": "assistant", "content": sketch.text}));
+                    messages.push(serde_json::json!({"role": "user", "content": run::ROWS_ASK}));
+                    stats.push(stat);
+                }
+                Err(e) => {
+                    let mut x = run::judged(paper, cut, &answers, None);
+                    x.error = Some(format!("the outline turn failed: {e}"));
+                    return (x, stats);
+                }
+            }
+        }
+    }
     let thinking = sampling.thinks();
     let max = |messages: &[serde_json::Value]| -> u32 {
         if !thinking {
@@ -285,7 +309,6 @@ fn extract_turns(
             .sum();
         think_most.min(ctx.saturating_sub(used as u32 + 512))
     };
-    let (mut answers, mut stats, mut error) = (Vec::new(), Vec::new(), None);
     match turn(url, &messages, (sampling, format), max(&messages), count) {
         Ok((first, stat)) => {
             let again = feedback.then(|| run::retry_for(paper, &first)).flatten();
@@ -310,4 +333,115 @@ fn extract_turns(
         x.error.get_or_insert(e);
     }
     (x, stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    use super::*;
+    use crate::folio::{Rep, source};
+
+    /// A server that answers each request with the next of `replies`' texts, and returns the
+    /// request bodies it got.
+    fn server(replies: Vec<&'static str>) -> (String, thread::JoinHandle<Vec<serde_json::Value>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let url = format!("http://{}", listener.local_addr().expect("an address"));
+        let handle = thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for text in replies {
+                let (stream, _) = listener.accept().expect("a request");
+                let mut reader = BufReader::new(stream.try_clone().expect("a stream"));
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).expect("a header");
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        length = v.trim().parse().expect("a length");
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).expect("a body");
+                bodies.push(serde_json::from_slice(&body).expect("JSON"));
+                let reply = serde_json::json!({
+                    "choices": [{"message": {"content": text}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                })
+                .to_string();
+                let mut stream = stream;
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .expect("a reply");
+            }
+            bodies
+        });
+        (url, handle)
+    }
+
+    /// With the outline on, the first turn asks for the outline with no format, the second has it
+    /// in the history and asks for the rows, and only the rows are judged.
+    #[test]
+    fn an_outline_turn_comes_before_the_rows() {
+        let paper = Paper {
+            doc: source::doc(
+                0,
+                "trial.pdf",
+                "",
+                Rep::Pdf,
+                "Four replicate plots.\u{c}".into(),
+            ),
+            cannot_check: Vec::new(),
+            question: "Biostimulant vs untreated control: grain yield.".into(),
+            cells: Vec::new(),
+            tables_note: None,
+            tables: Vec::new(),
+        };
+        let (url, bodies) = server(vec![
+            "Arms: Kelpak; control. n: four replicate plots.",
+            "[]",
+        ]);
+        let count = |t: &str| t.len() / 4;
+        let (x, stats) = extract_turns(
+            &url,
+            &paper,
+            (
+                "Question: q\n\n[Page 1]\nFour replicate plots.".into(),
+                false,
+            ),
+            32_768,
+            (Sampling::Greedy, true, true),
+            (THINK_TURN_TOKENS, true),
+            &count,
+        );
+        let bodies = bodies.join().expect("the server");
+        assert_eq!((bodies.len(), stats.len()), (2, 2));
+        let first = &bodies[0];
+        assert!(first.get("response_format").is_none());
+        assert_eq!(first["max_tokens"], run::OUTLINE_TOKENS);
+        let ask = first["messages"][1]["content"]
+            .as_str()
+            .expect("a user turn");
+        assert!(ask.ends_with(run::OUTLINE_ASK) && ask.starts_with("Question: q"));
+        let roles: Vec<_> = (bodies[1]["messages"].as_array().expect("messages").iter())
+            .map(|m| m["role"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(roles, ["system", "user", "assistant", "user"]);
+        assert_eq!(bodies[1]["messages"][3]["content"], run::ROWS_ASK);
+        assert!(bodies[1].get("response_format").is_some());
+        assert_eq!(x.first, Ok(Vec::new()));
+        assert_eq!(x.error, None);
+    }
 }

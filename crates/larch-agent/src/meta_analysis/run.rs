@@ -271,8 +271,50 @@ pub fn answer_tokens(ctx: u32) -> u32 {
 /// prompt (`system` tokens), the pages, the first answer with its `thinking`, the feedback and a
 /// second answer with its thinking, and a worker's session fails rather than drop any of them.
 pub fn page_tokens(ctx: u32, system: u32, thinking: u32) -> u32 {
-    ctx.saturating_sub(system + 2 * (answer_tokens(ctx) + thinking) + FEEDBACK_TOKENS)
+    ctx.saturating_sub(
+        system + 2 * (answer_tokens(ctx) + thinking) + FEEDBACK_TOKENS + outline_room(),
+    )
 }
+
+/// Whether a reading first outlines the study in a turn of its own (`OUTLINE_ASK`), and then
+/// gives the rows (`ROWS_ASK`): `LARCH_META_OUTLINE=1`, over a server only
+/// (`serve::extract`). Blank counts and wrong arms were most of the 35B's misses (dev, 30 Dec),
+/// and published extraction pipelines outline arms, counts and tables before any number (LUMEN,
+/// arXiv 2606.28362; TrialMind). Off until a run on the development papers shows a gain; port it
+/// to the in-process reading then.
+pub fn outline() -> bool {
+    std::env::var("LARCH_META_OUTLINE").is_ok_and(|v| v == "1")
+}
+
+/// The most tokens the outline turn may take.
+pub const OUTLINE_TOKENS: u32 = 1_200;
+
+/// The room the outline's turns take from the pages: its answer and the two asks.
+fn outline_room() -> u32 {
+    match outline() {
+        true => OUTLINE_TOKENS + 384,
+        false => 0,
+    }
+}
+
+/// What the outline turn asks, after the question and the pages.
+pub const OUTLINE_ASK: &str = "Before giving any numbers, outline the study in plain text, in at \
+most 300 words, one short line per item, quoting the paper's words where it states them:
+- each arm, as the paper names it: every product, dose and level, and the control;
+- each arm's n and what kind of count it is (participants randomised, analysed or completed; \
+replicates, blocks or plots per treatment, and what one replicate is), with the sentence that \
+gives it;
+- how the doses or codes in the tables map to the treatment names;
+- the sites, years or seasons, and cultivars;
+- the time points;
+- which tables and figures hold the question's outcome, and what they call its spread (SD, SE, \
+LSD).
+Give no means or spreads yet.";
+
+/// What the rows turn asks after the outline.
+pub const ROWS_ASK: &str = "Now give the JSON list of rows as your instructions say, with no \
+words before it. Take each row's arms, counts, doses, sites, years and time points from your \
+outline.";
 
 /// Whether a reading that thinks keeps its thinking budget in a context bigger than
 /// `MIN_CONTEXT`, its pages taking only what that budget leaves (`reading_pages`):
@@ -320,7 +362,8 @@ const CLOSE_TOKENS: u32 = 64;
 /// than with fewer of its pages. Revisit if a run shows long papers read with thinking off too often:
 /// the second turn's room could then be sized from the first answer.
 pub fn thinking_tokens(ctx: u32, system: u32, prompt: u32, most: u32) -> u32 {
-    let used = system + prompt + 2 * answer_tokens(ctx) + FEEDBACK_TOKENS + CLOSE_TOKENS;
+    let used =
+        system + prompt + 2 * answer_tokens(ctx) + FEEDBACK_TOKENS + CLOSE_TOKENS + outline_room();
     match ctx.saturating_sub(used).min(most) {
         t if t < MIN_THINKING => 0,
         t => t,
@@ -1409,6 +1452,10 @@ mod tests {
 
     #[test]
     fn the_context_holds_two_answers_with_their_thinking() {
+        // The measured runs' room, without an outline turn's (`outline`).
+        if outline() {
+            return;
+        }
         let answer = answer_tokens(32_768);
         assert_eq!(answer, 6_553);
         assert_eq!(
@@ -1427,6 +1474,10 @@ mod tests {
     /// most, a long one less, and one that leaves too little reads with thinking off.
     #[test]
     fn thinking_takes_the_room_the_pages_leave() {
+        // The measured runs' room, without an outline turn's (`outline`).
+        if outline() {
+            return;
+        }
         let (ctx, system) = (32_768, 300);
         let pages = page_tokens(ctx, system, 0);
         let left = |prompt: u32| pages - prompt - CLOSE_TOKENS;
