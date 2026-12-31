@@ -1995,6 +1995,16 @@ impl Transformer {
         let len = file.len();
         let mut f = BufReader::new(file);
         let cfg = ModelConfig::from_gguf(&g)?;
+        // A store's load under a memory budget (adaptive mode) leaves none of the file in the OS's file cache, and
+        // starts by letting go of what earlier loads left there: macOS kept 1.5 to 4 GB of it and compressed the
+        // other apps' memory instead, and one that used 4 GB read it at 600 to 800 ms in place of 30 to 40 (m13 and
+        // m18, 22 Dec 2026).
+        let cached = (f.get_ref().file())
+            .filter(|_| plan.is_some_and(|p| p.store) && props.budget.is_some())
+            .and_then(|f| Mmap::map(f).ok());
+        if let Some(m) = &cached {
+            m.evict(0..len);
+        }
         // Inkling 2 has its own model (crate::Inkling).
         if cfg.arch == Arch::Inkling2Loop {
             return Err(LoadError::UnsupportedArch);
@@ -2046,14 +2056,18 @@ impl Transformer {
         // split layer's do, into the store buffer and the file, not host memory.
         // LARCH_STORE_PLANES (Metal): the store's slots hold its experts as planes, repacked as each read
         // lands, so prompts and checks read them through the planes passes (mmvq_id_mixed's hot slots and
-        // cold temporary area alike) where a store load otherwise keeps them native. On for Qwen 4 on Metal
-        // unless =0, and for other archs only with =1. m18 on the 24 GB M5 (13 Dec, XP1, dense planes in both
-        // arms, back to back): pp1024 +7.7 %, pp8192 +10.7 %, plain serve +2.6 %, +9.4 % and +18.4 % at 4 and 8
-        // chats and 16 conversations (ahead in both halves of each), parity as native.
+        // cold temporary area alike) where a store load otherwise keeps them native. On for Qwen 4 on Metal and
+        // where a whole-resident load takes planes ([`planes::wanted`]) unless =0, and for other archs only with
+        // =1. m18 on the 24 GB M5 (13 Dec, XP1, dense planes in both arms, back to back): pp1024 +7.7 %, pp8192
+        // +10.7 %, plain serve +2.6 %, +9.4 % and +18.4 % at 4 and 8 chats and 16 conversations (ahead in both
+        // halves of each), parity as native. m13 at 0.7 of its experts (22 Dec): ten coding turns 27.7 -> 24.6 s.
         let store_planes = || -> Result<bool, LoadError> {
             let on = match std::env::var("LARCH_STORE_PLANES") {
                 Ok(v) => v == "1",
-                Err(_) => cfg.arch == Arch::Qwen4 && device_backend == Backend::Metal,
+                Err(_) => {
+                    cfg.arch == Arch::Qwen4 && device_backend == Backend::Metal
+                        || planes::wanted(&props, cfg.arch)
+                }
             };
             if !on {
                 return Ok(false);
@@ -2203,12 +2217,15 @@ impl Transformer {
         // Routed experts the upload rewrites into planes for Metal's planes expert kernels
         // ([`planes::wanted`]: on by default for qwen35moe on Apple GPU family 10), and with them dense projections for
         // its dense planes kernels ([`planes::dense_wanted`], unless LARCH_METAL_DENSE_PLANES=0): a whole-resident
-        // load only (no host experts, expert tables, SSD expert store, host embedding or mixed layer), so each is one
-        // span of `gpu`, and never with exact checks, whose rows the planes kernels do not keep apart; there, and on
-        // a device without the planes kernels, the load stays native. The same bytes as the map plus one staging
-        // chunk; only tensors the upload copies whole.
-        let want_experts = planes::wanted(&props, cfg.arch);
-        let want_dense = planes::dense_wanted(&props, cfg.arch);
+        // load only (no host experts, expert tables, host embedding or mixed layer), so each is one span of `gpu`,
+        // and never with exact checks, whose rows the planes kernels do not keep apart; there, and on a device
+        // without the planes kernels, the load stays native. The same bytes as the map plus one staging chunk; only
+        // tensors the upload copies whole. With the SSD expert store only the dense ones: the store's slots hold
+        // its experts, as planes of their own (`store_planes`).
+        let want_experts = planes::wanted(&props, cfg.arch) && stored.is_none();
+        // Beside a store on qwen35moe only under a memory budget, where no second copy stays in the file cache.
+        let beside = stored.is_none() || cfg.arch == Arch::Qwen4 || props.budget.is_some();
+        let want_dense = planes::dense_wanted(&props, cfg.arch) && beside;
         let native = |why: &str| {
             if want_experts {
                 planes::native(why);
@@ -2270,12 +2287,8 @@ impl Transformer {
                 native("not_metal");
                 Vec::new()
             }
-            // ponytail: planes and the SSD expert store do not meet: a store layer's experts leave the
-            // weights for the store's slots, which mmvq_id_mixed reads natively. Give the store planes
-            // slots (and moe_planes the store's places) if a planes load must page its experts.
             true if !(host.is_empty()
                 && tables.is_empty()
-                && stored.is_none()
                 && !host_embed
                 && cold.iter().all(Option::is_none)) =>
             {
@@ -2954,6 +2967,10 @@ impl Transformer {
                         }
                         let c = &mut staging[..step as usize];
                         f.read_exact(c).map_err(|_| LoadError::Io)?;
+                        if let Some(m) = &cached {
+                            let at = g.data_offset + from + off;
+                            m.evict(at..at + step);
+                        }
                         if let Some(p) = span {
                             planes::repack_threads(p, c).map_err(backend)?;
                         }
@@ -3315,6 +3332,19 @@ impl Transformer {
             store,
         };
         t.refuse_unsupported(dev, s)?;
+        // The store's first reads are large, and leave pages in the file cache though they ask it not to.
+        if let Some(m) = &cached {
+            m.evict(0..len);
+        }
+        // Under a memory budget Qwen 4's n-gram table, whose readers share this open file, is read past the file
+        // cache from here on: a 136-byte row kept a 16 KB page there (1.3 GB after 200 chats on m18, 22 Dec 2026),
+        // and its own cache holds the rows that come back.
+        if t.q4.is_some()
+            && props.budget.is_some()
+            && let Err(e) = f.get_ref().skip_page_cache()
+        {
+            eprintln!("larch: the n-gram table's reads go through the page cache ({e})");
+        }
         Ok(t)
     }
 
@@ -4930,6 +4960,18 @@ impl Model for Transformer {
 
     fn save_state(&self, s: &Stream, slot: u32, out: &mut [u8]) -> Result<(), KError> {
         self.read_state(s, slot, out)
+    }
+
+    fn free_weights(&mut self, s: &Stream) -> Result<(), KError> {
+        // A check's late folds read them, and what is queued on the device.
+        self.settle(s)?;
+        s.sync()?;
+        self.store = None;
+        self.hi.clear();
+        if let Ok(none) = Buffer::alloc(s.device(), 16) {
+            self.weights = none;
+        }
+        Ok(())
     }
 
     fn queue_state(&self, s: &Stream, slot: u32, into: &Buffer) -> Result<(), KError> {

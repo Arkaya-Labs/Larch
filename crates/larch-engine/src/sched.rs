@@ -531,6 +531,11 @@ impl Suspended {
     pub(crate) fn id(&self) -> u64 {
         self.req.id
     }
+
+    /// Whether a copy of its KV and states is all it needs ([`Req::suspendable`]).
+    pub(crate) fn carries(&self) -> bool {
+        self.req.suspendable()
+    }
 }
 
 /// Who may share KV: the cache namespace and the adaptation version the KV was computed under.
@@ -592,6 +597,9 @@ pub(crate) const SPILL_BYTES: usize = 2 << 30;
 /// Tokens between the state checkpoints a hybrid's pin read keeps (one at a time), which a partial
 /// export stops at: a quit at page 90 of 120 resumes from the last.
 pub(crate) const PIN_MARK: usize = 8192;
+/// The tokens [`Scheduler::longest`] keeps past a parked chat's own: the turn in which the agent sums
+/// up a chat that fills its context asks in under 100 and answers in 512 at most.
+const CHAT_ROOM: u32 = 1024;
 
 /// The next multiple of `mark` past `from`, 0 when `mark` is 0 (marks off).
 fn next_mark(mark: usize, from: usize) -> usize {
@@ -834,6 +842,12 @@ fn hybrid() -> usize {
     })
 }
 
+/// The guesses the suffix drafter must have to go before the load's drafter for a chat whose draft
+/// context began late ([`Drafter::began_late`]): a match of three tokens (`suffix::PER_MATCH`). m18
+/// wrote a file back at 113 tok/s after a change of size without its MTP block, and at 47 with the
+/// block begun again and first (24 GB M5, 22 Dec 2026).
+const COPIES: usize = 6;
+
 /// LARCH_DRAFT_CONF=0: a drafter's checks (a DFlash drafter's or the MTP block's) are sized by the
 /// sequence's acceptance alone, not by the draft's confidence in each guess.
 fn by_confidence() -> bool {
@@ -1005,7 +1019,7 @@ pub(crate) struct Req {
     /// Its rows, set at the step boundary after its last chunk ran; its Done carries them.
     pub(crate) rows: Vec<Vec<f32>>,
     pub(crate) sampling: SamplingParams,
-    class: Class,
+    pub(crate) class: Class,
     pub(crate) rng: ChaCha8Rng,
     /// The key of its keyed sampling noise ([`crate::sample::keyed`]), which a sampled
     /// [`Self::keyed`] request draws by: its seed's (else its id's), on a stream apart from `rng`'s
@@ -1695,6 +1709,9 @@ pub(crate) struct Scheduler {
     /// Host memory spilled states may hold, set at load from what is free ([`SPILL_BYTES`] at
     /// most).
     pub(crate) spill_bytes: usize,
+    /// Host memory is the other apps' (the behind plan): it keeps one cut ([`Self::keep_cut`]) and shares
+    /// none with the prefix cache, whose budget is the disk's.
+    pub(crate) lean: bool,
     /// Bytes of one KV block across every layer, K and V: a parked sequence that reclaim takes
     /// moves its KV out of the pool instead ([`Self::spill_kv`]), within [`Self::kv_spill_bytes`].
     /// 0: it goes as before.
@@ -1914,6 +1931,7 @@ impl Scheduler {
             state_slots: 0,
             state_size: 0,
             spill_bytes: SPILL_BYTES,
+            lean: false,
             kv_block_bytes: 0,
             kv_spill_bytes: 0,
             kv_spill_dir: None,
@@ -2247,8 +2265,12 @@ impl Scheduler {
         let sessions: Vec<u64> = (self.parked.iter())
             .filter(|(_, p)| p.namespace.1 == 0 && p.generation == self.generation)
             .filter(|(_, p)| !p.host.as_ref().is_some_and(|h| h.is_empty()))
-            // KV out of the pool stays for reset_pool to drop: the carry copies blocks.
-            .filter(|(_, p)| p.kv.is_none() && self.blocks.in_pool(&p.blocks) == p.blocks.len())
+            // KV in a file goes with its chat and holds no block. Pages out of the pool, and KV whose copy to its
+            // file never ran, stay for reset_pool to drop: the carry copies blocks.
+            .filter(|(_, p)| match &p.kv {
+                Some(kv) => kv.file.is_some(),
+                None => self.blocks.in_pool(&p.blocks) == p.blocks.len(),
+            })
             .map(|(&session, _)| session)
             .collect();
         let mut out: Vec<_> = (sessions.into_iter())
@@ -2271,7 +2293,9 @@ impl Scheduler {
         for b in &mut p.blocks {
             *b = self.blocks.alloc().expect("counted free");
         }
-        self.blocks.completed(&p, 0, p.n_kv);
+        if p.kv.is_none() {
+            self.blocks.completed(&p, 0, p.n_kv);
+        }
         (p.state, p.generation) = (state, self.generation);
         self.parked.insert(session, p);
         true
@@ -2774,16 +2798,70 @@ impl Scheduler {
             .all(|r| r.version.is_none() || r.suspendable())
     }
 
+    /// Whether every started request survives a same-model reload, computed again where it cannot be
+    /// carried: one that observes positions or taps rows has given its caller some of them already.
+    pub(crate) fn can_recompute(&self) -> bool {
+        (self.reqs.values())
+            .all(|r| r.version.is_none() || (!r.observe && r.activations.is_empty()))
+    }
+
+    /// The window the longest request needs to go on for up to `room` more tokens, or the longest
+    /// parked chat for a short turn ([`CHAT_ROOM`]): in a shorter one its oldest messages would go
+    /// before anything summed them up. 0 with none.
+    pub(crate) fn longest(&self, room: u32) -> u32 {
+        let need = |r: &Req| {
+            let left = r.max_tokens.saturating_sub(r.generated);
+            r.seq.tokens.len().max(r.prompt_len) as u32 + left.min(room)
+        };
+        let chats = (self.parked.values()).map(|s| s.tokens.len() as u32 + CHAT_ROOM);
+        (self.reqs.values().map(need).chain(chats))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Holds every request to a window of `limit` tokens after a reload that shrank it: an answer
+    /// ends there, and one already past it ends now, since no pool would ever hold it.
+    pub(crate) fn fit_window(&mut self, limit: usize, now: u64) {
+        let mut over = Vec::new();
+        for r in self.reqs.values_mut() {
+            // A run over given tokens, or one that taps rows, reads what it reads: whole or not.
+            let given = r.prompt_len + r.forced.len();
+            if r.observe || !r.activations.is_empty() {
+                if given > limit {
+                    over.push((r.id, given as u32, 0));
+                }
+                continue;
+            }
+            let left = limit.saturating_sub(r.prompt_len);
+            if r.max_tokens as usize > left {
+                r.max_tokens = left as u32;
+                if r.seq.tokens.len() >= limit {
+                    over.push((r.id, r.seq.tokens.len() as u32, r.generated));
+                }
+            }
+        }
+        for (id, tokens, generated) in over {
+            let limit = limit as u32;
+            let end = match generated {
+                0 => Err(EngineError::PromptTooLong { tokens, limit }),
+                _ => Ok(Finish::Length),
+            };
+            self.finish(id, end, now);
+        }
+    }
+
     /// Takes every started request out of the plan for a same-model reload to carry with copies
-    /// of its KV and states: the running in their order, then the preempted in theirs, each without
+    /// of its KV and states: a person's before the background's, which the new plan may have no room
+    /// for, and of each the running in their order, then the preempted in theirs, each without
     /// this step's guesses. Each still names its homes in the old pool, which the copies read
     /// before the teardown; [`Self::resume`] puts it back. The unstarted stay queued.
     pub(crate) fn suspend(&mut self) -> Vec<Suspended> {
         let reqs = &self.reqs;
         let preempted = (self.waiting.iter()).filter(|id| reqs[id].version.is_some());
-        let ids: Vec<_> = (self.running.iter().map(|&id| (id, true)))
+        let mut ids: Vec<_> = (self.running.iter().map(|&id| (id, true)))
             .chain(preempted.map(|&id| (id, false)))
             .collect();
+        ids.sort_by_key(|(id, _)| reqs[id].class == Class::Background);
         self.running.clear();
         self.start_stall = None;
         self.waiting.retain(|id| reqs[id].version.is_none());
@@ -2809,6 +2887,8 @@ impl Scheduler {
         let Suspended { mut req, running } = s;
         let id = req.id;
         let (state, snap) = (req.state_slot.take().is_some(), req.snap.take().is_some());
+        // A pin read's mark is a block of the old pool.
+        req.mark = None;
         let slots = usize::from(state) + usize::from(snap);
         let room = self.blocks.free.len() >= req.seq.blocks.len() && self.free_slots.len() >= slots;
         req.seq.generation = self.generation;
@@ -2952,6 +3032,15 @@ impl Scheduler {
                 self.free_slots.extend(slot);
             }
         }
+        // Several starts in one step went past the room ([`Self::spill_room`]): the oldest copies go on to disk.
+        let landed = |p: &Seq| p.host.as_ref().is_some_and(|h| !h.is_empty());
+        while self.lean
+            && (self.parked.values().filter(|&p| landed(p)).count() * self.state_size)
+                > self.spill_bytes
+            && self
+                .next_evicted(landed)
+                .is_some_and(|s| self.state_to_disk(s))
+        {}
     }
 
     /// The parked session eviction takes first of those `which` admits. One whose last turn ended
@@ -2982,7 +3071,10 @@ impl Scheduler {
     }
 
     /// Whether one more spilled state fits [`Self::spill_bytes`], once the spilled sequences that leave
-    /// it no room went whole, in eviction order. A copy still pending counts at its full size.
+    /// it no room went whole, in eviction order. A copy still pending counts at its full size, and no
+    /// file can take it yet: behind other apps ([`Self::lean`]), where only one fits, a second start in
+    /// the same step goes past the room, or it would cost a parked conversation its history. They go on
+    /// to disk as they land ([`Self::spilled`]).
     fn spill_room(&mut self, reclaimed: &mut u32) -> bool {
         if diagnostics() {
             let held: usize = (self.parked.values().filter_map(|p| p.host.as_ref()))
@@ -3001,7 +3093,7 @@ impl Scheduler {
             let Some(session) =
                 self.next_evicted(|p| p.host.as_ref().is_some_and(|h| !h.is_empty()))
             else {
-                return false;
+                return self.lean;
             };
             if !self.state_to_disk(session) {
                 self.drop_parked(session, reclaimed);
@@ -3294,7 +3386,8 @@ impl Scheduler {
 
     /// Request `id`'s own checkpoint at `n` tokens ([`Self::cut_saves`]), copied from its state
     /// slot: kept on its sequence, one per state slot whatever [`Self::spill_bytes`] says (as much
-    /// host memory as the slots' own states: 0.585 GB on the M5's q36 load), more while it has
+    /// host memory as the slots' own states: 0.585 GB on the M5's q36 load; one
+    /// where it is [`Self::lean`]), more while it has
     /// room beside the parked states in host memory, the rest on disk within
     /// [`Self::kv_spill_bytes`]; and offered to the prefix cache where `n` ends a block it indexes.
     /// At 8 agents there, the spill budget alone (a quarter of the memory free at load) kept 63 of
@@ -3336,11 +3429,29 @@ impl Scheduler {
                 _ => None,
             });
         let (cuts, bytes) = others.fold((0, 0), |(n, b), len| (n + 1, b + len));
-        let room =
-            cuts < self.state_slots as usize || hosts + bytes + state.len() <= self.spill_bytes;
+        let most = if self.lean { 1 } else { self.state_slots } as usize;
+        let room = cuts < most || hosts + bytes + state.len() <= self.spill_bytes;
         let state = Arc::new(state);
-        if self.prefix.wants_checkpoint(block) {
-            self.prefix.keep_shared(block, state.clone());
+        // Lean, the prefix cache's copy only for a prompt that waits and begins with the same tokens:
+        // of four agents started together the first saved its state for itself alone, and the others
+        // read their 6,144 common tokens again (m18, 22 Dec 2026: 31 s in place of 17).
+        let same = &seq.tokens[..n.min(seq.tokens.len())];
+        let begins = |id: &u64| (self.reqs.get(id)).is_some_and(|r| r.seq.tokens.starts_with(same));
+        let shared = !self.lean || self.waiting.iter().any(begins);
+        if shared && self.prefix.wants_checkpoint(block) {
+            let bytes = state.len();
+            match self.prefix.disk_share() {
+                0 => self.prefix.keep_shared(block, state.clone()),
+                // The checkpoints' budget is the disk's: in host memory, which no fit counts, chats that
+                // differed left 4 to 6 GB of them in three minutes (m13, 22 Dec 2026).
+                _ if self.prefix.fits(bytes) => {
+                    self.prefix.make_room(bytes);
+                    if let Some(file) = to_file(self.kv_spill_dir.as_deref(), &state) {
+                        self.prefix.keep_file(block, file, bytes);
+                    }
+                }
+                _ => {}
+            }
         }
         if diagnostics() {
             eprintln!("larch_cut_kept,{session},{n},{room}");
@@ -4676,7 +4787,7 @@ impl Scheduler {
         self.draft_odds.clear();
         let r = &self.reqs[&id];
         let ns = r.seq.namespace;
-        let started = std::time::Instant::now();
+        let mut started = std::time::Instant::now();
         // A seeded sampled request replays by seed: guesses decide how the RNG is drawn, so
         // they must not come from other requests' outputs.
         // ponytail: it loses its own-text drafts too; split the drafter's own and global
@@ -4684,12 +4795,18 @@ impl Scheduler {
         let replayable = r.sampling.seed.is_some() && r.sampling.temperature > 0.0;
         let suffix_ok = !(replayable && self.drafter.uses_history());
         if let Some(d) = d {
-            let h = hybrid();
+            let (h, ask) = match d.began_late(id) {
+                true => (COPIES, want.max(COPIES)),
+                false => (hybrid(), want),
+            };
             if h > 0 && suffix_ok {
-                (self.drafter).propose(id, ns, &r.seq.tokens, want, &mut self.draft);
-                if self.draft.len() < h.min(want) {
+                (self.drafter).propose(id, ns, &r.seq.tokens, ask, &mut self.draft);
+                if self.draft.len() < h.min(ask) {
                     self.draft.clear();
                 }
+                self.draft.truncate(want);
+                // Its first look at a chat indexes the whole context: not a pass of the drafter's.
+                started = std::time::Instant::now();
             }
             // A chained drafter runs a pass for each guess asked.
             let passes = if d.pass_per_guess() { want } else { 1 };
@@ -4936,14 +5053,15 @@ impl Scheduler {
                 k[0] > 0
             });
         // The draft model's asks in one pass ([`Drafter::draft_ahead`]), each as `propose` asks it
-        // below: a scoring drafter for all `max`. A hybrid's lookups go first one by one.
+        // below: a scoring drafter for all `max`. A hybrid's lookups go first one by one, and so do
+        // those of a chat whose context began late.
         let drafting = |i: &usize| want[*i] > 0 || probe == Some(*i);
         if let Some(d) = d.as_deref_mut()
             && hybrid() == 0
         {
             let started = std::time::Instant::now();
             let asks: Vec<_> = (0..cands.len())
-                .filter(drafting)
+                .filter(|i| drafting(i) && !d.began_late(cands[*i].0))
                 .map(|i| {
                     let (id, max, _) = cands[i];
                     let n = if by_confidence() { max } else { want[i].max(1) };
@@ -6792,15 +6910,27 @@ mod tests {
     /// out after the step that ended the turn, goes with the turn it parked, and the session's
     /// next turn resumes there. Two state slots, one seat and another session's turn waiting:
     /// the turn saves its own checkpoint, as a row of its chunk (LARCH_CUT_ROOM_PARKED=1 plans
-    /// the cut's slot before the history end's, which then finds none).
+    /// the cut's slot before the history end's, which then finds none). A lean engine
+    /// ([`Scheduler::lean`]) keeps it with the turn alone: the prefix cache's copy in host memory counts
+    /// against the disk's budget, and 44 chats left 2.4 GB of them there (22 Dec 2026).
     #[test]
     fn a_turn_that_ends_in_its_last_prompt_step_keeps_its_cut() {
+        for (lean, files) in [(false, false), (true, false), (false, true)] {
+            crate::prefix::FAKE_CHECKPOINT_FILES.set(Some(files));
+            cut_goes_with_its_turn(lean, files);
+        }
+        crate::prefix::FAKE_CHECKPOINT_FILES.set(None);
+    }
+
+    fn cut_goes_with_its_turn(lean: bool, files: bool) {
         let limits = lim(Policy::DecodeFirst, 1, 512, 0.95);
         let mut s = Scheduler::new(128);
         s.set_state_slots(2);
+        s.kv_spill_bytes = if files { 1 << 20 } else { 0 };
         s.configure_prefix_cache(24);
         s.row_snapshots = true;
         s.cut_room_parked = true;
+        s.lean = lean;
         let mut t = 0;
         let history = |base: u32| -> Vec<u32> { (base..base + 40).collect() };
         let turn = |session: u64, id, tail: &[u32], max_tokens| {
@@ -6834,6 +6964,10 @@ mod tests {
         );
         let cut = s.parked.get(&1).and_then(|p| p.cut.as_ref()).map(|c| c.0);
         assert_eq!(cut, Some(32), "the cut goes with the parked turn");
+        let shared = s.prefix.checkpoint(s.parked[&1].blocks[1]);
+        assert_eq!(shared.is_some(), !lean, "a second copy");
+        let on_disk = matches!(shared, Some(crate::prefix::Checkpoint::File(..)));
+        assert_eq!(on_disk, files, "where its budget is");
         run_all(&mut s, &limits, &[90], &mut t);
         // Its next turn, whose prompt carries another reply, reads from the checkpoint on.
         let (a, ra) = turn(1, 3, &[70; 3], 1);
@@ -6841,6 +6975,37 @@ mod tests {
         run_all(&mut s, &limits, &[90], &mut t);
         assert_eq!(cached(&ra), 32);
         s.check();
+    }
+
+    /// Lean, a turn's own checkpoint goes to the prefix cache where a prompt that waits begins with
+    /// the same tokens: that one loads it. Another prompt leaves it with the turn alone.
+    #[test]
+    fn a_waiting_prompt_shares_the_checkpoint_of_the_one_before() {
+        for (common, reused) in [(40, 32), (20, 0)] {
+            let limits = lim(Policy::DecodeFirst, 1, 32, 0.95);
+            let mut s = Scheduler::new(128);
+            s.set_state_slots(2);
+            s.configure_prefix_cache(24);
+            s.lean = true;
+            let turn = |id: u64| {
+                let (tx, rx) = channel();
+                let own = (0..43).map(|i| if i < common { i } else { 100 * id as u32 + i });
+                let r = Request {
+                    session: id,
+                    keep_kv: true,
+                    history_end: 40,
+                    ..Request::new(own.collect(), 2)
+                };
+                (Req::new(id, r, tx, Arc::new(AtomicBool::new(false)), 1), rx)
+            };
+            let (a, _ra) = turn(1);
+            let (b, rb) = turn(2);
+            s.admit(a);
+            s.admit(b);
+            run_all(&mut s, &limits, &[90], &mut 0);
+            assert_eq!(cached(&rb), reused, "{common} tokens in common");
+            s.check();
+        }
     }
 
     /// Two overlapping turns of one session with different prompts, both ending in one step: the
@@ -9305,6 +9470,50 @@ mod tests {
         assert_eq!(s.blocks.used(), 0);
     }
 
+    /// After a reload to a smaller window an answer ends at it, one past it ends now, a prompt that
+    /// never fits is refused, and the rest are left as they were.
+    #[test]
+    fn a_smaller_window_ends_what_it_cannot_hold() {
+        let mut s = Scheduler::new(64);
+        let mut rx = Vec::new();
+        for (id, prompt, max) in [(1, 10, 20), (2, 10, 90), (3, 50, 90), (4, 40, 90)] {
+            let (r, events, _) = req(id, vec![1; prompt], max, 0);
+            s.admit(r);
+            rx.push(events);
+        }
+        assert_eq!((s.longest(16), s.longest(500)), (66, 140));
+        let resting = Seq {
+            tokens: vec![1; 300],
+            ..Seq::default()
+        };
+        s.parked.insert(9, resting);
+        assert_eq!(s.longest(16), 300 + super::CHAT_ROOM, "a chat at rest");
+        s.parked.clear();
+        let answering = s.req_mut(4).unwrap();
+        answering.generated = 8;
+        answering.seq.tokens.extend([2; 8]);
+        s.fit_window(48, 0);
+        assert_eq!(s.req(1).unwrap().max_tokens, 20);
+        assert_eq!(s.req(2).unwrap().max_tokens, 38);
+        assert!(s.req(3).is_none() && s.req(4).is_none());
+        let end = |rx: &std::sync::mpsc::Receiver<EngineEvent>| rx.try_iter().last();
+        assert!(matches!(
+            end(&rx[2]),
+            Some(EngineEvent::Error(EngineError::PromptTooLong {
+                tokens: 50,
+                limit: 48
+            }))
+        ));
+        let done = end(&rx[3]);
+        assert!(matches!(
+            done,
+            Some(EngineEvent::Done {
+                finish: Finish::Length,
+                ..
+            })
+        ));
+    }
+
     /// A request cancelled during its last step is not parked.
     #[test]
     fn cancelled_never_parks() {
@@ -10919,6 +11128,55 @@ mod tests {
         }
     }
 
+    /// A [`Chain`] whose contexts began late.
+    struct Late(Chain);
+
+    impl Drafter for Late {
+        fn propose(&mut self, id: u64, ns: Namespace, t: &[u32], max: usize, out: &mut Vec<u32>) {
+            self.0.propose(id, ns, t, max, out);
+        }
+
+        fn pass_per_guess(&self) -> bool {
+            true
+        }
+
+        fn began_late(&self, _: u64) -> bool {
+            true
+        }
+    }
+
+    /// Proposes at most its number of tokens.
+    struct Short(usize);
+
+    impl Drafter for Short {
+        fn propose(&mut self, _: u64, _: Namespace, _: &[u32], max: usize, out: &mut Vec<u32>) {
+            out.extend(std::iter::repeat_n(1, max.min(self.0)));
+        }
+    }
+
+    /// For a chat whose draft context began late a long match goes first and saves the drafter's
+    /// passes, a short one does not; any other chat's drafter goes first.
+    #[test]
+    fn a_context_begun_late_leaves_long_copies_to_the_lookup() {
+        let costs = Costs::fixed(|_, g| 10.0 + 1.5 * g as f64).with_drafts(|n| 2.0 * n as f64);
+        for (late, found, passes) in [(true, 9, 0), (true, COPIES - 1, 4), (false, 9, 4)] {
+            let mut s = Scheduler::new(256);
+            (s.guess_max, s.drafter, s.pool_guesses) = (4, Box::new(Short(found)), true);
+            s.costs = costs.clone();
+            let limits = lim(Policy::DecodeFirst, 8, 64, 0.95);
+            let (r, _rx, _) = req(1, vec![5; 3], 100, 0);
+            s.admit(r);
+            let plan = s.schedule(&limits, 1);
+            complete_right(&mut s, &plan, 1);
+            s.reqs.get_mut(&1).unwrap().hits = Hits::from_prior(0.9);
+            let (mut l, mut c) = (Late(Chain(0)), Chain(0));
+            let d: &mut dyn Drafter = if late { &mut l } else { &mut c };
+            let plan = s.schedule_with(&limits, 2, Some(d));
+            assert_eq!((plan.guessed, plan.drafts), (4, passes), "{late} {found}");
+            assert_eq!(l.0.0 + c.0, passes, "{late} {found}");
+        }
+    }
+
     /// Proposes as [`Chain`] does with the chances in its list, and counts the guesses it is asked.
     struct ScoredChain(usize, Vec<f32>);
 
@@ -11940,6 +12198,76 @@ mod tests {
         );
         run_all(&mut s, &limits, &[90], &mut t);
         assert_eq!(cached(&rx), 64);
+        s.check();
+    }
+
+    /// Two starts in one step each move a parked state out, though behind other apps host memory has
+    /// room for one: neither parked conversation goes.
+    #[test]
+    fn two_starts_in_a_step_forget_no_parked_conversation() {
+        let mut s = Scheduler::new(256);
+        s.set_state_slots(2);
+        (s.state_size, s.spill_bytes, s.lean) = (1, 1, true);
+        (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+        let limits = lim(Policy::DecodeFirst, 2, 512, 0.99);
+        let mut t = 0;
+        for id in [1, 3] {
+            let (r, _rx, _) = req(id, conversation(id as u32, 64), 1, id);
+            s.admit(r);
+            run_all(&mut s, &limits, &[90], &mut t);
+        }
+        let mut open = Vec::new();
+        for id in [2, 4] {
+            let (r, rx, _) = req(id, conversation(id as u32, 40), 1, id);
+            s.admit(r);
+            open.push(rx);
+        }
+        let plan = step(&mut s, &limits, &[90], &mut t);
+        assert_eq!(plan.spills.len(), 2, "both starts in one step");
+        assert_eq!(plan.n_reclaimed, 0);
+        run_all(&mut s, &limits, &[90], &mut t);
+        let on_disk = |s: &Scheduler| s.parked.values().filter(|p| p.disk.is_some()).count();
+        assert!(
+            on_disk(&s) >= 1,
+            "one copy stays in memory, the other went on"
+        );
+        // Both conversations go on where they were.
+        for id in [1, 3] {
+            let mut next = conversation(id as u32, 64);
+            next.extend(conversation(10 + id as u32, 20));
+            let rx = agent_turn(&mut s, 20 + id, id as u32, &next);
+            run_all(&mut s, &limits, &[90], &mut t);
+            assert_eq!(cached(&rx), 64, "conversation {id}");
+        }
+        s.check();
+    }
+
+    /// A same-model reload takes along a parked chat whose KV went to disk: its next turn loads it back, where it
+    /// read its whole history again.
+    #[test]
+    fn a_reload_carries_kv_on_disk() {
+        let limits = lim(Policy::DecodeFirst, 1, 2048, 0.99);
+        // One conversation of 160 tokens and half of another: the second's start moves the first's KV out.
+        let mut s = Scheduler::new(16);
+        (s.kv_block_bytes, s.kv_spill_bytes) = (1, usize::MAX);
+        let mut t = 0;
+        for c in [1, 2] {
+            agent_turn(&mut s, u64::from(c), c, &conversation(c, 160));
+            run_all(&mut s, &limits, &[90], &mut t);
+        }
+        let out = |s: &Scheduler| s.parked[&1].kv.as_ref().is_some_and(|k| k.file.is_some());
+        assert!(out(&s), "on disk");
+        let parked = s.carry_out();
+        s.reset_pool(32);
+        assert_eq!(parked.len(), 2);
+        for (session, p) in parked {
+            assert!(s.carry_in(session, p));
+        }
+        let mut next = conversation(1, 160);
+        next.extend(conversation(11, 20));
+        let rx = agent_turn(&mut s, 3, 1, &next);
+        run_all(&mut s, &limits, &[90], &mut t);
+        assert_eq!(cached(&rx), 160);
         s.check();
     }
 

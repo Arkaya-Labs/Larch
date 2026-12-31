@@ -125,6 +125,9 @@ pub struct DraftCache {
     /// (attn_decode's table).
     table: Buffer,
     pages: u32,
+    /// Where in its sequence the context begins ([`DraftCache::begin`]). What it holds counts from
+    /// there, the rope's positions too: only their distances matter to it.
+    from: u32,
     len: u32,
     /// Its pages are a ring over the positions (every layer sliding): position p in slot p % slots.
     ring: bool,
@@ -144,9 +147,20 @@ pub struct DraftCache {
 }
 
 impl DraftCache {
-    /// Positions observed so far: the next observed position, and the anchor's.
+    /// The next observed position, and the anchor's: every one before it, or before it from where
+    /// the context began, is observed.
     pub fn len(&self) -> u32 {
-        self.len
+        self.from + self.len
+    }
+
+    /// Where in its sequence the context begins.
+    pub fn began(&self) -> u32 {
+        self.from
+    }
+
+    /// Empties it for a sequence already at position `from`: a block attends to what follows only.
+    pub fn begin(&mut self, from: u32) {
+        (self.from, self.len, self.rebuild) = (from, 0, None);
     }
 
     /// No position observed yet.
@@ -155,8 +169,12 @@ impl DraftCache {
     }
 
     /// Forgets every position from `len` on (rejected rows, or a sequence cut back); a ring cut
-    /// back past what it still holds forgets every position.
+    /// back past what it still holds forgets every position, and a cut before its context began
+    /// empties it for the sequence's start.
     pub fn truncate(&mut self, len: u32) {
+        let Some(len) = len.checked_sub(self.from) else {
+            return self.begin(0);
+        };
         let cut = self.len.saturating_sub(len);
         // The rows the window before `len` needs, still in the context ring.
         let kept = self.max_cut + self.ctx_slots.saturating_sub(self.pages * PAGE);
@@ -197,6 +215,7 @@ impl DraftCache {
         let mut rows = vec![0f32; (ctx.bytes() / 4) as usize];
         s.download(ctx, 0, &mut rows)?;
         Ok(Some(DraftContext {
+            from: self.from,
             len: self.len,
             rows: Rows::Host(rows),
         }))
@@ -218,6 +237,7 @@ impl DraftCache {
         };
         s.copy(ctx, 0, &into, 0, ctx.bytes())?;
         Ok(Ok(DraftContext {
+            from: self.from,
             len: self.len,
             rows: Rows::Device(into),
         }))
@@ -241,7 +261,7 @@ impl DraftCache {
             }
             Rows::Device(rows) => Some(std::mem::replace(ctx, rows)),
         };
-        self.len = saved.len;
+        (self.from, self.len) = (saved.from, saved.len);
         let lost = saved.len.saturating_sub(self.pages * PAGE)..saved.len;
         self.rebuild = (!lost.is_empty()).then_some(lost);
         Ok(freed)
@@ -252,6 +272,7 @@ impl DraftCache {
 /// [`DraftCache::save_into`]): the positions it had observed and its context ring's bytes (4 a
 /// model dimension a context slot, or 2 for a ring of normed f16 rows), on the host or the device.
 pub struct DraftContext {
+    from: u32,
     len: u32,
     rows: Rows,
 }
@@ -1277,6 +1298,7 @@ impl DflashDrafter {
                     base,
                     table,
                     pages,
+                    from: 0,
                     len: 0,
                     ring,
                     // What a ring keeps past its window and the block a propose writes after it.

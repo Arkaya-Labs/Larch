@@ -17,6 +17,23 @@ before 1.0, a minor version can change interfaces and file formats.
   `agent/config.toml` turns it off.
 
 ### App
+- **Adaptive mode**, on by default on a Mac: Larch uses only the memory your other apps do not need,
+  gives some back when they want more, and takes it again when they leave it. In a test on a 24 GB Mac
+  a small program that uses 4 GB, with which the mode was tuned, typically waited 11 s for its memory
+  beside Qwen 4 35B, and 0.03 to 0.3 s with adaptive mode (0.8 s at worst). That model answers slower
+  while other apps are open (44 tokens a second against 67 beside that program); one that fits is as fast
+  as before. An automatic context is usually 32,768 tokens at most with it, so a long chat is summed up
+  sooner and a long document read by section more often. Turn it
+  off in **Settings › General**. See [The desktop app](docs/app.md#memory-beside-your-other-apps).
+- **Qwen 4 35B on a Mac with 16 GB**: with adaptive mode it keeps a part of its experts in memory and reads
+  the others from the SSD. Its context is 32,768 tokens at most there. This was built from measurements on a
+  24 GB Mac and has not been measured on one with 16 GB yet.
+- `larch serve --adaptive` and `larch launch <agent> --adaptive` do the same without the app, and
+  `POST /api/memory-plan` sets the plan by hand. See [API](docs/api.md).
+- A notification says when a reply ends while you are in another app, if Larch may notify you.
+- A long chat shows all of its messages when you open it again. The older ones, which the assistant had
+  summed up for itself, were missing from the window, though not from the chat's file. Their pictures are
+  deleted when they are summed up, as before, and show as "image unavailable".
 - **Files beside the chat**: a file Larch wrote shows as a card in the chat, and it or a file you
   attached opens in a panel beside the conversation: code and text with line numbers, Markdown,
   pictures and SVG drawings, and the text read from a PDF. Select and copy work.
@@ -49,6 +66,8 @@ before 1.0, a minor version can change interfaces and file formats.
   that memory free when it plans, so a model no longer loses its GPU with `Insufficient Memory`
   beside another GPU app: beside a Blender render on a 24 GB Mac, m18 and q36 each failed on their
   first request, and now serve. A quiet desktop plans as before.
+- On a Mac, a model that reads experts from the SSD no longer keeps 80 to 100 MB of GPU memory each time it
+  loads again in the same process.
 - A GPU fault's log names the GPU's own reason on a `larch fault detail:` line, such as Metal's
   `Insufficient Memory` or a GPU timeout.
 

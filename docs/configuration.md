@@ -21,7 +21,7 @@ Inside it:
 | `agent/memory/` | What the agent remembers about you |
 | `agent/log/` | The agent's audit log, one `.jsonl` file per day |
 | `doc-cache/` | Documents Larch has read, kept for after a restart. **Settings > Advanced > Disk use** clears it |
-| `settings.json` | The app's model libraries, "Let tasks use the web", and the context window and Hugging Face address saved in **Settings > Advanced** |
+| `settings.json` | The app's model libraries, "Let tasks use the web", the context window and Hugging Face address saved in **Settings > Advanced**, and a choice other than the default for adaptive mode (`"adaptive"`, on by default on a Mac) with its apps for calls (`"adaptive_call_apps"`) |
 | `hf-token.json` | The Hugging Face token saved in **Settings > Advanced** and the Hub it was saved for, readable by you alone (on Linux and macOS). It is sent to that Hub alone, while it is the one in use |
 | `dashboard/` | The Dashboard's sources, the entries it kept from them and its refreshes. See [Dashboard](dashboard.md#where-it-is-kept) |
 
@@ -105,7 +105,7 @@ interrupting a chat. `larch knob list` prints all of them. These are the ones wo
 | `top_p_default` | `0.95` | 0 to 1 | Next request | |
 | `top_k_default` | `40` | 0 to 64 | Next request | |
 | `repeat_penalty_default` | `1` | 1 to 2 | Next request | `1` is off |
-| `max_context` | `8192` | 512 to 1048576 | Model reload | Tokens of context per chat. The app, `larch serve` and larch-agent's chat commands grow it to what the memory holds when it is not set |
+| `max_context` | `8192` | 512 to 1048576 | Model reload | Tokens of context per chat. The app, `larch serve` and larch-agent's chat commands grow it to what the memory holds when it is not set (in [adaptive mode](app.md#memory-beside-your-other-apps) to 32,768 at most, or 65,536 with an image projector). On a Mac whose GPU cannot hold a mixture of experts' experts, such as Qwen 4 35B on 16 GB, it is 32,768 at most, also when set higher |
 | `kv_pool_fraction` | `0.85` | 0.3 to 0.95 | Model reload | Share of free GPU memory used for chats' state |
 | `device` | `0` | 0 to 63 | Restart | Which GPU to use |
 

@@ -288,6 +288,66 @@ fn a_chats_turns_leave_out_the_loops_own_notes() {
     assert_eq!((turns(&id), turns(&long)), (1, 3));
 }
 
+/// A long chat that was summed up for its context shows all of its messages and not the summary:
+/// without a model, on one, and after its next turn.
+#[test]
+fn a_summed_up_chat_still_shows_its_older_messages() {
+    use larch::{Role::*, chat::*};
+    let dir = Temp::new();
+    let (made, _rx, _) = app(&dir.0);
+    let id = made.new_chat(None).unwrap();
+    drop(made);
+    let say = |role, content: &str| larch::ChatMessage {
+        role,
+        content: content.into(),
+        truncated: role == Assistant,
+        ..Default::default()
+    };
+    let path = dir.0.join("chat").join(format!("{id}.jsonl"));
+    let (mut transcript, _) = Transcript::resume(&path).unwrap();
+    let write = |t: &mut Transcript, user: &str, answer: &str| {
+        let exchange = [say(User, user), say(Assistant, answer)];
+        (t.append_turn(Terminal::Cancelled, None, 0, Some(exchange))).unwrap()
+    };
+    let t = &mut transcript;
+    write(t, "an old question", "an old answer");
+    write(t, "[agent] Summarize this conversation.", "It was old.");
+    t.append_reset().unwrap();
+    write(
+        t,
+        "[agent] The conversation so far, summarized.",
+        "It was old.",
+    );
+    write(t, "a new question", "a new answer");
+    drop(transcript);
+
+    let whole = [
+        "an old question",
+        "an old answer",
+        "a new question",
+        "a new answer",
+    ];
+    let shown = |app: &App| -> Vec<String> {
+        let shown = app.open_chat(&id).unwrap().into_iter();
+        shown.map(|m| m.content).collect()
+    };
+    let (bare, _rx, _) = app(&dir.0);
+    assert_eq!(shown(&bare), whole);
+    drop(bare);
+    let (app, rx) = loaded(&dir.0);
+    assert_eq!(shown(&app), whole);
+    if cfg!(windows) {
+        return; // It is open now, and Windows lets nobody else read its file (`Transcript::parts`).
+    }
+    app.send(&id, "hello", params(8)).unwrap();
+    turn(&rx, &id);
+    let after = shown(&app);
+    assert_eq!(
+        (&after[..4], after[4].as_str(), after.len()),
+        (&whole.map(String::from)[..], "hello", 6)
+    );
+}
+
 #[test]
 fn a_reply_never_waits_behind_background_seats() {
     use std::sync::atomic::AtomicBool;

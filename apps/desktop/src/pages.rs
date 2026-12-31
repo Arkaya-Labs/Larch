@@ -3475,6 +3475,40 @@ pub fn settings(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
             .child(setrow(th, "Your name", div().w(u(360.)).flex().gap(u(8.)).relative().children(name_marks).child(field(th, s.name_in.clone())).child(button(th, "save-name", "Save", Btn::Outline, click(cx, |s, cx| s.name_in.update(cx, |_, cx| cx.emit(crate::input::Submitted)))))))
             .child(setrow(th, "Advanced", onoff("adv", p.advanced, |s, v| s.prefs.advanced = v)))
             .when(p.advanced, |d| d.child(setrow(th, "Side panel", onoff("side-panel", p.side_panel, |s, v| s.prefs.side_panel = v))))
+            // Elsewhere Larch does not read yet what the other apps hold.
+            .when(cfg!(target_os = "macos"), |d| {
+                d.child(setrow(
+                    th,
+                    "Adaptive mode",
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(u(12.))
+                        .child(seg(th, "adaptive", &["On", "Off"], usize::from(!s.st.adaptive.on), set(cx, |s, i, cx| {
+                            if (i == 0) != s.st.adaptive.on {
+                                s.toggle_adaptive(cx)
+                            }
+                        })))
+                        .child(div().flex_1().text_size(u(13.)).text_color(th.ink3).child(s.st.adaptive.line())),
+                ))
+            })
+            .when(cfg!(target_os = "macos") && s.st.adaptive.on, |d| {
+                d.child(setrow(
+                    th,
+                    "Apps for calls",
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(u(8.))
+                        .child(div().w(u(280.)).flex().child(field(th, s.calls_in.clone())))
+                        .child(button(th, "save-calls", "Save", Btn::Outline, click(cx, |s, cx| s.calls_in.update(cx, |_, cx| cx.emit(crate::input::Submitted)))))
+                        .child(div().flex_1().text_size(u(13.)).text_color(th.ink3).child("Larch does not grow while one of these is open, or on battery. Use their full names, as the Finder shows them, with commas between.")),
+                ))
+            })
             .child(setrow(th, "Tour", button(th, "take-tour", "Take the tour", Btn::Outline, click(cx, crate::tour::start))))
             .child(setrow(th, "Version", mono(version_line(s)).text_size(u(13.5)).text_color(th.ink2)))
             .when(s.install.is_some(), |d| {

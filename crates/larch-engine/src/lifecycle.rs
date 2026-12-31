@@ -509,6 +509,9 @@ pub(crate) fn fault(
                 Msg::Parked(_, reply) => {
                     let _ = reply.send(0);
                 }
+                Msg::Plan(_, reply) => {
+                    let _ = reply.send(Err(EngineError::NotReady(HealthState::Failed)));
+                }
                 Msg::Reload(_, load, reply) => {
                     std::mem::forget(load);
                     let _ = reply.send(Err(EngineError::NotReady(HealthState::Failed)));
@@ -517,7 +520,7 @@ pub(crate) fn fault(
                     let _ = reply.send(Err(EngineError::NotReady(HealthState::Failed)));
                 }
                 Msg::Job(job) => drop(job),
-                Msg::Prepare(..) => {}
+                Msg::Prepare(..) | Msg::Warm => {}
                 Msg::Rejected(span) => host.write(header, &span),
                 Msg::FinishStop(_, reply) => acknowledgements.push(reply),
                 Msg::Submit(_) | Msg::Release(_) | Msg::AwaitsTools(_) | Msg::Shutdown => {}

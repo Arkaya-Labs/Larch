@@ -296,10 +296,20 @@ pub struct SeatAdmission {
 struct Pool {
     active: usize,
     capacity: usize,
+    /// The largest `capacity` so far: a group sized for it is let in after the seats shrank.
+    most: usize,
+    /// `capacity` is the loader's own ([`SeatAdmission::install`]), not the engine's.
+    installed: bool,
     waiting: std::collections::VecDeque<u64>,
     next: u64,
     blocks: u64,
     held: u64,
+}
+impl Pool {
+    fn resize(&mut self, capacity: usize) {
+        self.capacity = capacity;
+        self.most = self.most.max(capacity);
+    }
 }
 impl SeatAdmission {
     /// `capacity` seats of their own, which no engine's other callers share: a test's, or a host
@@ -311,6 +321,8 @@ impl SeatAdmission {
         let pool = Pool {
             active: 0,
             capacity,
+            most: capacity,
+            installed: false,
             waiting: Default::default(),
             next: 0,
             blocks: 0,
@@ -364,6 +376,7 @@ pub fn helper_seats(larch: &Larch) -> usize {
     let decode = larch::knob::spec("max_batch_seqs").map_or(0, |k| {
         larch.knobs().effective().values[k.id as usize] as u32
     });
+    let decode = decode.min(larch.plan_chats().map_or(u32::MAX, |n| n as u32));
     seats_for(d.fit_max_seqs, d.kv_pool_blocks, decode)
 }
 
@@ -395,10 +408,18 @@ impl SeatAdmission {
     /// The seats of `larch`'s engine, shared by every model caller in the process: as many as
     /// its KV pool fits helpers ([`helper_seats`]), unless its loader set them (`install`), and
     /// its pool's blocks, which the requests running share by their size (`take_sized`).
+    /// An engine that reloaded (adaptive mode's plans, more seats) has other seats and another pool,
+    /// so they are read again each time.
     pub fn of(larch: &Larch) -> SeatAdmission {
         let engine = larch.engine_id();
         let mut all = SEATS.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((_, seats)) = all.iter().find(|(e, _)| *e == engine) {
+            let mut pool = seats.pool();
+            if !pool.installed {
+                pool.resize(helper_seats(larch));
+            }
+            pool.blocks = u64::from(larch.deployment().kv_pool_blocks);
+            drop(pool);
             return seats.clone();
         }
         let seats = SeatAdmission::new(helper_seats(larch)).expect("a positive capacity");
@@ -418,7 +439,8 @@ impl SeatAdmission {
         if pool.active > 0 || !pool.waiting.is_empty() {
             return Err("the engine's seats are in use".into());
         }
-        pool.capacity = capacity;
+        pool.resize(capacity);
+        pool.installed = true;
         drop(pool);
         Ok(seats)
     }
@@ -487,11 +509,11 @@ impl SeatAdmission {
         let n = sizes.len();
         let want = sizes.iter().fold(0u64, |a, &b| a.saturating_add(b));
         let mut pool = self.pool();
-        if class == Class::Background && n > pool.capacity {
+        if class == Class::Background && n > pool.most {
             let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
             return Err(EngineError::Overloaded {
                 waiting: count(n),
-                limit: count(pool.capacity),
+                limit: count(pool.most),
             });
         }
         if stop.load(Ordering::Acquire) {
@@ -514,7 +536,9 @@ impl SeatAdmission {
                 let room = pool.blocks == 0
                     || pool.held == 0
                     || pool.held.saturating_add(want) <= pool.blocks;
-                if first && pool.capacity.saturating_sub(pool.active) >= n && room {
+                // A group sized before the seats shrank runs alone, and the engine queues the rest.
+                let seats = pool.capacity.saturating_sub(pool.active) >= n || pool.active == 0;
+                if first && seats && room {
                     break;
                 }
                 // The stop is a flag nobody signals, so the wait looks at it now and then.
@@ -798,6 +822,23 @@ mod tests {
         assert!(!sent.load(std::sync::atomic::Ordering::Relaxed));
         assert!(seats.pool().waiting.is_empty());
         assert_eq!(seats.pool().active, 0);
+    }
+
+    /// A group sized for the front plan's seats, taken after a switch left fewer: it waits for the
+    /// others to end, then runs, and is not refused.
+    #[test]
+    fn a_group_sized_before_the_seats_shrank_runs_alone() {
+        let seats = SeatAdmission::new(4).unwrap();
+        let stop = AtomicBool::default();
+        let held = seats.take(1, Class::Background, &stop).unwrap();
+        seats.pool().resize(2);
+        std::thread::scope(|s| {
+            let group = s.spawn(|| seats.take(4, Class::Background, &stop).map(|g| g.len()));
+            queued(&seats, 1);
+            drop(held);
+            assert_eq!(group.join().unwrap(), Ok(4));
+        });
+        assert!(seats.take(5, Class::Background, &stop).is_err());
     }
 
     #[test]

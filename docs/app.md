@@ -111,10 +111,13 @@ itself.
 
 Switching models unloads the current one first. Chats keep their history but start a fresh context.
 
-A chat's context is as long as the GPU memory holds beside the model, up to the model's own length
-(on a 24 GB Mac with the 35B, about 61,000 tokens; on NVIDIA and AMD cards, 32,768 at most for now).
-Larch reads the free memory once, as the model loads: if other programs take memory later, the
-context stays as it is. Helpers that read pages or document sections still run several at once,
+A chat's context is as long as the GPU memory holds beside the model, up to the model's own length. In
+[adaptive mode](#memory-beside-your-other-apps), which is on by default on a Mac, it is usually 32,768
+tokens at most, as on NVIDIA and AMD cards for now, and it can shrink or grow when Larch changes size.
+With adaptive mode off, Qwen 4 35B on a 24 GB Mac gets about 47,000 tokens, and Larch reads the free
+memory once, as the model loads: if other programs take memory later, the context stays as it is. When a
+chat nears its context, the assistant sums up the older messages and goes on; the chat itself keeps them
+all, but for their pictures. Helpers that read pages or document sections still run several at once,
 sized by what each one asks for and what the chats running hold. When they need more memory than is
 free, a waiting chat's memory moves to disk and comes back for its next turn, while the disk has the
 room (a quarter of the disk's free space past 10 GiB, at most 32 GiB, in the app's data folder); if
@@ -129,6 +132,33 @@ loaded window; choose Auto and restart if the model still cannot load. The Conne
 command uses the saved request only above 32,768 tokens, with serve's long-window seat default and
 memory fallback. Smaller in-app presets and Auto leave the separate API server to size its context
 and seats automatically. The Claude Code command uses `larch launch` to read the actual server window before starting the agent.
+
+### Memory beside your other apps
+
+On a Mac, **adaptive mode** is on by default: Larch uses only the memory your other apps do not need,
+so that they stay fast while a model works. When they want more, Larch gives some back, and when they
+leave some, it takes it again, also during a task of several hours. A change of size pauses a reply for a
+few seconds, and the reply goes on where it was.
+
+A model has a smallest size, about 8 GB for Qwen 4 35B, and Larch cannot give back more than what it holds
+above that while the model works. On a Mac with 16 GB that model may start at its smallest size: if your
+other apps slow down, close some of them or stop the reply. Its context there is 32,768 tokens at most,
+also when **Settings › Advanced** asks for more. Keep adaptive mode on for it: without it, the model can take more
+memory than such a Mac has.
+
+It costs speed only where memory is short. A model that fits answers as fast as without it. A
+Qwen mixture-of-experts model that does not fit, such as Qwen 4 35B on a 24 GB Mac, reads parts of itself
+from the disk and answers slower, the more your other apps hold. Any other model that does not fit takes
+the memory it needs, and your other apps can slow down. There is less room for text too: a long chat is
+summed up sooner, and a [long document](documents.md#long-documents) is read by section more often.
+
+**Settings › General › Adaptive mode** turns it off and on (`Cmd Alt A` too) and says what it is doing.
+Off, Larch keeps all the memory it can use: a large model answers faster, and your other apps can slow
+down badly. Name the apps you use for calls there, as the Finder shows them (`zoom.us`, `Microsoft Teams`),
+and Larch does not grow by itself while one of them is open. It does not on battery either.
+
+`larch serve` and `larch launch` do the same with `--adaptive` (see [API](api.md)). Adaptive mode works on a
+Mac only for now: on Windows and Linux Larch does not read yet what the other apps hold.
 
 ### Faster on this computer
 
@@ -165,6 +195,7 @@ On macOS use `Cmd` where this table says `Ctrl`.
 | `Ctrl 1` … `Ctrl 5` | Home, Chats, Tasks, Models, Tools |
 | `Ctrl 6` | Dashboard |
 | `Ctrl ,` | Settings |
+| `Ctrl Alt A` | On a Mac: [adaptive mode](#memory-beside-your-other-apps) on or off |
 | `Ctrl S` | Save the file you are editing beside a chat |
 | `Esc` | Close a popover or dialog |
 | `Ctrl Q` | Quit |

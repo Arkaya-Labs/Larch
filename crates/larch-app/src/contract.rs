@@ -161,6 +161,71 @@ pub struct AppState {
     /// config.toml); never the key.
     #[serde(default)]
     pub search_key: Option<String>,
+    /// Adaptive mode: whether it is on, and the plan the engine runs.
+    #[serde(default)]
+    pub adaptive: AdaptiveState,
+}
+
+/// Adaptive mode as the UI shows it (`adaptive:state`, and in [`AppState`]): on by default on a Mac's GPU;
+/// on, Larch sizes itself to the memory the other apps do not need.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdaptiveState {
+    /// It is on: the user's choice (settings.json `"adaptive"`), else the default.
+    pub on: bool,
+    /// The plan the loaded engine runs: `"front"`, `"behind"`, or None (off, or no model).
+    pub plan: Option<String>,
+    /// The plan the load or the last switch asked for: `plan` differs where the model did not fit
+    /// it, and it then runs without giving memory back.
+    #[serde(default)]
+    pub asked: Option<String>,
+    /// The bytes the plan lets the engine hold.
+    #[serde(default)]
+    pub budget_bytes: Option<u64>,
+    /// The share of a mixture-of-experts model's experts kept in memory, the rest on the disk.
+    #[serde(default)]
+    pub store_share: Option<f64>,
+    /// The engine holds more than the other apps leave, for the model's smallest load needs it.
+    #[serde(default)]
+    pub least: bool,
+    /// How long the last switch took, in ms.
+    #[serde(default)]
+    pub switch_ms: Option<u64>,
+    /// A switch is reloading the engine; messages sent now wait for it.
+    pub switching: bool,
+    /// What keeps Larch from taking more memory: `"battery"`, `"call"` or None. `"disk"`: the model runs
+    /// without the mode, for its disk is too slow to read parts of it from as it answers.
+    #[serde(default)]
+    pub limit: Option<String>,
+    /// The apps the user listed for calls (settings.json `"adaptive_call_apps"`): while one is open,
+    /// Larch takes no more memory.
+    #[serde(default)]
+    pub call_apps: Vec<String>,
+}
+
+impl AdaptiveState {
+    /// What adaptive mode is doing and why, in a line for the user.
+    pub fn line(&self) -> &'static str {
+        match (self.on, self.asked.as_deref(), self.plan.as_deref()) {
+            (false, ..) => "Off. Larch keeps its memory while you use other apps.",
+            _ if self.switching => "Changing size. A reply under way pauses for a few seconds.",
+            _ if self.limit.as_deref() == Some("disk") => {
+                "On, but not for this model: its disk is too slow to run it with less memory."
+            }
+            (_, None, _) => "On. It starts when a model loads.",
+            _ if self.least => "This model is too big to leave memory to your other apps.",
+            (_, Some(_), Some("behind")) if self.store_share.is_some_and(|s| s < 0.7) => match self
+                .limit
+            {
+                Some(_) => "On. Slower now: Larch takes no more memory on battery or in a call.",
+                None => "On. Slower now, because your other apps need the memory.",
+            },
+            (_, Some(_), Some("behind")) => {
+                "On. Larch uses the memory your other apps do not need."
+            }
+            _ => "This model is too big to leave memory to your other apps.",
+        }
+    }
 }
 
 /// What the data folder and the model libraries take on disk, in bytes, by kind.
@@ -777,6 +842,60 @@ pub struct DownloadFailed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The line says what the engine runs, and that a model too big for the plan asked for gives
+    /// no memory back.
+    #[test]
+    fn the_adaptive_line_says_what_runs() {
+        let line = |on, asked: Option<&str>, plan: Option<&str>, switching| {
+            let (asked, plan) = (asked.map(Into::into), plan.map(Into::into));
+            AdaptiveState {
+                on,
+                asked,
+                plan,
+                switching,
+                ..Default::default()
+            }
+            .line()
+        };
+        let (front, behind) = (Some("front"), Some("behind"));
+        assert!(line(false, None, None, false).starts_with("Off"));
+        assert!(line(true, None, None, false).contains("when a model loads"));
+        assert!(line(true, front, front, true).starts_with("Changing size"));
+        assert!(line(true, behind, behind, false).contains("your other apps do not need"));
+        for plan in [front, None] {
+            assert!(line(true, behind, plan, false).contains("too big"));
+        }
+        let disk = AdaptiveState {
+            on: true,
+            limit: Some("disk".into()),
+            ..Default::default()
+        };
+        assert!(disk.line().contains("disk is too slow"));
+        let least = AdaptiveState {
+            on: true,
+            asked: behind.map(Into::into),
+            plan: behind.map(Into::into),
+            least: true,
+            ..Default::default()
+        };
+        assert!(least.line().contains("too big"));
+        for (share, slower) in [(0.5, true), (0.8, false)] {
+            let state = AdaptiveState {
+                on: true,
+                asked: behind.map(Into::into),
+                plan: behind.map(Into::into),
+                store_share: Some(share),
+                ..Default::default()
+            };
+            assert_eq!(state.line().contains("Slower now"), slower);
+            let limited = AdaptiveState {
+                limit: Some("battery".into()),
+                ..state
+            };
+            assert_eq!(limited.line().contains("on battery"), slower);
+        }
+    }
 
     /// The JSON the UI's mock.js mirrors.
     #[test]

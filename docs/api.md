@@ -202,6 +202,32 @@ running requests that gave way to others (`preemptions`) and the tokens computed
 them (`recomputed_tokens`), and the prefix cache's `prefix_cache_lookups`, `prefix_cache_hits` and
 `prefix_cache_reused_tokens`.
 
+`POST /api/memory-plan` with `{"plan": "behind"}` sizes the model to the memory the other apps leave
+now, `"front"` lets it take all it can, and `"off"` leaves adaptive mode. It answers once the model
+serves again. No request is refused meanwhile, except one longer than the new context: replies under way pause, for about 2 seconds on a 35B
+mixture-of-experts model on a 24 GB Mac, and go on from the same word, new ones wait, and `GET /health`
+stays 200 with the status `switching`. A newer call replaces one still waiting, which gets a 409. The reply names the
+`plan` that runs and the one `asked` for, which differ where the model did not fit it. The first plan
+holds an automatic context to 32,768 tokens; chats under way that are longer keep what they need.
+On a Mac with 16 GB of memory or less `"front"` runs as `"behind"`, and both fields say so: a large model
+could leave the other apps too little memory under it. Adaptive mode works on a Mac only for now.
+
+`larch serve --adaptive` (and `larch launch <agent> --adaptive`) does this by itself, as the app does: it starts under
+`behind`, gives memory back when the other apps want more, and takes some again when they leave it, but not on
+battery. `off` asked for here ends that, and so does `front` on a Mac with more than 16 GB; `behind` begins it again.
+
+The `memory_plan` object of `GET /api/status` reports adaptive mode (`larch serve --adaptive`, `POST /api/memory-plan`):
+
+| Field | Meaning |
+|---|---|
+| `plan` | The plan the engine runs: `"front"`, `"behind"`, or null for none |
+| `asked` | The plan the start or the last switch asked for. It differs from `plan` when the model did not fit it |
+| `budget_bytes` | The bytes the plan lets the engine hold; null without a plan |
+| `store_share` | The share (0 to 1) of an MoE's experts the SSD store keeps in memory; null without the store |
+| `switching` | True while a switch reloads the engine. The three `prefix_cache_` counts are null meanwhile |
+| `switched_at_ms` | When the last switch ended, in Unix ms; null before one |
+| `switch_ms` | How long it took, the requests it waited for included; null before one |
+
 ## Authentication
 
 By default the server needs no key and accepts requests only from this machine. It refuses a request

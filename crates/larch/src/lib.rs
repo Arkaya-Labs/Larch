@@ -3,6 +3,7 @@
 /// The release version and source commit, including source archives without Git metadata.
 pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("LARCH_COMMIT"), ")");
 
+pub mod adaptive;
 pub mod api;
 pub mod bench;
 pub mod chat;
@@ -21,7 +22,29 @@ pub mod text;
 pub mod tokcheck;
 pub mod toolcall;
 
-pub use api::{DocFit, EngineError, GenParams, Larch, LoadError, LoadOptions, Prompt, ToolMessage};
+pub use api::{
+    DocFit, EngineError, GenParams, Larch, LoadError, LoadOptions, MemoryPlan, MemoryPlanStatus,
+    Prompt, ToolMessage,
+};
+pub use larch_engine::{BehindRoom, behind_learned, behind_room, behind_settle, slow_disk};
+
+/// The machine's wired memory, the GPU's buffers in use among it, and this process's memory on the GPU,
+/// wired or not, but for a mapped model's weights; None where they cannot be read.
+pub fn gpu_memory() -> Option<(u64, u64)> {
+    larch_sys::system_memory().map(|m| (m.wired, m.own.saturating_sub(m.resident)))
+}
+
+/// Lets macOS's file cache go of the model file at `path`, which this app no longer runs
+/// ([`larch_kernels::Mmap::evict`]; another program that maps it reads it from the disk again): macOS keeps
+/// up to a third of the memory for such pages, and the next model's would come out of the other apps'.
+// shortcut: a split model's first part only; all of them once people run split models behind.
+pub fn let_go(path: &std::path::Path) {
+    let map = std::fs::File::open(path).and_then(|f| larch_kernels::Mmap::map(&f));
+    if let Ok(m) = map {
+        m.evict(0..m.bytes());
+    }
+}
+pub use larch_sys::{Activity, display_asleep, input_idle, on_battery, open_apps};
 pub use pin::{Pin, PinError};
 pub use session::{ChatMessage, Overflow, Role, Session, SessionOptions};
 pub use text::{Finish, TextEvent, TextStream, Timings, TokenLogprob, Usage};

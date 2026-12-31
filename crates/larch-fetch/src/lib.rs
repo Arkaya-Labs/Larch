@@ -1055,13 +1055,15 @@ fn transient(e: &DownloadError) -> bool {
     }
 }
 
-/// Keeps a Mac out of idle sleep while it lives: a model download outlasts the sleep timer, and
-/// sleep drops its connections. `caffeinate -w` also ends by itself when this process does.
+/// Keeps a Mac out of idle sleep while it lives (its display may still sleep): a model download or an
+/// agent's task outlasts the sleep timer. `caffeinate -w` also ends by itself when this process does.
 // ponytail: macOS only; Windows (SetThreadExecutionState) when a Windows download is seen to stop.
-struct Awake(Option<std::process::Child>);
+pub struct Awake(Option<std::process::Child>);
 
 impl Awake {
-    fn new() -> Self {
+    /// Awake from now on.
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
         #[cfg(target_os = "macos")]
         {
             use std::process::{Command, Stdio};

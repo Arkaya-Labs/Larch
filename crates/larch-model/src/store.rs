@@ -20,7 +20,9 @@
 //! the device maps its picks through the layer's slot table itself (`ops::moe_store_route`) and
 //! asks a host thread only when an expert is missing. That thread places and reads the missing
 //! experts as the host step does, into staging memory the device copies into the slots, and counts
-//! each call's picks once the device ends it.
+//! each call's picks once the device ends it. Meanwhile it reads what the next layers will likely miss
+//! ([`Guess`]), so their asks wait for less: by the next layer's router, run on this layer's input as
+//! Splash does, and by the earlier tokens whose experts were most alike.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -38,6 +40,12 @@ use larch_records::LoadError;
 use super::{Experts, Ffn, Transformer, W, backend, host_tag, route_of, routed};
 use crate::gguf::{self, Gguf, ModelFile, code};
 use crate::{Histogram, MoeCfg, planes};
+
+/// The picks a call of a store layer misses, lately, from which on the next layer's router is asked ahead
+/// ([`Transformer::store_ahead`]): it costs a step some 1 ms, and with few missing it saves less. On q36 with
+/// its draft model (24 GB M5, 25 Dec 2026) 88 against 78 tok/s where a call missed 1.1, one chat, and 130 against 116
+/// at 4, eight chats; 124 against 128 at 0.04. m13 without one, at 0.45: the same.
+const MISSES_AHEAD: f32 = 0.25;
 
 /// Where the store's expert views start ([`W::off`]): past any file offset, so
 /// [`Transformer::t`] finds the store buffer by the offset alone.
@@ -482,6 +490,9 @@ struct State {
     pending: Vec<Option<(Batch, Vec<u64>)>>,
     /// A long chunk's read-ahead in flight, of the next store layer's experts in the file.
     chunk_ahead: Option<ChunkAhead>,
+    /// Under the device check, the experts the next layers likely miss: by the most alike earlier token
+    /// ([`Transformer::set_store_guess`]) and by the next layer's router ([`Transformer::store_ahead`]).
+    guess: Guess,
     stats: StoreStats,
     /// The routing profile it keeps beside the model, if any: the counts the load started from
     /// plus every pick since, and whether picks came since the last write.
@@ -556,6 +567,11 @@ impl Store {
             state: Arc::new(Mutex::new(State {
                 pending: (0..layers.len()).map(|_| None).collect(),
                 chunk_ahead: None,
+                // As if the last layer had just passed: the first is the next.
+                guess: Guess {
+                    layer: layers.len().saturating_sub(1),
+                    ..Guess::default()
+                },
                 layers,
                 temp: layout.temp,
                 temp_slots: layout.temp_slots,
@@ -601,16 +617,21 @@ impl Store {
 /// The device check ([`Transformer::set_store_check`]): each store layer's link in link memory, the
 /// staging the answering thread reads experts into, and the thread.
 struct Check {
-    /// Each store layer's link (header, picks and copies), then each one's slot table.
+    /// Each store layer's link (header, picks and copies), then each one's for its router's guess, then the
+    /// layers' slot tables and the guesses' one.
     link: Buffer,
     staging: Buffer,
     shared: Arc<Shared>,
-    /// Per layer, its link's and its table's byte offsets in `link`; `None` outside the store.
+    /// Per layer, its link's and its table's byte offsets in `link`; `None` outside the store. Then, per
+    /// layer, those of the link its router's guess comes in ([`Store::guess_route`]); `None` too where every
+    /// expert has a slot.
     at: Vec<Option<(u64, u64)>>,
     max_picks: u32,
     max_copies: u32,
     /// Polls per ask: [`Store::wait`] at the device's measured rate ([`spin_for`]).
     spin: u32,
+    /// The picks a store layer's call missed, over the last few steps ([`MISSES_AHEAD`]), as `f32` bits.
+    misses: Arc<AtomicU32>,
     /// Off once the device refused the route: the host steps run from then on.
     on: Cell<bool>,
     /// A failure printed already.
@@ -622,8 +643,8 @@ struct Check {
 pub(super) struct Shared {
     /// The host's side of [`Check::link`].
     pub(super) link: Link,
-    /// Per layer, the value of its last call (0 before the first): the call is in flight until the
-    /// layer's `routed` word reads it. And the last call the answering thread counted.
+    /// Per link, the value of its last call (0 before the first): the call is in flight until the
+    /// link's `routed` word reads it. And the last call the answering thread counted.
     pub(super) last: Vec<AtomicU32>,
     pub(super) counted: Vec<AtomicU32>,
     /// Set at each call, so a parked answering thread wakes.
@@ -726,7 +747,7 @@ struct Answerer {
     state: Arc<Mutex<State>>,
     shared: Arc<Shared>,
     staging: Link,
-    /// Per layer, its link's and its table's first words; `None` outside the store.
+    /// [`Check::at`], in words.
     at: Vec<Option<(u64, u64)>>,
     /// The copies' first word, from a link's first.
     copies_at: u64,
@@ -734,16 +755,19 @@ struct Answerer {
     experts: u32,
     /// Experts one answer stages at most.
     most: usize,
-    /// Per layer, the picks of its call in flight that missed.
+    /// Per layer, the picks of its call in flight that missed; and [`Check::misses`].
     missed: Vec<u64>,
+    misses: Arc<AtomicU32>,
 }
 
 impl Answerer {
     fn run(mut self) {
         let mut moved = Instant::now();
+        let layers = self.missed.len();
         while !self.shared.stop.load(Ordering::Acquire) {
             let (mut busy, mut progress) = (false, false);
-            for i in 0..self.at.len() {
+            // The guesses first: one's reads then go on beside those the layer before it asks for.
+            for i in (layers..self.at.len()).chain(0..layers) {
                 let Some((w, _)) = self.at[i] else {
                     continue;
                 };
@@ -763,9 +787,19 @@ impl Answerer {
                 }
                 let routed = (self.shared.link).load(w + store_link::ROUTED, Ordering::Acquire);
                 if in_flight(counted, last, routed) {
-                    self.count(i, routed);
+                    match i.checked_sub(layers) {
+                        Some(next) => self.guessed(i, next, routed),
+                        None => self.count(i, routed),
+                    }
                     progress = true;
                 }
+            }
+            // The next guess once the last one's read is back; the state may be a step's meanwhile.
+            if busy
+                && !progress
+                && let Ok(mut st) = self.state.try_lock()
+            {
+                let _ = st.next_ahead();
             }
             match (busy, progress) {
                 (false, _) => {
@@ -834,6 +868,7 @@ impl Answerer {
             layers,
             reader,
             stats,
+            guess,
             ..
         } = &mut *guard;
         let l = (layers.get_mut(i))
@@ -862,7 +897,29 @@ impl Answerer {
         }
         let t = Instant::now();
         let staging = &mut self.staging;
-        reader.read(&pieces, |k, b| staging.write(from[k], b))?;
+        // The experts read ahead first: theirs are done or under way. This layer needs no more guesses.
+        let ahead: Vec<Option<Batch>> = reads.iter().map(|&(x, _)| guess.take(i, x)).collect();
+        guess.ahead.retain(|a| a.1 != i || a.3.is_some());
+        let rest: Vec<usize> = (0..pieces.len())
+            .filter(|k| ahead[k / 3].is_none())
+            .collect();
+        let needed: Vec<(u64, u64)> = rest.iter().map(|&k| pieces[k]).collect();
+        let needed = reader.start(&needed, false);
+        guess.launch(layers, reader, stats);
+        for (at, b) in ahead.iter().enumerate().map(|(j, b)| (3 * j, *b)) {
+            let Some(b) = b else {
+                continue;
+            };
+            match reader.finish(b, |p, b| staging.write(from[at + p], b)) {
+                Ok(()) => stats.ahead_used += 1,
+                // It failed while nobody needed it: once more, now that a step does.
+                Err(_) => {
+                    let again = &pieces[at..at + 3];
+                    reader.read(again, |p, b| staging.write(from[at + p], b))?;
+                }
+            }
+        }
+        reader.finish(needed, |k, b| staging.write(from[rest[k]], b))?;
         stats.read_ns += t.elapsed().as_nanos() as u64;
         let link = &self.shared.link;
         let copies = w + self.copies_at;
@@ -882,7 +939,7 @@ impl Answerer {
         }
         stats.asks += 1;
         stats.reads += reads.len() as u64;
-        stats.bytes += pieces.iter().map(|p| p.1).sum::<u64>();
+        stats.bytes += rest.iter().map(|&k| pieces[k].1).sum::<u64>();
         let took = begun.elapsed().as_nanos() as u64;
         stats.ask_ns += took;
         stats.ask_max_ns = stats.ask_max_ns.max(took);
@@ -894,6 +951,10 @@ impl Answerer {
     /// the hits and misses.
     fn count(&mut self, i: usize, last: u32) {
         let missed = std::mem::take(&mut self.missed[i]);
+        let was = f32::from_bits(self.misses.load(Ordering::Relaxed));
+        // The last 128 calls or so: a few steps.
+        let now = was + (missed as f32 - was) / 128.0;
+        self.misses.store(now.to_bits(), Ordering::Relaxed);
         if let Some(v) = self.at[i].and_then(|(w, _)| self.picks(w).ok()) {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let l = st.layers.get_mut(i).and_then(Option::as_mut);
@@ -904,8 +965,29 @@ impl Answerer {
             st.stats.hits += (v.len() as u64).saturating_sub(missed);
             st.stats.misses += missed;
             st.note(i, self.experts, &v);
+            // Its errors are the reads', which the ask that needs them meets again.
+            let _ = st.read_ahead(i);
+            let State {
+                layers,
+                reader,
+                stats,
+                guess,
+                ..
+            } = &mut *st;
+            guess.launch(layers, reader, stats);
         }
         // After the state holds it, so a settle that sees it sees the counts too.
+        self.shared.counted[i].store(last, Ordering::Release);
+    }
+
+    /// Link `i` holds what layer `next`'s router picks on the input of the layer before it: starts reading
+    /// what of that is missing.
+    fn guessed(&mut self, i: usize, next: usize, last: u32) {
+        if let Some(v) = self.at[i].and_then(|(w, _)| self.picks(w).ok()) {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            // Its errors are the reads', which the ask that needs them meets again.
+            let _ = st.route_ahead(next, &v, self.most);
+        }
         self.shared.counted[i].store(last, Ordering::Release);
     }
 }
@@ -928,11 +1010,39 @@ impl Store {
         if s.capturing() || rows * k > i64::from(c.max_picks) {
             return Ok(false);
         }
-        let Some(Some((off, table))) = c.at.get(layer).copied() else {
+        c.status()?;
+        self.call(s, c, layer, ids, out)
+    }
+
+    /// Hands the answering thread `ids` (i32 `[rows, used]`), what layer `next`'s router picks on the input
+    /// of the layer before it, as the device passes this point and without it waiting: the route through a
+    /// table in which every expert has a slot, whose slots `out` nothing reads.
+    fn guess_route(
+        &self,
+        s: &Stream,
+        next: usize,
+        ids: &Tensor,
+        out: &Tensor,
+    ) -> Result<(), KError> {
+        let c = self.check.as_ref().ok_or(KError::InvalidArg)?;
+        self.call(s, c, self.slots.len() + next, ids, out)
+            .map(|_| ())
+    }
+
+    /// The route of `ids` through link `i` of `c` ([`Check::at`]) into `out`.
+    fn call(
+        &self,
+        s: &Stream,
+        c: &Check,
+        i: usize,
+        ids: &Tensor,
+        out: &Tensor,
+    ) -> Result<bool, KError> {
+        let Some(Some((off, table))) = c.at.get(i).copied() else {
             return Err(KError::InvalidArg);
         };
-        c.status()?;
-        let last = &c.shared.last[layer];
+        let rows = ids.shape()[0];
+        let last = &c.shared.last[i];
         let prev = last.load(Ordering::Relaxed);
         let value = next_value(prev);
         last.store(value, Ordering::Release);
@@ -994,15 +1104,23 @@ impl Store {
         let staging_bytes = most as u64 * biggest.iter().sum::<u64>();
         let per = store_link::bytes(max_picks, max_copies).next_multiple_of(256);
         let table_bytes = (4 * u64::from(self.experts)).next_multiple_of(256);
-        let mut at = vec![None; st.layers.len()];
+        let mut at = vec![None; 2 * st.layers.len()];
         let n = st.layers.iter().flatten().count() as u64;
-        for (k, (i, _)) in (st.layers.iter().enumerate())
-            .filter(|(_, l)| l.is_some())
+        // The links, the guesses' after the layers', then the tables, the guesses' one after the layers'.
+        let guessed = |l: &StoreLayer| l.slots() < self.experts as usize;
+        let table = |k: u64| 2 * n * per + k * table_bytes;
+        for (k, (i, l)) in (st.layers.iter().enumerate())
+            .filter_map(|(i, l)| Some((i, l.as_ref()?)))
             .enumerate()
         {
-            at[i] = Some((k as u64 * per, n * per + k as u64 * table_bytes));
+            let k = k as u64;
+            at[i] = Some((k * per, table(k)));
+            at[st.layers.len() + i] = guessed(l).then(|| ((n + k) * per, table(n)));
         }
-        let (link, host) = Buffer::alloc_link(dev, n * (per + table_bytes))?;
+        let (link, host) = Buffer::alloc_link(dev, table(n + 1))?;
+        for x in 0..u64::from(self.experts) {
+            host.store(table(n) / 4 + x, 0, Ordering::Relaxed);
+        }
         let (staging, staged) = Buffer::alloc_link(dev, staging_bytes.max(16))?;
         for (l, a) in st.layers.iter().zip(&at) {
             if let (Some(l), Some((_, table))) = (l, a) {
@@ -1013,11 +1131,12 @@ impl Store {
         }
         let shared = Arc::new(Shared {
             link: host,
-            last: (0..st.layers.len()).map(|_| AtomicU32::new(0)).collect(),
-            counted: (0..st.layers.len()).map(|_| AtomicU32::new(0)).collect(),
+            last: at.iter().map(|_| AtomicU32::new(0)).collect(),
+            counted: at.iter().map(|_| AtomicU32::new(0)).collect(),
             wake: (Mutex::new(false), Condvar::new()),
             stop: AtomicBool::new(false),
         });
+        let misses = Arc::new(AtomicU32::new(MISSES_AHEAD.to_bits()));
         let words = at.iter().map(|a| a.map(|(l, t)| (l / 4, t / 4))).collect();
         let answerer = Answerer {
             state: Arc::clone(&self.state),
@@ -1029,6 +1148,7 @@ impl Store {
             experts: self.experts,
             most,
             missed: vec![0; st.layers.len()],
+            misses: Arc::clone(&misses),
         };
         let thread = std::thread::Builder::new()
             .name("larch-store-answer".into())
@@ -1042,6 +1162,7 @@ impl Store {
             max_picks,
             max_copies,
             spin,
+            misses,
             on: Cell::new(true),
             told: Cell::new(false),
             answerer: Some(thread),
@@ -1127,8 +1248,9 @@ impl Transformer {
         slots.is_none_or(|slots| rows * k <= slots as i64)
     }
 
-    /// Turns the store's read-ahead on or off ([`Transformer::store_ahead`]); no-op without a store.
-    /// A graph captured before keeps the choice it was captured with: set it before any capture.
+    /// Turns on or off the reading of what the next store layer's router picks
+    /// ([`Transformer::store_ahead`]); no-op without a store. A graph captured before keeps the choice it was
+    /// captured with: set it before any capture.
     pub fn set_store_ahead(&mut self, on: bool) {
         if let Some(st) = &mut self.store {
             st.ahead = on;
@@ -1143,6 +1265,26 @@ impl Transformer {
         }
     }
 
+    /// Under the device check, reads the experts the next layers of a small step likely miss before the device
+    /// asks for them: those of the most alike earlier token ([`Past`]). A wrong guess costs a read
+    /// behind the ones a step needs, and changes nothing a step computes. Nothing for more than 256
+    /// experts; no-op without a store.
+    pub fn set_store_guess(&mut self, on: bool) {
+        let (Some(st), Some(m)) = (&self.store, self.moe) else {
+            return;
+        };
+        let mut state = st.state();
+        let past = (on && m.experts <= 256).then(|| {
+            let prior = |i: usize, x: usize| {
+                let l = state.layers.get(i).and_then(Option::as_ref);
+                l.and_then(|l| l.prior.get(x)).copied().unwrap_or(0)
+            };
+            let (used, experts) = (m.used as usize, m.experts as usize);
+            Past::new(state.layers.len(), used, experts, prior)
+        });
+        state.guess.past = past;
+    }
+
     /// How long the store's device check waits for each answer before it fails the step
     /// ([`STORE_WAIT`] unless set); no-op without a store. Takes effect at the next
     /// [`Transformer::set_store_check`].
@@ -1155,7 +1297,7 @@ impl Transformer {
     /// Turns the store's device check on or off, on `dev` (the device the store's buffers are on):
     /// a step on a layer's slots then routes its picks on the device, which asks a host thread only
     /// for an expert not in memory and otherwise runs on, in place of the host step that stops the
-    /// device at every store layer. Read-ahead is off while it is on. `Unsupported` where `dev` has
+    /// device at every store layer. `Unsupported` where `dev` has
     /// no link memory (CUDA, HIP) or a slot's bytes are not whole 16-byte units; a Metal device
     /// whose compiler refuses the route turns it off at the first step. No-op without a store. A
     /// graph captured before keeps the choice it was captured with: set it before any capture.
@@ -1186,15 +1328,19 @@ impl Transformer {
     /// route scratch; this layer's host step reads the guessed picks with its own, and starts
     /// reading the guessed experts the next layer is missing into its slots (over its coldest
     /// ones), behind every read a step needs now. The next layer's host step lands them before its
-    /// own picks. A wrong guess costs a read and a slot, never a bit of output.
+    /// own picks. A wrong guess costs a read and a slot, never a bit of output. Under the device check the
+    /// guess goes to the answering thread as the device passes ([`Store::guess_route`]), which keeps the
+    /// bytes it reads until the next layer asks for them: a wrong one costs its read alone.
     fn store_ahead(&self, layer: usize, rows: i64) -> Option<usize> {
-        let st = self
-            .store
-            .as_ref()
-            .filter(|st| st.ahead && !st.checking())?;
+        let st = self.store.as_ref().filter(|st| st.ahead)?;
         let n = st.slots.len();
         let next = (layer + 1..n).find(|&i| st.slots(i).is_some())?;
-        self.store_fits(next, rows).then_some(next)
+        let pays = |c: &Check| {
+            c.at.get(n + next).is_some_and(Option::is_some)
+                && f32::from_bits(c.misses.load(Ordering::Relaxed)) >= MISSES_AHEAD
+        };
+        let on = (st.check.as_ref().filter(|c| c.on.get())).is_none_or(pays);
+        (on && self.store_fits(next, rows)).then_some(next)
     }
 
     /// Where read-ahead's guess of a `rows`-row step goes in the route scratch: the logits over the
@@ -1237,6 +1383,11 @@ impl Transformer {
             let [logits, guess, weights] = self.guess_tensors(rows)?;
             self.gemm(s, h, &self.t(router)?, None, &logits)?;
             ops::moe_route(s, &logits, 0.0, &guess, &weights)?;
+            if st.checking() && !s.capturing() {
+                // Its slots go where the guess's weights are, which nothing reads.
+                let out = Tensor::new(weights.buffer(), weights.offset(), DType::I32, ids.shape())?;
+                st.guess_route(s, next, &guess, &out)?;
+            }
         }
         let slots = Tensor::new(&st.ids, 0, DType::I32, ids.shape())?;
         match s.capturing() {
@@ -1528,6 +1679,9 @@ impl State {
     /// A step of layer `layer` on route `picks`: counts them into the profile, and every
     /// [`PROFILE_STEPS`] steps writes it and the stats ([`State::flush`]).
     fn note(&mut self, layer: usize, experts: u32, picks: &[i32]) {
+        if let Some(past) = &mut self.guess.past {
+            past.note(layer, picks);
+        }
         if let Some((_, h)) = &mut self.profile {
             let at = layer * experts as usize;
             for &x in picks {
@@ -1747,6 +1901,295 @@ impl State {
     }
 }
 
+/// How many earlier rows (tokens) [`Past`] compares a token with: 13 microseconds a layer on an M5 core
+/// (4,096 rows on a trace of m13 found what longer ones did, 22 Dec 2026).
+const PAST_ROWS: usize = if cfg!(test) { 64 } else { 4096 };
+
+/// The most rows of a step whose next experts are guessed by earlier rows like them: a check's, a token and
+/// seven guesses.
+const GUESS_ROWS: usize = 8;
+
+/// How many layers ahead of the device the store reads.
+const GUESS_LAYERS: usize = 4;
+
+/// The rows a store's steps routed lately, to find the one most like the token under way: a token whose
+/// layers so far picked the same rare experts likely picks the same ones next. On two traces of m13 the
+/// one nearest row named a quarter of the missing experts, where counts of what followed what named a
+/// sixth and popularity one in 25.
+struct Past {
+    used: usize,
+    experts: usize,
+    /// Per layer, each row's picks (`used` a row), and how much a pick of each expert says: the
+    /// rarer in the routing profile, the more.
+    picks: Vec<Vec<u8>>,
+    weight: Vec<Vec<f32>>,
+    /// The rows held, the first row of the step under way, how many it has, and its last layer.
+    len: usize,
+    at: usize,
+    rows: usize,
+    layer: usize,
+    /// How like each of the step's rows every earlier one is, over its layers so far, and the one most like
+    /// it: of a step of one token, or of a check's few ([`GUESS_ROWS`]).
+    like: Vec<Vec<f32>>,
+    best: Vec<Option<usize>>,
+}
+
+impl Past {
+    fn new(
+        layers: usize,
+        used: usize,
+        experts: usize,
+        prior: impl Fn(usize, usize) -> u64,
+    ) -> Past {
+        let weight = |i: usize| {
+            let all: f32 = (0..experts).map(|x| prior(i, x) as f32 + 1.0).sum();
+            (0..experts)
+                .map(|x| (all / (prior(i, x) as f32 + 1.0)).ln())
+                .collect()
+        };
+        Past {
+            used,
+            experts,
+            picks: vec![vec![0; PAST_ROWS * used]; layers],
+            weight: (0..layers).map(weight).collect(),
+            len: 0,
+            at: 0,
+            rows: 0,
+            layer: usize::MAX,
+            like: vec![vec![0.0; PAST_ROWS]; GUESS_ROWS],
+            best: Vec::new(),
+        }
+    }
+
+    /// Layer `layer`'s picks of a step, `used` a row: a step starts where the layers start again. Up to
+    /// [`GUESS_ROWS`] rows are compared with the ones of earlier steps.
+    fn note(&mut self, layer: usize, picks: &[i32]) {
+        let rows = picks.len() / self.used;
+        if rows == 0 || rows > PAST_ROWS || layer >= self.picks.len() {
+            return;
+        }
+        let one = rows == 1 && self.rows == 1;
+        if layer <= self.layer || rows != self.rows {
+            self.len = (self.len + self.rows).min(PAST_ROWS);
+            self.at = (self.at + self.rows) % PAST_ROWS;
+            self.rows = rows;
+            // A token follows the row after the one its last token was like.
+            match one && layer <= self.layer {
+                true => {
+                    self.like[0].rotate_right(1);
+                    self.like[0].iter_mut().for_each(|l| *l *= 0.3);
+                }
+                false => (self.like.iter_mut().take(rows)).for_each(|like| like.fill(0.0)),
+            }
+        }
+        self.layer = layer;
+        let to = &mut self.picks[layer];
+        for (r, row) in picks.chunks_exact(self.used).enumerate() {
+            let at = (self.at + r) % PAST_ROWS * self.used;
+            for (t, &x) in to[at..at + self.used].iter_mut().zip(row) {
+                *t = x as u8;
+            }
+        }
+        self.best.clear();
+        if rows > GUESS_ROWS {
+            return;
+        }
+        for (picks, like) in picks.chunks_exact(self.used).zip(&mut self.like) {
+            let mut says = [0f32; 256];
+            for &x in picks {
+                let x = x as usize % self.experts;
+                says[x] = self.weight[layer][x];
+            }
+            // Not with the step's own, nor with any not written yet.
+            let (mut most, mut best) = (0.0, None);
+            for (r, row) in to.chunks_exact(self.used).take(self.len).enumerate() {
+                let l = 0.85 * like[r] + row.iter().map(|&x| says[x as usize]).sum::<f32>();
+                like[r] = l;
+                if l > most && (r + PAST_ROWS - self.at) % PAST_ROWS >= rows {
+                    (most, best) = (l, Some(r));
+                }
+            }
+            self.best.push(best);
+        }
+    }
+
+    /// The experts the rows most like the step's picked `ahead` layers on, and that layer: past the last
+    /// one, for a step of one row, the next row's first. None before any row was like one of them.
+    fn next(&self, ahead: usize) -> Option<(usize, Vec<u8>)> {
+        let (on, layer) = match self.layer + ahead {
+            l if l < self.picks.len() => (0, l),
+            l if self.rows == 1 => (1, l - self.picks.len()),
+            _ => return None,
+        };
+        let picks = self.picks.get(layer)?;
+        let mut next = Vec::new();
+        for best in self.best.iter().flatten() {
+            let r = (best + on) % PAST_ROWS;
+            if r != self.at || on == 0 {
+                next.extend_from_slice(&picks[r * self.used..][..self.used]);
+            }
+        }
+        (!next.is_empty()).then_some((layer, next))
+    }
+}
+
+/// The experts read ahead for the next layers, behind every read a step needs.
+#[derive(Default)]
+struct Guess {
+    past: Option<Past>,
+    /// The layers the device passed, one after another across tokens, and the last of them.
+    passed: u64,
+    layer: usize,
+    /// What the next layer's router picked and that layer misses, not started yet: when it comes, and it.
+    router: Option<(u64, usize, Vec<u32>)>,
+    /// Nearest layer first: when that layer comes (as [`Self::passed`] counts), the layer, the
+    /// expert, and its read once started.
+    ahead: Vec<(u64, usize, u32, Option<Batch>)>,
+}
+
+impl Guess {
+    /// The read of `layer`'s `expert`, if it was started, now the caller's to finish.
+    fn take(&mut self, layer: usize, expert: u32) -> Option<Batch> {
+        let i = (self.ahead.iter())
+            .position(|&(_, l, x, b)| l == layer && x == expert && b.is_some())?;
+        self.ahead.remove(i).3
+    }
+}
+
+impl State {
+    /// The device passed layer `layer`, whose picks [`State::note`] took: guesses what the next ones
+    /// miss, and starts reading it.
+    fn read_ahead(&mut self, layer: usize) -> Result<(), KError> {
+        let g = &mut self.guess;
+        g.passed += 1;
+        g.layer = layer;
+        // Not started, or for a layer the device passed: no use.
+        let passed = g.passed;
+        g.ahead.retain(|a| a.3.is_some());
+        g.expire(&mut self.reader, &mut self.stats);
+        for k in 1..=GUESS_LAYERS {
+            let Some((to, picks)) = g.past.as_ref().and_then(|p| p.next(k)) else {
+                break;
+            };
+            debug_assert_eq!(to, (layer + k) % self.layers.len());
+            let Some(l) = self.layers.get(to).and_then(Option::as_ref) else {
+                continue;
+            };
+            for x in picks {
+                let x = u32::from(x);
+                let missing = l.slot_of.get(x as usize).is_some_and(|&j| j < 0);
+                if missing && !g.ahead.iter().any(|a| (a.1, a.2) == (to, x)) {
+                    g.ahead.push((passed + k as u64, to, x, None));
+                }
+            }
+        }
+        self.next_ahead()
+    }
+
+    /// Takes `picks`, what layer `next`'s router picks on the input of the layer before it, `used` a row and
+    /// each row's surest first: the ones that layer misses are read ahead ([`Guess::launch`]), first those
+    /// of the most rows, and of these the surest.
+    fn route_ahead(&mut self, next: usize, picks: &[i32], used: usize) -> Result<(), KError> {
+        let (g, layers) = (&mut self.guess, self.layers.len());
+        let l = (self.layers.get(next))
+            .and_then(Option::as_ref)
+            .ok_or(KError::InvalidArg)?;
+        let mut says = vec![0u32; l.slot_of.len()];
+        for row in picks.chunks(used) {
+            for (rank, &x) in row.iter().enumerate() {
+                let x = usize::try_from(x).ok().filter(|&x| x < says.len());
+                says[x.ok_or(KError::InvalidArg)?] += (used - rank) as u32;
+            }
+        }
+        let mut miss: Vec<u32> = (0..says.len() as u32)
+            .filter(|&x| says[x as usize] > 0 && l.slot_of[x as usize] < 0)
+            .collect();
+        miss.sort_by_key(|&x| std::cmp::Reverse(says[x as usize]));
+        let when = g.passed + ((next + layers - g.layer - 1) % layers + 1) as u64;
+        g.router = Some((when, next, miss));
+        Ok(())
+    }
+
+    /// Starts the next guess's read once no other one is under way, and gives back the buffers of
+    /// those the device passed without asking.
+    fn next_ahead(&mut self) -> Result<(), KError> {
+        let g = &mut self.guess;
+        let mut under_way = false;
+        let mut i = 0;
+        while i < g.ahead.len() {
+            let (when, _, _, b) = g.ahead[i];
+            let done = b.is_some_and(|b| self.reader.is_done(b));
+            under_way |= b.is_some() && !done;
+            match b.filter(|_| done && when <= g.passed) {
+                Some(b) => {
+                    // Off the list first: were its read failed, an ask would wait for it for ever.
+                    g.ahead.remove(i);
+                    self.reader.finish_some(b, |_| false, |_, _| Ok(()))?;
+                }
+                None => i += 1,
+            }
+        }
+        if under_way {
+            return Ok(());
+        }
+        let Some(next) = (g.ahead.iter_mut()).find(|a| a.3.is_none() && a.0 > g.passed) else {
+            return Ok(());
+        };
+        let l = (self.layers.get(next.1))
+            .and_then(Option::as_ref)
+            .ok_or(KError::InvalidArg)?;
+        let (pieces, _) = file_pieces(&l.regions, &[(next.2, 0)], |_, _, _| 0);
+        next.3 = Some(self.reader.start(&pieces, true));
+        self.stats.ahead_reads += 1;
+        self.stats.bytes += pieces.iter().map(|p| p.1).sum::<u64>();
+        Ok(())
+    }
+}
+
+impl Guess {
+    /// Drops the reads of layers the device passed that no reader took yet. What is left of one is no
+    /// expert any more: it belongs to no layer, and [`State::next_ahead`] gives its buffers back.
+    fn expire(&mut self, reader: &mut Reader, stats: &mut StoreStats) {
+        let passed = self.passed;
+        for a in self.ahead.iter_mut().filter(|a| a.0 <= passed) {
+            let unread = a.3.as_mut().map_or(0, |b| reader.drop_queued(b));
+            if unread > 0 {
+                a.1 = usize::MAX;
+                stats.unread(unread);
+            }
+        }
+    }
+
+    /// Starts the reads of the last [`State::route_ahead`]: once the layer under way has asked for what it
+    /// misses, or went on without, so its reads come first.
+    fn launch(
+        &mut self,
+        layers: &[Option<StoreLayer>],
+        reader: &mut Reader,
+        stats: &mut StoreStats,
+    ) {
+        let Some((when, next, miss)) = self.router.take() else {
+            return;
+        };
+        let Some(l) = layers.get(next).and_then(Option::as_ref) else {
+            return;
+        };
+        // The guesses by earlier tokens for that layer give way: this one names what it wants now.
+        self.ahead.retain(|a| a.1 != next || a.3.is_some());
+        for x in miss {
+            let started = self.ahead.iter().any(|a| (a.1, a.2) == (next, x));
+            if started || l.slot_of[x as usize] >= 0 {
+                continue;
+            }
+            let (pieces, _) = file_pieces(&l.regions, &[(x, 0)], |_, _, _| 0);
+            let batch = reader.start(&pieces, true);
+            self.ahead.push((when, next, x, Some(batch)));
+            stats.ahead_reads += 1;
+            stats.bytes += pieces.iter().map(|p| p.1).sum::<u64>();
+        }
+    }
+}
+
 /// A batch of reads the reader started: its id and pieces.
 #[derive(Clone, Copy, Debug)]
 struct Batch {
@@ -1937,6 +2380,24 @@ impl Reader {
             }
         }
         first.map(|()| unread)
+    }
+
+    /// Drops the read-ahead of `b` that no reader took yet: `b` is then the rest. The bytes it dropped.
+    fn drop_queued(&mut self, b: &mut Batch) -> u64 {
+        let mut q = (self.queue.0.lock()).unwrap_or_else(PoisonError::into_inner);
+        let (mine, rest): (VecDeque<Job>, VecDeque<Job>) =
+            q.ahead.drain(..).partition(|j| j.batch == b.id);
+        q.ahead = rest;
+        b.pieces -= mine.len();
+        let unread = mine.iter().map(|j| j.buf.len() as u64).sum();
+        self.spare.extend(mine.into_iter().map(|j| j.buf));
+        unread
+    }
+
+    /// Whether every read of `b` is back, without waiting for one.
+    fn is_done(&mut self, b: Batch) -> bool {
+        self.early.extend(self.done.try_iter());
+        self.early.iter().filter(|d| d.batch == b.id).count() == b.pieces
     }
 
     /// Drops the buffers kept for reuse. The load's fill reads a layer's slots in one batch and
@@ -2130,6 +2591,57 @@ mod tests {
         assert_eq!(l.held, vec![0, 3, 4]);
     }
 
+    /// The earlier token whose layers so far picked the same experts names the next layers', and the one
+    /// after it the next token's first; rare experts say more. Each row of a small step is compared, a
+    /// prompt's rows count as tokens before, and no row is like its own step's or an empty one.
+    #[test]
+    fn the_most_alike_token_names_the_next_experts() {
+        let rare = |_: usize, x: usize| if x == 7 { 0 } else { 1000 };
+        let mut p = Past::new(3, 2, 8, rare);
+        let token = |p: &mut Past, picks: [[i32; 2]; 3]| {
+            for (i, x) in picks.iter().enumerate() {
+                p.note(i, x);
+            }
+        };
+        let next = |p: &Past| {
+            (1..=4)
+                .map_while(|k| p.next(k).map(|(l, x)| (l, x.to_vec())))
+                .collect::<Vec<_>>()
+        };
+        token(&mut p, [[0, 1], [2, 3], [4, 5]]);
+        assert_eq!(next(&p), [], "the first has none before it");
+        token(&mut p, [[6, 5], [0, 1], [2, 6]]);
+        assert_eq!(next(&p), []);
+        p.note(0, &[1, 4]);
+        let want = [
+            (1, vec![2, 3]),
+            (2, vec![4, 5]),
+            (0, vec![6, 5]),
+            (1, vec![0, 1]),
+        ];
+        assert_eq!(next(&p), want);
+        // It goes on like the second token, then again unlike either.
+        p.note(1, &[2, 3]);
+        p.note(2, &[4, 5]);
+        assert_eq!(next(&p)[0], (0, vec![6, 5]), "the next token's first layer");
+        // Two rows, a check's or a prompt's: the first shares an expert with the first token, the second with
+        // none, and nobody knows which row the next token follows. Then a token that shares one rare expert
+        // with the second, one common one with the first.
+        p.note(0, &[0, 3, 7, 2]);
+        assert_eq!(next(&p), [(1, vec![2, 3]), (2, vec![4, 5])]);
+        p.note(1, &[1, 1, 5, 6]);
+        p.note(2, &[1, 1, 4, 4]);
+        p.note(0, &[7, 3]);
+        assert_eq!(next(&p)[0], (1, vec![5, 6]));
+        // The rows wrap around: the oldest make room.
+        for i in 0..PAST_ROWS as i32 + 3 {
+            token(&mut p, [[i % 2, 2], [3, 3], [4, 4]]);
+        }
+        p.note(0, &[7, 7]);
+        let goes_on = next(&p)[0].clone();
+        assert_eq!(goes_on, (1, vec![3, 3]), "the prompt is gone");
+    }
+
     /// Counts halve each FADE_PICKS picks, so an old favourite cools.
     #[test]
     fn counts_fade() {
@@ -2266,6 +2778,57 @@ mod tests {
         .unwrap();
         assert_eq!(got.concat(), [&bytes[0..64], &bytes[97..161]].concat());
         assert_eq!(r.spare.len(), 2);
+    }
+
+    /// A guessed read whose layer passed before every piece of it was taken is no expert any more: an ask gets
+    /// none of it, and its buffers come back once what was taken is read.
+    #[test]
+    fn a_late_guess_cut_in_the_middle_is_never_an_expert() {
+        let gate = Arc::new((Mutex::new((false, 0usize)), Condvar::new()));
+        let g2 = Arc::clone(&gate);
+        let read = move |_: u64, _: &mut [u8]| {
+            let (lock, cv) = &*g2;
+            let mut g = lock.lock().unwrap();
+            g.1 += 1;
+            cv.notify_all();
+            while !g.0 {
+                g = cv.wait(g).unwrap();
+            }
+            Ok(())
+        };
+        let mut r = Reader::new(READERS, "larch-store", Arc::new(read)).unwrap();
+        // The readers take one expert's three pieces and one or two of the next one's.
+        let whole = r.start(&[(0, 64); READERS / 3 * 3], true);
+        let cut = r.start(&[(0, 64); 3], true);
+        let (lock, cv) = &*gate;
+        let mut g = lock.lock().unwrap();
+        while g.1 < READERS {
+            g = cv.wait(g).unwrap();
+        }
+        drop(g);
+        let mut guess = Guess {
+            passed: 1,
+            ahead: vec![(1, 0, 4, Some(whole)), (1, 0, 5, Some(cut))],
+            ..Guess::default()
+        };
+        let mut stats = StoreStats {
+            bytes: 1000,
+            ..StoreStats::default()
+        };
+        guess.expire(&mut r, &mut stats);
+        let left = (3 - READERS % 3) as u64 * 64;
+        assert_eq!((stats.bytes, stats.ahead_unread_bytes), (1000 - left, left));
+        assert!(guess.take(0, 5).is_none(), "only a part of it is read");
+        lock.lock().unwrap().0 = true;
+        cv.notify_all();
+        let whole = guess.take(0, 4).expect("every piece of it was taken");
+        r.finish(whole, |_, _| Ok(())).unwrap();
+        let cut = guess.ahead[0].3.expect("still to be given back");
+        while !r.is_done(cut) {
+            std::thread::yield_now();
+        }
+        r.finish_some(cut, |_| false, |_, _| Ok(())).unwrap();
+        assert_eq!(r.spare.len(), READERS / 3 * 3 + 3);
     }
 
     /// A partial finish drops the queued read-ahead of the pieces it does not keep, waits out the

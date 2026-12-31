@@ -33,6 +33,7 @@ use std::{
 use contract::*;
 use larch::{
     ChatMessage, EngineError, GenParams, Larch, LoadOptions, Session, SessionOptions, TextEvent,
+    adaptive,
     api::{Class, Grammar, invalid},
     chat::{Metrics, Terminal, Transcript, transcript_path},
 };
@@ -92,6 +93,8 @@ pub enum Event {
     Mcp(McpChanged),
     /// `dashboard:refresh`.
     Dashboard(DashboardRefresh),
+    /// `adaptive:state`.
+    Adaptive(AdaptiveState),
 }
 
 impl Event {
@@ -112,6 +115,7 @@ impl Event {
             Event::Allowed(_) => "code:allowed".into(),
             Event::Mcp(_) => "mcp:status".into(),
             Event::Dashboard(_) => "dashboard:refresh".into(),
+            Event::Adaptive(_) => "adaptive:state".into(),
         }
     }
 
@@ -132,6 +136,7 @@ impl Event {
             Event::Allowed(a) => serde_json::to_value(a),
             Event::Mcp(m) => serde_json::to_value(m),
             Event::Dashboard(d) => serde_json::to_value(d),
+            Event::Adaptive(a) => serde_json::to_value(a),
         }
         .expect("contract types serialize")
     }
@@ -151,9 +156,9 @@ const PARKED: &str = "Approve or discard this chat's code packet first.";
 /// Else the largest the memory holds, up to the model's own (as `larch serve`'s): the weights are
 /// placed for the default context, and the load grows it with what is left. Helpers still run
 /// several at once, seated by their own size (`SeatAdmission::of`), and a long chat compacts
-/// later. The memory is read once, as the model loads: other programs that take memory later
-/// leave the window as it is, and the engine then moves a waiting chat's KV to disk where it
-/// can. With code mode on (`coding`) it keeps the default: code mode's reviewer and experts count
+/// later. The memory is read once, as the model loads (adaptive mode fits the window again at each
+/// change of size): other programs that take memory later leave the window as it is, and the engine
+/// then moves a waiting chat's KV to disk where it can. With code mode on (`coding`) it keeps the default: code mode's reviewer and experts count
 /// a whole window each, which a grown window turns off (`load_grown` in larch-agent says when
 /// that changes).
 fn window(opts: &mut LoadOptions, set: Option<u32>, coding: bool) {
@@ -361,6 +366,18 @@ struct Inner {
     dashboard: dashboard::Slot,
     /// Dropped with the app, which stops its idle pin watch (`watch_idle_pins`).
     _idle_watch: mpsc::Sender<()>,
+    /// Adaptive mode's switcher (`adaptive.rs`): on or off (settings.json `"adaptive"`, else
+    /// [`adaptive_by_default`]), and the window's focus.
+    adaptive: Mutex<adaptive::Switcher>,
+    /// To adaptive mode's switch thread, which stops when the app drops it.
+    adaptive_signals: mpsc::Sender<adaptive::Signal>,
+    /// A switch is reloading the engine.
+    adaptive_switching: AtomicBool,
+    /// Held while adaptive mode keeps the machine awake for work under way.
+    awake: Mutex<Option<larch_fetch::Awake>>,
+    /// Held while adaptive mode has work under way: the window is mostly hidden then, and macOS would
+    /// slow the app's threads and the expert store's reads.
+    at_work: Mutex<Option<larch::Activity>>,
 }
 
 /// The naming jobs, and the chats already told their naming failed.
@@ -812,6 +829,12 @@ impl App {
         let emit: Emit = Arc::new(emit);
         let mcp = mcp::Hub::load(&data, emit.clone());
         let (idle_watch, idle_stop) = mpsc::channel();
+        let (adaptive_signals, adaptive_rx) = mpsc::channel();
+        let on = saved_switch(&file, "adaptive", adaptive_by_default(device));
+        let mut switcher = adaptive::Switcher::new(on);
+        switcher.calls = (settings[CALL_APPS].as_array().into_iter().flatten())
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
         let app = App {
             inner: Arc::new(Inner {
                 data,
@@ -823,7 +846,7 @@ impl App {
                 others: Mutex::new(larch_fetch::other_model_dirs()),
                 gpu: OnceLock::new(),
                 libraries: Mutex::new(libraries),
-                web: Arc::new(AtomicBool::new(tasks_web(&file))),
+                web: Arc::new(AtomicBool::new(saved_switch(&file, "tasks_web", true))),
                 code_mode: settings["code_mode"].as_bool().unwrap_or_default(),
                 max_context,
                 max_context_saved: Mutex::new(max_context),
@@ -835,10 +858,20 @@ impl App {
                 mcp,
                 dashboard: dashboard::Slot::default(),
                 _idle_watch: idle_watch,
+                adaptive: Mutex::new(switcher),
+                adaptive_signals,
+                adaptive_switching: AtomicBool::new(false),
+                awake: Mutex::default(),
+                at_work: Mutex::default(),
             }),
         };
         watch_idle_pins(Arc::downgrade(&app.inner), idle_stop)
             .map_err(|e| format!("cannot start the idle documents watch: {e}"))?;
+        let weak = Arc::downgrade(&app.inner);
+        std::thread::Builder::new()
+            .name("larch-adaptive".into())
+            .spawn(move || adaptive::watch(weak, adaptive_rx))
+            .map_err(|e| format!("cannot start adaptive mode's switch thread: {e}"))?;
         Ok(app)
     }
 
@@ -895,7 +928,49 @@ impl App {
             hf_token,
             hf_token_hub,
             hf_token_env,
+            adaptive: self.inner.adaptive_state(&st),
         }
+    }
+
+    /// Turns adaptive mode on or off, saves it in settings.json, and switches the loaded engine
+    /// to the plan it asks for (on a thread of its own: the state the UI gets back says whether
+    /// that switch is still running).
+    pub fn set_adaptive(&self, on: bool) -> Result<AdaptiveState, String> {
+        let libs = self
+            .inner
+            .libraries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let was = std::mem::replace(&mut lock(&self.inner.adaptive).on, on);
+        if let Err(e) = self.inner.save_settings(&libs) {
+            lock(&self.inner.adaptive).on = was;
+            return Err(e);
+        }
+        drop(libs);
+        // The thread stops only with the app, so a send cannot fail while `self` lives.
+        let _ = self.inner.adaptive_signals.send(adaptive::Signal::Changed);
+        Ok(self.inner.adaptive_state(&self.inner.lock()))
+    }
+
+    /// Saves the apps the user has open for calls, by name with commas between them: while adaptive
+    /// mode is on and one of them is open, Larch takes no more memory.
+    pub fn set_call_apps(&self, typed: &str) -> Result<AdaptiveState, String> {
+        let libs = (self.inner.libraries.lock()).unwrap_or_else(PoisonError::into_inner);
+        let calls = adaptive::call_apps(typed);
+        let was = std::mem::replace(&mut lock(&self.inner.adaptive).calls, calls);
+        if let Err(e) = self.inner.save_settings(&libs) {
+            lock(&self.inner.adaptive).calls = was;
+            return Err(e);
+        }
+        drop(libs);
+        let _ = self.inner.adaptive_signals.send(adaptive::Signal::Changed);
+        Ok(self.inner.adaptive_state(&self.inner.lock()))
+    }
+
+    /// The window gained (`true`) or lost focus: adaptive mode keeps the model ready while it has it,
+    /// and takes more memory only while it does not.
+    pub fn set_focused(&self, focused: bool) {
+        let _ = (self.inner.adaptive_signals).send(adaptive::Signal::Focus(focused));
     }
 
     /// Saves the context window every load asks for, from the next start (a load placed for one
@@ -1259,6 +1334,13 @@ impl App {
         let mut tasks = self.inner.tasks();
         let (old, hosted) = {
             let mut st = self.inner.ready()?;
+            // Adaptive mode's switch holds the old engine, which would then not free its memory
+            // before the new model loads: wait for its end.
+            while self.inner.adaptive_switching.load(Ordering::Acquire) {
+                drop(st);
+                std::thread::sleep(Duration::from_millis(25));
+                st = self.inner.ready()?;
+            }
             let (old, hosted) =
                 st.unload_hosted(&mut tasks, &self.inner.names, &self.inner.dashboard)?;
             st.loading = true;
@@ -1266,7 +1348,39 @@ impl App {
         };
         // The old engine shuts down before the new one takes the device, outside the state lock: its
         // prepare worker may be finishing an image, and other commands answer meanwhile.
+        let held = old
+            .as_ref()
+            .map_or(0, |m| m.larch.memory_plan().running.held);
+        let left = old.as_ref().map(|m| m.path.clone());
+        let before = larch::gpu_memory();
         drop(old);
+        let adaptive = lock(&self.inner.adaptive).on;
+        // macOS keeps memory the GPU just used for a second or two, wired and then not, which adaptive mode
+        // would leave to the other apps (2.8 GB of m1's, and m18 began a third smaller): until it is gone.
+        if adaptive && held > 0 {
+            let gone = match before {
+                Some((wired, _)) if wired >= held => wired - held + (1 << 30),
+                _ => u64::MAX,
+            };
+            let end = Instant::now() + Duration::from_secs(3);
+            let stays = |(wired, ours)| wired > gone || ours > 1 << 29;
+            while larch::gpu_memory().is_some_and(stays) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        // The old model's file would stay cached, and where there is no room for both the new one's memory
+        // come out of the other apps'. A thread of its own: the old file's disk may be a network's, and gone.
+        if let Some(left) = left.filter(|_| adaptive) {
+            let path = path.to_owned();
+            std::thread::spawn(move || {
+                let size = |p: &str| fs::metadata(p).map_or(0, |m| m.len());
+                let both = size(&left).saturating_add(size(&path));
+                let same = fs::canonicalize(&left).ok() == fs::canonicalize(&path).ok();
+                if !same && larch::behind_room(0).is_some_and(|r| r.budget < both) {
+                    larch::let_go(Path::new(&left));
+                }
+            });
+        }
         let loaded = self.load_engine(path);
         // Saved schedules run without the Tasks page ever opened: once there are tasks, a loaded
         // model hosts the service.
@@ -1288,7 +1402,7 @@ impl App {
         };
         let emit = &self.inner.emit;
         emit(Event::Health(Health::Loading));
-        let (arch, xml_body, name) = gguf_chat_info(Path::new(path));
+        let (arch, xml_body, name, experts) = gguf_chat_info(Path::new(path));
         let mut opts = LoadOptions::new(path.into(), self.inner.device);
         // LoadOptions::new has read the variable already, and an unparsable one as 0.
         if !std::env::var("LARCH_PREFIX_CACHE_BLOCKS").is_ok_and(|v| v.parse::<usize>().is_ok()) {
@@ -1307,6 +1421,16 @@ impl App {
         // it and goes without it where it would cost a chat (LARCH_DRAFTER_BESIDE: 0 none, 1 off
         // a Mac too).
         larch::set_drafter_beside(&mut opts);
+        // Adaptive mode loads into the memory the other apps leave (`adaptive.rs`).
+        lock(&self.inner.adaptive).slow = experts && larch::slow_disk(Path::new(path));
+        let limit = adaptive::Host::limit(&*self.inner);
+        opts.adaptive = {
+            let mut switcher = lock(&self.inner.adaptive);
+            switcher.limit = limit;
+            let (past, most) = switcher.forget_tries();
+            larch::behind_learned(past, most);
+            switcher.load_plan()
+        };
         // A vision projector beside the model loads with it (the engine makes room for a few
         // images); one that will not (a backend without the vision ops, a device without the room)
         // leaves the model to load alone, as it did before projectors were looked for, and the app
@@ -1420,6 +1544,8 @@ impl App {
         });
         drop(st);
         emit(Event::Health(Health::Ready));
+        // Focus may have changed during the load.
+        let _ = self.inner.adaptive_signals.send(adaptive::Signal::Loaded);
         Ok(())
     }
 
@@ -1611,10 +1737,15 @@ impl App {
         Ok(id)
     }
 
-    /// The chat's history; with a model loaded the chat also opens on it.
+    /// The whole chat, also what its context holds only a summary of; with a model loaded the chat
+    /// also opens on it.
     pub fn open_chat(&self, id: &str) -> Result<Vec<Message>, String> {
         let mut st = self.inner.ready()?;
-        let history = if let Some(a) = st.agents.get(id) {
+        // Read before the chat opens, for Windows lets nobody else read a file it has locked; and not
+        // during a turn, whose first messages may be written already and show as they come.
+        let path = self.inner.path(id)?;
+        let parts = (!st.busy(id)).then(|| Transcript::parts(&path));
+        let mut history = if let Some(a) = st.agents.get(id) {
             a.history.clone()
         } else if st.model.is_some() {
             self.inner.open(&mut st, id)?.session.history()
@@ -1629,7 +1760,7 @@ impl App {
         // Read with the state lock released; the prepare worker takes them after.
         let warm = st.model.as_ref().is_some_and(|m| m.prepare.is_some());
         drop(st);
-        if warm && let Ok(path) = self.inner.path(id) {
+        if warm {
             let mut newest: Vec<&String> = Vec::new();
             for r in history.iter().rev().flat_map(|m| m.images.iter().rev()) {
                 if newest.len() == WARM_IMAGES {
@@ -1651,6 +1782,14 @@ impl App {
             if let Some(p) = st.model.as_ref().and_then(|m| m.prepare.as_ref()) {
                 images.into_iter().for_each(|i| p.send(i));
             }
+        }
+        match parts {
+            Some(Ok(parts)) => {
+                history.retain(|m| m.role == larch::Role::System);
+                history.extend(larch_agent::shown(parts));
+            }
+            Some(Err(e)) => eprintln!("larch: chat {id} shows what its context holds: {e:#}"),
+            None => {}
         }
         Ok(messages(history))
     }
@@ -2542,6 +2681,89 @@ impl App {
     }
 }
 
+impl adaptive::Host for Inner {
+    fn switcher(&self) -> MutexGuard<'_, adaptive::Switcher> {
+        lock(&self.adaptive)
+    }
+
+    fn look(&self) -> Option<adaptive::Look> {
+        let there = adaptive::person();
+        let st = self.lock();
+        // A load under way loads under the plan wanted when it began, and signals at its end.
+        if st.loading {
+            return None;
+        }
+        let m = (st.model.as_ref()).filter(|m| m.larch.health().state != HealthState::Failed)?;
+        let busy = m.larch.working()
+            || st.chats.values().any(|c| c.turn.is_some())
+            || st.agents.values().any(|c| c.turn.is_some())
+            || st.codes.values().any(Option::is_none);
+        Some(adaptive::Look::of(&m.larch, busy, there))
+    }
+
+    fn limit(&self) -> Option<adaptive::Limit> {
+        let calls = {
+            let s = lock(&self.adaptive);
+            if s.on && s.slow {
+                return Some(adaptive::Limit::Disk);
+            }
+            s.on.then(|| s.calls.clone())?
+        };
+        let open = match calls.is_empty() {
+            true => Vec::new(),
+            false => larch::open_apps(),
+        };
+        adaptive::Limit::of(larch::on_battery() == Some(true), &calls, &open)
+    }
+
+    fn changed(&self) {
+        let state = self.adaptive_state(&self.lock());
+        (self.emit)(Event::Adaptive(state));
+    }
+
+    fn warm(&self) {
+        if let Some(m) = &self.lock().model {
+            m.larch.warm();
+        }
+    }
+
+    fn keep_awake(&self, awake: bool) {
+        let mut at_work = lock(&self.at_work);
+        if awake != at_work.is_some() {
+            *at_work = awake.then(|| larch::Activity::begin(c"Larch is answering"));
+        }
+        drop(at_work);
+        let awake = awake && larch::on_battery() != Some(true);
+        let mut held = lock(&self.awake);
+        if awake != held.is_some() {
+            *held = awake.then(larch_fetch::Awake::new);
+        }
+    }
+
+    fn switch(&self, plan: Option<larch::MemoryPlan>) {
+        let (larch, state) = {
+            let st = self.lock();
+            let Some(larch) = st.model.as_ref().map(|m| m.larch.clone()) else {
+                return;
+            };
+            // Under the lock that a model's load takes, which waits for this switch.
+            self.adaptive_switching.store(true, Ordering::Release);
+            (larch, self.adaptive_state(&st))
+        };
+        (self.emit)(Event::Adaptive(state));
+        // Not under the state's lock: the reload takes seconds, and chats keep working meanwhile.
+        if let Err(e) = larch.set_memory_plan(plan) {
+            eprintln!("larch: adaptive mode did not switch to {plan:?}: {e}");
+        }
+        drop(larch);
+        let st = self.lock();
+        self.adaptive_switching.store(false, Ordering::Release);
+        let state = self.adaptive_state(&st);
+        drop(st);
+        (self.emit)(Event::Adaptive(state));
+    }
+}
+
 impl Inner {
     fn libraries(&self) -> Vec<PathBuf> {
         self.libraries
@@ -2575,7 +2797,8 @@ impl Inner {
     }
 
     /// Writes settings.json: the libraries after the default one, "Let tasks use the web", the
-    /// context window and Hub saved in Settings, and the code mode setting as it was read. Callers
+    /// context window and Hub saved in Settings, adaptive mode, and the code mode setting as it was
+    /// read. Callers
     /// hold the libraries lock, so a library change and a switch never write over each other or
     /// share the temporary file. It is synced, then renamed over settings.json, so a crash leaves
     /// the old settings, never a torn file that `App::new` reads as none.
@@ -2594,7 +2817,42 @@ impl Inner {
         if let Some(u) = &*lock(&self.hf_endpoint) {
             json["hf_endpoint"] = u.as_str().into();
         }
+        {
+            let adaptive = lock(&self.adaptive);
+            if adaptive.on != adaptive_by_default(self.device) {
+                json["adaptive"] = adaptive.on.into();
+            }
+            if !adaptive.calls.is_empty() {
+                json[CALL_APPS] = adaptive.calls.clone().into();
+            }
+        }
         write_synced(&settings, &temp, json.to_string().as_bytes())
+    }
+
+    /// Adaptive mode as the UI shows it, with the state `st` holds.
+    fn adaptive_state(&self, st: &State) -> AdaptiveState {
+        let m = (st.model.as_ref())
+            .map(|m| m.larch.memory_plan())
+            .unwrap_or_default();
+        let (on, limit, call_apps) = {
+            let s = lock(&self.adaptive);
+            // Without a model there is no slow disk to speak of.
+            let shown =
+                |l: &adaptive::Limit| s.on && (*l != adaptive::Limit::Disk || st.model.is_some());
+            (s.on, s.limit.filter(shown), s.calls.clone())
+        };
+        AdaptiveState {
+            on,
+            limit: limit.map(|l| l.name().into()),
+            call_apps,
+            plan: m.running.plan.map(|p| p.name().into()),
+            asked: m.asked.map(|p| p.name().into()),
+            budget_bytes: m.running.budget,
+            store_share: m.running.store_share,
+            least: m.running.least,
+            switch_ms: m.switch_ms,
+            switching: self.adaptive_switching.load(Ordering::Relaxed),
+        }
     }
 
     /// Whether code mode is on: the setting, on an OS with the sandbox.
@@ -2741,8 +2999,11 @@ impl Inner {
             allowed.extend(attached.into_iter().filter(|a| Some(a.as_path()) != folder));
             let mut opts = AgentOptions::app(self.data.clone(), allowed, m.arch.clone());
             // On only while the engine's cache keeps blocks, as in the CLI.
-            opts.prefix_cache &=
-                (m.larch.prefix_cache_stats()).is_some_and(|s| s.capacity_blocks > 0);
+            // During a plan switch the engine answers no one, and this holds the state's lock.
+            opts.prefix_cache &= match m.larch.switching() {
+                true => m.prefix_cache,
+                false => (m.larch.prefix_cache_stats()).is_some_and(|s| s.capacity_blocks > 0),
+            };
             let outside = self.mcp.chat_tools();
             let mut agent = Agent::open_attached_with(&m.larch, id, opts, outside)
                 .map_err(|e| e.to_string())?;
@@ -4194,10 +4455,10 @@ fn model_display_name(g: &Gguf, path: &Path) -> String {
 }
 
 /// GGUF `general.architecture`, whether the chat template asks for the XML tool-call body, as
-/// `larch-agent code` reads them, and the model's display name ([`model_display_name`]). The
-/// architecture is empty when the header cannot be read (the load then says why), and the name is
-/// then the file's stem.
-fn gguf_chat_info(path: &Path) -> (String, bool, String) {
+/// `larch-agent code` reads them, the model's display name ([`model_display_name`]) and whether it is a
+/// mixture of experts. The architecture is empty when the header cannot be read (the load then says
+/// why), and the name is then the file's stem.
+fn gguf_chat_info(path: &Path) -> (String, bool, String, bool) {
     let read = || {
         let file = File::open(path).ok()?;
         let len = file.metadata().ok()?.len();
@@ -4208,28 +4469,39 @@ fn gguf_chat_info(path: &Path) -> (String, bool, String) {
             arch.to_owned(),
             template.is_some_and(larch::toolcall::xml_body),
             model_display_name(&g, path),
+            g.get(&format!("{arch}.expert_count")).is_some(),
         ))
     };
     read().unwrap_or_else(|| {
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-        (String::new(), false, stem.into_owned())
+        (String::new(), false, stem.into_owned(), false)
     })
 }
 
 /// The user's home folder, the one the agent's file tools may use.
 /// The app's own settings, in the data folder.
 const SETTINGS: &str = "settings.json";
-/// "Let tasks use the web" at start, from settings.json as read: on in a new profile (no file,
+/// Whether adaptive mode is on for someone who never chose, which settings.json then does not name: on a Mac's
+/// GPU, where it was measured. Elsewhere Larch cannot read what the other apps hold yet, and the CPU
+/// reference is for checks.
+fn adaptive_by_default(device: i32) -> bool {
+    cfg!(target_os = "macos") && device != larch_kernels::CPU
+}
+
+/// The apps the user has open for calls, in settings.json ([`App::set_call_apps`]).
+const CALL_APPS: &str = "adaptive_call_apps";
+/// The switch `key` at start, from settings.json as read: `default` in a new profile (no file,
 /// or settings without the key), as written when it says true or false, and off when the file
-/// cannot be read, is not settings or holds anything else. On by default since a task saved with
-/// it off made up the listings it was asked to find (23 Nov); off on a damaged file, as a user who
-/// turned it off would get it back, and with it every saved task's web grants.
-fn tasks_web(file: &std::io::Result<Vec<u8>>) -> bool {
+/// cannot be read, is not settings or holds anything else, as a user who turned it off would get it
+/// back. "Let tasks use the web" (`tasks_web`) is on by default since a task saved with it off made
+/// up the listings it was asked to find (23 Nov); a damaged file would bring back every saved task's
+/// web grants.
+fn saved_switch(file: &std::io::Result<Vec<u8>>, key: &str, default: bool) -> bool {
     match file {
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Err(e) => default && e.kind() == std::io::ErrorKind::NotFound,
         Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(bytes) {
             Ok(serde_json::Value::Object(settings)) => {
-                (settings.get("tasks_web")).is_none_or(|v| v.as_bool() == Some(true))
+                (settings.get(key)).map_or(default, |v| v.as_bool() == Some(true))
             }
             _ => false,
         },
@@ -4809,9 +5081,12 @@ mod tests {
             assert_eq!(app.app_state().hf_endpoint, "https://mirror.example");
         }
         app.set_tasks_web(false).unwrap();
+        let calls = app.set_call_apps("FaceTime.app, zoom.us,").unwrap();
+        assert_eq!(calls.call_apps, ["FaceTime", "zoom.us"]);
         drop(app);
         let app = App::new(dir.clone(), larch_kernels::CPU, |_| {}).unwrap();
         let st = app.app_state();
+        assert_eq!(st.adaptive.call_apps, ["FaceTime", "zoom.us"]);
         assert_eq!(
             (st.max_context, st.max_context_pending),
             (Some(16384), false)
@@ -4832,6 +5107,32 @@ mod tests {
             serde_json::from_slice(&fs::read(dir.join(SETTINGS)).unwrap()).unwrap();
         assert!(settings.get("max_context").is_none() && settings.get("hf_endpoint").is_none());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Adaptive mode is on for someone who never chose only on a Mac's GPU, and either choice survives a restart.
+    #[test]
+    fn adaptive_mode_is_on_by_default_on_a_mac_and_a_choice_is_kept() {
+        for device in [0, larch_kernels::CPU] {
+            let default = cfg!(target_os = "macos") && device != larch_kernels::CPU;
+            let dir = std::env::temp_dir().join(format!(
+                "larch-app-adaptive-default-{}-{device}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let start = || App::new(dir.clone(), device, |_| {}).unwrap();
+            assert_eq!(start().app_state().adaptive.on, default, "{device}");
+            for on in [!default, default] {
+                assert_eq!(start().set_adaptive(on).unwrap().on, on);
+                // Another setting saved later does not lose it.
+                start().set_tasks_web(false).unwrap();
+                assert_eq!(start().app_state().adaptive.on, on, "{device}");
+                let saved = fs::read(dir.join(SETTINGS)).unwrap();
+                let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+                let named = (on != default).then_some(on);
+                assert_eq!(saved["adaptive"].as_bool(), named, "{device}");
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     /// A saved token is kept readable by the user alone and survives a restart; the app state
@@ -4945,22 +5246,23 @@ mod tests {
     fn the_web_switch_is_on_only_in_a_new_profile_or_as_written() {
         use std::io::{Error, ErrorKind};
         let file = |s: &str| Ok(s.as_bytes().to_vec());
-        assert!(super::tasks_web(&Err(Error::from(ErrorKind::NotFound))));
-        assert!(super::tasks_web(&file("{}")));
-        assert!(super::tasks_web(&file(
-            r#"{"libraries": [], "auto_tune": true}"#
-        )));
-        assert!(super::tasks_web(&file(r#"{"tasks_web": true}"#)));
-        assert!(!super::tasks_web(&file(r#"{"tasks_web": false}"#)));
+        let web = |f: &_| super::saved_switch(f, "tasks_web", true);
+        assert!(web(&Err(Error::from(ErrorKind::NotFound))));
+        assert!(web(&file("{}")));
+        assert!(web(&file(r#"{"libraries": [], "auto_tune": true}"#)));
+        assert!(web(&file(r#"{"tasks_web": true}"#)));
+        assert!(!web(&file(r#"{"tasks_web": false}"#)));
         // A file that cannot be read, is not settings or says something else keeps it off: a user
         // who turned it off would get it back, and with it every saved task's web grants.
-        assert!(!super::tasks_web(&Err(Error::from(
-            ErrorKind::PermissionDenied
-        ))));
-        assert!(!super::tasks_web(&file(r#"{"tasks_web": false"#)));
-        assert!(!super::tasks_web(&file("[]")));
-        assert!(!super::tasks_web(&file(r#"{"tasks_web": "yes"}"#)));
-        assert!(!super::tasks_web(&file(r#"{"tasks_web": null}"#)));
+        assert!(!web(&Err(Error::from(ErrorKind::PermissionDenied))));
+        assert!(!web(&file(r#"{"tasks_web": false"#)));
+        assert!(!web(&file("[]")));
+        assert!(!web(&file(r#"{"tasks_web": "yes"}"#)));
+        assert!(!web(&file(r#"{"tasks_web": null}"#)));
+        // One that is off by default, as adaptive mode is where it is not a Mac's.
+        for (says, on) in [("{}", false), (r#"{"adaptive": true}"#, true)] {
+            assert_eq!(super::saved_switch(&file(says), "adaptive", false), on);
+        }
 
         let dir = std::env::temp_dir().join(format!(
             "larch-app-tasks-web-broken-{}-{}",

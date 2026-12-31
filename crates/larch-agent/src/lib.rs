@@ -64,7 +64,7 @@ use larch::{
 };
 use tempfile::NamedTempFile;
 
-pub use context::{is_turn, turns};
+pub use context::{is_turn, shown, turns};
 pub use run::{AgentEvent, AnswerSource, LOOPED, NO_VISION, Turn, knows_until, user_text};
 pub use signals::NO_FOLDER;
 pub use tools::files::save_over;
@@ -404,7 +404,8 @@ pub fn load_fitting<T>(
             Err(larch::LoadError::DoesNotFit { need, .. })
                 if opts.max_context > LEAST_CONTEXT && needed != Some(need) =>
             {
-                needed = Some(need);
+                // The engine may plan a longer window as one of 32,768, which needs the same.
+                needed = (opts.max_context <= 32_768).then_some(need);
                 opts.max_context = (opts.max_context / 2).max(LEAST_CONTEXT);
                 opts.context_floor = (opts.context_floor).map(|f| f.min(opts.max_context));
             }
@@ -1847,7 +1848,16 @@ impl Agent {
         let larch = self.larch.clone();
         // A context that shrank since the chat opened (a documents plan it opened in went back)
         // is what its set and its turns must fit now; a bigger one may go back again (#590 F7).
-        self.max_context = self.max_context.min(max_context(&larch));
+        // Adaptive mode's follows the memory: m18 loaded with 17,408 tokens and had 32,768 half a
+        // minute later (24 GB M5, 23 Dec 2026), and a chat opened in between has them too. One with
+        // documents keeps the least, or a change of size would have them read again.
+        let now = max_context(&larch);
+        let sized = docs.is_none() && larch.memory_plan().running.plan.is_some();
+        self.max_context = if sized {
+            now
+        } else {
+            self.max_context.min(now)
+        };
         let env = folio::held::Env {
             larch: &larch,
             data: &data,
@@ -2539,6 +2549,17 @@ mod tests {
             Err(weights)
         });
         assert_eq!((got, tried), (Err(weights), vec![8192, 4096]));
+        // Past the engine's own cap two halvings may need the same.
+        let mut long = opts.clone();
+        long.max_context = 131_072;
+        let got = super::load_fitting(long, |o| match o.max_context.min(32_768) {
+            16_384 => Ok(()),
+            context => Err(larch::LoadError::DoesNotFit {
+                need: u64::from(context),
+                have: 20_000,
+            }),
+        });
+        assert_eq!(got.map(|(_, context)| context), Ok(16_384));
         // A context left to the load halves its floor with it, so the load may still take less.
         let mut grown = opts.clone();
         grown.context_floor = Some(grown.max_context);

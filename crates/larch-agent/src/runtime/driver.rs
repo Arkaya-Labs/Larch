@@ -47,6 +47,20 @@ pub struct ActivityRegistry {
 /// or why not.
 type Judge =
     dyn Fn(&larch_task::types::RunState, &str, &AtomicBool) -> Result<String, String> + Send + Sync;
+/// The context and `params` of a request sent now by a service that started with `context` tokens: a
+/// memory plan's first load holds the window to fewer, of which half stay for the prompt.
+pub(super) fn window_now(
+    larch: &larch::Larch,
+    context: usize,
+    params: &larch::GenParams,
+) -> (usize, larch::GenParams) {
+    let (window, mut params) = (larch.deployment().ctx_max as usize, params.clone());
+    if window >= context {
+        return (context, params);
+    }
+    params.max_tokens = params.max_tokens.min((window as u32 / 2).max(1));
+    (window, params)
+}
 /// A run's acceptance checks: the journal its helpers cite, and the judge.
 struct Checks {
     actor: larch_task::runtime::ActorHandle,
@@ -684,6 +698,7 @@ impl ActivityRegistry {
                         .into(),
                 );
             }
+            let (context_tokens, params) = window_now(&larch, context_tokens, &params);
             let mut definition = state.definition.clone();
             definition.acceptance = vec![criterion.into()];
             let result = state.result.clone().unwrap_or_default();
@@ -757,6 +772,7 @@ impl ActivityRegistry {
         let family = crate::parse::family_for(larch.deployment().arch.as_str(), None);
         let step_limit = self.step_limit;
         self.register(kind, move |request| {
+            let (context_tokens, params) = window_now(&larch, context_tokens, &params);
             if stop.load(Ordering::Acquire) { return Err("cancelled".into()); }
             if request.cancellation.is_cancelled() { return Err("cancelled".into()); }
             let state = actor.get(request.run_id.clone())?.ok_or("unknown run")?;
@@ -2192,6 +2208,22 @@ mod tests {
         )
         .unwrap();
         larch::Larch::from_engine(engine, tokenizer, template)
+    }
+
+    /// A window that shrank since the service started leaves a step half of it for its prompt; one that
+    /// did not changes nothing.
+    #[test]
+    fn a_step_follows_a_window_that_shrank() {
+        let larch = fake_larch();
+        let window = larch.deployment().ctx_max as usize;
+        let params = larch::GenParams {
+            max_tokens: window as u32 * 2,
+            ..Default::default()
+        };
+        let (context, now) = window_now(&larch, window * 4, &params);
+        assert_eq!((context, now.max_tokens as usize), (window, window / 2));
+        let (context, now) = window_now(&larch, window, &params);
+        assert_eq!((context, now.max_tokens), (window, params.max_tokens));
     }
 
     #[test]

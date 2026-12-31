@@ -574,11 +574,16 @@ pub fn page(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
     // Model and memory.
     let choice = window_choice(st.max_context, a.ctx_custom);
     let window_help = match (choice, window_now(s)) {
-        (0, Some(n)) => format!(
-            "As much as memory holds, up to the model's own. Now {} tokens for the loaded model.",
-            thousands(n.into())
-        ),
-        (0, None) => "As much as memory holds, up to the model's own.".to_owned(),
+        (0, now) => {
+            let most = match st.adaptive.on {
+                true => "usually 32,768 tokens at most in adaptive mode",
+                false => "up to the model's own",
+            };
+            let now = now.map_or(String::new(), |n| {
+                format!(" Now {} tokens for the loaded model.", thousands(n.into()))
+            });
+            format!("As much as memory holds, {most}.{now}")
+        }
         (_, Some(actual)) if !st.max_context_pending && st.max_context.is_some() => format!(
             "Requested {} tokens; currently using {}. The model and available memory may limit the window. Choose Auto to reset.",
             thousands(st.max_context.unwrap_or(actual).into()),
@@ -1250,6 +1255,7 @@ mod tests {
             hf_token_hub: Some("https://mirror.internal.example".into()),
             hf_token_env: false,
             search_key: Some("brave".into()),
+            adaptive: Default::default(),
         };
         let text = diagnostics(
             "Larch 0.1.2",

@@ -439,6 +439,11 @@ impl Fake {
             .unwrap()
     }
 
+    /// Takes back what the model has not said yet, as after a stop.
+    pub fn unscript(&self) {
+        self.tokens.lock().unwrap().clear();
+    }
+
     /// Scripted tokens the model has not said yet.
     pub fn unsaid(&self) -> usize {
         self.tokens.lock().unwrap().len()

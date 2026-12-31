@@ -200,12 +200,32 @@ enum Phase {
     Summary,
 }
 
+/// A chat longer than the context (one from a time with a longer one) is summed up part by part in
+/// a session beside its own, which stays as it is until the last part's summary is there.
+struct Beside {
+    session: larch::Session,
+    /// The chat as text ([`context::script`]).
+    text: String,
+    /// The bytes of it that are summed up, and where the part ends that the model reads now.
+    read: usize,
+    end: usize,
+    /// The summary of what is read.
+    summary: String,
+    /// The context the part was cut for, the least one an engine named, and the tokens left free of a
+    /// part, more each time one did not fit the context it was cut for ([`Turn::shorter`]).
+    context: u32,
+    limit: u32,
+    slack: usize,
+}
+
 /// The turn in progress, on the agent so that a turn parked on a write resumes in `confirm`.
 #[derive(Default)]
 pub(crate) struct Run {
     phase: Phase,
     /// The user's text, held back while a compaction runs before it.
     user: String,
+    /// Set while a chat longer than the context is summed up.
+    beside: Option<Beside>,
     /// The user's images for this turn: they go with the user's own message (the held one, when a
     /// compaction runs first) and are empty once sent.
     pub(crate) images: Vec<std::sync::Arc<larch_model::vision::Image>>,
@@ -780,6 +800,9 @@ impl<'a> Turn<'a> {
     }
 
     fn send(&mut self, next: Next) -> State {
+        // Adaptive mode may have made the context smaller since the turn began.
+        let now = crate::max_context(&self.agent.larch);
+        self.agent.max_context = self.agent.max_context.min(now);
         // Each result is cut to a quarter of the context, so a reply's several reads fit together
         // (a user's three reads asked for 10,017 tokens of 8,192).
         let next = match next {
@@ -825,6 +848,8 @@ impl<'a> Turn<'a> {
         let mut params = run_params(a, kind, thinking);
         if a.run.phase == Phase::Summary {
             params.max_tokens = SUMMARY_TOKENS;
+            // It shows nothing, and a caller's Stop is seen at the turn's next event (`pull`).
+            params.progress = true;
         }
         if a.run.phase == Phase::Chat && a.pinned.is_none() {
             // The reply's tokens count too: the engine keeps them free (an eighth of the context
@@ -905,11 +930,11 @@ impl<'a> Turn<'a> {
                 && let Next::Turn(user) = next
             {
                 a.run.user = user;
-                self.events.push_back(AgentEvent::Notice(
-                    "the chat is long, so older messages are summarized first".into(),
-                ));
                 a.run.phase = Phase::Summary;
-                return State::Send(Next::User(context::SUMMARY_PROMPT.into()));
+                return match self.sum_up(history) {
+                    Ok(state) => state,
+                    Err(e) => self.fail(e),
+                };
             }
         }
         // A chat on documents keeps its room after them by dropping its oldest exchanges, never
@@ -999,10 +1024,13 @@ impl<'a> Turn<'a> {
             Some(_) => a.close_tokens,
             None => 0,
         };
-        let parked = a.session.tokens_in_kv();
+        let session = match &mut a.run.beside {
+            Some(beside) => &mut beside.session,
+            None => &mut a.session,
+        };
+        let parked = session.tokens_in_kv();
         let blocks = |text: &str| blocks_of(turn_tokens(parked, text.len(), reply, close));
         let family = a.family;
-        let session = &mut a.session;
         let stream = match next {
             Next::Turn(text) | Next::User(text)
                 if a.run.phase == Phase::Chat && !a.run.images.is_empty() =>
@@ -1024,6 +1052,11 @@ impl<'a> Turn<'a> {
         };
         match stream {
             Ok(stream) => step(stream, before, self.agent.stop_loops),
+            Err(EngineError::PromptTooLong { tokens, limit })
+                if self.agent.run.phase == Phase::Summary =>
+            {
+                self.shorter(tokens, limit)
+            }
             Err(e) => self.fail(e.to_string()),
         }
     }
@@ -1186,11 +1219,16 @@ impl<'a> Turn<'a> {
 
     fn pull(&mut self, mut step: Box<Step>) -> State {
         match step.stream.next() {
-            Some(TextEvent::Prefilled { .. }) => State::Step(step),
+            Some(TextEvent::Prefilled { .. }) => {
+                self.events.push_back(AgentEvent::Text(String::new()));
+                State::Step(step)
+            }
             // Shown where the step's text would be: a chat's own steps, not one it withdrew.
             Some(TextEvent::Thinking { delta }) => {
                 if self.agent.run.phase == Phase::Chat && self.agent.run.empty.is_none() {
                     self.events.push_back(AgentEvent::Thinking(delta));
+                } else if self.agent.run.phase == Phase::Summary {
+                    self.events.push_back(AgentEvent::Text(String::new()));
                 }
                 State::Step(step)
             }
@@ -1210,6 +1248,8 @@ impl<'a> Turn<'a> {
                     let text = step.text[step.shown..end].to_owned();
                     self.events.push_back(AgentEvent::Text(text));
                     step.shown = end;
+                } else if self.agent.run.phase == Phase::Summary {
+                    self.events.push_back(AgentEvent::Text(String::new()));
                 }
                 State::Step(step)
             }
@@ -1229,6 +1269,12 @@ impl<'a> Turn<'a> {
                     Err(e) => self.fail(e),
                 },
             },
+            // The context shrank while the request for a summary waited for its turn.
+            Some(TextEvent::Error(EngineError::PromptTooLong { tokens, limit }))
+                if self.agent.run.phase == Phase::Summary =>
+            {
+                self.shorter(tokens, limit)
+            }
             Some(TextEvent::Error(error)) => {
                 self.audit_step(None, None, Some(error.to_string()), None, None);
                 // A failed step left the history as it was; a cancelled one keeps its partial
@@ -1420,6 +1466,10 @@ impl<'a> Turn<'a> {
         });
         self.audit_step(Some(usage), Some(timings), error, thinking, forced);
         let metrics = Some(metrics(usage, timings));
+        if self.agent.run.beside.is_some() {
+            let summary = matches!(checked, Checked::Answer).then_some(&step.text[..]);
+            return self.part_read(summary.unwrap_or_default(), terminal, metrics);
+        }
         let dropped = timings.dropped_exchanges;
         let reads = match &checked {
             Checked::Call(call, Permission::Read, true) if self.agent.run.calls < MAX_CALLS => {
@@ -1547,6 +1597,14 @@ impl<'a> Turn<'a> {
                 }
                 self.end_phase(Some((&shown, terminal, metrics)))
             }
+            // A summary of nothing would take the whole chat's place.
+            Checked::Answer if a.run.phase == Phase::Summary && step.text.trim().is_empty() => {
+                self.record(terminal, metrics, dropped)?;
+                self.events.push_back(AgentEvent::Notice(
+                    "the older messages could not be summarized".into(),
+                ));
+                self.end_phase(None)
+            }
             Checked::Answer => {
                 self.record(terminal, metrics.clone(), dropped)?;
                 self.show(&step.text[step.shown..]);
@@ -1567,6 +1625,13 @@ impl<'a> Turn<'a> {
                         .push_back(AgentEvent::Notice(format!("{CUT}; say continue")));
                 }
                 self.end_phase(Some((&step.text, terminal, metrics)))
+            }
+            // Nor is it asked for again: the chat fills the context, and the engine would drop its
+            // oldest exchanges to make room for one more request.
+            Checked::ParseError(e) if a.run.phase == Phase::Summary => {
+                self.record(terminal, metrics, dropped)?;
+                self.events.push_back(AgentEvent::Notice(e.to_string()));
+                self.end_phase(None)
             }
             Checked::ParseError(e) => {
                 let tools = !a.allow().is_empty();
@@ -2264,6 +2329,183 @@ impl<'a> Turn<'a> {
         Ok(State::Send(next))
     }
 
+    /// Asks for the summary of the chat, whose context is `history`: in its own session where the
+    /// request fits after it, else part by part beside it (`Run::beside`), for the engine would
+    /// drop its oldest exchanges to make room and no summary would hold them.
+    fn sum_up(&mut self, history: Vec<ChatMessage>) -> Result<State, String> {
+        let a = &mut *self.agent;
+        let larch = a.larch.clone();
+        a.max_context = a.max_context.min(crate::max_context(&larch));
+        let count = |s: &str| larch.token_ids(s).len();
+        let ask = context::SUMMARY_PROMPT;
+        let images = a.session.image_tokens(ask, &[]) as usize;
+        let takes = context::prompt_tokens(&history, &count)
+            + images
+            + count(ask)
+            + SUMMARY_TOKENS as usize;
+        if takes <= a.max_context as usize {
+            self.events.push_back(AgentEvent::Notice(
+                "the chat is long, so older messages are summarized first".into(),
+            ));
+            return Ok(State::Send(Next::User(ask.into())));
+        }
+        self.events.push_back(AgentEvent::Notice(
+            "the chat is longer than the model can read at once now, so older messages are \
+             summarized first, part by part"
+                .into(),
+        ));
+        let text = context::script(&history, |r| a.session.image_note(r));
+        // The same history again, for the room its KV took.
+        (a.session.restore(a.opts.clone(), history)).map_err(|e| e.to_string())?;
+        a.run.beside = Some(Beside {
+            session: a.larch.session(SessionOptions {
+                system: None,
+                on_overflow: Overflow::Fail,
+                ..a.opts.clone()
+            }),
+            text,
+            read: 0,
+            end: 0,
+            summary: String::new(),
+            context: 0,
+            limit: u32::MAX,
+            slack: TEMPLATE_TOKENS as usize,
+        });
+        self.next_part()
+    }
+
+    /// Asks for the summary of the next part of a chat longer than the context, as long as the
+    /// context has room for now.
+    fn next_part(&mut self) -> Result<State, String> {
+        let a = &mut *self.agent;
+        let larch = a.larch.clone();
+        let count = |s: &str| larch.token_ids(s).len();
+        let beside = a.run.beside.as_mut().expect("a chat in parts");
+        let taken = count(&context::part_request(&beside.summary, ""))
+            + SUMMARY_TOKENS as usize
+            + beside.slack;
+        beside.context = crate::max_context(&larch).min(beside.limit);
+        let room = (beside.context as usize).saturating_sub(taken);
+        let part = context::part(&beside.text[beside.read..], room, &count);
+        if part.is_empty() {
+            return Err("the context is too short to summarize this chat".into());
+        }
+        beside.end = beside.read + part.len();
+        let ask = context::part_request(&beside.summary, part);
+        beside.session.reset();
+        self.events.push_back(AgentEvent::Progress(format!(
+            "Summarizing older messages, {}% done",
+            100 * beside.read / beside.text.len()
+        )));
+        Ok(State::Send(Next::User(ask)))
+    }
+
+    /// Asks for a shorter part, for one of `tokens` did not fit a context of `limit`: that shrank since
+    /// the part was cut (adaptive mode), or its count was short. A chat asked in its own session goes on
+    /// in parts, where the context shrank.
+    fn shorter(&mut self, tokens: u32, limit: u32) -> State {
+        let a = &mut *self.agent;
+        let next = match &mut a.run.beside {
+            None if limit < a.max_context => {
+                a.max_context = limit;
+                let history = a.session.history();
+                self.sum_up(history)
+            }
+            None => Err(EngineError::PromptTooLong { tokens, limit }.to_string()),
+            Some(beside) if limit < beside.context => {
+                beside.limit = limit;
+                self.next_part()
+            }
+            Some(beside) => {
+                beside.slack += tokens.saturating_sub(limit).max(1) as usize;
+                self.next_part()
+            }
+        };
+        match next {
+            Ok(state) => state,
+            Err(e) => self.fail(e),
+        }
+    }
+
+    /// Takes `summary`, that of a part and of all before it, on to the next part; the last one
+    /// becomes the chat's, as if the whole chat had been read at once.
+    fn part_read(
+        &mut self,
+        summary: &str,
+        terminal: Terminal,
+        metrics: Option<Metrics>,
+    ) -> Result<State, String> {
+        let a = &mut *self.agent;
+        let mut beside = a.run.beside.take().expect("a chat in parts");
+        // A context that shrank while the part waited may have left its summary a few tokens only.
+        let now = crate::max_context(&a.larch);
+        if terminal == Terminal::Length && now < beside.context {
+            a.run.beside = Some(beside);
+            return self.next_part();
+        }
+        // A part the model said nothing of loses no earlier one.
+        match summary.trim() {
+            "" => self.events.push_back(AgentEvent::Notice(
+                "a part of the older messages could not be summarized".into(),
+            )),
+            summary => beside.summary = summary.into(),
+        }
+        beside.read = beside.end;
+        if beside.read < beside.text.len() {
+            a.run.beside = Some(beside);
+            return self.next_part();
+        }
+        if beside.summary.is_empty() {
+            return self.end_phase(None);
+        }
+        let mut history = a.session.history();
+        history.extend([
+            ChatMessage {
+                role: Role::User,
+                content: context::SUMMARY_PROMPT.into(),
+                ..ChatMessage::default()
+            },
+            ChatMessage {
+                role: Role::Assistant,
+                content: beside.summary.clone(),
+                ..ChatMessage::default()
+            },
+        ]);
+        (a.session.restore(a.opts.clone(), history)).map_err(|e| e.to_string())?;
+        self.record(terminal, metrics.clone(), 0)?;
+        self.end_phase(Some((&beside.summary, terminal, metrics)))
+    }
+
+    /// Ends a summing-up that was stopped in `state`: the chat is as it was, with the message that
+    /// waited for the summary and an empty answer, as a stop before an answer's first word leaves it.
+    fn stop_summary(&mut self, state: State) -> Result<(), String> {
+        let a = &mut *self.agent;
+        let beside = a.run.beside.take();
+        let mut history = match state {
+            State::End => return Ok(()),
+            // The chat's own session has the request for the summary.
+            State::Step(step) if beside.is_none() => step.before,
+            _ => a.session.history(),
+        };
+        let images = std::mem::take(&mut a.run.images);
+        history.extend([
+            ChatMessage {
+                role: Role::User,
+                content: std::mem::take(&mut a.run.user),
+                images: images.iter().map(|i| i.hex()).collect(),
+                ..ChatMessage::default()
+            },
+            ChatMessage {
+                role: Role::Assistant,
+                truncated: true,
+                ..ChatMessage::default()
+            },
+        ]);
+        a.session.add_images(images);
+        (a.session.restore(a.opts.clone(), history)).map_err(|e| e.to_string())?;
+        self.record(Terminal::Cancelled, None, 0)
+    }
+
     /// The end of the chat (`Done`), or of a compaction turn, which moves to the next one;
     /// `answer` is the step's text and how it ended, `None` when the phase failed.
     fn end_phase(
@@ -2356,7 +2598,8 @@ impl<'a> Turn<'a> {
         a.run.calls = 0;
         a.run.skips = 0;
         a.run.retried = false;
-        Ok(State::Send(Next::User(next)))
+        // Sent now, so a turn dropped at a notice keeps the message.
+        Ok(self.send(Next::User(next)))
     }
 
     /// Runs a validated call (a read, or a write the user allowed) and returns what the model
@@ -2596,6 +2839,10 @@ impl<'a> Turn<'a> {
         dropped: u32,
     ) -> Result<(), String> {
         let a = &mut *self.agent;
+        // A step beside the chat is not the chat's.
+        if a.run.beside.is_some() {
+            return Ok(());
+        }
         // A step after several results keeps them all.
         let messages = match terminal {
             Terminal::Error => Vec::new(),
@@ -2666,7 +2913,11 @@ impl Iterator for Turn<'_> {
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        let state = std::mem::replace(&mut self.state, State::End);
+        let mut state = std::mem::replace(&mut self.state, State::End);
+        if self.agent.run.phase == Phase::Summary {
+            let saved = self.stop_summary(std::mem::replace(&mut state, State::End));
+            self.agent.notices.extend(saved.err());
+        }
         // Dropped after the caller read the call and before the answer: the history says the
         // call was stopped, as a cancel before the answer's first token does. The skill, if it
         // runs, is told to stop first and is waited for as `state` drops.

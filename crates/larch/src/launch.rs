@@ -50,6 +50,9 @@ pub struct Options {
     /// Requested context for a new server; above 32,768, retry smaller windows on memory refusal.
     #[arg(long, value_parser = clap::value_parser!(u32).range(512..=1048576))]
     pub context: Option<u32>,
+    /// For a new server on a Mac: `larch serve --adaptive`, so your other apps stay fast while the agent works.
+    #[arg(long)]
+    pub adaptive: bool,
     /// Arguments passed to the agent, after `--`.
     #[arg(last = true)]
     pub args: Vec<OsString>,
@@ -61,9 +64,9 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
     let key = env::var("LARCH_API_KEY").ok().filter(|k| !k.is_empty());
     let mut started = None;
     let running = served(opts.port, key.as_deref())?;
-    if running.is_some() && (opts.seats.is_some() || opts.context.is_some()) {
+    if running.is_some() && (opts.seats.is_some() || opts.context.is_some() || opts.adaptive) {
         bail!(
-            "a server is already running on port {}: stop it or use another port to change seats or context",
+            "a server is already running on port {}: stop it or use another port to change seats, context or adaptive mode",
             opts.port
         );
     }
@@ -92,7 +95,7 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
             opts.port
         ),
         (None, Some(model)) => {
-            started = Some(start(model, opts.port, opts.seats, opts.context, err)?);
+            started = Some(start(model, &opts, err)?);
             served(opts.port, key.as_deref())?
                 .context("larch serve started but its /v1/models lists no model")?
         }
@@ -200,22 +203,19 @@ fn served(port: u16, key: Option<&str>) -> Result<Option<(String, u32)>> {
     }
 }
 
-fn server_command(
-    exe: &Path,
-    model: &Path,
-    port: u16,
-    seats: Option<u32>,
-    context: Option<u32>,
-) -> Command {
+fn server_command(exe: &Path, model: &Path, opts: &Options) -> Command {
     let mut cmd = Command::new(exe);
     cmd.arg("serve")
         .arg("-m")
         .arg(model)
-        .args(["--port", &port.to_string()]);
-    if let Some(seats) = seats {
+        .args(["--port", &opts.port.to_string()]);
+    if opts.adaptive {
+        cmd.arg("--adaptive");
+    }
+    if let Some(seats) = opts.seats {
         cmd.args(["--seats", &seats.to_string()]);
     }
-    if let Some(context) = context {
+    if let Some(context) = opts.context {
         cmd.arg("--set")
             .arg(format!("max_context={context}"))
             .arg("--fit-context");
@@ -228,11 +228,10 @@ fn server_command(
 /// returned listener is its guard: the server exits once the listener is gone.
 fn start(
     model: &Path,
-    port: u16,
-    seats: Option<u32>,
-    context: Option<u32>,
+    opts: &Options,
     err: &mut impl Write,
 ) -> Result<(TcpListener, std::process::Child)> {
+    let port = opts.port;
     let guard = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     writeln!(
         err,
@@ -245,7 +244,7 @@ fn start(
     fs::create_dir_all(&logs)?;
     let log_path = logs.join(format!("serve-{port}.log"));
     let log = File::create(&log_path).with_context(|| log_path.display().to_string())?;
-    let mut serve = server_command(&env::current_exe()?, model, port, seats, context);
+    let mut serve = server_command(&env::current_exe()?, model, opts);
     serve
         .env(ADDR_VAR, guard.local_addr()?.to_string())
         .stdin(Stdio::null())
@@ -406,26 +405,24 @@ mod tests {
 
     #[test]
     fn server_commands_leave_default_seats_to_serve_and_pass_explicit_overrides() {
-        let command = |seats, context| {
-            server_command(
-                Path::new("larch"),
-                Path::new("model.gguf"),
-                8080,
+        let command = |seats, context, adaptive| {
+            let opts = Options {
+                agent: "claude".into(),
+                model: None,
+                port: 8080,
                 seats,
                 context,
-            )
+                adaptive,
+                args: Vec::new(),
+            };
+            server_command(Path::new("larch"), Path::new("model.gguf"), &opts)
         };
         for context in [None, Some(8_192), Some(32_768), Some(262_144)] {
-            let cmd = command(None, context);
-            assert!(!cmd.get_args().any(|a| a == "--seats"));
+            let cmd = command(None, context, false);
+            assert!(!cmd.get_args().any(|a| a == "--seats" || a == "--adaptive"));
         }
-        let cmd = server_command(
-            Path::new("larch"),
-            Path::new("model.gguf"),
-            8080,
-            Some(1),
-            Some(262_144),
-        );
+        assert!((command(None, None, true).get_args()).any(|a| a == "--adaptive"));
+        let cmd = command(Some(1), Some(262_144), false);
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
         assert_eq!(
             args,

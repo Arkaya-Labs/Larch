@@ -601,6 +601,10 @@ impl std::fmt::Display for Documents {
             }
             Documents::Ready => f.write_str("Ready"),
             Documents::FitsSlower { .. } => f.write_str("Ready; other chats may be slower"),
+            // A text file has no pages to count.
+            Documents::FitsUpTo { pages: 0 } => {
+                f.write_str("Too long to read whole here, read by section")
+            }
             Documents::FitsUpTo { pages } => write!(f, "Fits up to {pages} pages on this computer"),
             Documents::Answered { ttft_ms, .. } => {
                 write!(f, "First word in {:.1} s", ttft_ms / 1e3)
@@ -1341,6 +1345,8 @@ mod tests {
         assert_eq!(chip(120, 120, 120), "Ready");
         let fits = Documents::FitsUpTo { pages: 80 }.to_string();
         assert_eq!(fits, "Fits up to 80 pages on this computer");
+        let text = Documents::FitsUpTo { pages: 0 }.to_string();
+        assert_eq!(text, "Too long to read whole here, read by section");
         let room = |secs| Documents::MakingRoom { secs }.to_string();
         assert_eq!(room(0), "Making room for the document");
         assert_eq!(room(7), "Making room for the document (about 7 s)");

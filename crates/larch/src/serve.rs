@@ -57,6 +57,7 @@ use serde_json::{Value, json};
 use crate::{
     EngineError, Finish, GenParams, Larch, LoadOptions, Prompt, Session, SessionOptions, TextEvent,
     TextStream, Usage,
+    adaptive::Follower,
     api::{Grammar, GrammarError, IMAGE_MARK, invalid, json_schema_regex},
     bench,
     toolcall::{self, Family, Mode},
@@ -154,6 +155,13 @@ pub struct Options {
     /// Startup knob assignment, repeatable.
     #[arg(long = "set")]
     pub set: Vec<String>,
+    /// Adaptive mode, on a Mac only for now: hold Larch's memory to what the other apps on this machine leave, as they
+    /// are when the model loads, so switching to them stays quick. It answers one chat at once
+    /// unless `--seats` says otherwise, grows the context to at most 32,768 tokens, and on a Mac
+    /// keeps part of an MoE's experts on the SSD where they do not all fit, at the cost of speed.
+    /// It follows them, as the app does, until `POST /api/memory-plan` asks for another plan. Off by default.
+    #[arg(long)]
+    pub adaptive: bool,
 }
 
 /// The `max_batch_seqs` serve sets, None where it leaves the knob to `--set` or its default:
@@ -317,7 +325,18 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     let template = gguf.get("tokenizer.chat_template").and_then(|t| t.as_str());
     let xml = template.is_some_and(toolcall::xml_body);
     let qwen4 = ModelConfig::from_gguf(&gguf).is_ok_and(|c| c.arch == Arch::Qwen4);
+    let arch = gguf.get("general.architecture").and_then(|a| a.as_str());
+    let experts = arch.is_some_and(|a| gguf.get(&format!("{a}.expert_count")).is_some());
     drop(gguf);
+    // Read from while it answers, a slow disk would hold every answer up (`crate::slow_disk`).
+    let adaptive = opts.adaptive && !(experts && crate::slow_disk(&model));
+    if opts.adaptive && !adaptive {
+        writeln!(
+            err,
+            "larch: WARNING: {} is on a disk too slow to run it with less memory: --adaptive is off",
+            model.display()
+        )?;
+    }
     let mut load = LoadOptions::new(model, device);
     load.mmproj = opts.mmproj;
     load.on_fault = larch_engine::OnFault::Exit;
@@ -383,7 +402,11 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     }
     let seats_set = (load.knob_overrides.iter()).any(|(k, _)| *k == knob_id::MAX_BATCH_SEQS);
     let env_off = env::var("LARCH_SERVE_SEATS").is_ok_and(|v| v == "0");
-    let long_context = manual.is_some_and(|(_, n)| n > SERVE_CONTEXT);
+    // Adaptive mode's pool holds only what its seats fill, so it defaults to one, as a long context.
+    let long_context = adaptive || manual.is_some_and(|(_, n)| n > SERVE_CONTEXT);
+    if adaptive {
+        load.adaptive = Some(larch_engine::MemoryPlan::Behind);
+    }
     if let Some(n) = serve_seats(
         opts.seats,
         seats_set,
@@ -430,7 +453,11 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
         "serving {name} on http://{}/v1 with a {actual}-token context (--set max_context changes it)",
         listener.local_addr()?
     )?;
+    let follower = (adaptive.then(|| Follower::start(larch.clone())))
+        .transpose()
+        .context("starting adaptive mode")?;
     let server = Server {
+        follower,
         xml,
         tool_grammar: opts.tool_grammar,
         thinking: opts.thinking.as_deref().map(|t| t == "on"),
@@ -488,6 +515,8 @@ struct Server {
     /// Start time in seconds: `created` in responses, and in ids so they differ across restarts.
     started: u64,
     watch: Mutex<Watch>,
+    /// `--adaptive`: sizes the model as the other apps need more or less memory.
+    follower: Option<Arc<Follower>>,
     /// The conversations whose KV (and a hybrid model's state) the engine keeps between requests.
     convs: Mutex<Convs>,
 }
@@ -523,6 +552,7 @@ impl Server {
             thinking: None,
             started,
             watch,
+            follower: None,
             convs: Mutex::default(),
         }
     }
@@ -1172,6 +1202,7 @@ fn handle(server: &Server, conn: TcpStream) -> io::Result<()> {
             respond(&mut out, 200, &models(server)["data"][0]).map_err(Fail::Io)
         }
         ("GET", "/api/status") => respond(&mut out, 200, &server.status()).map_err(Fail::Io),
+        ("POST", "/api/memory-plan") => memory_plan(server, &body, &mut out),
         ("POST", "/chat/completions") => chat(server, &body, &conn, &mut out),
         ("POST", "/completions") => completions(server, &body, &conn, &mut out),
         ("POST", "/messages") => messages(server, &body, &conn, &mut out),
@@ -1191,9 +1222,52 @@ fn handle(server: &Server, conn: TcpStream) -> io::Result<()> {
 
 fn health(server: &Server, out: &mut impl Write) -> io::Result<()> {
     let state = server.larch.health().state;
-    let up = matches!(state, HealthState::Ready | HealthState::Degraded);
-    let status = format!("{state:?}").to_ascii_lowercase();
+    // A plan switch takes requests all along: they wait for it, seconds at most.
+    let switching =
+        server.larch.switching() && matches!(state, HealthState::Draining | HealthState::Loading);
+    let up = switching || matches!(state, HealthState::Ready | HealthState::Degraded);
+    let status = match switching {
+        true => "switching".to_owned(),
+        false => format!("{state:?}").to_ascii_lowercase(),
+    };
     respond(out, if up { 200 } else { 503 }, &json!({"status": status}))
+}
+
+/// Adaptive mode's switch (`{"plan": "front" | "behind" | "off"}`), which an app sends as Larch
+/// needs more or less memory: a reload under the plan's budget as it is now, which carries the
+/// answers under way. It answers when the plan serves, with the reload's time.
+fn memory_plan(server: &Server, raw: &[u8], out: &mut impl Write) -> Result<(), Fail> {
+    #[derive(Deserialize)]
+    struct PlanIn {
+        plan: String,
+    }
+    let plan = match body::<PlanIn>(raw)?.plan.as_str() {
+        "front" => Some(larch_engine::MemoryPlan::Front),
+        "behind" => Some(larch_engine::MemoryPlan::Behind),
+        "off" => None,
+        other => return Err(bad(format!("plan {other:?} is not front, behind or off"))),
+    };
+    let began = Instant::now();
+    let switched = server.larch.set_memory_plan(plan);
+    if let Some(f) = &server.follower {
+        f.asked();
+    }
+    switched.map_err(|e| match e {
+        EngineError::Cancelled => Fail::Status(409, "a newer memory plan replaced this one".into()),
+        e => e.into(),
+    })?;
+    let ms = began.elapsed().as_millis() as u64;
+    // As /api/status names them: the plan that runs, and the one asked for.
+    let now = server.larch.memory_plan();
+    let (runs, asked) = (
+        now.running.plan.map(|p| p.name()),
+        now.asked.map(|p| p.name()),
+    );
+    Ok(respond(
+        out,
+        200,
+        &json!({"plan": runs, "asked": asked, "reload_ms": ms}),
+    )?)
 }
 
 fn models(server: &Server) -> Value {
@@ -1271,7 +1345,12 @@ impl Server {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .started;
-        let cache = self.larch.prefix_cache_stats();
+        let memory = self.larch.memory_plan();
+        // The engine answers these between steps, so a switch would hold the status until its end.
+        let cache = match memory.switching {
+            true => None,
+            false => self.larch.prefix_cache_stats(),
+        };
         json!({
             "edition": "open source",
             "version": crate::VERSION,
@@ -1288,6 +1367,13 @@ impl Server {
                 "weights_bytes": d.weights_bytes, "backend": format!("{:?}", d.backend()),
                 "device": d.device_name.as_str(), "peak_gbps": d.peak_gbps.get(),
                 "kv_blocks": d.kv_pool_blocks, "max_seqs": d.fit_max_seqs,
+            },
+            "memory_plan": {
+                "plan": memory.running.plan.map(|p| p.name()),
+                "asked": memory.asked.map(|p| p.name()),
+                "budget_bytes": memory.running.budget, "store_share": memory.running.store_share,
+                "switching": memory.switching, "switched_at_ms": memory.switched_at_ms,
+                "switch_ms": memory.switch_ms,
             },
             "load": watch.engine.map(|e| json!({
                 "running": e.n_running, "waiting": e.n_waiting, "parked": e.n_parked,
@@ -3418,7 +3504,12 @@ mod tests {
 
         /// Serves `larch` (a loaded model) as `larch serve` does.
         fn serving(larch: Larch, tokenizer: Tokenizer) -> Self {
-            let server = Server::new(larch, "tiny".into(), None, None);
+            Self::serving_as(larch, tokenizer, |_| {})
+        }
+
+        fn serving_as(larch: Larch, tokenizer: Tokenizer, set: impl FnOnce(&mut Server)) -> Self {
+            let mut server = Server::new(larch, "tiny".into(), None, None);
+            set(&mut server);
             let server: &'static Server = Box::leak(Box::new(server));
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
@@ -3976,6 +4067,16 @@ mod tests {
         assert_eq!(f.call("GET", "/api/status", "", "").0, 401);
         assert_eq!(f.call("GET", "/api/status", key, "").0, 200);
         assert_eq!(f.call("GET", "/nope", key, "").0, 404);
+        // Adaptive mode's switch is the server's like the rest, and takes only its three plans.
+        let plan = |p: &str| format!(r#"{{"plan": "{p}"}}"#);
+        assert_eq!(
+            f.call("POST", "/api/memory-plan", "", &plan("front")).0,
+            401
+        );
+        assert_eq!(
+            f.call("POST", "/api/memory-plan", key, &plan("sideways")).0,
+            400
+        );
         for refused in [
             json!({"messages": [{"role": "user", "content": "hi"}], "n": 2}),
             json!({"messages": [{"role": "user", "content": "hi"}], "logprobs": true}),
@@ -5466,6 +5567,64 @@ mod tests {
             cfg!(target_os = "macos"),
             "{e}"
         );
+    }
+
+    /// `/api/status` names adaptive mode's plan, budget and last switch, and answers during a
+    /// switch without waiting for the engine. (The CPU machine's own memory decides whether the
+    /// plan fits, so the plan it runs is one of the two outcomes.)
+    #[test]
+    fn the_status_reports_the_memory_plan() {
+        let (larch, tokenizer) = tiny_model(larch_model::Arch::Llama);
+        let f = Fixture::serving(larch, tokenizer);
+        let status = || json(&f.call("GET", "/api/status", "", "").1);
+        assert_eq!(
+            status()["memory_plan"],
+            json!({"plan": null, "asked": null, "budget_bytes": null, "store_share": null,
+                "switching": false, "switched_at_ms": null, "switch_ms": null})
+        );
+        let (code, body) = f.post("/api/memory-plan", &json!({"plan": "front"}));
+        assert_eq!((code, &json(&body)["plan"]), (200, &json!("front")));
+        let m = status()["memory_plan"].clone();
+        assert_eq!(m["asked"], "front");
+        assert!(m["plan"] == "front" || m["plan"].is_null(), "{m}");
+        assert!(m["plan"] == "front" || m["budget_bytes"].is_null(), "{m}");
+        assert!(m["switched_at_ms"].as_u64().unwrap() > 0 && m["switch_ms"].is_u64());
+        let switching = &f.server.larch.runtime.switching;
+        switching.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(status()["memory_plan"]["switching"], true);
+        switching.fetch_sub(1, Ordering::AcqRel);
+        f.post("/api/memory-plan", &json!({"plan": "off"}));
+        let m = status()["memory_plan"].clone();
+        assert_eq!((&m["plan"], &m["asked"]), (&Value::Null, &Value::Null));
+        assert_eq!(m["budget_bytes"], Value::Null);
+    }
+
+    /// `--adaptive` follows the other apps under the behind plan alone: another plan asked for stays, though
+    /// the follower looks twice a second, and the behind plan has it follow again.
+    #[test]
+    fn a_plan_asked_for_is_left_alone() {
+        use crate::adaptive::Host;
+        let (larch, tokenizer) = tiny_model(larch_model::Arch::Llama);
+        let follower = Follower::start(larch.clone()).unwrap();
+        let f = Fixture::serving_as(larch, tokenizer, |s| s.follower = Some(follower.clone()));
+        let asked =
+            || json(&f.call("GET", "/api/status", "", "").1)["memory_plan"]["asked"].clone();
+        for (plan, follows) in [
+            ("behind", true),
+            ("front", false),
+            ("off", false),
+            ("behind", true),
+        ] {
+            assert_eq!(f.post("/api/memory-plan", &json!({"plan": plan})).0, 200);
+            assert_eq!(follower.look().is_some(), follows, "{plan}");
+            thread::sleep(Duration::from_millis(700));
+            let want = if plan == "off" {
+                Value::Null
+            } else {
+                plan.into()
+            };
+            assert_eq!(asked(), want, "{plan}");
+        }
     }
 
     #[test]

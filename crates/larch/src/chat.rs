@@ -489,6 +489,30 @@ impl Transcript {
         Ok((transcript, latest))
     }
 
+    /// Every message the transcript at `path` took, the exchanges dropped for room too, in one part
+    /// more than it has resets. It takes no lock: a journal only grows, and an unfinished last line
+    /// is left out.
+    // shortcut: Windows refuses to read a file that an open transcript has locked; keep the parts
+    // with the open transcript when a chat has to be read there while it is open.
+    pub fn parts(path: &Path) -> Result<Vec<Vec<ChatMessage>>> {
+        let bytes = std::fs::read(path)?;
+        let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let mut parts = vec![Vec::new()];
+        for line in bytes[..end].split_inclusive(|&b| b == b'\n') {
+            let messages = match Line::parse(&line[..line.len() - 1])? {
+                Line::Header(header) => header.history,
+                Line::Turn(turn) => {
+                    if turn.terminal == Terminal::Reset {
+                        parts.push(Vec::new());
+                    }
+                    turn.exchange.unwrap_or_default()
+                }
+            };
+            parts.last_mut().expect("one part").extend(messages);
+        }
+        Ok(parts)
+    }
+
     /// Writes and syncs one turn: `exchange` is the prompt or tool result and its delivered answer
     /// (None for a failed turn), after removing the `dropped_exchanges` oldest exchanges. A turn
     /// that would not replay onto the journal is refused unwritten.

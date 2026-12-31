@@ -45,6 +45,11 @@ Larch picks one of three ways to read a set of documents, based on its size and 
 You don't choose. If a first read would take too long on your hardware, Larch stops it, says so in
 the chat, and reads the set by section instead.
 
+On a Mac, [adaptive mode](app.md#memory-beside-your-other-apps) leaves less memory for this. A set of up
+to about 14,000 tokens (some 20 pages) is usually still read whole, less where memory is very short. A
+longer one is read by section when your other apps need the memory, and always with a model that is too
+large to fit beside them. With adaptive mode off, Larch can read longer sets whole, in a new chat.
+
 ## After a restart
 
 With **Settings > Keep documents ready after restart** on (the default), Larch saves what it read

@@ -673,14 +673,11 @@ impl LarchPlanner {
                 }
             }
         }
+        let (context_tokens, params) =
+            super::driver::window_now(&self.larch, self.context_tokens, &self.params);
         let tools: Vec<String> = by_grant.values().flatten().cloned().collect();
         let system = &execution_system(&self.allowed_kinds, self.max_nodes, &tools, &writes);
-        let params = constrained(
-            self.params.clone(),
-            &self.allowed_kinds,
-            self.max_nodes,
-            &writes,
-        )?;
+        let params = constrained(params, &self.allowed_kinds, self.max_nodes, &writes)?;
         let kinds = serde_json::to_string(&self.allowed_kinds).map_err(|e| e.to_string())?;
         let packet = super::context::ContextPacket::fit_for_session(
             &self.larch,
@@ -688,7 +685,7 @@ impl LarchPlanner {
             system,
             std::slice::from_ref(&kinds),
             &[],
-            self.context_tokens,
+            context_tokens,
             &params,
         )?;
         if packet.artifacts.len() != 1 {
@@ -723,7 +720,7 @@ impl LarchPlanner {
             actor.dispatch_budgeted_once(
                 run_id.into(),
                 start,
-                self.context_tokens as u64,
+                context_tokens as u64,
                 self.capacity,
             )?
         } else {
@@ -760,13 +757,13 @@ impl LarchPlanner {
         });
         let answer = match self
             .seats
-            .acquire(run_id, self.context_tokens as u64, &local_stop)
+            .acquire(run_id, context_tokens as u64, &local_stop)
         {
             Err(e) => Err(format!("model seat unavailable: {e}")),
             Ok(seat) => match session.send_reserved(
                 &packet.render(),
                 params.clone(),
-                self.context_tokens as u64,
+                context_tokens as u64,
                 &local_stop,
             ) {
                 Err(e) => Err(e.to_string()),
