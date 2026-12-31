@@ -29,8 +29,10 @@ use serde_json::{Value, json};
 
 use crate::{
     meta_analysis::{
-        extract::Row,
-        gaps, report,
+        extract::{Problem, Row},
+        gaps,
+        protocol::{self, Rules},
+        report,
         run::{self, Extracted, Options, Paper},
     },
     parse::Family,
@@ -57,9 +59,10 @@ and the outcomes to extract, such as \"Biostimulant vs untreated control: harves
 pub const OUT: &str = "meta-analysis";
 
 /// Where the run for `question` over `folder` keeps its files: `<data_dir>/meta-analysis/
-/// <folder name>-<hash of the folder's path and the question>`, so the same ask finds its audit
-/// again and goes on from it.
-pub fn out_dir(data_dir: &Path, folder: &Path, question: &str) -> PathBuf {
+/// <folder name>-<hash of the folder's path, the question and the rules>`, so the same ask finds
+/// its audit again and goes on from it, and changed rules read every paper again. A run with no
+/// rule set is keyed as before the rules, so its earlier runs are still found.
+pub fn out_dir(data_dir: &Path, folder: &Path, question: &str, rules: Option<&Rules>) -> PathBuf {
     let name: String = (folder.file_name())
         .map_or_else(|| "papers".into(), |n| n.to_string_lossy().into_owned())
         .chars()
@@ -69,7 +72,11 @@ pub fn out_dir(data_dir: &Path, folder: &Path, question: &str) -> PathBuf {
         })
         .take(40)
         .collect();
-    let key = format!("{}\n{}", folder.display(), question.trim());
+    let mut key = format!("{}\n{}", folder.display(), question.trim());
+    if let Some(r) = rules.filter(|r| !r.is_empty()) {
+        key.push_str("\nrules\n");
+        key.push_str(&r.lines());
+    }
     let hash = larch::bench::sha256(key.as_bytes());
     let short: String = hash[..6].iter().map(|b| format!("{b:02x}")).collect();
     data_dir.join(OUT).join(format!("{name}-{short}"))
@@ -164,7 +171,15 @@ pub struct Outcome {
     pub markdown: String,
 }
 
-/// The papers in `folder`: its .pdf, .txt and .md files, by name, not those of its subfolders.
+/// The review's rules file the chat writes into the papers folder (`ask`), which a scientist may
+/// edit; never read as a paper.
+pub const PROTOCOL_FILE: &str = "protocol.md";
+
+/// Files in a papers folder that are not papers: the rules, and a folder's own notes.
+const NOT_PAPERS: [&str; 2] = [PROTOCOL_FILE, "readme.md"];
+
+/// The papers in `folder`: its .pdf, .txt and .md files, by name, not those of its subfolders,
+/// and not its rules or readme (`NOT_PAPERS`).
 pub fn papers_in(folder: &Path) -> Result<Vec<PathBuf>, ToolError> {
     let entries =
         fs::read_dir(folder).map_err(|e| ToolError::Io(folder.display().to_string(), e))?;
@@ -178,6 +193,10 @@ pub fn papers_in(folder: &Path) -> Result<Vec<PathBuf>, ToolError> {
                 .and_then(|e| e.to_str())
                 .map(str::to_lowercase);
             matches!(ext.as_deref(), Some("pdf" | "txt" | "md"))
+        })
+        .filter(|p| {
+            let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+            !name.is_some_and(|n| NOT_PAPERS.contains(&n.as_str()))
         })
         .collect();
     files.sort();
@@ -199,13 +218,15 @@ fn earlier(audit: &Path, question: &str) -> Vec<Line> {
 impl Review {
     /// Reads every paper in `folder` for `question` on `larch` and writes `<folder>/meta-analysis`.
     /// A paper an earlier run read for the same question, and that has not changed, is taken from
-    /// its audit. `stop` ends the run between turns; what it read stays in the audit.
+    /// its audit. `stop` ends the run between turns; what it read stays in the audit. `rules` are
+    /// the review's (`protocol`), with `from` saying where they came from for the report; `None`
+    /// reads every paper as before the rules, and the report says Larch decided each one.
     pub fn run(
         &self,
         larch: &Larch,
         workers: &Workers,
         ctx: &ToolCtx,
-        (folder, question): (&Path, &str),
+        (folder, question, rules, from): (&Path, &str, Option<&Rules>, &str),
         stop: &AtomicBool,
         progress: &mut dyn FnMut(&str),
     ) -> Result<Outcome, ToolError> {
@@ -222,7 +243,11 @@ impl Review {
         }
         let d = larch.deployment();
         context_fits(d.ctx_max)?;
-        let out = out_dir(&ctx.data_dir, folder, question);
+        let out = out_dir(&ctx.data_dir, folder, question, rules);
+        let section = match rules {
+            Some(r) if !r.is_empty() => r.report_section(from),
+            _ => protocol::report_section_none(),
+        };
         fs::create_dir_all(&out).map_err(|e| ToolError::Io(out.display().to_string(), e))?;
         // What ran it, for a person comparing runs: the audit's lines give each paper's seconds
         // and tokens.
@@ -240,6 +265,7 @@ impl Review {
             "ctx_max": d.ctx_max,
             "device": d.device_name.as_str(),
             "larch_agent": env!("CARGO_PKG_VERSION"),
+            "rules": rules.map(Rules::lines).unwrap_or_default(),
         });
         let runs = out.join("runs.jsonl");
         (fs::OpenOptions::new().create(true).append(true).open(&runs))
@@ -263,7 +289,10 @@ impl Review {
                 break;
             }
             let paper = match Paper::read(&ctx.data_dir, file, i, question, false, stop) {
-                Ok(p) => p,
+                Ok(mut p) => {
+                    p.rules = rules.cloned();
+                    p
+                }
                 Err(e) => {
                     let name = file.file_name().map_or_else(
                         || file.display().to_string(),
@@ -391,11 +420,16 @@ impl Review {
                 let extra = extra.as_ref().map(|(t, e)| (t.as_str(), e));
                 gaps::finish(&paper, &mut x, &tables, &found, extra);
             }
+            for (row, problems) in x.rows.iter_mut().zip(&mut x.problems) {
+                if protocol::bare_spread_as_sd(rules, row) {
+                    problems.push(Problem::SpreadTakenAsSd);
+                }
+            }
             done.push(x);
             // What is read so far, so a long run shows its rows before it ends.
-            write(&out, question, &done, &skipped)?;
+            write(&out, (question, &section), &done, &skipped)?;
         }
-        let markdown = write(&out, question, &done, &skipped)?;
+        let markdown = write(&out, (question, &section), &done, &skipped)?;
         Ok(Outcome {
             out,
             papers: done.len(),
@@ -451,11 +485,14 @@ fn reading_of(paper: &Paper, r: &Reading) -> Extracted {
 /// Writes report.md and rows.csv for `done` into `out`, and returns the report.
 fn write(
     out: &Path,
-    question: &str,
+    (question, rules): (&str, &str),
     done: &[Extracted],
     skipped: &[(String, String)],
 ) -> Result<String, ToolError> {
     let mut markdown = report::markdown(question, done);
+    // The rules go after the head lines, which the chat's summary shows, before the papers.
+    let at = markdown.find("\n## ").map_or(markdown.len(), |i| i + 1);
+    markdown.insert_str(at, rules);
     if !skipped.is_empty() {
         markdown.push_str("## Papers not read\n\n");
         for (name, why) in skipped {
@@ -492,7 +529,9 @@ impl crate::tool::Tool for MetaTool {
                 "properties": {
                     "question": {"type": "string", "description": QUESTION},
                     "folder": {"type": "string",
-                               "description": "The folder of papers; the first allowed one if left out"}
+                               "description": "The folder of papers; the first allowed one if left out"},
+                    "protocol": {"type": "string",
+                                 "description": "The review's rules file, as the chat wrote it; \"\" for none; LARCH_META_PROTOCOL's if left out"}
                 },
                 "required": ["question"],
                 "additionalProperties": false
@@ -528,11 +567,27 @@ impl crate::tool::Tool for MetaTool {
                 let _ = p.send(line.to_owned());
             }
         };
+        // The chat's rules file, or none when the person skipped the questions; a run not from the
+        // chat keeps `LARCH_META_PROTOCOL`'s, as before.
+        let (rules, from) = match args["protocol"].as_str() {
+            Some("") => (None, String::new()),
+            Some(path) => {
+                let path = crate::tool::plain(ctx.resolve(path, false)?);
+                let text = fs::read_to_string(&path)
+                    .map_err(|e| ToolError::Io(path.display().to_string(), e))?;
+                let rules = Rules::parse(&text).map_err(ToolError::Invalid)?;
+                (Some(rules), path.display().to_string())
+            }
+            None => match protocol::rules() {
+                Ok(r) => (r.clone(), "LARCH_META_PROTOCOL".to_owned()),
+                Err(e) => return Err(ToolError::Invalid(e.clone())),
+            },
+        };
         let o = review.run(
             larch,
             workers,
             ctx,
-            (&folder, question),
+            (&folder, question, rules.as_ref(), &from),
             &self.stop,
             &mut tell,
         )?;
@@ -569,6 +624,214 @@ fn summary(o: &Outcome) -> String {
         o.out.display()
     ));
     out
+}
+
+/// Where the chat keeps the person's last answers, inside the data folder: they answer once, and
+/// each later review starts from them (NJ, 31 Dec).
+const SAVED: &str = "rules.md";
+
+/// A `/meta-analysis` the chat asked the rules for and waits on, as `asked/<chat>.json` in the
+/// run folder keeps it, so the reply finds its question and folder again, also after the chat
+/// is opened again.
+#[derive(Debug, Deserialize, Serialize)]
+struct Asked {
+    question: String,
+    folder: PathBuf,
+    /// The rules file shown: the folder's protocol.md, or a copy in the data folder when the
+    /// folder cannot be written.
+    protocol: PathBuf,
+}
+
+/// What the chat does with a `/meta-analysis` or the reply to its rules.
+#[derive(Debug, PartialEq)]
+pub enum Next {
+    /// Answer with this text, and wait for the person.
+    Say(String),
+    /// Call the tool with these arguments.
+    Run(Value),
+}
+
+fn asked_path(data_dir: &Path, chat: &str) -> PathBuf {
+    let hash = larch::bench::sha256(chat.as_bytes());
+    let short: String = hash[..8].iter().map(|b| format!("{b:02x}")).collect();
+    data_dir
+        .join(OUT)
+        .join("asked")
+        .join(format!("{short}.json"))
+}
+
+/// The first step of `/meta-analysis question` over `folder`: the rules to start from, shown for
+/// one yes. They are the folder's protocol.md if it has one (a scientist's own, or a run's
+/// before); else the person's saved answers from their last review, written there; else every
+/// rule at "default", written there with its question. A protocol.md that cannot be read is
+/// named with why, and nothing waits.
+pub fn ask(data_dir: &Path, chat: &str, folder: &Path, question: &str) -> Next {
+    let in_folder = folder.join(PROTOCOL_FILE);
+    let (rules, said, protocol) = match fs::read_to_string(&in_folder) {
+        Ok(text) => match Rules::parse(&text) {
+            Ok(r) => (
+                r,
+                "These are the rules in protocol.md in the folder.",
+                in_folder,
+            ),
+            Err(e) => {
+                return Next::Say(format!(
+                    "{} cannot be read: {e}. Fix that line (or delete the file to start from the \
+                     questions), then ask again.",
+                    in_folder.display()
+                ));
+            }
+        },
+        Err(_) => {
+            let saved = fs::read_to_string(data_dir.join(OUT).join(SAVED))
+                .ok()
+                .and_then(|t| Rules::parse(&t).ok());
+            let (rules, said) = match saved {
+                Some(r) => (r, "These are your answers from your last review."),
+                None => (
+                    Rules::default(),
+                    "Answer the questions, or leave one at default to let Larch decide it, paper \
+                     by paper.",
+                ),
+            };
+            let text = rules.file(question);
+            let protocol = match fs::write(&in_folder, &text) {
+                Ok(()) => in_folder,
+                Err(_) => {
+                    // A folder Larch may not write to: the rules go beside the chat's wait.
+                    let copy = asked_path(data_dir, chat).with_extension("md");
+                    match (copy.parent().map(fs::create_dir_all))
+                        .unwrap_or(Ok(()))
+                        .and_then(|()| fs::write(&copy, &text))
+                    {
+                        Ok(()) => copy,
+                        Err(e) => {
+                            return Next::Say(format!(
+                                "The rules could not be written ({}: {e}).",
+                                copy.display()
+                            ));
+                        }
+                    }
+                }
+            };
+            (rules, said, protocol)
+        }
+    };
+    let asked = Asked {
+        question: question.trim().into(),
+        folder: folder.into(),
+        protocol,
+    };
+    match wait(data_dir, chat, &asked) {
+        Ok(()) => Next::Say(shown(&rules, said, &asked.protocol)),
+        Err(e) => Next::Say(format!(
+            "The question could not be kept for your reply: {e}."
+        )),
+    }
+}
+
+/// Keeps `asked` for the chat's next message.
+fn wait(data_dir: &Path, chat: &str, asked: &Asked) -> std::io::Result<()> {
+    let path = asked_path(data_dir, chat);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(
+        &path,
+        serde_json::to_string(asked).map_err(std::io::Error::other)?,
+    )
+}
+
+/// The chat's message with the rules: what they are for, each question with its answer, where the
+/// file is, and the three replies it takes.
+fn shown(rules: &Rules, said: &str, protocol: &Path) -> String {
+    format!(
+        "Before Larch reads the papers, set your review's rules (its protocol): they decide which \
+         of the values a paper prints go into your table. {said}\n\n{}\nThey are in {}, which \
+         you can edit instead of replying.\n\nReply **yes** to start with these rules. To change \
+         one, reply with its line, such as `Form: final value` or `Count: replicates per \
+         treatment` (one per line; `default` gives it back to Larch). Reply **skip** to let Larch \
+         decide every rule itself, paper by paper; the report then says what it took.",
+        rules.shown(),
+        protocol.display()
+    )
+}
+
+/// The chat's next step for `user`'s message when a `/meta-analysis` waits on its rules: "yes"
+/// runs with the file's rules (read again, as the scientist may have edited it) and saves them as
+/// the person's answers; "skip" runs with none; lines of rules change the file and show it again.
+/// `None` when nothing waits, or the message is none of these: the wait ends, and the message is
+/// the chat's as usual.
+pub fn answer(data_dir: &Path, chat: &str, user: &str) -> Option<Next> {
+    let path = asked_path(data_dir, chat);
+    let asked: Asked = serde_json::from_str(&fs::read_to_string(&path).ok()?).ok()?;
+    let said = user.trim();
+    let first = (said.split_whitespace().next())
+        .unwrap_or_default()
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase();
+    let short = said.split_whitespace().count() <= 4;
+    let done = || {
+        let _ = fs::remove_file(&path);
+    };
+    let run = |protocol: String| {
+        Next::Run(json!({
+            "question": asked.question,
+            "folder": asked.folder.display().to_string(),
+            "protocol": protocol,
+        }))
+    };
+    if short
+        && matches!(
+            first.as_str(),
+            "yes" | "y" | "ok" | "okay" | "go" | "run" | "start"
+        )
+    {
+        let text = match fs::read_to_string(&asked.protocol) {
+            Ok(t) => t,
+            Err(e) => {
+                return Some(Next::Say(format!(
+                    "{} cannot be read ({e}). Ask /meta-analysis again to write it anew.",
+                    asked.protocol.display()
+                )));
+            }
+        };
+        return Some(match Rules::parse(&text) {
+            Err(e) => Next::Say(format!(
+                "{} cannot be read: {e}. Fix that line, then reply yes again.",
+                asked.protocol.display()
+            )),
+            Ok(rules) => {
+                // The person's answers, for their next review; a run goes on without them saved.
+                let saved = data_dir.join(OUT).join(SAVED);
+                let _ = fs::write(&saved, rules.file(""));
+                done();
+                run(asked.protocol.display().to_string())
+            }
+        });
+    }
+    if short && first == "skip" {
+        done();
+        return Some(run(String::new()));
+    }
+    if Rules::is_changes(said) {
+        let now = fs::read_to_string(&asked.protocol)
+            .ok()
+            .and_then(|t| Rules::parse(&t).ok())
+            .unwrap_or_default();
+        return Some(match now.changed(said) {
+            Err(e) => Next::Say(format!("{e}. Reply with the line again, or yes or skip.")),
+            Ok(rules) => match fs::write(&asked.protocol, rules.file(&asked.question)) {
+                Ok(()) => Next::Say(shown(&rules, "Changed as you said.", &asked.protocol)),
+                Err(e) => Next::Say(format!(
+                    "The rules could not be written ({}: {e}).",
+                    asked.protocol.display()
+                )),
+            },
+        });
+    }
+    done();
+    None
 }
 
 /// Why a model loaded with a context of `ctx_max` cannot run a meta-analysis, if it cannot: under
@@ -610,7 +873,15 @@ mod tests {
     #[test]
     fn a_folder_gives_its_papers_by_name() {
         let dir = tempfile::tempdir().unwrap();
-        for name in ["b.pdf", "a.PDF", "notes.md", "image.png", "c.txt"] {
+        for name in [
+            "b.pdf",
+            "a.PDF",
+            "notes.md",
+            "image.png",
+            "c.txt",
+            "protocol.md",
+            "README.md",
+        ] {
             fs::write(dir.path().join(name), "x").unwrap();
         }
         fs::create_dir(dir.path().join("sub")).unwrap();
@@ -661,17 +932,23 @@ mod tests {
     #[test]
     fn a_run_keeps_its_files_by_folder_and_question() {
         let data = Path::new("/data");
-        let a = out_dir(data, Path::new("/papers/Crop trials"), "yield");
+        let a = out_dir(data, Path::new("/papers/Crop trials"), "yield", None);
         let shown = a.display().to_string();
         assert!(
             shown.starts_with("/data/meta-analysis/Crop-trials-"),
             "{shown}"
         );
-        assert_eq!(
-            a,
-            out_dir(data, Path::new("/papers/Crop trials"), " yield ")
+        let at = |q: &str, r: Option<&Rules>| out_dir(data, Path::new("/papers/Crop trials"), q, r);
+        assert_eq!(a, at(" yield ", None));
+        assert_ne!(a, at("height", None));
+        // Rules read every paper again when they change; none set is as before them.
+        let form = Rules::parse("Form: final value").unwrap();
+        assert_eq!(a, at("yield", Some(&Rules::default())));
+        assert_ne!(a, at("yield", Some(&form)));
+        assert_ne!(
+            at("yield", Some(&form)),
+            at("yield", Some(&Rules::parse("Form: either").unwrap()))
         );
-        assert_ne!(a, out_dir(data, Path::new("/papers/Crop trials"), "height"));
     }
 
     #[test]
@@ -697,5 +974,86 @@ mod tests {
         assert!(s.contains("1 papers could not be read"), "{s}");
         assert!(s.contains("Ask again to go on"), "{s}");
         assert!(s.contains("/papers/meta-analysis/rows.csv"), "{s}");
+    }
+
+    /// The chat writes the questions into the folder for one yes; a changed line shows them again;
+    /// yes runs with the file and saves the answers, which the next review starts from; skip runs
+    /// with none; any other message ends the wait.
+    #[test]
+    fn the_rules_are_asked_once_and_kept() {
+        let data = tempfile::tempdir().unwrap();
+        let papers = tempfile::tempdir().unwrap();
+        let (d, f) = (data.path(), papers.path());
+        let Next::Say(text) = ask(d, "chat1", f, "Kelpak vs control: yield") else {
+            panic!("asks first")
+        };
+        assert!(
+            text.contains("7. Form: Final value or change from baseline?"),
+            "{text}"
+        );
+        assert!(
+            text.contains("default (Larch decides)") && text.contains("**skip**"),
+            "{text}"
+        );
+        let file = fs::read_to_string(f.join(PROTOCOL_FILE)).unwrap();
+        assert!(Rules::parse(&file).unwrap().is_empty(), "{file}");
+        // A change is written to the file and shown again.
+        let Some(Next::Say(text)) = answer(d, "chat1", "Form: final value") else {
+            panic!("a change")
+        };
+        assert!(text.contains("**final value**"), "{text}");
+        assert!(
+            fs::read_to_string(f.join(PROTOCOL_FILE))
+                .unwrap()
+                .contains("Form: final value")
+        );
+        // The scientist edits the file too; yes reads it again.
+        let edited = fs::read_to_string(f.join(PROTOCOL_FILE))
+            .unwrap()
+            .replace("Count: default", "Count: replicates per treatment");
+        fs::write(f.join(PROTOCOL_FILE), edited).unwrap();
+        let protocol = f.join(PROTOCOL_FILE).display().to_string();
+        assert_eq!(
+            answer(d, "chat1", "Yes."),
+            Some(Next::Run(json!({
+                "question": "Kelpak vs control: yield",
+                "folder": f.display().to_string(),
+                "protocol": protocol,
+            })))
+        );
+        // Nothing waits now.
+        assert_eq!(answer(d, "chat1", "yes"), None);
+        // The next review, in another folder, starts from the saved answers.
+        let other = tempfile::tempdir().unwrap();
+        let Next::Say(text) = ask(d, "chat2", other.path(), "q2") else {
+            panic!("asks")
+        };
+        assert!(
+            text.contains("your answers from your last review"),
+            "{text}"
+        );
+        let saved =
+            Rules::parse(&fs::read_to_string(other.path().join(PROTOCOL_FILE)).unwrap()).unwrap();
+        assert_eq!(saved.get("Form"), Some("final value"));
+        assert_eq!(saved.get("Count"), Some("replicates per treatment"));
+        // Skip runs with no rules.
+        let Some(Next::Run(args)) = answer(d, "chat2", "skip") else {
+            panic!("skip runs")
+        };
+        assert_eq!(args["protocol"], "");
+        // Another message ends the wait and is the chat's.
+        let _ = ask(d, "chat3", other.path(), "q3");
+        assert_eq!(answer(d, "chat3", "what does Form mean here?"), None);
+        assert_eq!(answer(d, "chat3", "yes"), None);
+        // A broken protocol.md is named, and nothing waits.
+        fs::write(f.join(PROTOCOL_FILE), "Form: finl value\n").unwrap();
+        let Next::Say(text) = ask(d, "chat4", f, "q") else {
+            panic!()
+        };
+        assert!(
+            text.contains("line 1") && text.contains("cannot be read"),
+            "{text}"
+        );
+        assert_eq!(answer(d, "chat4", "yes"), None);
     }
 }

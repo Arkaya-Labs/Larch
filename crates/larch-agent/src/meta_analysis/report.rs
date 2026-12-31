@@ -24,6 +24,43 @@ pub fn pooled(papers: &[Extracted]) -> Result<Pooled, Invalid> {
     random_effects(&effects, Tau2::Reml, Test::Wald, 0.95)
 }
 
+/// The choices the rows of a paper show Larch made where a question leaves them open: the time
+/// points, the measures and the spreads it took, each once, so a person sees them without reading
+/// every row (NJ, 31 Dec: with no full protocol Larch uses its own judgement and says so).
+fn took(out: &mut String, rows: &[Row]) {
+    fn once(seen: &mut Vec<String>, v: String) {
+        if !v.is_empty() && !seen.contains(&v) {
+            seen.push(v);
+        }
+    }
+    let name = |v: serde_json::Value| v.as_str().unwrap_or_default().to_owned();
+    let (mut times, mut measures, mut spreads) = (Vec::new(), Vec::new(), Vec::new());
+    for r in rows {
+        once(
+            &mut times,
+            r.time_point.as_deref().unwrap_or("").trim().to_owned(),
+        );
+        let m = r.measure.unwrap_or(Measure::Mean);
+        once(
+            &mut measures,
+            serde_json::to_value(m).map(name).unwrap_or_default(),
+        );
+        once(
+            &mut spreads,
+            serde_json::to_value(r.spread_type)
+                .map(name)
+                .unwrap_or_default(),
+        );
+    }
+    let mut parts = Vec::new();
+    if !times.is_empty() {
+        parts.push(format!("time point {}", times.join("; ")));
+    }
+    parts.push(format!("values {}", measures.join(", ")));
+    parts.push(format!("spread {}", spreads.join(", ")));
+    let _ = writeln!(out, "Larch took: {}.\n", cell(&parts.join("; ")));
+}
+
 /// One arm's value as "5.42 ± 0.31 (n 4)", with what the paper does not give left out.
 fn arm(mean: &Option<Cited>, spread: &Option<Cited>, n: &Option<Cited>) -> String {
     let v = |c: &Option<Cited>| c.as_ref().map(|c| c.value.trim().to_owned());
@@ -140,6 +177,7 @@ pub fn markdown(question: &str, papers: &[Extracted]) -> String {
             );
         }
         out.push('\n');
+        took(&mut out, &x.rows);
         let checks: Vec<(usize, &Row, &Vec<Problem>)> = (x.rows.iter().zip(&x.problems))
             .enumerate()
             .filter(|(_, (_, p))| !p.is_empty())

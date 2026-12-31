@@ -819,6 +819,10 @@ pub enum Problem {
         /// The note's words after the marker.
         why: String,
     },
+    /// Soft: the paper prints the row's spreads as a bare "±" that it never names, and the
+    /// review's rules take such a spread as an SD (`protocol` key "Spread: yes"), so the row is
+    /// pooled with it, and a person checks the paper does not mean an SE.
+    SpreadTakenAsSd,
 }
 
 impl Problem {
@@ -839,6 +843,7 @@ impl Problem {
                 | Problem::OtherMeasure { .. }
                 | Problem::OutsideRules { .. }
                 | Problem::Unsure { .. }
+                | Problem::SpreadTakenAsSd
         )
     }
 }
@@ -1102,7 +1107,8 @@ fn line(problem: &Problem) -> Option<String> {
         | Problem::CiLevel { .. }
         | Problem::OtherMeasure { .. }
         | Problem::OutsideRules { .. }
-        | Problem::Unsure { .. } => {
+        | Problem::Unsure { .. }
+        | Problem::SpreadTakenAsSd => {
             return None;
         }
     })
@@ -1290,6 +1296,7 @@ fn key(problem: &Problem) -> (&'static str, Option<&'static str>) {
         Problem::Rule { rule, .. } => ("rule", Some(*rule)),
         Problem::OutsideRules { .. } => ("outside_rules", None),
         Problem::Unsure { .. } => ("unsure", None),
+        Problem::SpreadTakenAsSd => ("spread_taken_as_sd", None),
     }
 }
 
@@ -1392,6 +1399,11 @@ pub fn soft_note(problem: &Problem) -> Option<String> {
         Problem::Unsure { why } => Some(format!(
             "The reading was not sure of a value: {why}. Check it against the paper."
         )),
+        Problem::SpreadTakenAsSd => Some(
+            "The paper prints a bare \u{b1} it does not name; the review's rules take it as an SD: \
+             check the paper does not mean an SE."
+                .into(),
+        ),
         _ => None,
     }
 }
@@ -1444,7 +1456,8 @@ pub fn flag(problem: &Problem) -> String {
         | Problem::CiLevel { .. }
         | Problem::OtherMeasure { .. }
         | Problem::OutsideRules { .. }
-        | Problem::Unsure { .. } => soft_note(problem).unwrap_or_default(),
+        | Problem::Unsure { .. }
+        | Problem::SpreadTakenAsSd => soft_note(problem).unwrap_or_default(),
     }
 }
 

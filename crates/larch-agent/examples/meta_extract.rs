@@ -418,7 +418,8 @@ fn bears_on(problem: &Problem, field: &str) -> bool {
         Problem::SpreadNamed { .. }
         | Problem::SdRatio
         | Problem::CiUnnamed { .. }
-        | Problem::CiLevel { .. } => from.contains(&"spread_type"),
+        | Problem::CiLevel { .. }
+        | Problem::SpreadTakenAsSd => from.contains(&"spread_type"),
         Problem::FoundLate { field: Some(f) } => from.contains(f),
         Problem::PMismatch { .. }
         | Problem::OneReading
