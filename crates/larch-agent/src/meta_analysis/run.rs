@@ -444,6 +444,11 @@ impl Paper {
         stop: &AtomicBool,
     ) -> Result<Paper, String> {
         let mut read = source::text(data_dir, file, stop, None)?;
+        // A scanned PDF's pages are empty: two readings of nothing give no rows, which reads as a
+        // paper with no data, so it is listed as not read, with why.
+        if read.text.trim().is_empty() {
+            return Err(read_papers::no_text(false).into());
+        }
         let name = file.file_name().map_or_else(
             || file.display().to_string(),
             |n| n.to_string_lossy().into_owned(),

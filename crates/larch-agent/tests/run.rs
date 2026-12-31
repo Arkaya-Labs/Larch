@@ -5301,6 +5301,38 @@ fn a_meta_analysis_command_in_too_small_a_context_says_what_to_set() {
     assert!(!log.unwrap_or_default().contains(r#""kind":"turn""#));
 }
 
+/// A scanned PDF, with no text layer, is listed as a paper not read, with why, and the model is
+/// never asked to read its empty pages: two readings of nothing gave no rows, which the report
+/// showed as a paper with no data.
+#[test]
+fn a_meta_analysis_lists_a_scanned_paper_as_not_read_without_reading_it() {
+    let fake = Fake::new(32768);
+    fs::create_dir_all(fake.files()).unwrap();
+    let scanned = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/pages/image-only.pdf");
+    fs::copy(scanned, fake.files().join("scanned.pdf")).unwrap();
+    let mut agent = fake.agent();
+    let got = events(
+        agent
+            .turn("/meta-analysis Kelpak vs control: grain yield")
+            .unwrap(),
+    );
+    let reading =
+        (got.iter()).any(|e| matches!(e, AgentEvent::Progress(p) if p.contains("reading")));
+    assert!(!reading, "{got:?}");
+    let runs: Vec<PathBuf> = fs::read_dir(fake.data().join("meta-analysis"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let [out] = &runs[..] else { panic!("{runs:?}") };
+    let report = fs::read_to_string(out.join("report.md")).unwrap();
+    assert!(report.contains("## Papers not read"), "{report}");
+    assert!(
+        report.contains("scanned.pdf: the file has no text"),
+        "{report}"
+    );
+}
+
 /// The command reads each paper of the attached folder twice on the chat's engine, shows which
 /// reading it is on, and writes the report, the CSV and the audit into the data folder; its
 /// summary is the reply, with the files' paths.

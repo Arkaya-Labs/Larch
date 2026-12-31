@@ -1041,19 +1041,23 @@ pub fn read(
             }
             let text = tidy(&source::text(data_dir, file, stop, pictures)?.text);
             if text.trim().is_empty() {
-                return Err(match (ocr::available(), pictures.is_some()) {
-                    (true, true) => "the file has no text, and none was read from its pictures",
-                    (true, false) => "the file has no text (a scanned PDF needs OCR first)",
-                    (false, _) => {
-                        "the file has no text (a scanned PDF needs OCR first). This machine \
-                         cannot read text in pictures."
-                    }
-                }
-                .into());
+                return Err(no_text(pictures.is_some()).into());
             }
             Ok(paper(file.clone(), text, tokens, focus))
         })
         .collect()
+}
+
+/// Why a file with no text cannot be read; `pictures` says OCR already looked at its pictures.
+pub(crate) fn no_text(pictures: bool) -> &'static str {
+    match (ocr::available(), pictures) {
+        (true, true) => "the file has no text, and none was read from its pictures",
+        (true, false) => "the file has no text (a scanned PDF needs OCR first)",
+        (false, _) => {
+            "the file has no text (a scanned PDF needs OCR first). This machine cannot read text \
+             in pictures."
+        }
+    }
 }
 
 /// `text` as a reader gets it, fitted to `tokens` for the user's `focus`.
