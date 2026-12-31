@@ -25,6 +25,7 @@ pub mod report;
 pub mod run;
 pub mod serve;
 pub mod units;
+pub mod verify;
 
 /// Why a computation cannot run on the values it was given.
 #[derive(Clone, Debug, PartialEq, Eq)]

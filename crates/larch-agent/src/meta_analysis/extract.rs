@@ -175,7 +175,7 @@ pub struct Row {
 
 /// A label that may come as a number: m18 wrote `"year": 2012` in both turns, and the whole list
 /// could not be read (Mac, arm A, 28 Dec). A number's text is the label; a value keeps its form.
-fn text_or_number<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+pub(crate) fn text_or_number<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     match Option::<Value>::deserialize(d)? {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s)),

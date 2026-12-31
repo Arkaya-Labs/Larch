@@ -22,9 +22,11 @@ use larch::{Finish, Timings, Usage};
 use serde::Serialize;
 
 use super::{
-    extract::row_schema,
+    extract::{Row, row_schema},
     method::{self, Method},
+    protocol,
     run::{self, Extracted, Paper},
+    verify,
 };
 use crate::workers::Answer;
 
@@ -68,6 +70,12 @@ pub struct TurnStat {
     /// The thinking the server sent beside the reply, to tell long thinking from a loop when a
     /// turn thinks to its limit.
     pub thinking: String,
+    /// For the turn that lists the candidates (`verified`), each change the rules made, by row.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub picks: Vec<String>,
+    /// For the turn that lists the candidates, the rows as read, before the rules picked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rows_before: Option<Vec<Row>>,
 }
 
 /// The most tokens a thinking turn may take: what the context leaves after the messages, less
@@ -161,6 +169,7 @@ pub fn turn(
         max_tokens,
         reply: text.clone(),
         thinking: reasoning.to_owned(),
+        ..TurnStat::default()
     };
     let answer = Answer {
         session: 0,
@@ -207,7 +216,76 @@ pub fn extract(
         (sampling, format, feedback),
         count,
     );
+    let (x, stats) = verified(url, paper, (pages, ctx), (x, stats), count);
     (x, sketch.into_iter().chain(stats).collect())
+}
+
+/// The reading `x` with the review's rules picking each row's form and count among the sets of
+/// values the paper prints (`verify`), when `verify::verify` is on and the run has rules: one
+/// greedy turn with no format, at most `run::answer_tokens(ctx)`, lists the candidates from the
+/// question, the rows and the pages within `pages` tokens, and code picks (`verify::pick`), with a
+/// sure problem the row did not have stopping a pick. The turn has no rules in it, so their
+/// wording cannot move the list. Its stat follows the reading's, with the picks and the rows as
+/// read. A failed turn leaves the rows as read, and says so in the paper's error.
+fn verified(
+    url: &str,
+    paper: &Paper,
+    (pages, ctx): (u32, u32),
+    (x, stats): (Extracted, Vec<TurnStat>),
+    count: &dyn Fn(&str) -> usize,
+) -> (Extracted, Vec<TurnStat>) {
+    match protocol::rules() {
+        Ok(Some(rules)) if verify::verify() => {
+            listed(url, paper, rules, (pages, ctx), (x, stats), count)
+        }
+        _ => (x, stats),
+    }
+}
+
+/// `verified` with the run's `rules`.
+fn listed(
+    url: &str,
+    paper: &Paper,
+    rules: &protocol::Rules,
+    (pages, ctx): (u32, u32),
+    (mut x, mut stats): (Extracted, Vec<TurnStat>),
+    count: &dyn Fn(&str) -> usize,
+) -> (Extracted, Vec<TurnStat>) {
+    if x.rows.is_empty() {
+        return (x, stats);
+    }
+    let ask = verify::ask(&x.rows);
+    let left = pages.saturating_sub(count(&ask) as u32 + 16);
+    let (_, text, _) = run::prompt_parts(paper, left, count);
+    let user = format!("Question: {}\n\n{ask}\n\n{text}", paper.question.trim());
+    let messages = [
+        serde_json::json!({"role": "system", "content": verify::CANDIDATES_SYSTEM}),
+        serde_json::json!({"role": "user", "content": user}),
+    ];
+    match turn(
+        url,
+        &messages,
+        (Sampling::Greedy, false),
+        run::answer_tokens(ctx),
+        count,
+    ) {
+        Ok((answer, mut stat)) => {
+            let found = verify::candidates(&answer.text);
+            let passes = |r: &Row| !run::checks(paper, r).iter().any(|p| p.sure());
+            let (rows, picks) = verify::pick(rules, &x.rows, &found, &passes);
+            x.problems = rows.iter().map(|r| run::checks(paper, r)).collect();
+            stat.rows_before = Some(std::mem::replace(&mut x.rows, rows));
+            stat.picks = picks;
+            x.prompt_tokens += stat.prompt_tokens;
+            x.generated_tokens += stat.completion_tokens;
+            stats.push(stat);
+        }
+        Err(e) => {
+            x.error
+                .get_or_insert(format!("the candidate list failed: {e}"));
+        }
+    }
+    (x, stats)
 }
 
 /// `paper` read whole by Halpern's method (`method`): his skill and schema as the system prompt,
@@ -343,7 +421,8 @@ pub fn extract_as_app(
         count,
     );
     x.0.thinking = budget;
-    (x.0, sketch.into_iter().chain(x.1).collect())
+    let (x, stats) = verified(url, paper, (pages, ctx), x, count);
+    (x, sketch.into_iter().chain(stats).collect())
 }
 
 /// `extract` with the paper's user turn given (`prompt`, and whether pages were left out of it):
@@ -525,5 +604,82 @@ mod tests {
         assert!(at(run::SKELETON_HEAD) < at(sketch) && at(sketch) < at("[Page 1]"));
         assert!(bodies[1].get("response_format").is_some());
         assert_eq!((x.first, x.error), (Ok(Vec::new()), None));
+    }
+
+    /// With the rules picking, a turn of its own lists the other sets for the rows read, with no
+    /// rules and no format, and the rules' form replaces the row's when one set fits.
+    #[test]
+    fn the_rules_pick_from_the_listed_candidates() {
+        let paper = Paper {
+            doc: source::doc(
+                0,
+                "trial.pdf",
+                "",
+                Rep::Pdf,
+                "Week 52 change 7.8 (0.4) and 1.7 (0.6). Week 52 score 38.1 (9.5) and 31.5 \
+                 (7.4).\u{c}"
+                    .into(),
+            ),
+            cannot_check: Vec::new(),
+            question: "Drug vs placebo: score at week 52.".into(),
+            cells: Vec::new(),
+            tables_note: None,
+            tables: Vec::new(),
+        };
+        let cite = |v: &str, q: &str| serde_json::json!({"value": v, "page": 1, "quote": q});
+        let read = serde_json::json!([{
+            "treatment": "Drug", "control": "Placebo", "outcome": "score", "time_point": "week 52",
+            "measure": "change", "spread_type": "SD",
+            "treatment_mean": cite("7.8", "change 7.8 (0.4)"),
+            "treatment_spread": cite("0.4", "change 7.8 (0.4)"), "treatment_n": null,
+            "control_mean": cite("1.7", "1.7 (0.6)"), "control_spread": cite("0.6", "1.7 (0.6)"),
+            "control_n": null, "p_value": null, "note": "outside the rules: only change"
+        }]);
+        let listed_json = serde_json::json!([{
+            "row": 1, "kind": "values", "form": "mean", "time_point": "Week 52", "spread_type": "SD",
+            "treatment_mean": cite("38.1", "score 38.1 (9.5)"),
+            "treatment_spread": cite("9.5", "score 38.1 (9.5)"),
+            "control_mean": cite("31.5", "31.5 (7.4)"), "control_spread": cite("7.4", "31.5 (7.4)")
+        }]);
+        let replies: Vec<&'static str> = vec![
+            Box::leak(read.to_string().into_boxed_str()),
+            Box::leak(listed_json.to_string().into_boxed_str()),
+        ];
+        let (url, bodies) = server(replies);
+        let count = |t: &str| t.len() / 4;
+        let (x, stats) = extract_prompt(
+            &url,
+            &paper,
+            run::prompt(&paper, 10_000, &count),
+            32_768,
+            (Sampling::Greedy, false, false),
+            &count,
+        );
+        let rules = protocol::Rules::parse("Form: final value").expect("rules");
+        let (x, stats) = listed(&url, &paper, &rules, (10_000, 32_768), (x, stats), &count);
+        let bodies = bodies.join().expect("the server");
+        assert_eq!((bodies.len(), stats.len()), (2, 2));
+        let listing = &bodies[1];
+        assert!(listing.get("response_format").is_none());
+        assert_eq!(listing["messages"][0]["content"], verify::CANDIDATES_SYSTEM);
+        let user = listing["messages"][1]["content"]
+            .as_str()
+            .expect("a user turn");
+        assert!(user.starts_with("Question: Drug vs placebo"));
+        assert!(user.contains("Row 1: Drug vs Placebo, score, time point week 52: change 7.8"));
+        assert!(!user.contains("The review's rules"));
+        let row = &x.rows[0];
+        assert_eq!(
+            row.treatment_mean.as_ref().map(|c| c.value.as_str()),
+            Some("38.1")
+        );
+        assert_eq!(stats[1].picks.len(), 1);
+        let before = stats[1].rows_before.as_ref().expect("the rows as read");
+        assert_eq!(
+            before[0].treatment_mean.as_ref().map(|c| c.value.as_str()),
+            Some("7.8")
+        );
+        assert_eq!(x.problems.len(), 1);
+        assert_eq!(x.error, None);
     }
 }
