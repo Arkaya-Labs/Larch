@@ -138,7 +138,7 @@ pub fn with_charts(text: &str, charts: &ChartLines) -> String {
 /// A chart line as `with_charts` puts it at the head of a page: "[p3.c0.0 chart] ..." or
 /// "[p3.c0.0.m1] ...".
 static CHART_LINE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\[p\d+\.c\d+\.\d+(?: chart|\.m\d+)\] ").expect("a valid pattern")
+    Regex::new(r"^\[(p\d+\.c\d+\.\d+)(?: chart|\.m\d+)\] ").expect("a valid pattern")
 });
 
 /// `page` without the chart lines `with_charts` put before its text.
@@ -151,6 +151,28 @@ pub fn without_charts(page: &str) -> &str {
         true => page,
         false => rest.trim_start(),
     }
+}
+
+/// The charts `with_charts` put at the head of `page`, one per panel: each its lines together
+/// (the "[p3.c0.0 chart]" line and the "[p3.c0.0.mN]" marks of panel "p3.c0.0"), in order.
+pub fn panels(page: &str) -> Vec<&str> {
+    let mut out: Vec<(&str, usize, usize)> = Vec::new();
+    let mut at = 0;
+    while let Some(id) = CHART_LINE.captures(&page[at..]).and_then(|c| c.get(1)) {
+        let id = id.as_str();
+        let end = page[at..].find('\n').map_or(page.len(), |n| at + n);
+        match out.last_mut() {
+            Some((last, _, last_end)) if *last == id => *last_end = end,
+            _ => out.push((id, at, end)),
+        }
+        if end == page.len() {
+            break;
+        }
+        at = end + 1;
+    }
+    out.into_iter()
+        .map(|(_, start, end)| &page[start..end])
+        .collect()
 }
 
 /// A chart mark's id as the reader prints it, "[p3.c0.0.m1]": page, picture, panel, mark.
@@ -231,6 +253,25 @@ mod tests {
         assert_eq!(pages[0], "one\n1");
         assert_eq!(pages[1], "[p2.c0.0.m0] A: 1.0 ± 0.1\n\ntwo\n2");
         assert!(pages[1].ends_with("2"));
+    }
+
+    #[test]
+    fn a_page_s_charts_come_apart_by_panel() {
+        let mut charts = ChartLines::new();
+        let lines = [
+            "[p2.c0.0 chart] Yield (t/ha) by year",
+            "[p2.c0.0.m0] 2016 | C: 1.0 ± 0.1",
+            "[p2.c0.0.m1] 2017 | C: 1.2 ± 0.1",
+            "[p2.c0.1 chart] Height (cm)",
+            "[p2.c0.1.m0] C: 40.0 ± 2.0",
+        ];
+        charts.insert(2, lines.iter().map(|l| l.to_string()).collect());
+        let text = with_charts("one\u{c}two\n2", &charts);
+        let page = text.split('\u{c}').nth(1).unwrap();
+        assert_eq!(panels(page), [lines[..3].join("\n"), lines[3..].join("\n")]);
+        assert_eq!(without_charts(page), "two\n2");
+        assert!(panels("two\n2").is_empty());
+        assert_eq!(panels(lines[4]), [lines[4]]);
     }
 
     #[test]

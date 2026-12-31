@@ -641,6 +641,21 @@ fn decimals(text: &str) -> usize {
         .count()
 }
 
+/// Fewer decimal numbers than this on a page is an introduction or a discussion, not results.
+const FEW_RESULTS: usize = 10;
+
+/// A table's caption at the head of a line, as "Table 2. Yield of ...".
+static TABLE_CAPTION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^\s*Table\s+[0-9IVX]").expect("a valid pattern"));
+
+/// Whether a kept page may be left out so a chart of `marks` values fits: only a page that prints
+/// fewer decimals than `FEW_RESULTS` and than the chart has values, holds no table and does not
+/// describe the design (`design`). So a chart never costs a printed table or the replicates.
+/// Revisit if a paper is seen to lose a printed value for a chart.
+fn spare_for_chart(page: &str, marks: usize) -> bool {
+    decimals(page) < FEW_RESULTS.min(marks) && !TABLE_CAPTION.is_match(page) && !design(page)
+}
+
 /// Whether `text` describes a trial's design, where its replicates or arm sizes are: such a page
 /// is kept before others with as few decimals.
 pub(crate) fn design(text: &str) -> bool {
@@ -664,9 +679,12 @@ pub(crate) fn design(text: &str) -> bool {
 /// page last of all. Each leaves its "[Page N]" line and a note, so the page numbers stay the
 /// PDF's. A paper still too long is cut in the middle (`read_papers::fit`), which the text says.
 /// Values read from charts (`charts::with_charts`) never cost printed ones: pages are picked on
-/// their text without chart lines, and a kept page gets its chart lines back only where they
-/// still fit. With charts on for every paper, ranking them as page text left out an apple paper's
-/// results table for its 196 chart lines (cloud, 16 dev papers, 30 Dec).
+/// their text without chart lines, and a kept page gets its charts back, one panel at a time
+/// (`charts::panels`), each where it fits, if need be in place of a kept page that prints almost
+/// no results (`spare_for_chart`). With charts on for every paper, ranking them as page text left
+/// out an apple paper's results table for its 196 chart lines (cloud, 16 dev papers, 30 Dec).
+/// Giving charts only the room left after the pages left out a field trial's only yield chart,
+/// whose 41 lines needed 1,460 tokens where 1,100 were free (Mac, 17 crop papers, 31 Dec).
 pub fn pages_text(doc: &Doc, tokens: u32, count: &dyn Fn(&str) -> usize) -> (String, bool) {
     let fits = |text: &str| count(text) <= tokens as usize;
     let pages = |end: usize| -> Vec<&str> {
@@ -707,14 +725,46 @@ pub fn pages_text(doc: &Doc, tokens: u32, count: &dyn Fn(&str) -> usize) -> (Str
     let mut text = render(&pages, &keep);
     for i in order.into_iter().chain([0]) {
         if fits(&text) {
-            // Chart lines back on the kept pages, in page order, each only if it still fits.
-            let mut shown = pages.clone();
-            for j in (0..shown.len()).filter(|&j| keep[j] && with_charts[j] != pages[j]) {
-                shown[j] = with_charts[j];
-                let more = render(&shown, &keep);
-                match fits(&more) {
-                    true => text = more,
-                    false => shown[j] = pages[j],
+            // Charts back on the kept pages, in page order, each panel only if it fits, if need be
+            // in place of kept pages that print almost no results (`spare_for_chart`).
+            let mut shown: Vec<String> = pages.iter().map(|p| p.to_string()).collect();
+            let charted: Vec<usize> = (0..shown.len())
+                .filter(|&j| keep[j] && with_charts[j] != pages[j])
+                .collect();
+            for j in charted {
+                let mut panels: Vec<&str> = Vec::new();
+                for panel in charts::panels(with_charts[j]) {
+                    let tried = [&panels[..], &[panel]].concat();
+                    let old = std::mem::replace(
+                        &mut shown[j],
+                        format!("{}\n\n{}", tried.join("\n"), pages[j]),
+                    );
+                    let marks = panel.lines().filter(|l| !l.contains(" chart] ")).count();
+                    let mut spare: Vec<usize> = (1..pages.len())
+                        .filter(|&k| keep[k] && with_charts[k] == pages[k])
+                        .filter(|&k| spare_for_chart(pages[k], marks))
+                        .collect();
+                    spare.sort_by_key(|&k| (decimals(pages[k]), std::cmp::Reverse(pages[k].len())));
+                    let render_shown = |keep: &[bool]| {
+                        render(&shown.iter().map(String::as_str).collect::<Vec<_>>(), keep)
+                    };
+                    let mut more = render_shown(&keep);
+                    let mut left_out = Vec::new();
+                    for k in spare {
+                        if fits(&more) {
+                            break;
+                        }
+                        keep[k] = false;
+                        left_out.push(k);
+                        more = render_shown(&keep);
+                    }
+                    match fits(&more) {
+                        true => (text, panels) = (more, tried),
+                        false => {
+                            shown[j] = old;
+                            left_out.iter().for_each(|&k| keep[k] = true);
+                        }
+                    }
                 }
             }
             return (text, true);
@@ -1567,6 +1617,75 @@ mod tests {
             got.contains("[p2.c0.0.m39]") && got.contains("Table 2"),
             "{got}"
         );
+    }
+
+    #[test]
+    fn a_page_keeps_the_charts_that_fit() {
+        let bytes = |t: &str| t.len() / 4;
+        let text = "Title: yield rose 9.1%.\n\u{c}Fig. 2. Yield and height.\n\u{c}Table 2. Yield 5.42 \
+                    \u{b1} 0.31.\n\u{c}References\n1. A. Smith. Yield. 2001.\n\u{c}";
+        let yield_ = [
+            "[p2.c0.0 chart] Yield (t/ha)".to_owned(),
+            "[p2.c0.0.m0] C: 4.5 \u{b1} 0.1".into(),
+        ];
+        let height: Vec<String> = (0..40)
+            .map(|i| format!("[p2.c0.1.m{i}] C: {i}.5 \u{b1} 0.1"))
+            .collect();
+        let charts = charts::ChartLines::from([(2, [&yield_[..], &height[..]].concat())]);
+        let doc = |t: &str| source::doc(0, "t.pdf", "", Rep::Pdf, t.to_owned());
+        let charted = doc(&charts::with_charts(text, &charts));
+        let (whole, _) = pages_text(&doc(text), 100_000, &bytes);
+        // Room for the text and the small yield chart once the references go, not the height one.
+        let room = (bytes(&whole) + yield_.join("\n").len() / 4) as u32;
+        let (got, cut) = pages_text(&charted, room, &bytes);
+        assert!(cut && !got.contains("A. Smith"), "{got}");
+        assert!(
+            got.contains(&format!("{}\n\nFig. 2", yield_.join("\n"))),
+            "{got}"
+        );
+        assert!(
+            !got.contains("[p2.c0.1") && got.contains("Table 2"),
+            "{got}"
+        );
+    }
+
+    #[test]
+    fn a_chart_takes_the_place_of_a_page_with_no_results() {
+        let bytes = |t: &str| t.len() / 4;
+        let intro = "Introduction. Biostimulants are used more and more. ".repeat(20);
+        let text = format!(
+            "Title: yield rose 9.1%.\n\u{c}{intro}\n\u{c}Fig. 2. Yield by year.\n\u{c}Table 2. \
+             Yield 5.42 \u{b1} 0.31.\n\u{c}Methods: four replicates.\n\u{c}References\n1. A. \
+             Smith. 2001.\n\u{c}"
+        );
+        let marks: Vec<String> = (0..20)
+            .map(|i| format!("[p3.c0.0.m{i}] C: {i}.5 \u{b1} 0.1"))
+            .collect();
+        let charts = charts::ChartLines::from([(3, marks.clone())]);
+        let doc = |t: &str| source::doc(0, "t.pdf", "", Rep::Pdf, t.to_owned());
+        let charted = doc(&charts::with_charts(&text, &charts));
+        let (whole, _) = pages_text(&doc(&text), 100_000, &bytes);
+        // Room for every page's text, or for the chart in place of the introduction.
+        let (got, cut) = pages_text(&charted, bytes(&whole) as u32, &bytes);
+        assert!(cut && got.contains("[p3.c0.0.m19]"), "{got}");
+        assert!(!got.contains("Introduction"), "{got}");
+        for kept in ["[Page 1]\nTitle", "Table 2", "[Page 5]\nMethods"] {
+            assert!(got.contains(kept), "{kept}: {got}");
+        }
+        // A page with a table, results or the design is never left out for a chart.
+        let table = format!("Table 1. Soil. {}\n", "pH 6.1, ".repeat(60));
+        let text = text.replace(&intro, &table);
+        let (whole, _) = pages_text(&doc(&text), 100_000, &bytes);
+        let charted = doc(&charts::with_charts(&text, &charts));
+        let (got, _) = pages_text(&charted, bytes(&whole) as u32, &bytes);
+        assert!(
+            got.contains("Table 1. Soil") && !got.contains("[p3.c0"),
+            "{got}"
+        );
+        assert!(!spare_for_chart("Methods: plots in four replicates.", 20));
+        assert!(!spare_for_chart("Yield was 1.1, 2.2 and 3.3 t/ha.", 2));
+        assert!(!spare_for_chart("Table 3. Yield 1.1 and 2.2 t/ha.", 20));
+        assert!(spare_for_chart("Yield was 1.1, 2.2 and 3.3 t/ha.", 20));
     }
 
     #[test]
