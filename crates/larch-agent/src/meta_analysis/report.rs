@@ -23,9 +23,18 @@ pub fn pooled(papers: &[Extracted]) -> Result<Pooled, Invalid> {
 /// a site, a year or a control, so they are not independent, and the interval that treats them
 /// as independent is too narrow. `None` with rows from fewer than two papers.
 fn pooled_by_paper(papers: &[Extracted]) -> Result<(Pooled, Option<Clustered>), Invalid> {
+    pooled_where(papers, |_| true)
+}
+
+/// [`pooled_by_paper`] over the rows whose checks `keep` passes.
+fn pooled_where(
+    papers: &[Extracted],
+    keep: impl Fn(&[Problem]) -> bool,
+) -> Result<(Pooled, Option<Clustered>), Invalid> {
     let (effects, paper): (Vec<Effect>, Vec<usize>) = (papers.iter().enumerate())
-        .flat_map(|(i, x)| x.rows.iter().map(move |r| (i, r)))
-        .filter_map(|(i, r)| Some((pool_row(r).ok()?, i)))
+        .flat_map(|(i, x)| x.rows.iter().zip(&x.problems).map(move |r| (i, r)))
+        .filter(|(_, (_, p))| keep(p))
+        .filter_map(|(i, (r, _))| Some((pool_row(r).ok()?, i)))
         .unzip();
     let fit = random_effects(&effects, Tau2::Reml, Test::Wald, 0.95)?;
     let by_paper = clustered(&effects, &paper, &fit, 0.95).ok();
@@ -85,6 +94,86 @@ fn cell(text: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .replace('|', "\\|")
+}
+
+/// What a reader must know before using the pooled ratio: the pooled rows that have a sure
+/// problem (a value not found where its quote says, or a failed check), with the pool without
+/// them, and the outcomes and time points pooled together when there are more than one, since
+/// one ratio over a yield and a plant height, or over two dates of one crop, mixes them.
+fn pooled_mix(out: &mut String, papers: &[Extracted]) {
+    let pooled: Vec<(&Row, &Vec<Problem>)> = (papers.iter())
+        .flat_map(|x| x.rows.iter().zip(&x.problems))
+        .filter(|(r, _)| pool_row(r).is_ok())
+        .collect();
+    let sure = |p: &[Problem]| p.iter().any(Problem::sure);
+    let bad = pooled.iter().filter(|(_, p)| sure(p)).count();
+    if bad > 0 {
+        let _ = write!(
+            out,
+            "{bad} of the {} pooled rows have a sure problem (see each paper's \"Values to \
+             check\"). ",
+            pooled.len()
+        );
+        match pooled_where(papers, |p| !sure(p)) {
+            Ok((p, c)) => {
+                let _ = write!(
+                    out,
+                    "Without them: {:.4} ({:.4} to {:.4}), a ratio of {:.3}, from {} rows",
+                    p.estimate,
+                    p.ci_lower,
+                    p.ci_upper,
+                    p.estimate.exp(),
+                    p.k
+                );
+                if let Some(c) = c {
+                    let _ = write!(
+                        out,
+                        "; clustered by paper {:.4} to {:.4}",
+                        c.ci_lower, c.ci_upper
+                    );
+                }
+                out.push_str(".\n\n");
+            }
+            Err(why) => {
+                let _ = writeln!(out, "Without them nothing pools: {why}.\n");
+            }
+        }
+    }
+    let mut outcomes: std::collections::BTreeMap<String, (String, usize)> = Default::default();
+    let mut times: std::collections::BTreeSet<String> = Default::default();
+    for (r, _) in &pooled {
+        let name = r.outcome.split_whitespace().collect::<Vec<_>>().join(" ");
+        let e = outcomes.entry(name.to_lowercase()).or_insert((name, 0));
+        e.1 += 1;
+        if let Some(t) = &r.time_point {
+            times.insert(
+                t.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase(),
+            );
+        }
+    }
+    if outcomes.len() > 1 {
+        let list: Vec<String> = (outcomes.values())
+            .map(|(name, n)| format!("\"{}\" ({n})", cell(name)))
+            .collect();
+        let _ = writeln!(
+            out,
+            "The pool mixes {} outcome names: {}. If they are different outcomes, use each \
+             paper's rows of one outcome (rows.csv) and pool them apart.\n",
+            outcomes.len(),
+            list.join(", ")
+        );
+    }
+    if times.len() > 1 {
+        let _ = writeln!(
+            out,
+            "The pool mixes {} time points; rows of one trial at several dates count it more \
+             than once.\n",
+            times.len()
+        );
+    }
 }
 
 /// How many of `papers` give at least one pooled row.
@@ -149,6 +238,7 @@ pub fn markdown(question: &str, papers: &[Extracted]) -> String {
                      too narrow.\n\n",
                 ),
             }
+            pooled_mix(&mut out, papers);
             let _ = writeln!(
                 out,
                 "95% prediction interval, where the true effect of a new site or year is \
@@ -369,6 +459,45 @@ mod tests {
         assert!(md.contains("Clustered by paper (robust variance"), "{md}");
         assert!(md.contains("t on 1 df"), "{md}");
         assert!(md.contains("95% prediction interval"), "{md}");
+    }
+
+    /// The pooled line says when it mixes outcomes, and when a pooled row has a sure problem,
+    /// with the pool without it: before, a row whose value is not on its page sat in the pool
+    /// and only the paper's own list showed it.
+    #[test]
+    fn the_pooled_line_names_sure_problems_and_mixed_outcomes() {
+        let mut height = row("62.0", "55.0");
+        height.outcome = "plant height".into();
+        let bad = Problem::Receipt {
+            field: "treatment_mean",
+            value: "5.91".into(),
+            page: 7,
+            receipt: super::super::extract::Receipt::NotOnPage,
+        };
+        assert!(bad.sure());
+        let x = paper(
+            vec![row("5.42", "4.87"), row("5.91", "4.87"), height],
+            vec![vec![Problem::OneReading], vec![bad], vec![]],
+        );
+        let md = markdown("q", &[x]);
+        assert!(
+            md.contains("1 of the 3 pooled rows have a sure problem"),
+            "{md}"
+        );
+        assert!(md.contains("Without them: "), "{md}");
+        assert!(md.contains("from 2 rows."), "{md}");
+        assert!(
+            md.contains(
+                "The pool mixes 2 outcome names: \"grain yield\" (2), \"plant height\" (1)."
+            ),
+            "{md}"
+        );
+        // One outcome, no sure problem: neither line.
+        let clean = markdown("q", &[paper(vec![row("5.42", "4.87"); 2], vec![vec![]; 2])]);
+        assert!(
+            !clean.contains("sure problem") && !clean.contains("mixes"),
+            "{clean}"
+        );
     }
 
     #[test]
