@@ -538,7 +538,7 @@ pub fn pdf_text(bytes: &[u8]) -> Result<String, String> {
             let mut page = String::new();
             pdf_extract::output_doc_page(
                 &doc,
-                &mut pdf_extract::PlainTextOutput::new(&mut page),
+                &mut Across(pdf_extract::PlainTextOutput::new(&mut page)),
                 n,
             )?;
             out.push_str(&page);
@@ -553,6 +553,66 @@ pub fn pdf_text(bytes: &[u8]) -> Result<String, String> {
         Ok(Ok(text)) => Ok(text),
         Ok(Err(e)) => Err(format!("the PDF could not be read: {e}")),
         Err(_) => Err("the PDF could not be read: its reader failed on this file".into()),
+    }
+}
+
+/// pdf-extract's plain text with each character turned so that its baseline runs across before
+/// the text is laid out. Its layout tells a space or a new line by where a character sits after
+/// the last one, across the page, and takes a character's size from the product of its matrix's
+/// two axes, which a character turned a quarter makes negative (its square root NaN): a table set
+/// up or down the page came out as one line with no spaces ("70.07.01.223.05.5", PMC6160664).
+/// Turned back, each run of text lays out as if set across: rows on lines, cells apart. A turn
+/// is a rotation, so sizes and the spacing between characters stay as they are.
+struct Across<O>(O);
+
+impl<O: pdf_extract::OutputDev> pdf_extract::OutputDev for Across<O> {
+    fn begin_page(
+        &mut self,
+        n: u32,
+        media_box: &pdf_extract::MediaBox,
+        art_box: Option<(f64, f64, f64, f64)>,
+    ) -> Result<(), pdf_extract::OutputError> {
+        self.0.begin_page(n, media_box, art_box)
+    }
+    fn end_page(&mut self) -> Result<(), pdf_extract::OutputError> {
+        self.0.end_page()
+    }
+    fn output_character(
+        &mut self,
+        trm: &pdf_extract::Transform,
+        width: f64,
+        spacing: f64,
+        font_size: f64,
+        text: &str,
+    ) -> Result<(), pdf_extract::OutputError> {
+        // The baseline's direction in the page's space, y up: (1, 0) reads across. The turn
+        // takes it there: a quarter clockwise for text up the page, and so on.
+        let (x, y) = (trm.m11, trm.m12);
+        let turn = match x.abs() >= y.abs() {
+            true if x >= 0.0 => None,
+            true => Some(pdf_extract::Transform::row_major(-1., 0., 0., -1., 0., 0.)),
+            false if y > 0.0 => Some(pdf_extract::Transform::row_major(0., -1., 1., 0., 0., 0.)),
+            false => Some(pdf_extract::Transform::row_major(0., 1., -1., 0., 0., 0.)),
+        };
+        match turn {
+            None => self
+                .0
+                .output_character(trm, width, spacing, font_size, text),
+            Some(turn) => {
+                let across = trm.post_transform(&turn);
+                self.0
+                    .output_character(&across, width, spacing, font_size, text)
+            }
+        }
+    }
+    fn begin_word(&mut self) -> Result<(), pdf_extract::OutputError> {
+        self.0.begin_word()
+    }
+    fn end_word(&mut self) -> Result<(), pdf_extract::OutputError> {
+        self.0.end_word()
+    }
+    fn end_line(&mut self) -> Result<(), pdf_extract::OutputError> {
+        self.0.end_line()
     }
 }
 
@@ -2098,6 +2158,48 @@ mod tests {
             format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").bytes(),
         );
         pdf
+    }
+
+    /// A table set up the page (its text drawn turned a quarter, as a wide table across a
+    /// portrait page is) reads in rows with spaces between its cells. pdf-extract glued such a
+    /// page into one line with no spaces ("70.07.01.223.05.5" for "70.0 7.0 1.2 23.0 5.5"; the
+    /// apple paper PMC6160664's Table 1, cloud, 31 Dec), and the app reads with it whenever
+    /// poppler is missing, as on a Mac with only the app.
+    #[test]
+    fn text_set_up_or_down_the_page_reads_in_rows() {
+        let stream = |s: &str| format!("<< /Length {} >>\nstream\n{s}\nendstream", s.len());
+        // Two rows of three cells, each cell its own word; up the page in the first, down it
+        // in the second.
+        let up = "BT /F1 9 Tf 0 1 -1 0 300 100 Tm (Control) Tj 0 1 -1 0 300 160 Tm (4.87) Tj \
+                  0 1 -1 0 300 200 Tm (0.28) Tj 0 1 -1 0 312 100 Tm (Kelpak) Tj \
+                  0 1 -1 0 312 160 Tm (5.42) Tj 0 1 -1 0 312 200 Tm (0.31) Tj ET";
+        let down = "BT /F1 9 Tf 0 -1 1 0 300 700 Tm (Control) Tj 0 -1 1 0 300 640 Tm (4.87) Tj \
+                    0 -1 1 0 300 600 Tm (0.28) Tj 0 -1 1 0 288 700 Tm (Kelpak) Tj \
+                    0 -1 1 0 288 640 Tm (5.42) Tj 0 -1 1 0 288 600 Tm (0.31) Tj ET";
+        let page = |contents: usize| {
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {contents} 0 R \
+                 /Resources << /Font << /F1 3 0 R >> >> >>"
+            )
+        };
+        let pdf = pdf_of(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [4 0 R 5 0 R] /Count 2 >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            page(6),
+            page(7),
+            stream(up),
+            stream(down),
+        ]);
+        let text = pdf_text(&pdf).unwrap();
+        let pages: Vec<Vec<&str>> = text
+            .split('\u{c}')
+            .take(2)
+            .map(|p| p.lines().map(str::trim).filter(|l| !l.is_empty()).collect())
+            .collect();
+        for page in &pages {
+            assert_eq!(page, &["Control 4.87 0.28", "Kelpak 5.42 0.31"], "{text:?}");
+        }
     }
 
     #[test]
