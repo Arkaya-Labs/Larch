@@ -231,7 +231,8 @@ fn text(c: &Option<Cited>) -> Option<&str> {
 }
 
 /// `rows` with each row's form and count as the rules take them, where the candidates show one set
-/// that fits and the row's own does not, and a line for each change. A form is taken from the
+/// that fits and the row's own does not (a row without both means has none), and a line for each
+/// change. A form is taken from the
 /// candidates at the row's time point with both means; a count from those of the rules' kind at
 /// the row's time point, or else of the whole study, with both counts. A changed row must still
 /// pass its checks wherever the row passed them (`passes`), and its note starts with what was
@@ -251,7 +252,11 @@ pub fn pick(
         let mut new = row.clone();
         let mut said = Vec::new();
         let rank_of = |m: Measure| ranks.iter().position(|r| r.contains(&m));
-        let row_rank = rank_of(row.measure.unwrap_or(Measure::Mean));
+        // A row the reading left without both means gives no form, whatever its measure says:
+        // under the rules the reading left 57 printed values empty (Mac, MED-FULL, 31 Dec).
+        let row_rank = (row.treatment_mean.is_some() && row.control_mean.is_some())
+            .then(|| rank_of(row.measure.unwrap_or(Measure::Mean)))
+            .flatten();
         let fit: Vec<&Candidate> = (mine.iter().copied())
             .filter(|c| {
                 c.kind == Kind::Values && c.treatment_mean.is_some() && c.control_mean.is_some()
@@ -431,6 +436,28 @@ mod tests {
             values("mean", "Week 52", "38.1", "31.5"),
         ]);
         assert_eq!(pick(&rules, &[base], &found, &|_| true).1.len(), 1);
+    }
+
+    /// A row in the rules' form whose means the reading left empty takes the one final set at its
+    /// time point; with two different sets it stays empty.
+    #[test]
+    fn an_empty_row_takes_the_one_set_that_fits() {
+        let rules = Rules::parse(RULES).expect("rules");
+        let empty = row(
+            serde_json::json!({"measure": "mean", "treatment_mean": null,
+            "treatment_spread": null, "control_mean": null, "control_spread": null}),
+        );
+        let found = list(&[values("mean", "week 52", "38.1", "31.5")]);
+        let (rows, lines) = pick(&rules, std::slice::from_ref(&empty), &found, &|_| true);
+        assert_eq!(text(&rows[0].treatment_mean), Some("38.1"));
+        assert_eq!(text(&rows[0].control_spread), Some("7.4"));
+        assert_eq!(lines.len(), 1);
+        let found = list(&[
+            values("mean", "week 52", "38.1", "31.5"),
+            values("mean", "week 52", "36.0", "31.5"),
+        ]);
+        let (rows, lines) = pick(&rules, std::slice::from_ref(&empty), &found, &|_| true);
+        assert_eq!((&rows[0], lines.len()), (&empty, 0));
     }
 
     /// The rules' count at the row's time point, else for the whole study; an empty count is
