@@ -196,6 +196,24 @@ pub fn qwen4_with(seed: u64, top_k: u32, mtp: bool) -> Vec<u8> {
 /// MTP block's f32 weights after it test that an upload that leaves the table out keeps them
 /// aligned.
 pub fn qwen4_ple(seed: u64, top_k: u32, mtp: bool, ple_dim: u64, head_rows: [u64; 4]) -> Vec<u8> {
+    qwen4_build(seed, top_k, mtp, ple_dim, head_rows, None)
+}
+
+/// [`qwen4`] with the tensors its GGUFs may keep in bf16 (GGML type 30) as bf16, or as f16 of the
+/// same values: the n-gram key and value projections (Unsloth's files), and the n-gram conv, alpha
+/// and beta, the attention's k and v and the token embedding (ISTA's).
+pub fn qwen4_floats(seed: u64, top_k: u32, bf16: bool) -> Vec<u8> {
+    qwen4_build(seed, top_k, false, PLE_DIM, PLE_ROWS, Some(bf16))
+}
+
+fn qwen4_build(
+    seed: u64,
+    top_k: u32,
+    mtp: bool,
+    ple_dim: u64,
+    head_rows: [u64; 4],
+    floats: Option<bool>,
+) -> Vec<u8> {
     let name = "qwen4exp";
     let k = |key: &str| format!("{name}.{key}");
     let u = |v: u64| Value::U32(v as u32);
@@ -278,7 +296,7 @@ pub fn qwen4_ple(seed: u64, top_k: u32, mtp: bool, ple_dim: u64, head_rows: [u64
         tensors: Vec::new(),
     };
     let (qd, kvd, wide) = (HEADS * HEAD_DIM, KV_HEADS * HEAD_DIM, HC * D);
-    b.matrix("token_embd.weight".into(), u64::from(VOCAB), D);
+    b.matrix_or("token_embd.weight".into(), u64::from(VOCAB), D, floats);
     for i in 0..LAYERS {
         let n = |s: &str| format!("blk.{i}.{s}");
         for m in ["attn", "ffn"] {
@@ -292,19 +310,24 @@ pub fn qwen4_ple(seed: u64, top_k: u32, mtp: bool, ple_dim: u64, head_rows: [u64
             b.vector(n("ssm_dt.bias"), vh, 0.5);
             b.vector(n("ssm_a"), vh, -0.5);
             b.f32_matrix(n("ssm_beta_alpha.weight"), 2 * vh, D);
+            b.floats(&n("ssm_beta_alpha.weight"), floats);
             b.vector(n("ssm_norm.weight"), GDN_HEAD_DIM, 1.0);
             b.matrix(n("ssm_out.weight"), D, vd);
-            b.matrix(n("ple_key.weight"), wide, heads * ple_dim);
-            b.matrix(n("ple_value.weight"), D, heads * ple_dim);
+            for (m, rows) in [("ple_key.weight", wide), ("ple_value.weight", D)] {
+                b.matrix_or(n(m), rows, heads * ple_dim, floats);
+            }
             for p in ["key", "query", "conv"] {
                 b.vector(n(&format!("ple_norm_{p}.weight")), wide, 1.0);
             }
             b.conv(n("ple_conv1d.weight"), wide, 4);
-            b.f16(&n("ple_conv1d.weight"));
+            match floats {
+                None => b.f16(&n("ple_conv1d.weight")),
+                _ => b.floats(&n("ple_conv1d.weight"), floats),
+            }
         } else {
             b.matrix(n("attn_q.weight"), 2 * qd, D);
-            b.matrix(n("attn_k.weight"), kvd, D);
-            b.matrix(n("attn_v.weight"), kvd, D);
+            b.matrix_or(n("attn_k.weight"), kvd, D, floats);
+            b.matrix_or(n("attn_v.weight"), kvd, D, floats);
             b.vector(n("attn_q_norm.weight"), HEAD_DIM, 1.0);
             b.vector(n("attn_k_norm.weight"), HEAD_DIM, 1.0);
             b.matrix(n("attn_output.weight"), D, qd);
@@ -980,6 +1003,41 @@ impl Builder {
             .expect("built");
         t.3 = t.3.chunks_exact(4).flat_map(|b| [b[2], b[3]]).collect();
         t.2 = 30;
+    }
+
+    /// Tensor `name`, built f32, as [`qwen4_floats`] stores it: bf16, f16 of the same values, or f32.
+    fn floats(&mut self, name: &str, floats: Option<bool>) {
+        if let Some(bf16) = floats {
+            self.bf16(name);
+            if !bf16 {
+                self.f16_of_bf16(name);
+            }
+        }
+    }
+
+    /// [`Builder::matrix`], or with `floats` a float matrix ([`Builder::floats`]).
+    fn matrix_or(&mut self, name: String, rows: u64, cols: u64, floats: Option<bool>) {
+        match floats {
+            None => self.matrix(name, rows, cols),
+            _ => {
+                self.f32_matrix(name.clone(), rows, cols);
+                self.floats(&name, floats);
+            }
+        }
+    }
+
+    /// Tensor `name`, built bf16, rewritten as f16.
+    fn f16_of_bf16(&mut self, name: &str) {
+        let t = self
+            .tensors
+            .iter_mut()
+            .find(|t| t.0 == name)
+            .expect("built");
+        t.3 =
+            t.3.chunks_exact(2)
+                .flat_map(|b| f16(f32::from_le_bytes([0, 0, b[0], b[1]])))
+                .collect();
+        t.2 = 1;
     }
 
     /// f32 values around `mid`, for norms and biases.

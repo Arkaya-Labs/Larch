@@ -31,6 +31,8 @@ and UD-IQ4_NL run there. Apple and AMD GPUs refuse them for now.
 NVFP4 loads on a Mac and the CPU, which is how Inkling 2 Mini's files store their experts. Inkling's
 files also hold a few small BF16 tensors, which load.
 
+Qwen 4 files may keep some small matrices and the token embedding in BF16, which load.
+
 Otherwise BF16, Q4_1, Q5_1, the other IQ formats (IQ3_XXS, IQ2 and IQ1) and MXFP4 are not supported. A
 file that uses one of them is refused when it loads, with a message naming the type.
 

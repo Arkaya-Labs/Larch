@@ -4058,16 +4058,22 @@ fn runnable(g: &Gguf) -> bool {
 /// Whether the main pass loads a tensor as stored: not one of the MTP layers past the trunk
 /// (`blk.{n_layers}` on, `nextn_predict_layers`), whose bf16 routers the MTP drafter converts
 /// itself (bartowski's Qwen3.5 GGUFs carry two), nor an Inkling 2 bf16 float, which its loader
-/// widens (every one but the embedding, the head and the experts, which it reads as stored).
+/// widens (every one but the embedding, the head and the experts, which it reads as stored), nor a
+/// Qwen 4 one its loader reads as f16 ([`gguf::loads_bf16`]).
 fn trunk(g: &Gguf) -> impl Fn(&TensorInfo) -> bool + use<> {
     let c = ModelConfig::from_gguf(g);
     let n = c.as_ref().map_or(u32::MAX, |c| c.n_layers);
-    let inkling = c.is_ok_and(|c| c.arch == larch_model::Arch::Inkling2Loop);
+    let arch = c.ok().map(|c| c.arch);
     move |t| {
-        let widened = inkling
-            && t.ggml_type == gguf::BF16
-            && !matches!(t.name.as_str(), "token_embd.weight" | "output.weight")
-            && !t.name.ends_with("_exps.weight");
+        let widened = t.ggml_type == gguf::BF16
+            && match arch {
+                Some(larch_model::Arch::Inkling2Loop) => {
+                    !matches!(t.name.as_str(), "token_embd.weight" | "output.weight")
+                        && !t.name.ends_with("_exps.weight")
+                }
+                Some(larch_model::Arch::Qwen4) => gguf::loads_bf16(&t.name),
+                _ => false,
+            };
         !widened
             && t.name
                 .strip_prefix("blk.")
@@ -4091,13 +4097,12 @@ fn loads(t: &TensorInfo) -> bool {
 /// (`larch repack`'s) and only where CUDA or the CPU runs them; no GPU has a Q2_K kernel for the
 /// other matrices, and Metal and HIP refuse Q2_K at load (`no_weights`). The IQ quants load where
 /// CUDA or the CPU runs them: Metal and HIP have no IQ kernels. NVFP4 on the CPU and Metal, which
-/// decode it (CUDA refuses it at load, `no_weights`). bf16 only where the loader copies it
-/// ([`gguf::loads_bf16`]).
+/// decode it (CUDA refuses it at load, `no_weights`). bf16 nowhere as stored:
+/// [`trunk`] leaves out what a loader converts.
 fn loads_on(t: &TensorInfo, backend: &str) -> bool {
     use larch_kernels::DType;
     let has_kernels = matches!(backend, "cuda" | "cpu");
-    let bf16 = t.ggml_type == gguf::BF16 && gguf::loads_bf16(&t.name);
-    bf16 || gguf::dtype(t.ggml_type).is_ok_and(|d| match d {
+    gguf::dtype(t.ggml_type).is_ok_and(|d| match d {
         DType::Q2K => t.name.ends_with("_exps.weight") && has_kernels,
         DType::IQ4NL | DType::IQ4XS | DType::IQ3S => has_kernels,
         DType::Nvfp4 => matches!(backend, "cpu" | "metal"),
@@ -5376,6 +5381,32 @@ mod tests {
         }
         g.tensors[embd].ggml_type = 18;
         assert_eq!(unloadable(&g.tensors)[0], "IQ3_XXS");
+    }
+
+    /// The bf16 tensors of a Qwen 4 file load, which its loader copies to f16; the same types in
+    /// another model, or a bf16 tensor the loader does not copy, do not.
+    #[test]
+    fn qwen4_bf16_tensors_are_runnable() {
+        let mut g = Gguf::parse(&larch_model::tiny::qwen4_floats(3, 8, true)).unwrap();
+        assert!(
+            g.tensors
+                .iter()
+                .any(|t| t.name == "token_embd.weight" && t.ggml_type == 30)
+        );
+        assert!(runnable(&g));
+        (g.tensors
+            .iter_mut()
+            .find(|t| t.name == "output.weight")
+            .unwrap())
+        .ggml_type = 30;
+        assert!(!runnable(&g));
+        let mut g = Gguf::parse(&larch_model::tiny::gguf(larch_model::Arch::Llama, 3)).unwrap();
+        (g.tensors
+            .iter_mut()
+            .find(|t| t.name == "token_embd.weight")
+            .unwrap())
+        .ggml_type = 30;
+        assert!(!runnable(&g));
     }
 
     /// Q2_K routed experts (`larch repack`'s) load on CUDA and the CPU, so the file stays runnable

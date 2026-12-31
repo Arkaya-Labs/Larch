@@ -811,9 +811,18 @@ impl Transformer {
                     t("ssm_beta_alpha.weight"),
                 ]
             });
-            let idx = (q4 && !h.recurrent[i as usize])
-                .then(|| [t("indexer.q_proj.weight"), t("indexer.k_proj.weight")]);
-            let gdn = gdn.into_iter().flatten().chain(idx.into_iter().flatten());
+            let idx = (q4 && !h.recurrent[i as usize]).then(|| {
+                [
+                    t("indexer.q_proj.weight"),
+                    t("indexer.k_proj.weight"),
+                    t("attn_k.weight"),
+                    t("attn_v.weight"),
+                ]
+            });
+            let ple = q4.then(|| [t("ple_key.weight"), t("ple_value.weight")]);
+            let gdn = (gdn.into_iter().flatten())
+                .chain(idx.into_iter().flatten())
+                .chain(ple.into_iter().flatten());
             let shared = t("ffn_gate_inp_shexp.weight").filter(|_| h.shared_ffn > 0);
             for t in gdn.flatten().chain(shared).filter(float) {
                 let n = t.dims.iter().fold(1u64, |a, &d| a.saturating_mul(d));

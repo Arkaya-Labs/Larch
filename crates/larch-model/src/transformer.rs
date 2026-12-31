@@ -1097,6 +1097,7 @@ fn map_rows_on_upload(b: Backend) -> bool {
 /// The token embedding in host memory, as llama.cpp keeps it beside a GPU's MoE: the table `w`
 /// (`[vocab, d]` as the GGUF stores it) on the CPU device, which gathers a step's rows into `out`
 /// (f32 `[rows, d]`) by `ids` (i32 `[rows]`), staged in `x` for one upload into the scratch x.
+/// A bf16 table ([`bf16_embd`]) always stays in the file map, its rows made f16 on the way.
 /// `primed`: the rows [`Model::embed_tokens`] put in x for the next pass, which it then keeps.
 // ponytail: an upload on a discrete device copies the table into host memory (218 MB on the hybrid
 // MoE target); a mapped load, or an upload on Metal, gathers each step's rows from the file map
@@ -1123,6 +1124,8 @@ struct MapRows {
     map: Mmap,
     at: u64,
     row: u64,
+    /// The file's rows are bf16, `HostEmbed::w` f16.
+    bf16: bool,
     bytes: RefCell<Vec<u8>>,
     table: Buffer,
     iota: Buffer,
@@ -1130,13 +1133,14 @@ struct MapRows {
 
 /// The float matrices of `g`'s layers a load reads only as f16 side copies, which the weights
 /// buffer leaves out: the MoE routers but qwen3moe's (its trainer reads them, `Ffn::Moe::raw`),
-/// the shared experts' gates, and Gated DeltaNet's alpha and beta where they are float.
+/// the shared experts' gates, Gated DeltaNet's alpha and beta where they are float, and Qwen 4's
+/// other float matrices but the token embedding ([`bf16_embd`]).
 fn side_only<'a>(g: &'a Gguf, c: &ModelConfig) -> impl Iterator<Item = &'a gguf::TensorInfo> {
     let (trainer, layers, q4) = (c.arch == Arch::Qwen3Moe, c.n_layers, c.arch == Arch::Qwen4);
     g.tensors.iter().filter(move |t| {
         let float = matches!(gguf::dtype(t.ggml_type), Ok(DType::F32 | DType::F16));
         // Qwen 4's bf16 matrices, which `side` takes there.
-        let wide = float || t.ggml_type == gguf::BF16;
+        let wide = float || (q4 && t.ggml_type == gguf::BF16);
         let Some((i, rest)) = t.name.strip_prefix("blk.").and_then(|r| r.split_once('.')) else {
             let head = matches!(
                 t.name.as_str(),
@@ -1148,11 +1152,24 @@ fn side_only<'a>(g: &'a Gguf, c: &ModelConfig) -> impl Iterator<Item = &'a gguf:
             && match rest {
                 "ffn_gate_inp.weight" => !trainer,
                 "ffn_gate_inp_shexp.weight" => true,
-                "ssm_alpha.weight" | "ssm_beta.weight" | "ssm_beta_alpha.weight" => float,
-                "indexer.q_proj.weight" | "indexer.k_proj.weight" => q4 && wide,
+                "ssm_alpha.weight" | "ssm_beta.weight" | "ssm_beta_alpha.weight" => wide,
+                "indexer.q_proj.weight"
+                | "indexer.k_proj.weight"
+                | "attn_k.weight"
+                | "attn_v.weight"
+                | "ple_key.weight"
+                | "ple_value.weight" => q4 && wide,
                 _ => false,
             }
     })
+}
+
+/// Whether `g`'s token embedding is bf16 its load reads as f16: Qwen 4's (ISTA's files), unless the
+/// head reuses it. On the device it is a side copy; in host memory, rows from the file.
+fn bf16_embd(g: &Gguf, c: &ModelConfig) -> bool {
+    c.arch == Arch::Qwen4
+        && !c.tie_embeddings
+        && (g.tensor("token_embd.weight")).is_some_and(|t| t.ggml_type == gguf::BF16)
 }
 
 /// The rank an adapted expert's Q8_0 tensors hold: one Q8_0 block, so a B row is one block.
@@ -1891,6 +1908,9 @@ impl Transformer {
     /// host experts: the side-only floats ([`side_only`]), with `host_embed` the token
     /// embedding, and Qwen 4's n-gram table, which the load reads a few rows a step from the
     /// file. Metal maps the file whole when it can, side-only floats included, so there none.
+    /// A bf16 token embedding on the device counts as held: its f16 copy has the same bytes.
+    // ponytail: on Metal the map holds that table beside its copy, which nothing counts (1 GB on
+    // the 35B with its MTP block); count it if such a load reports out of memory there.
     pub fn off_device_bytes(
         g: &Gguf,
         c: &ModelConfig,
@@ -2358,7 +2378,10 @@ impl Transformer {
         gone.extend((store_spans.iter()).map(|&(a, b)| (a - g.data_offset, b - a)));
         if mapped.is_none() {
             gone.extend(side_only(&g, &cfg).map(|t| (t.offset, t.bytes)));
-            gone.extend(embd);
+            let bf16 = g
+                .tensor("token_embd.weight")
+                .filter(|_| bf16_embd(&g, &cfg));
+            gone.extend(embd.or(bf16.map(|t| (t.offset, t.bytes))));
             gone.extend(
                 (g.tensor("per_layer_token_embd.weight").filter(|_| q4))
                     .map(|t| (t.offset, t.bytes)),
@@ -2484,7 +2507,7 @@ impl Transformer {
         // The hybrid MoE target's MTP block keeps its router and shared-expert gate in bf16 (GGML type 30); the
         // trunk's trainer reads no bf16, so only that block may.
         let mtp_blk = format!("blk.{n}.");
-        // Qwen 4 keeps its indexer projections and head mix in bf16.
+        // Qwen 4 keeps its indexer projections and head mix in bf16, and may its n-gram projections.
         let bf16 = |name: &str, ty: u32| {
             ty == gguf::BF16
                 && ((nextn && name.starts_with(&mtp_blk)) || (q4 && gguf::loads_bf16(name)))
@@ -2525,13 +2548,16 @@ impl Transformer {
             let n: i64 = shape.iter().product();
             side_rows(name, shape, 0, n / shape[shape.len() - 1])
         };
+        // Whether `side` takes the matrix `name` (a bf16 one it does not read is refused there).
+        let is_float = |name: &str| {
+            g.tensor(name).is_some_and(|t| {
+                t.ggml_type == gguf::BF16
+                    || matches!(gguf::dtype(t.ggml_type), Ok(DType::F32 | DType::F16))
+            })
+        };
         // Rows of a matrix: a view of a quantized one, a side copy of a float one.
         let split = |name: &str, shape: &[i64], r0: i64, rows: i64| -> Result<W, LoadError> {
-            let float = g
-                .tensor(name)
-                .and_then(|t| gguf::dtype(t.ggml_type).ok())
-                .is_some_and(|t| matches!(t, DType::F32 | DType::F16));
-            match float {
+            match is_float(name) {
                 true => side_rows(name, shape, r0, rows),
                 false => {
                     let w = need(name, shape)?;
@@ -2563,11 +2589,7 @@ impl Transformer {
         };
         // A matrix quantized, or float as an f16 side copy.
         let proj = |name: &str, shape: &[i64]| -> Result<W, LoadError> {
-            let float = g
-                .tensor(name)
-                .and_then(|t| gguf::dtype(t.ggml_type).ok())
-                .is_some_and(|t| matches!(t, DType::F32 | DType::F16));
-            if float {
+            if is_float(name) {
                 side(name, shape)
             } else {
                 need(name, shape)
@@ -2575,7 +2597,28 @@ impl Transformer {
         };
 
         let hybrid = qwen35::Hybrid::from_gguf(&g, &cfg)?;
-        let tok_embd = need("token_embd.weight", &[vocab, d])?;
+        // A bf16 one is f16 where the ops read it: rows of a host table (`map_rows`), or a side copy.
+        let tok_embd = match (bf16_embd(&g, &cfg), embd) {
+            (false, _) => need("token_embd.weight", &[vocab, d])?,
+            (true, None) => side("token_embd.weight", &[vocab, d])?,
+            (true, Some((off, _))) => {
+                if (g.tensor("token_embd.weight")).is_some_and(|t| t.shape() != [vocab, d]) {
+                    return Err(LoadError::BadGguf(code::TENSOR, g.data_offset + off));
+                }
+                W {
+                    off: 0,
+                    dtype: DType::F16,
+                    shape: [vocab, d],
+                    ndim: 2,
+                    side: false,
+                }
+            }
+        };
+        // Qwen 4 may keep k and v float.
+        let kv_proj = |name: &str, shape: &[i64]| match q4 {
+            true => proj(name, shape),
+            false => need(name, shape),
+        };
         // Qwen 4 has no norm of its own a layer or at the head (its mixes norm the streams): a stand-in
         // the step never reads.
         let norm_of = |name: &str| -> Result<W, LoadError> {
@@ -2617,8 +2660,8 @@ impl Transformer {
                     let wq = (1 + i64::from(hybrid.is_some())) * qd;
                     Mixer::Attn(Attn {
                         wq: need(&n("attn_q.weight"), &[wq, d])?,
-                        wk: need(&n("attn_k.weight"), &[kvd, d])?,
-                        wv: need(&n("attn_v.weight"), &[kvd, d])?,
+                        wk: kv_proj(&n("attn_k.weight"), &[kvd, d])?,
+                        wv: kv_proj(&n("attn_v.weight"), &[kvd, d])?,
                         bq: need_if(cfg.qkv_bias, &n("attn_q.bias"), &[qd])?,
                         bk: need_if(cfg.qkv_bias, &n("attn_k.bias"), &[kvd])?,
                         bv: need_if(cfg.qkv_bias, &n("attn_v.bias"), &[kvd])?,
@@ -2779,12 +2822,25 @@ impl Transformer {
         let host_bytes: u64 = host.iter().map(|r| r.1).sum();
         // An upload keeps a host embedding's table in the file map as a mapped load does, where the
         // device's memory is the host's ([`map_rows_on_upload`]: a planes load on Metal uploads its
-        // weights): the whole table there would hold memory the plan counts off the device.
-        let rows_map = match embd.is_some() && !file_mapped && map_rows_on_upload(device_backend) {
-            true => (f.get_ref().file())
-                .and_then(|f| Mmap::map(f).ok())
-                .filter(|m| m.bytes() == len),
-            false => None,
+        // weights): the whole table there would hold memory the plan counts off the device. So does
+        // any bf16 table, 1 GB on the 35B, from its own part of a split model.
+        let embd_bf16 = embd.is_some() && bf16_embd(&g, &cfg);
+        let rows_map = match embd {
+            Some((off, bytes)) if !file_mapped && embd_bf16 => {
+                let (part, at) = (f.get_ref().part(g.data_offset + off)).ok_or(LoadError::Io)?;
+                let map = Mmap::map(part).map_err(|_| LoadError::Io)?;
+                if map.bytes() < at + bytes {
+                    return Err(LoadError::Io);
+                }
+                Some((map, at))
+            }
+            Some((off, _)) if !file_mapped && map_rows_on_upload(device_backend) => {
+                (f.get_ref().file())
+                    .and_then(|f| Mmap::map(f).ok())
+                    .filter(|m| m.bytes() == len)
+                    .map(|m| (m, g.data_offset + off))
+            }
+            _ => None,
         };
         // The CPU device of the host experts and of an uploaded host embedding's whole table (a
         // table in the map gathers its rows on its own).
@@ -2850,9 +2906,9 @@ impl Transformer {
                 })
             }
         };
-        // A table left in the file `map` from data offset `off` ([`MapRows`]): `max_rows` rows on the
+        // A table left in the file `map` from its byte `at` ([`MapRows`]): `max_rows` rows on the
         // CPU device and on the GPU (1.9 MB at the hybrid MoE target's 2,112 rows), not the 218 MB table.
-        let map_rows = |map: Mmap, off: u64| -> Result<HostEmbed, LoadError> {
+        let map_rows = |map: Mmap, at: u64| -> Result<HostEmbed, LoadError> {
             let cpu = Device::open(CPU_COMPUTE).map_err(backend)?;
             let calloc =
                 |bytes: u64| Buffer::alloc(&cpu, bytes.max(1)).map_err(|e| fit_err(&cpu, bytes, e));
@@ -2869,8 +2925,9 @@ impl Transformer {
                 table: calloc(row * r as u64)?,
                 rows: Some(MapRows {
                     map,
-                    at: g.data_offset + off,
+                    at,
                     row,
+                    bf16: embd_bf16,
                     bytes: RefCell::new(vec![0; (row * r as u64) as usize]),
                     table: alloc(row * r as u64)?,
                     iota,
@@ -2884,7 +2941,7 @@ impl Transformer {
         let (weights, hi) = match mapped {
             Some(b) => {
                 if let (Some(map), Some((off, _))) = (file_map.clone(), embd) {
-                    host_embd = Some(map_rows(map, off)?);
+                    host_embd = Some(map_rows(map, g.data_offset + off)?);
                 }
                 // The host experts in file order, where `place_of` puts them, read through the map.
                 if let (Some(he), Some(map)) = (&he, &file_map) {
@@ -2974,7 +3031,7 @@ impl Transformer {
                     Ok::<(), LoadError>(())
                 };
                 let he_embd = match (embd, rows_map) {
-                    (Some((off, _)), Some(map)) => Some(map_rows(map, off)?),
+                    (Some(_), Some((map, at))) => Some(map_rows(map, at)?),
                     (Some((_, bytes)), None) => Some(HostEmbed {
                         s: cstream()?,
                         w: tok_embd,
@@ -4642,6 +4699,12 @@ impl Transformer {
             let mut bytes = m.bytes.borrow_mut();
             let bytes = &mut bytes[..(n as u64 * m.row) as usize];
             e.s.download(&e.table, 0, bytes)?;
+            if m.bf16 {
+                for b in bytes.chunks_exact_mut(2) {
+                    let half = f16_bits(f32::from_le_bytes([0, 0, b[0], b[1]]));
+                    b.copy_from_slice(&half.to_le_bytes());
+                }
+            }
             s.upload(&m.table, 0, bytes)?;
             let w = W {
                 shape: [n, d],
@@ -7196,6 +7259,56 @@ mod tests {
         let side: u64 = side_only(&g, &c).map(|t| t.bytes).sum();
         assert_eq!(off, side + table);
         assert_eq!(m.weights.bytes(), bytes.len() as u64 - g.data_offset - off);
+    }
+
+    /// Qwen 4's bf16 tensors stay out of the weights buffer, and the plan counts what replaces them:
+    /// the token embedding's f16 copy in its place, nothing for one in host memory, and the others'
+    /// copies in the hybrid's bytes.
+    #[test]
+    fn qwen4_bf16_tensors_stay_off_the_device() {
+        let dev = Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let bytes = tiny::qwen4_floats(2, 8, true);
+        let path = std::env::temp_dir().join(format!("larch-bf16-{}.gguf", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let g = Gguf::parse(&bytes).unwrap();
+        let c = ModelConfig::from_gguf(&g).unwrap();
+        let props = dev.props().unwrap();
+        let embd = g.tensor("token_embd.weight").unwrap().bytes;
+        let data = bytes.len() as u64 - g.data_offset;
+        for host in [false, true] {
+            let m = Transformer::load_chunked(
+                &path,
+                &dev,
+                &s,
+                8,
+                CHUNK,
+                Placement::default(),
+                None,
+                u64::MAX,
+                host,
+                false,
+            )
+            .unwrap();
+            let copy = if host { 0 } else { embd };
+            let off = Transformer::off_device_bytes(&g, &c, &props, host);
+            assert_eq!(
+                m.weights.bytes() + copy,
+                data - off,
+                "host embedding: {host}"
+            );
+            let bf16: u64 = (g.tensors.iter())
+                .filter(|t| t.ggml_type == gguf::BF16 && !t.name.ends_with("conv1d.weight"))
+                .map(|t| t.bytes)
+                .sum();
+            let routers: u64 = (g.tensors.iter())
+                .filter(|t| t.name.contains("ffn_gate_inp"))
+                .map(|t| DType::F16.bytes(t.dims.iter().product()))
+                .sum();
+            let side = m.side.as_ref().unwrap().bytes();
+            assert_eq!(side, bf16 - embd + copy + routers, "host embedding: {host}");
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// The float matrices the model reads only as f16 side copies (qwen35moe's routers, the shared

@@ -142,10 +142,20 @@ pub const BF16: u32 = 30;
 /// GGML's NVFP4 type id ([`DType::Nvfp4`]): only Inkling's loader applies its `.scale` tensors.
 pub const NVFP4: u32 = 40;
 
-/// Whether a loader reads tensor `name` in bf16: Qwen 4's indexer projections and head mix, as
-/// side copies (an MTP block's bf16 routers are its drafter's, outside the trunk).
+/// Whether Qwen 4's loader reads tensor `name` in bf16: the indexer projections and head mix, the
+/// n-gram key and value projections (Unsloth's files), and the attention's k and v, alpha and beta,
+/// the n-gram conv and the token embedding (ISTA's). Each is read as f16 (an MTP block's bf16
+/// routers are its drafter's, outside the trunk).
 pub fn loads_bf16(name: &str) -> bool {
-    name.contains(".indexer.") || name.starts_with("output_hc_")
+    name.contains(".indexer.")
+        || name.ends_with(".ple_key.weight")
+        || name.ends_with(".ple_value.weight")
+        || name.ends_with(".ple_conv1d.weight")
+        || name.ends_with(".attn_k.weight")
+        || name.ends_with(".attn_v.weight")
+        || name.ends_with(".ssm_beta_alpha.weight")
+        || name == "token_embd.weight"
+        || name.starts_with("output_hc_")
 }
 
 /// The larch dtype of a GGML type id, or `UnsupportedQuant`.
