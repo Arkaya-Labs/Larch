@@ -533,6 +533,7 @@ pub fn pdf_text(bytes: &[u8]) -> Result<String, String> {
         if doc.is_encrypted() && doc.encryption_state.is_none() {
             doc.decrypt("")?;
         }
+        widths_listed(&mut doc);
         let mut out = String::new();
         for n in doc.get_pages().into_keys() {
             let mut page = String::new();
@@ -553,6 +554,87 @@ pub fn pdf_text(bytes: &[u8]) -> Result<String, String> {
         Ok(Ok(text)) => Ok(text),
         Ok(Err(e)) => Err(format!("the PDF could not be read: {e}")),
         Err(_) => Err("the PDF could not be read: its reader failed on this file".into()),
+    }
+}
+
+/// The most glyphs one width range is listed for (`widths_listed`): a font's CIDs fit in 16 bits.
+const WIDTH_RANGE_MOST: i64 = 1 << 16;
+
+/// Each CID font's widths in `doc` with every range ("first last width") written as a list
+/// ("first [width ...]"), the one form pdf-extract 0.12 reads: it takes the range form's last CID
+/// and width from the wrong items, so every glyph of a range was a whole em wide and a table's
+/// cells ran together ("31.80.5" for 31.8 and 0.5, PMC5777419, a Word file). The widths mean the
+/// same in both forms, so this changes no other reader; it changes only the built-in reader's
+/// own copy of the file, in memory.
+// ponytail: drop this once pdf-extract reads the range form (its PdfCIDFont::new).
+fn widths_listed(doc: &mut pdf_extract::Document) {
+    use pdf_extract::Object;
+    let num = |o: &Object| match o {
+        Object::Integer(i) => Some(*i as f64),
+        Object::Real(r) => Some(f64::from(*r)),
+        _ => None,
+    };
+    let listed = |w: &[Object]| -> Option<Vec<Object>> {
+        let mut out = Vec::with_capacity(w.len());
+        let mut i = 0;
+        let mut changed = false;
+        while i < w.len() {
+            match (w.get(i), w.get(i + 1), w.get(i + 2)) {
+                (Some(first @ Object::Integer(_)), Some(Object::Array(list)), _) => {
+                    out.push(first.clone());
+                    out.push(Object::Array(list.clone()));
+                    i += 2;
+                }
+                (Some(Object::Integer(a)), Some(Object::Integer(b)), Some(width))
+                    if *b >= *a && b - a < WIDTH_RANGE_MOST && num(width).is_some() =>
+                {
+                    out.push(Object::Integer(*a));
+                    out.push(Object::Array(vec![width.clone(); (b - a + 1) as usize]));
+                    changed = true;
+                    i += 3;
+                }
+                // A form neither reader knows: leave the whole array as it is.
+                _ => return None,
+            }
+        }
+        changed.then_some(out)
+    };
+    // The /W of each CID font, with the object that holds the array when it is a reference.
+    let mut fix = Vec::new();
+    for (id, object) in &doc.objects {
+        let Ok(dict) = object.as_dict() else { continue };
+        let cid = (dict.get(b"Subtype").and_then(Object::as_name))
+            .is_ok_and(|n| n.starts_with(b"CIDFontType"));
+        if !cid {
+            continue;
+        }
+        match dict.get(b"W") {
+            Ok(Object::Array(w)) => {
+                if let Some(w) = listed(w) {
+                    fix.push((*id, None, w));
+                }
+            }
+            Ok(Object::Reference(r)) => {
+                if let Ok(Object::Array(w)) = doc.get_object(*r)
+                    && let Some(w) = listed(w)
+                {
+                    fix.push((*id, Some(*r), w));
+                }
+            }
+            _ => {}
+        }
+    }
+    for (font, array, w) in fix {
+        match array {
+            Some(r) => {
+                doc.objects.insert(r, Object::Array(w));
+            }
+            None => {
+                if let Some(Object::Dictionary(dict)) = doc.objects.get_mut(&font) {
+                    dict.set("W", Object::Array(w));
+                }
+            }
+        }
     }
 }
 
@@ -2258,6 +2340,44 @@ mod tests {
             .filter(|l| !l.is_empty() && *l != "\u{c}")
             .collect();
         assert_eq!(lines, ["5.51 1.79", "Next line"], "{text:?}");
+    }
+
+    /// A CID font whose widths are given as ranges ("first last width") lays out with them.
+    /// pdf-extract reads only the list form ("first [width ...]") and took every glyph of a range
+    /// as a whole em, so a table's cells ran together: "31.80.5" for 31.8 and 0.5 (PMC5777419,
+    /// a Word file; cloud, 31 Dec).
+    #[test]
+    fn cid_widths_given_as_ranges_set_cells_apart() {
+        let stream = |s: &str| format!("<< /Length {} >>\nstream\n{s}\nendstream", s.len());
+        let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+                    /CMapName /T def 1 begincodespacerange <0000> <FFFF> endcodespacerange \
+                    2 beginbfrange <0010> <0019> <0030> <000E> <000E> <002E> endbfrange \
+                    endcmap CMapName currentdict /CMap defineresource pop end end";
+        let pdf = pdf_of(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".into(),
+            "<< /Type /Font /Subtype /Type0 /BaseFont /T /Encoding /Identity-H \
+             /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>"
+                .into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R \
+             /Resources << /Font << /F1 3 0 R >> >> >>"
+                .into(),
+            // "1.79" at 100 (17.5 wide at these widths), "5.51" at 120.
+            stream(
+                "BT /F1 10 Tf 1 0 0 1 100 700 Tm <0011000E00170019> Tj \
+                 1 0 0 1 120 700 Tm <0015000E00150011> Tj ET",
+            ),
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /T /CIDSystemInfo \
+             << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 8 0 R \
+             /DW 1000 /W [16 25 500 14 14 250] >>"
+                .into(),
+            stream(cmap),
+            "<< /Type /FontDescriptor /FontName /T /Flags 4 /FontBBox [0 0 1000 1000] \
+             /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 >>"
+                .into(),
+        ]);
+        let text = pdf_text(&pdf).unwrap();
+        assert_eq!(text.trim(), "1.79 5.51", "{text:?}");
     }
 
     #[test]
