@@ -275,13 +275,20 @@ pub fn markdown(question: &str, papers: &[Extracted]) -> String {
          pooling.\n",
         papers.len()
     );
+    out.push_str(
+        "How code made the numbers: each row's effect is the log response ratio ln(treatment \
+         mean / control mean) with the small-sample bias correction of Lajeunesse (2015), as \
+         metafor's escalc(\"ROM\"); an SD is the printed SD, SE × √n, CV × mean, or from a confidence \
+         interval, √n × width / 2t (t on n − 1 df); rows are pooled by REML with a z test, as \
+         metafor's rma. Each row's SD and how it was made are in rows.csv (sd_from).\n\n",
+    );
     match pooled_by_paper(papers) {
         Ok((p, by_paper)) => {
             let ratio = |v: f64| v.exp();
             let _ = writeln!(
                 out,
                 "Pooled log response ratio (REML, 95% CI): {:.4} ({:.4} to {:.4}), a ratio of \
-                 {:.3} ({:+.1}%), from {} rows of {} papers; tau² {:.4}, I² {:.1}%. Rows with no \
+                 {:.3} ({:+.1}%), from {} rows of {}; tau² {:.4}, I² {:.1}%. Rows with no \
                  SD, SE or CV and both counts are listed but not pooled.\n",
                 p.estimate,
                 p.ci_lower,
@@ -289,7 +296,10 @@ pub fn markdown(question: &str, papers: &[Extracted]) -> String {
                 ratio(p.estimate),
                 100.0 * (ratio(p.estimate) - 1.0),
                 p.k,
-                papers_pooled(papers),
+                match papers_pooled(papers) {
+                    1 => "1 paper".to_owned(),
+                    n => format!("{n} papers"),
+                },
                 p.tau2,
                 p.i2
             );
@@ -495,7 +505,7 @@ mod tests {
             md.contains("3 rows, 1 of them with a value to check"),
             "{md}"
         );
-        assert!(md.contains("from 2 rows of 1 papers"), "{md}");
+        assert!(md.contains("from 2 rows of 1 paper;"), "{md}");
         assert!(
             md.contains("no interval clustered by paper can be made"),
             "{md}"
