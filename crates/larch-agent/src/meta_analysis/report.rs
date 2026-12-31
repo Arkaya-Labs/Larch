@@ -209,6 +209,7 @@ mod tests {
             generated_tokens: 0,
             thinking: 0,
             missing: Vec::new(),
+            engine_failed: false,
         }
     }
 
