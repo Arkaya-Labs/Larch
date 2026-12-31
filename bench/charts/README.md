@@ -111,6 +111,6 @@ matplotlib (PSF-style, used only to make test charts).
 3.12.13+20260718 (the table readers' build), the reader's 21 wheels pinned by hash, RapidOCR's three
 models fetched once into it, `chart_text.py` and `read_chart.py`, then a smoke test with
 `PATH=/usr/bin:/bin` on a chart it carries. The script holds those files inline (base64, SHA-256
-checked); regenerate it when either reader file changes. Copy the folder to
+checked); run from a checkout, it takes `chart_text.py` and `read_chart.py` from beside itself instead. Copy the folder to
 `~/Library/Application Support/larch/charts`: `/meta-analysis` then reads charts with no settings
 (`meta_analysis::charts`), and each run's `runs.jsonl` names the reader under `charts`.

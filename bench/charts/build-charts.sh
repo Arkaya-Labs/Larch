@@ -46,7 +46,13 @@ n=$(ls "$MODELS" | grep -c '\.onnx$' || true)
 [ "$n" -ge 3 ] || { echo "FAIL: only $n .onnx models in $MODELS"; exit 1; }
 
 echo "step 4: the reader"
-cp "$W/chart_text.py" "$W/read_chart.py" "$DIR/"
+# The reader files beside this script (a checkout of bench/charts) win over the inline copies, so
+# the folder carries the checkout's reader.
+HERE="$(cd "$(dirname "$0")" && pwd)"
+for f in chart_text.py read_chart.py; do
+  if [ -f "$HERE/$f" ]; then cp "$HERE/$f" "$DIR/$f"; echo "$f from $HERE"; else cp "$W/$f" "$DIR/$f"; echo "$f inline copy"; fi
+  shasum -a 256 "$DIR/$f"
+done
 
 echo "step 5: smoke test with only this Python, PATH=/usr/bin:/bin, no new downloads"
 before=$(cd "$MODELS" && ls -l | shasum -a 256)
