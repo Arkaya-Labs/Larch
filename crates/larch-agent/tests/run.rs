@@ -5301,6 +5301,31 @@ fn a_meta_analysis_command_in_too_small_a_context_says_what_to_set() {
     assert!(!log.unwrap_or_default().contains(r#""kind":"turn""#));
 }
 
+/// A run that cannot start says why as the reply, with no model step: given the failed call, a
+/// model can read the papers some other way, unchecked (a 16 GB Mac did after a refusal, 30 Dec).
+#[test]
+fn a_meta_analysis_that_fails_says_why_with_no_model_step() {
+    let fake = Fake::new(32768);
+    fs::create_dir_all(fake.files()).unwrap();
+    fs::write(fake.files().join("trial.docx"), "not a paper it reads").unwrap();
+    fake.say("Here are the values I found myself.");
+    let scripted = fake.unsaid();
+    let mut agent = fake.agent();
+    events(
+        agent
+            .turn("/meta-analysis Kelpak vs control: grain yield")
+            .unwrap(),
+    );
+    let got = events(agent.turn("skip").unwrap());
+    assert_eq!(
+        fake.unsaid(),
+        scripted,
+        "the model was given a turn: {got:?}"
+    );
+    let shown = text(&got);
+    assert!(shown.contains("has no .pdf, .txt or .md papers"), "{shown}");
+}
+
 /// Papers attached one by one, not as their folder, are what the run reads, and their rules go
 /// in their folder: with each file the first thing attached, the run read it as a folder and
 /// failed "Not a directory".
