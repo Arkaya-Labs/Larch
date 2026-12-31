@@ -15,6 +15,8 @@ Method (deterministic, no learned model except OCR of the axis numbers):
      whose range is too wide, or a chart whose axis can't be fitted, is left out with a reason.
 """
 import json, math, re, sys
+from collections import Counter
+
 import numpy as np
 import cv2
 
@@ -146,7 +148,10 @@ def y_axis(texts, diff, H, W, used=()):
         if prof.size == 0:
             ticks.append(None)
             continue
-        prof = (prof > 22).sum(axis=1).astype(float)
+        dark = prof > 22
+        # an axis line (or a bar edge) crossing the band darkens every row: count only the other columns
+        dark = dark[:, dark.mean(axis=0) < 0.95]
+        prof = dark.sum(axis=1).astype(float)
         if prof.max() < 3:
             ticks.append(None)
             continue
@@ -171,6 +176,24 @@ def y_axis(texts, diff, H, W, used=()):
         return ys, v2, a, b, res_px, rms
     use_ticks = sum(t is not None for t in ticks) >= 3
     ys, v2, a, b, res_px, rms = fit(use_ticks)
+    # a tick search can catch something else in its band (legend swatches beside the top labels):
+    # drop the worst-fitting tick while 4 or more remain; keep the result only when the rest then all
+    # fit within half a pixel and at most a third were dropped, else keep every tick
+    n_ticks = sum(t is not None for t in ticks)
+    if use_ticks and res_px.max() > 1.0 and n_ticks > 4:
+        kept, best = list(ticks), None
+        while res_px.max() > 0.5 and sum(t is not None for t in ticks) > max(4, n_ticks - n_ticks // 3):
+            idx = [i for i, t in enumerate(ticks) if t is not None]
+            ticks[idx[int(np.argmax(res_px))]] = None
+            got = fit(True)
+            res_px = got[4]
+            if res_px.max() <= 0.5:
+                best = got
+        if best is not None:
+            ys, v2, a, b, res_px, rms = best
+        else:
+            ticks = kept
+            ys, v2, a, b, res_px, rms = fit(True)
     jitter = False
     if use_ticks and res_px.max() > 1.0:
         # grid lines snapped to a coarser pixel grid (a scaled-up picture) wander by a pixel or two
@@ -270,23 +293,33 @@ def read_panel(img, texts, diff, bg, ax, right):
     px0 = int(ax["label_right"] + 2)
     top = int(max(0, ax["top"] - 3 * ax["label_h"]))
     bot = int(min(H, ax["bottom"] + 0.6 * ax["label_h"] + 2))
-    area = np.zeros((H, W), bool)
-    area[top:bot, px0:right] = True
-    # remove long horizontal lines (grid, axis) and long vertical lines (axis, frame)
-    ink_a = ink & area
-    rowfrac = ink_a.sum(axis=1) / max(1, right - px0)
-    long_rows = rowfrac > 0.6
-    colfrac = ink_a.sum(axis=0) / max(1, bot - top)
-    long_cols = colfrac > 0.8
-    # solid regions: open with a square kernel bigger than line widths
-    lw = max(2, int(round(H / 400)), line_width(ink_a))
-    k = 2 * lw + 1
-    solid = cv2.morphologyEx(ink_a.astype(np.uint8), cv2.MORPH_OPEN, np.ones((k, k), np.uint8)).astype(bool)
-    # baseline: zero row if inside, else bottom of labels range / x-axis line
-    zero_row = to_row(ax, 0.0) if (not ax["log"] and min(ax["labels"]) <= 0 <= max(ax["labels"])) else None
-    if zero_row is None:
-        lr = np.where(long_rows)[0]
-        zero_row = float(lr.max()) if len(lr) else ax["bottom"]
+    for _pass in range(2):
+        area = np.zeros((H, W), bool)
+        area[top:bot, px0:right] = True
+        # remove long horizontal lines (grid, axis) and long vertical lines (axis, frame)
+        ink_a = ink & area
+        rowfrac = ink_a.sum(axis=1) / max(1, right - px0)
+        long_rows = rowfrac > 0.6
+        colfrac = ink_a.sum(axis=0) / max(1, bot - top)
+        long_cols = colfrac > 0.8
+        # solid regions: open with a square kernel bigger than line widths
+        lw = max(2, int(round(H / 400)), line_width(ink_a))
+        k = 2 * lw + 1
+        solid = cv2.morphologyEx(ink_a.astype(np.uint8), cv2.MORPH_OPEN, np.ones((k, k), np.uint8)).astype(bool)
+        # baseline: zero row if inside, else bottom of labels range / x-axis line
+        zero_row = to_row(ax, 0.0) if (not ax["log"] and min(ax["labels"]) <= 0 <= max(ax["labels"])) else None
+        if zero_row is None:
+            # no 0 on the axis: bars stand on the axis line, the lowest long line from the lowest
+            # label down to 4 label heights below it (an axis starting at 2.8 may not label 2.8)
+            span = max(1, right - px0)
+            end = int(min(H, ax["bottom"] + 4 * ax["label_h"]))
+            below = [r for r in range(int(ax["bottom"]) - 2, end) if (ink[r, px0:right].sum() / span) > 0.6]
+            lr = np.where(long_rows)[0]
+            zero_row = float(below[-1]) if below else (float(lr.max()) if len(lr) else ax["bottom"])
+        # the area must reach the bars' base: with no 0 on the axis it can lie below the labels
+        if zero_row + 3 <= bot:
+            break
+        bot = int(min(H, zero_row + 4))
     ys_, xs_ = np.nonzero(solid)
     lab, cen = kmeans_colors(img[ys_, xs_]) if len(ys_) >= 30 else (None, None)
     marks = []
@@ -302,7 +335,9 @@ def read_panel(img, texts, diff, bg, ax, right):
             if w < 3 or h < 3:
                 continue
             fill = area_px / (w * h)
-            stands = abs((y + h) - zero_row) <= max(3, 1.5 * lw) or abs(y - zero_row) <= max(3, 1.5 * lw)
+            # a bar's fill can stop at its outline, a line width or two short of the axis
+            tol = max(4, 2.5 * lw)
+            stands = abs((y + h) - zero_row) <= tol or abs(y - zero_row) <= tol
             if stands and fill > 0.8 and w >= 4:
                 kind = "bar"
             elif w <= 40 and h <= 40 and 0.5 < w / h < 2.0 and fill > 0.45 and not stands:
@@ -332,6 +367,14 @@ def read_panel(img, texts, diff, bg, ax, right):
     marks = kept
     # white bars with dark edges: closed dark rectangles standing on the baseline
     marks += outline_bars(diff, tmask, area, zero_row, lw, marks)
+    # framed bars win over what was found inside them: a hatch's dots and strokes are no marks,
+    # and a light fill's patch is the same bar measured less well
+    framed = framed_bars(img, diff, tmask, area, zero_row, lw, [])
+    def within(m, f):
+        cx_ = m["x"] + m["w"] / 2
+        return f["x"] - lw <= cx_ <= f["x"] + f["w"] + lw and min(m["x"] + m["w"], f["x"] + f["w"]) - max(m["x"], f["x"]) > 0.3 * m["w"] \
+            and m["y"] >= f["y"] - 2 * lw - 2
+    marks = [m for m in marks if not any(within(m, f) for f in framed)] + framed
     if not marks:
         return {"axis": ax, "marks": [], "refused": "no bars or points found"}
     # legend swatches: a mark with a word just to its right and not on the baseline
@@ -346,6 +389,10 @@ def read_panel(img, texts, diff, bg, ax, right):
             mk["legend_text"] = leg
             mk["is_legend"] = True
         out.append(mk)
+    for m in out:
+        m["app"] = appearance(img, m["x"], m["y"], m["w"], m["h"], lw,
+                              bar=m["kind"] == "bar" and not m.get("is_legend"))
+        m["patch"] = patch(img, m["x"], m["y"], m["w"], m["h"], lw, bar=m["kind"] == "bar" and not m.get("is_legend"))
     marks = [m for m in out if not m.get("is_legend")]
     legend = [m for m in out if m.get("is_legend")]
     legend += find_legend(img, diff, tmask, texts, words, (top, bot, px0, right), lw)
@@ -382,6 +429,7 @@ def read_panel(img, texts, diff, bg, ax, right):
     for mk in marks:
         mk["lw"] = lw
         r_ = measure(img, diff, lines, mk, ax, zero_row, bg, texts, tmask)
+        r_["app"], r_["patch"] = mk.get("app"), mk.get("patch")
         if legbox is not None:
             ends = [r_["row"]]
             if r_.get("err_up") is not None:
@@ -397,11 +445,9 @@ def read_panel(img, texts, diff, bg, ax, right):
     gx1 = min(right, max((r["px"] for r in res), default=right) + 2 * ax["label_h"])
     dividers = label_dividers(diff, zero_row, ax, gx0, gx1, lw)
     for r in res:
-        if legend:
-            d = [np.linalg.norm(np.array(r["color"]) - np.array(l["color"])) for l in legend]
-            j = int(np.argmin(d))
-            if d[j] < 60:
-                r["series"] = legend[j]["legend_text"]
+        hit = match_series(r.pop("app", None), legend, r.pop("patch", None), r.get("color"), r["kind"] == "bar")
+        if hit is not None:
+            r["series"] = hit["legend_text"]
         legend_rows = [(l["y"], l["y"] + l["h"]) for l in legend]
         # legend words are series names, not groups, even where the legend reader missed their row
         names = [str(l.get("legend_text") or "").casefold() for l in legend]
@@ -411,8 +457,32 @@ def read_panel(img, texts, diff, bg, ax, right):
             and not any(len(t["text"].strip()) >= 2 and t["text"].strip().casefold() in n for n in names)
         ]
         r["group"] = group_label(gtexts, r["px"], zero_row, ax, gx0, gx1, dividers)
+    # several marks under one group label are told apart only by their series: one that no legend
+    # entry names cannot be told from its neighbours, so it keeps its value but no series name and
+    # goes out flagged for a person to check, never with a guessed name
+    per_group = Counter(r.get("group") for r in res)
+    pairs = Counter((r.get("group"), r.get("series")) for r in res if r.get("series") is not None and r["status"] in ("ok", "check"))
+    for i, r in enumerate(res):
+        if r["status"] not in ("ok", "check"):
+            continue
+        if r.get("series") is None and (len(legend) >= 2 or per_group[r.get("group")] >= 2):
+            why = "not matched to one legend entry"
+        elif r.get("series") is not None and r.get("group") is not None and pairs[(r.get("group"), r.get("series"))] >= 2:
+            # each series stands once in a group: two bars matched to one entry means one is wrong
+            why = "another bar in its group matched the same legend entry"
+        else:
+            continue
+        r["status"] = "check"
+        r["series"] = None
+        r["notes"].append(why + ": series not known, check it on the chart")
     res.sort(key=lambda r: r["px"])
-    return {"axis": ax, "zero_row": zero_row, "marks": res}
+    # one mark per place: the same bar found twice (by its fill and by its frame) is given once
+    uniq = []
+    for r in res:
+        if any(abs(r["px"] - q["px"]) < 1.5 and abs(r["row"] - q["row"]) < 1.5 for q in uniq):
+            continue
+        uniq.append(r)
+    return {"axis": ax, "zero_row": zero_row, "marks": uniq}
 
 
 def line_width(ink):
@@ -434,6 +504,99 @@ def line_width(ink):
     if len(allr) == 0:
         return 2
     return int(np.bincount(allr).argmax())
+
+
+def appearance(img, x, y, w, h, lw, bar=False):
+    """What a bar and its legend swatch share: the mean colour, the grey-level spread (0 for a
+    flat fill, high for hatching) and the hatch's line direction, of the mark's inside without
+    its outline. For a bar only its
+    lower part counts, below any error bar or letter drawn over its top."""
+    i = int(lw) + 1
+    x0, x1, y0, y1 = x + i, x + w - i, y + i, y + h - i
+    if bar:
+        y0 = max(y0, y + int(0.4 * h))
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        x0, x1, y0, y1 = x, x + w, y, y + h
+    a = img[int(y0):int(y1), int(x0):int(x1)].astype(float)
+    g = a.mean(axis=2)
+    # line direction of a hatch: how much the grey level changes along x, along y and along the
+    # two diagonals (vertical lines change along x only, "/" lines along one diagonal only)
+    grad = [np.abs(np.diff(g, axis=1)).mean(), np.abs(np.diff(g, axis=0)).mean(),
+            np.abs(g[1:, 1:] - g[:-1, :-1]).mean(), np.abs(g[1:, :-1] - g[:-1, 1:]).mean()]
+    return [float(v) for v in a.reshape(-1, 3).mean(axis=0)] + [float(g.std())] + [float(v) for v in grad]
+
+
+def patch(img, x, y, w, h, lw, bar=False):
+    """The grey inside of a mark (as `appearance` takes it), to compare a hatch with a swatch's."""
+    i = int(lw) + 1
+    x0, x1, y0, y1 = x + i, x + w - i, y + i, y + h - i
+    if bar:
+        y0 = max(y0, y + int(0.4 * h))
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        return None
+    return img[int(y0):int(y1), int(x0):int(x1)].astype(np.float32).mean(axis=2)
+
+
+def hatch_match(bar, swatch):
+    """How well a swatch's hatch repeats inside a bar: the best normalised cross-correlation of the
+    swatch's inside slid over the bar's (template matching), from -1 to 1. The same hatch drawn at
+    the same scale matches near 1 wherever it is aligned; another hatch does not."""
+    if bar is None or swatch is None:
+        return None
+    t = swatch[: min(swatch.shape[0], bar.shape[0]), : min(swatch.shape[1], bar.shape[1])]
+    if t.shape[0] < 3 or t.shape[1] < 3 or t.std() < 1 or bar.std() < 1:
+        return None
+    fwd = float(cv2.matchTemplate(bar, t, cv2.TM_CCOEFF_NORMED).max())
+    # and the other way, a piece of the bar inside the swatch: "--" repeats inside "++", but not
+    # "++" inside "--"
+    ph, pw = max(3, int(0.6 * t.shape[0])), max(3, int(0.6 * t.shape[1]))
+    y0, x0 = (bar.shape[0] - ph) // 2, (bar.shape[1] - pw) // 2
+    piece = bar[y0:y0 + ph, x0:x0 + pw]
+    if piece.std() < 1:
+        return None
+    return min(fwd, float(cv2.matchTemplate(swatch, piece, cv2.TM_CCOEFF_NORMED).max()))
+
+
+def hatched(app):
+    """Whether a mark's inside is patterned (`appearance`): any grey-level spread or step beyond a
+    flat fill's noise. Thin hatch lines spread the grey little but still step it."""
+    return app[3] > 6 or max(app[4:8]) > 3
+
+
+def match_series(app, legend, bar_patch=None, color=None, is_bar=True):
+    """The legend entry whose swatch looks like the mark (`appearance`), or None when none is close
+    or two are about as close: the legend-matching step of bar-chart extraction (ReVision, Savva et
+    al. 2011; ChartOCR, Luo et al. 2021), with a margin so a doubtful match is not guessed."""
+    if not legend or app is None:
+        return None
+    # hatched bars go by their hatch: the swatch whose
+    # pattern repeats best inside the bar, by a clear margin, and only among hatched swatches
+    if is_bar and hatched(app):
+        sc = sorted(((hatch_match(bar_patch, l.get("patch")), k) for k, l in enumerate(legend) if l.get("app") and hatched(l["app"])),
+                    key=lambda q: -(q[0] if q[0] is not None else -2))
+        sc = [q for q in sc if q[0] is not None]
+        other = [q for q in sc[1:] if sc and legend[q[1]].get("legend_text") != legend[sc[0][1]].get("legend_text")]
+        if not sc or sc[0][0] < 0.6 or (other and sc[0][0] - other[0][0] < 0.15):
+            return None
+        best = legend[sc[0][1]]
+        if np.linalg.norm(np.array(app[:3]) - np.array(best["app"][:3])) > 60:
+            return None
+        # and the hatch runs the same ways: the grey-level steps along x, y and the diagonals
+        # point the same way (cosine 0.95 or more), so "||" is not taken for "++" in a narrow bar
+        g1, g2 = np.array(app[4:8]), np.array(best["app"][4:8])
+        if float(g1 @ g2) < 0.95 * float(np.linalg.norm(g1) * np.linalg.norm(g2)):
+            return None
+        return best
+    # flat fills and markers go by colour (the mark's own colour cluster), as before; a bar's
+    # hatched swatch is not a flat one's match
+    legend = [l for l in legend if not (is_bar and l.get("app") and hatched(l["app"]))]
+    c0 = np.array(color if color is not None else app[:3], float)
+    d = sorted((float(np.linalg.norm(c0 - np.array(l["color"], float))), k) for k, l in enumerate(legend))
+    # the margin is to the nearest entry with another name (one entry can be found twice)
+    other = [q for q in d[1:] if d and legend[q[1]].get("legend_text") != legend[d[0][1]].get("legend_text")]
+    if not d or d[0][0] >= 60 or (other and other[0][0] - d[0][0] < 15):
+        return None
+    return legend[d[0][1]]
 
 
 def find_legend(img, diff, tmask, texts, words, box, lw):
@@ -459,6 +622,21 @@ def find_legend(img, diff, tmask, texts, words, box, lw):
                    and w >= 0.4 * (t["y1"] - t["y0"]) and 0.3 * (t["y1"] - t["y0"]) <= h <= 1.5 * (t["y1"] - t["y0"]) for t in words):
             continue
         cands.append((x, y, w, h, i))
+    # outlined swatches (white, grey or hatched inside a dark frame): a small rectangle whose four
+    # sides are ink, with a word just right of it
+    ink = (diff > 60).astype(np.uint8)
+    cnts, _ = cv2.findContours(ink, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)  # a legend can sit inside the plot frame
+    for c in cnts:
+        x, y, w, h = cv2.boundingRect(c)
+        if not (6 <= w <= 80 and 6 <= h <= 40) or cv2.contourArea(c) < 0.9 * w * h:
+            continue
+        sides = [ink[y, x:x + w].mean(), ink[y + h - 1, x:x + w].mean(), ink[y:y + h, x].mean(), ink[y:y + h, x + w - 1].mean()]
+        if min(sides) < 0.8 or any(abs(x - q[0]) <= 2 and abs(y - q[1]) <= 2 for q in cands):
+            continue
+        if not any(t["y0"] - 4 <= y + h / 2 <= t["y1"] + 4 and t["x1"] > x + w and t["x0"] - (x + w) < 2.0 * (t["y1"] - t["y0"])
+                   and w >= 0.4 * (t["y1"] - t["y0"]) and 0.3 * (t["y1"] - t["y0"]) <= h <= 1.5 * (t["y1"] - t["y0"]) for t in words):
+            continue
+        cands.append((x, y, w, h, None))
     if len(cands) > 24:  # not a legend: something else (other panels' bars, a table)
         cands = []
     out = []
@@ -477,12 +655,90 @@ def find_legend(img, diff, tmask, texts, words, box, lw):
         if not sub:
             continue
         label = " ".join(q["text"] for q in sub if q["x0"] < sub[0]["x1"] + 3 * (sub[0]["y1"] - sub[0]["y0"]))
-        ys_, xs_ = np.nonzero(cc[y:y + h, x:x + w] == i)
-        c = img[y + ys_, x + xs_].astype(float).mean(axis=0)
-        out.append({"kind": "legend", "x": int(x), "y": int(y), "w": int(w), "h": int(h), "color": [float(v) for v in c],
+        app = appearance(img, x, y, w, h, lw)
+        pt = patch(img, x, y, w, h, lw)
+        if i is None:
+            c = np.array(app[:3])
+        else:
+            ys_, xs_ = np.nonzero(cc[y:y + h, x:x + w] == i)
+            c = img[y + ys_, x + xs_].astype(float).mean(axis=0)
+        out.append({"kind": "legend", "x": int(x), "y": int(y), "w": int(w), "h": int(h), "color": [float(v) for v in c], "app": app, "patch": pt,
                     "legend_text": label.strip(), "is_legend": True,
                     "outside": not (top <= y + h / 2 <= bot and px0 <= x <= right)})
     return out
+
+
+def framed_bars(img, diff, tmask, area, zero_row, lw, have):
+    """Bars drawn as a dark frame whatever is inside (white, light grey, hatched), standing on the
+    base line, found from their side lines: vertical strokes that reach the base, taken in pairs,
+    with the bar's top at the first dark row that spans the pair. Bars that touch share a side
+    line. A row that runs on past both sides is a grid line, not a top. Each is given as its
+    inside, as `outline_bars` gives one, so `measure` finds its top edge the same way."""
+    H, W = diff.shape
+    dark = (diff > 120) & area & ~tmask
+    vlen = max(6, 3 * lw)
+    vert = cv2.morphologyEx(dark.astype(np.uint8), cv2.MORPH_OPEN, np.ones((vlen, 1), np.uint8)).astype(bool)
+    z, tol = int(round(zero_row)), int(max(4, 2.5 * lw))
+    rows = np.nonzero(area.any(axis=1))[0]
+    if not len(rows):
+        return []
+    a_top = int(rows.min())
+    cols = []
+    for x in range(W):
+        lo = max(0, z - tol - vlen)
+        rr = np.nonzero(vert[lo:min(H, z + tol + 1), x])[0]
+        if not len(rr) or lo + rr.max() < z - tol:
+            continue
+        t = lo + int(rr.max())
+        while t - 1 >= 0 and vert[t - 1, x]:
+            t -= 1
+        cols.append((x, t))
+    edges = []
+    for x, t in cols:
+        if edges and x - edges[-1][1] <= 1:
+            edges[-1][1], edges[-1][2] = x, min(edges[-1][2], t)
+        else:
+            edges.append([x, x, t])
+    # a frame or axis line runs to the top of the plot; a bar's side is a thin line
+    edges = [e for e in edges if e[1] - e[0] <= 2 * lw + 1 and e[2] > a_top + 2]
+    out, reach = [], 3 * lw + 2
+    for a, b in zip(edges, edges[1:]):
+        xl, xr = a[1] + 1, b[0] - 1
+        if xr - xl < 4:
+            continue
+        top = next((r for r in range(max(a[2], b[2]), z - 2) if dark[r, xl:xr + 1].mean() > 0.9), None)
+        if top is None:
+            continue
+        left_on = dark[top, max(0, a[0] - reach):a[0]].all() if a[0] - reach >= 0 else False
+        right_on = dark[top, b[1] + 1:min(W, b[1] + 1 + reach)].all() if b[1] + reach < W else False
+        if left_on and right_on:
+            continue
+        # nor is the plot's own frame (a long line across most of the plot)
+        if dark[top].sum() > 0.6 * max(1, area[top].sum()):
+            continue
+        y = top
+        while y < z and dark[y, xl:xr + 1].mean() > 0.9:
+            y += 1
+        h = z - y
+        if h < 3 or any(min(xr + 1, m["x"] + m["w"]) - max(xl, m["x"]) > 0.5 * (xr - xl + 1) for m in have if m["kind"] == "bar"):
+            continue
+        out.append({"kind": "bar", "x": int(xl), "y": int(y), "w": int(xr - xl + 1), "h": int(h), "outline": True, "top_line": int(top), "_l": a, "_r": b})
+    # vertical hatch lines are side lines too and cut a bar into slices of one height: join
+    # neighbours with the same top that share a side line (two touching bars of exactly one height
+    # join too, and then match no legend swatch, so they are left out, not misnamed)
+    merged = []
+    for c in out:
+        p_ = merged[-1] if merged else None
+        if p_ is not None and p_["_r"] is c["_l"] and abs(p_["y"] - c["y"]) <= 1:
+            p_["w"], p_["_r"] = c["x"] + c["w"] - p_["x"], c["_r"]
+            p_["y"], p_["h"] = min(p_["y"], c["y"]), max(p_["y"] + p_["h"], c["y"] + c["h"]) - min(p_["y"], c["y"])
+            p_["top_line"] = min(p_["top_line"], c["top_line"])
+        else:
+            merged.append(c)
+    for c in merged:
+        c.pop("_l"), c.pop("_r")
+        c["color"] = appearance(img, c["x"], c["y"], c["w"], c["h"], 0, bar=True)[:3]
+    return merged
 
 
 def outline_bars(diff, tmask, area, zero_row, lw, have):
@@ -557,6 +813,10 @@ def measure(img, diff, lines, mk, ax, zero_row, bg, texts, tmask_=None):
                     if last is not None:
                         ends_.append(last)
                 side_end = float(np.median(ends_)) if ends_ else None
+                if mk.get("top_line") is not None:
+                    # a framed bar's top line was found from its side lines' tops: its inner
+                    # columns cross the hatch, and a shared side line runs on up a taller neighbour
+                    side_end = float(mk["top_line"])
                 yy = int(y + h / 2)
                 blks, blk = [], []
                 while 0 <= yy < H and abs(yy - (y + h / 2)) < H:
@@ -713,7 +973,8 @@ def measure(img, diff, lines, mk, ax, zero_row, bg, texts, tmask_=None):
     upw = walk(-1 if up else 1)
     dnw = walk(1 if up else -1) if mk["kind"] == "point" else None
     b = abs(ax["b"])
-    cal_unc = (ax["max_res_px"] if ax["jitter"] else ax["rms_px"]) if ax["on_ticks"] else max(1.5, ax["max_res_px"])
+    cal_unc = (ax["max_res_px"] if ax["jitter"] else ax["rms_px"]) if ax["on_ticks"] else max(1.5, ax["max_res_px"], 0.12 * ax["label_h"])
+    # (a label's box can sit up to about an eighth of its height off its tick: measured 4 px on 35 px labels)
     if not ax["on_ticks"]:
         r["notes"].append("axis placed from label centres (no tick marks found)")
     val = to_val(ax, y0)

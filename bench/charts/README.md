@@ -90,6 +90,23 @@ times the people's SDs divided by the square root of 3, so the people likely tur
 
 ## Running
 
+**Grouped bars (31 Dec 2026).** In a group of bars (one per variant, groups per year) each bar is
+matched to one legend entry. Flat fills match by colour, as in ReVision (Savva et al. 2011) and
+ChartOCR (Luo et al. 2021). Hatched bars (white with dots or lines, common in black-and-white
+journals) match by template matching (normalised cross-correlation, OpenCV `TM_CCOEFF_NORMED`) of
+the legend swatch in the bar and back, plus the direction of the hatch lines. A bar is found from
+its frame lines, whatever its fill. A match needs a clear margin over the next legend name. A bar
+that no entry matches, or two bars in one group that match one entry, keep their value but get no
+series name and are flagged for a person. `grouped.py` makes grouped charts with known values
+(colours, greys, white with an edge, hatches only) and scores them. Charts made after the change,
+never used to build it (seeds 5 and 6, 36 charts, 377 bars): 198 values kept, 0 with a wrong series,
+0 with the truth outside the range and more than 1% off. The reader before the change kept 143,
+with 71 under a wrong series name and 12 off by more than 1%.
+
+The axis range now covers the offset between an axis number's box and its tick when no tick marks
+are found (measured on generated charts: median 0.04, at most 0.18 of the label height; the old
+1.5-pixel allowance was too small). Such values get a wider range and more are left out.
+
 The reader needs numpy, opencv-python-headless, pillow, pypdfium2 and rapidocr 3.10 with
 onnxruntime. These are the same packages, at the same versions, as the table-readers runtime
 (crates/larch-setup/release/tables). The PP-OCR models ship inside the rapidocr wheel.
@@ -97,6 +114,8 @@ onnxruntime. These are the same packages, at the same versions, as the table-rea
 ```
 python -I synth.py /tmp/charts 40 3          # 40 charts, seed 3 (picture + .json truth + .pdf)
 python -I score.py /tmp/charts               # read them all and score against the truth
+python -I grouped.py /tmp/grp 5 20 [--hatch]  # 20 grouped bar charts, seed 5
+python -I grouped.py /tmp/grp --score        # read and score them
 python -I read_chart.py picture.png          # one picture -> JSON
 python -I chart_text.py paper.pdf            # whole paper -> lines for the prompt
 ```
