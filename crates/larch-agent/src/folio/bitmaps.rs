@@ -40,7 +40,7 @@ use super::{table::Word, upright};
 
 /// Bumped when which lines are kept, or how they reach the prompt, changes, so a paper read
 /// before is read again.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// Over this share of the page, pictures make it a scan, read whole (`BITMAP_COVERAGE_TRESHOLD`).
 const WHOLE: f64 = 0.75;

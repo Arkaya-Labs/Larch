@@ -35,6 +35,7 @@ use crate::{
         cells::{self, PdfCell, PdfTable, PdfTables},
         cite::compared,
         ocr, source,
+        table::{self, Table},
     },
     parse::Family,
     skills::{
@@ -559,20 +560,37 @@ fn with_picture_parts(
             continue;
         };
         let blocks: Vec<String> = match bitmaps::tables(read, page, &found.lines) {
-            bitmaps::Read::Parts(parts) => (parts.iter())
-                .map(|p| {
-                    let lines = bitmaps::kept(&found.lines, page, &bitmaps::Read::Parts(vec![*p]));
-                    (lines, bitmaps::table_caption(p, page))
-                })
-                .filter(|(lines, _)| !lines.is_empty())
-                .map(|(lines, caption)| {
-                    picture_block(ocr::Ocr { page: i, lines }, caption.as_deref())
-                })
-                .collect(),
+            bitmaps::Read::Parts(parts) => {
+                // A table's words, laid out in its rows and columns by the reader's own table
+                // builder, as for a page with no text layer (`table::words`): OCR's lines of a
+                // practice paper's table ran into one list of numbers with no row labels, and the
+                // model took another row's cell for 31 of 36 values (Mac, 1 Jan 2027).
+                let words = (!parts.is_empty())
+                    .then(|| ocr::words(file, i, stop).ok())
+                    .flatten();
+                (parts.iter())
+                    .map(|p| {
+                        let part = bitmaps::Read::Parts(vec![*p]);
+                        let grid =
+                            (words.as_ref()).and_then(|w| laid_out(&bitmaps::kept(w, page, &part)));
+                        let text = match grid {
+                            Some(t) => t,
+                            None => ocr::Ocr {
+                                page: i,
+                                lines: bitmaps::kept(&found.lines, page, &part),
+                            }
+                            .text(),
+                        };
+                        (text, bitmaps::table_caption(p, page))
+                    })
+                    .filter(|(text, _)| !text.is_empty())
+                    .map(|(text, caption)| picture_block(i, &text, caption.as_deref()))
+                    .collect()
+            }
             read => {
                 let lines = bitmaps::kept(&found.lines, page, &read);
                 (!lines.is_empty())
-                    .then(|| picture_block(ocr::Ocr { page: i, lines }, None))
+                    .then(|| picture_block(i, &ocr::Ocr { page: i, lines }.text(), None))
                     .into_iter()
                     .collect()
             }
@@ -584,18 +602,25 @@ fn with_picture_parts(
     texts.join("\u{c}")
 }
 
-/// OCR's lines of a picture, marked as read from a picture (`ocr::mark`), under its table's
-/// `caption` as the page prints it when there is one, so the model reads the numbers as that
-/// table's.
-fn picture_block(read: ocr::Ocr, caption: Option<&str>) -> String {
-    let block = read.marked();
+/// A table's OCR `words` in its rows and columns, as the reader shows a table (`Table::markdown`),
+/// when they line up; None when they do not, so OCR's lines are shown as before.
+fn laid_out(words: &[table::Word]) -> Option<String> {
+    match table::table(words) {
+        t @ Table::Rows(_) => Some(t.markdown()),
+        Table::Uncertain(_) => None,
+    }
+}
+
+/// OCR's `text` of a picture on page `page` (from 0), marked as read from a picture
+/// (`ocr::mark`), under its table's `caption` as the page prints it when there is one, so the
+/// model reads the numbers as that table's.
+fn picture_block(page: usize, text: &str, caption: Option<&str>) -> String {
     match caption {
-        Some(c) => block.replacen(
-            '\n',
-            &format!("\nIts caption, printed on the page: {c}\n"),
-            1,
+        Some(c) => format!(
+            "{}\nIts caption, printed on the page: {c}\n{text}",
+            ocr::mark(page)
         ),
-        None => block,
+        None => format!("{}\n{text}", ocr::mark(page)),
     }
 }
 
@@ -1675,6 +1700,34 @@ mod tests {
         );
         let doc = source::doc(0, "t.pdf", "", Rep::Pdf, text);
         assert!(from_picture(&row, &doc).is_empty());
+    }
+
+    #[test]
+    fn a_picture_table_s_ocr_words_keep_their_rows() {
+        let word = |text: &str, x0: f64, y0: f64| table::Word {
+            text: text.into(),
+            x0,
+            y0,
+            x1: x0 + 6.0 * text.len() as f64,
+            y1: y0 + 10.0,
+        };
+        let words = [
+            word("Treatment", 50.0, 100.0),
+            word("Tunnels", 150.0, 100.0),
+            word("Larvae", 250.0, 100.0),
+            word("Untreated", 50.0, 115.0),
+            word("18.2", 150.0, 115.0),
+            word("15.7", 250.0, 115.0),
+            word("Aerial", 50.0, 130.0),
+            word("14.8", 150.0, 130.0),
+            word("9.7", 250.0, 130.0),
+        ];
+        let md = laid_out(&words).expect("the words line up");
+        assert!(md.contains("| Untreated | 18.2 | 15.7 |"), "{md}");
+        assert!(md.contains("| Aerial | 14.8 | 9.7 |"), "{md}");
+        // Words with no columns that line up keep OCR's lines.
+        let loose = [word("Tunnels", 50.0, 100.0), word("were", 90.0, 100.0)];
+        assert_eq!(laid_out(&loose), None);
     }
 
     /// A three-page paper: methods, a results table, and references.
