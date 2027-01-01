@@ -42,7 +42,7 @@ value, which the model can quote:
 
 How closely a value was read is written in words, not as "±", so the model does not take it for
 the paper's SD or SE.
-The first line of each figure's charts ends with the figure's caption as the page prints it
+The first line of each chart ends with its figure's caption as the page prints it
 ("Its figure's caption, printed on the page: Figure 4. Activities of superoxide dismutase (SOD) (a),
 ..."), found by PDFFigures 2.0's caption rule: the nearest "Figure N" or "Fig. N" line across from the
 chart, under it first, with the lines just under it in the same column.

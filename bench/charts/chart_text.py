@@ -14,8 +14,8 @@ guessing. How closely a value was read is written in words, never as "±": writt
 model once took it for the paper's SE on all 7 rows of a practice paper (pb05, Mac, 1 Jan 2027),
 and a bare ± also reads as an SD under the review's rules.
 A chart's first line also carries its figure's caption as the page prints it (PDFFigures 2.0's caption
-rule), once per figure: a panel is often named only "(a)" in the picture, and its caption says what
-(a) measures. Without it the model matched pb05's enzyme panels to the wrong enzymes, differently on
+rule), on every chart of the figure, so a panel kept alone in a prompt keeps it too. A panel is often
+named only "(a)" in the picture, and its caption says what (a) measures. Without it the model matched pb05's enzyme panels to the wrong enzymes, differently on
 each run (Mac, 1 Jan 2027). A figure whose caption sits beside it, or on a turned page, gets none.
 """
 import json, os, re, sys, tempfile
@@ -187,7 +187,7 @@ def read_paper(pdf_path, dpi=300):
 
 
 def lines(charts):
-    out, said = [], None
+    out = []
     for c in charts:
         tag = f"p{c['page']}.c{c['picture']}.{c['panel']}"
         how = "picture" if c["source"] == "picture" else "drawing"
@@ -196,8 +196,7 @@ def lines(charts):
         out.append(f"[{tag} chart] Values below were READ FROM A CHART ({how} on page {c['page']}), not printed. "
                    f"Each is the bar top or point centre, then how closely it was read, which is not a spread; "
                    f"the y axis runs {min(lab):g} to {max(lab):g}."
-                   + (f" Its figure's caption, printed on the page: {c['caption']}" if c.get("caption") and (c["page"], c["caption"]) != said else ""))
-        said = (c["page"], c.get("caption"))
+                   + (f" Its figure's caption, printed on the page: {c['caption']}" if c.get("caption") else ""))
         for i, m in enumerate(c["marks"]):
             who = " | ".join(x for x in (m.get("group"), m.get("series")) if x) or f"mark {i + 1} from the left"
             if m["status"] == "left_out":
