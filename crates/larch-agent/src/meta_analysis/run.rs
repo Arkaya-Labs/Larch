@@ -9,7 +9,10 @@
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::{LazyLock, OnceLock, atomic::AtomicBool},
+    sync::{
+        LazyLock, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use larch::{EngineError, Finish, GenParams, Larch};
@@ -1079,6 +1082,109 @@ fn short_list(rows: &[Row], why: &str) -> String {
     )
 }
 
+/// How many fresh readings may go on with a list still short after its rest turn (`rest_prompt`):
+/// each holds two answers' rows, about 46 rows of a practice paper at 32K. A practice paper's list
+/// stopped 6 rows short of its 54, and another's stopped before its last time point's rows, with
+/// both answers at the token limit (Mac, hold-out, 1 Jan 2027).
+pub const REST_READINGS: usize = 2;
+
+/// The most tokens the earlier rows' labels take in a rest reading's turn: within the room the
+/// reading kept for its feedback (`FEEDBACK_TOKENS`), with the turn that asks for the rest of a
+/// cut list beside them.
+const REST_LABEL_TOKENS: usize = 1_500;
+
+/// Whether `x`'s list may lack rows the paper has (`ROWS_MAY_BE_MISSING`).
+pub fn is_short(x: &Extracted) -> bool {
+    (x.error.as_deref()).is_some_and(|e| e.contains(ROWS_MAY_BE_MISSING))
+}
+
+/// The user turn of a fresh reading that goes on with `rows`, a list the token limit left short:
+/// `prompt`, the reading's own turn (question and pages), then the labels of as many of the last
+/// rows as fit in `REST_LABEL_TOKENS`, by `count`, and the ask for only the rows after them. As
+/// the gap reading's (`gaps::prompt`), it shows the earlier rows' labels, never their values, and
+/// the whole turn asks for the rest as the reading's rest turn does (`continue_for`).
+pub fn rest_prompt(prompt: &str, rows: &[Row], count: &dyn Fn(&str) -> usize) -> String {
+    let line = |r: &Row| {
+        let time = r
+            .time_point
+            .as_deref()
+            .map_or(String::new(), |t| format!(", {t}"));
+        let page = (cited(r).into_iter())
+            .find_map(|(_, c)| c.filter(|c| c.page > 0).map(|c| c.page))
+            .map_or(String::new(), |p| format!(" (page {p})"));
+        format!("- {}{time}{page}", gaps::label(r))
+    };
+    let (mut shown, mut used) = (Vec::new(), 0);
+    for r in rows.iter().rev() {
+        let l = line(r);
+        used += count(&l) + 1;
+        if used > REST_LABEL_TOKENS && !shown.is_empty() {
+            break;
+        }
+        shown.push(l);
+    }
+    let before = match rows.len() - shown.len() {
+        0 => String::new(),
+        n => format!(" The first {n} rows are left out here; these are the last ones."),
+    };
+    shown.reverse();
+    format!(
+        "{}\n\nAn earlier answer to this question gave {} rows, and the token limit cut it off \
+         after the last of them.{before} Its rows, in its order:\n{}\n\nAnswer with a JSON list \
+         of only the rows the question asks for that come after the last row above, to the end, \
+         with no words before the list. Leave out every row listed above.",
+        prompt.trim_end(),
+        rows.len(),
+        shown.join("\n")
+    )
+}
+
+/// `x`, a list the token limit left short, with `rest`, what a rest reading of it gave
+/// (`rest_prompt`), joined on: its rows and their checks, except rows that repeat one of `x`'s
+/// (the same labels and values: the rest reading never saw `x`'s values, so it may give a row
+/// again), and its note, which says whether the list is still short. Whether any row was added.
+pub fn go_on(x: &mut Extracted, rest: Extracted) -> bool {
+    fn same(a: &Row, b: &Row) -> bool {
+        let values = |r: &Row| cited(r).map(|(_, c)| c.map(|c| c.value.clone()));
+        let labels = |r: &Row| {
+            let place = (
+                r.site.clone(),
+                r.year.clone(),
+                r.unit.clone(),
+                r.time_point.clone(),
+            );
+            (
+                r.treatment.clone(),
+                r.control.clone(),
+                r.outcome.clone(),
+                place,
+            )
+        };
+        labels(a) == labels(b)
+            && (a.measure, a.spread_type) == (b.measure, b.spread_type)
+            && values(a) == values(b)
+    }
+    let before = x.rows.len();
+    for (row, problems) in rest.rows.into_iter().zip(rest.problems) {
+        if !x.rows[..before].iter().any(|r| same(r, &row)) {
+            x.rows.push(row);
+            x.problems.push(problems);
+        }
+    }
+    x.prompt_tokens += rest.prompt_tokens;
+    x.generated_tokens += rest.generated_tokens;
+    x.engine_failed |= rest.engine_failed;
+    let added = x.rows.len() > before;
+    if added {
+        x.error = match rest.error {
+            None => None,
+            Some(e) if e.contains(ROWS_MAY_BE_MISSING) => Some(e),
+            Some(e) => Some(format!("rest reading: {e}")),
+        };
+    }
+    added
+}
+
 /// What the run made of one paper.
 #[derive(Clone, Debug, Serialize)]
 pub struct Extracted {
@@ -1182,15 +1288,44 @@ pub fn extract(
     };
     let pages = reading_pages(ctx, system, thinks);
     let prompts: Vec<_> = (papers.iter()).map(|x| prompt(x, pages, &count)).collect();
-    extract_prompts(
+    let mut out = extract_prompts(
         larch,
         workers,
         (family, namespace),
         papers,
-        prompts,
+        prompts.clone(),
         options,
         stop,
-    )
+    )?;
+    // A list still short after its rest turn goes on in fresh readings (`rest_prompt`).
+    let mut going: Vec<usize> = (0..out.len()).filter(|&i| is_short(&out[i])).collect();
+    for _ in 0..REST_READINGS {
+        if going.is_empty() || stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let some: Vec<Paper> = going.iter().map(|&i| papers[i].clone()).collect();
+        let turns = (going.iter())
+            .map(|&i| {
+                (
+                    rest_prompt(&prompts[i].0, &out[i].rows, &count),
+                    prompts[i].1,
+                )
+            })
+            .collect();
+        let rest = extract_prompts(
+            larch,
+            workers,
+            (family, namespace),
+            &some,
+            turns,
+            options,
+            stop,
+        )?;
+        going = (going.into_iter().zip(rest))
+            .filter_map(|(i, r)| (go_on(&mut out[i], r) && is_short(&out[i])).then_some(i))
+            .collect();
+    }
+    Ok(out)
 }
 
 /// `extract` with each paper's user turn given: `prompts` holds, for each of `papers`, its text
@@ -2133,6 +2268,81 @@ mod tests {
         };
         let fb = retry_for(&p, &none).expect("feedback");
         assert!(fb.starts_with("Your answer could not be read"), "{fb}");
+    }
+
+    /// A list still short after its rest turn goes on in a fresh reading: its turn shows the
+    /// reading's own turn, then the last rows' labels with their pages, and asks for the rows after
+    /// them; what it gives is joined on without the rows it repeats, and its note stands.
+    #[test]
+    fn a_short_list_goes_on_in_a_rest_reading() {
+        let p = paper();
+        let year = |y: &str| {
+            let mut r = row("5.42");
+            r["year"] = json!(y);
+            r
+        };
+        let list = |years: &[&str], cut: bool| {
+            let rows: Vec<String> = (years.iter())
+                .map(|y| serde_json::to_string_pretty(&year(y)).unwrap())
+                .collect();
+            let text = match cut {
+                true => format!("[\n{},\n{}", rows.join(",\n"), &rows[0][..20]),
+                false => format!("[\n{}\n]", rows.join(",\n")),
+            };
+            Answer {
+                finish: if cut { Finish::Length } else { Finish::Eos },
+                ..answer(&text)
+            }
+        };
+        let mut x = judged(
+            &p,
+            false,
+            &[list(&["2019", "2020"], true), list(&["2021"], true)],
+            None,
+        );
+        assert!(is_short(&x), "{:?}", x.error);
+        let count = |t: &str| t.len() / 4;
+        let turn = rest_prompt("Question: yield.\n\n[Page 2]\nTable 2", &x.rows, &count);
+        assert!(turn.starts_with("Question: yield.\n\n[Page 2]\nTable 2\n\nAn earlier answer"));
+        assert!(
+            turn.contains("gave 3 rows, and the token limit cut it off"),
+            "{turn}"
+        );
+        assert!(
+            turn.contains("\n- Kelpak vs Control, grain yield, 2021 (page 2)\n"),
+            "{turn}"
+        );
+        assert!(
+            turn.ends_with("Leave out every row listed above."),
+            "{turn}"
+        );
+        assert!(!turn.contains("are left out here"), "{turn}");
+        // Labels past the budget show only the last rows, and say how many come before.
+        let many: Vec<Row> = (0..200).map(|_| x.rows[0].clone()).collect();
+        let turn = rest_prompt("Question: yield.", &many, &count);
+        let shown = turn.matches("\n- Kelpak").count();
+        assert!(shown > 0 && shown < 200, "{shown}");
+        assert!(turn.contains(&format!("The first {} rows are left out here", 200 - shown)));
+        // A rest that gives the list's last row again and one new row adds only the new one, and
+        // the list is whole.
+        let rest = judged(&p, false, &[list(&["2021", "2022"], false)], None);
+        assert!(go_on(&mut x, rest));
+        let years: Vec<_> = (x.rows.iter())
+            .map(|r| r.year.as_deref().unwrap())
+            .collect();
+        assert_eq!(years, ["2019", "2020", "2021", "2022"]);
+        assert_eq!(x.problems.len(), 4);
+        assert!(x.error.is_none(), "{:?}", x.error);
+        // A rest that is short too says where the list now stops; one that adds nothing changes
+        // nothing.
+        let rest = judged(&p, false, &[list(&["2023"], true)], None);
+        assert!(go_on(&mut x, rest));
+        assert!(is_short(&x));
+        assert!((x.error.as_deref()).is_some_and(|e| e.contains("grain yield, 2023, on page 2")));
+        let before = x.error.clone();
+        let rest = judged(&p, false, &[answer("[]")], None);
+        assert!(!go_on(&mut x, rest));
+        assert_eq!((x.rows.len(), &x.error), (5, &before));
     }
 
     /// A turn that spent its whole limit thinking is told so, and when the whole list it then

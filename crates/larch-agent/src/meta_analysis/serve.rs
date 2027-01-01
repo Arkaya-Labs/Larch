@@ -224,16 +224,41 @@ pub fn extract(
         Ok(x) => x,
         Err(failed) => return (*failed, Vec::new()),
     };
-    let (x, stats) = extract_prompt(
-        url,
-        paper,
-        (prompt, cut),
-        ctx,
-        (sampling, format, feedback),
-        count,
-    );
+    let read = |turn: String| {
+        extract_prompt(
+            url,
+            paper,
+            (turn, cut),
+            ctx,
+            (sampling, format, feedback),
+            count,
+        )
+    };
+    let (x, stats) = rest_of(&prompt, read(prompt.clone()), read, count);
     let (x, stats) = verified(url, paper, (pages, ctx), (x, stats), count);
     (x, sketch.into_iter().chain(stats).collect())
+}
+
+/// `read` (a reading of one user turn) of `prompt`, with its list gone on in fresh readings while
+/// the token limit leaves it short, as `run::extract` goes on in process: each reads
+/// `run::rest_prompt` over `prompt`, and its turns follow the reading's.
+fn rest_of(
+    prompt: &str,
+    (mut x, mut stats): (Extracted, Vec<TurnStat>),
+    read: impl Fn(String) -> (Extracted, Vec<TurnStat>),
+    count: &dyn Fn(&str) -> usize,
+) -> (Extracted, Vec<TurnStat>) {
+    for _ in 0..run::REST_READINGS {
+        if !run::is_short(&x) {
+            break;
+        }
+        let (rest, more) = read(run::rest_prompt(prompt, &x.rows, count));
+        stats.extend(more);
+        if !run::go_on(&mut x, rest) {
+            break;
+        }
+    }
+    (x, stats)
 }
 
 /// The reading `x` with the review's rules picking each row's form and count among the sets of
@@ -426,16 +451,26 @@ pub fn extract_as_app(
         (_, 0) => Sampling::Plain(seed),
         _ => Sampling::Thinking(seed),
     };
-    let most = budget + run::answer_tokens(ctx);
-    let mut x = extract_turns(
-        url,
-        paper,
-        (prompt, cut),
-        ctx,
-        (sampling, format, true),
-        most,
-        count,
-    );
+    let read = |turn: String| {
+        // A rest reading's turn is longer, so its thinking has what that leaves.
+        let budget = match sampling {
+            Sampling::Thinking(_) => {
+                run::thinking_tokens(ctx, system, count(&turn) as u32, thinking)
+            }
+            _ => budget,
+        };
+        let most = budget + run::answer_tokens(ctx);
+        extract_turns(
+            url,
+            paper,
+            (turn, cut),
+            ctx,
+            (sampling, format, true),
+            most,
+            count,
+        )
+    };
+    let mut x = rest_of(&prompt, read(prompt.clone()), read, count);
     x.0.thinking = budget;
     let (x, stats) = verified(url, paper, (pages, ctx), x, count);
     (x, sketch.into_iter().chain(stats).collect())
@@ -531,11 +566,18 @@ mod tests {
     /// A server that answers each request with the next of `replies`' texts, and returns the
     /// request bodies it got.
     fn server(replies: Vec<&'static str>) -> (String, thread::JoinHandle<Vec<serde_json::Value>>) {
+        server_ending(replies.into_iter().map(|t| (t, "stop")).collect())
+    }
+
+    /// `server`, with each reply's finish reason given beside its text.
+    fn server_ending(
+        replies: Vec<(&'static str, &'static str)>,
+    ) -> (String, thread::JoinHandle<Vec<serde_json::Value>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
         let url = format!("http://{}", listener.local_addr().expect("an address"));
         let handle = thread::spawn(move || {
             let mut bodies = Vec::new();
-            for text in replies {
+            for (text, finish) in replies {
                 let (stream, _) = listener.accept().expect("a request");
                 let mut reader = BufReader::new(stream.try_clone().expect("a stream"));
                 let mut length = 0;
@@ -555,7 +597,7 @@ mod tests {
                 reader.read_exact(&mut body).expect("a body");
                 bodies.push(serde_json::from_slice(&body).expect("JSON"));
                 let reply = serde_json::json!({
-                    "choices": [{"message": {"content": text}, "finish_reason": "stop"}],
+                    "choices": [{"message": {"content": text}, "finish_reason": finish}],
                     "usage": {"prompt_tokens": 10, "completion_tokens": 5},
                 })
                 .to_string();
@@ -625,6 +667,70 @@ mod tests {
         assert!(at(run::SKELETON_HEAD) < at(sketch) && at(sketch) < at("[Page 1]"));
         assert!(bodies[1].get("response_format").is_some());
         assert_eq!((x.first, x.error), (Ok(Vec::new()), None));
+    }
+
+    /// A reading whose list the token limit leaves short after its rest turn goes on in a fresh
+    /// reading of its own turn and the rows' labels, as the app's does, and the rows are joined.
+    #[test]
+    fn a_short_list_goes_on_over_the_server() {
+        let text = "Table 2. Yield. Kelpak 5.42 and Control 4.87 (n = 4).\u{c}";
+        let paper = Paper {
+            doc: source::doc(0, "trial.pdf", "", Rep::Pdf, text.into()),
+            cannot_check: Vec::new(),
+            question: "Biostimulant vs untreated control: grain yield.".into(),
+            cells: Vec::new(),
+            tables_note: None,
+            charts_note: None,
+            tables: Vec::new(),
+            rules: None,
+        };
+        const ROW: &str = r#"{"treatment": "Kelpak", "control": "Control", "outcome": "grain yield",
+ "site": null, "year": "YEAR", "unit": "t ha-1", "spread_type": "none",
+ "treatment_mean": {"value": "5.42", "page": 1, "quote": "Kelpak 5.42"},
+ "treatment_spread": null, "treatment_n": {"value": "4", "page": 1, "quote": "(n = 4)"},
+ "control_mean": {"value": "4.87", "page": 1, "quote": "Control 4.87"},
+ "control_spread": null, "control_n": {"value": "4", "page": 1, "quote": "(n = 4)"},
+ "p_value": null, "note": null}"#;
+        let rows = |years: &[&str]| -> String {
+            let all: Vec<String> = years.iter().map(|y| ROW.replace("YEAR", y)).collect();
+            all.join(",\n")
+        };
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        let (url, bodies) = server_ending(vec![
+            (
+                leak(format!("[\n{},\n{{\"treat", rows(&["2019", "2020"]))),
+                "length",
+            ),
+            (
+                leak(format!("[\n{},\n{{\"treat", rows(&["2021"]))),
+                "length",
+            ),
+            (leak(format!("[\n{}\n]", rows(&["2022"]))), "stop"),
+        ]);
+        let count = |t: &str| t.len() / 4;
+        let (x, stats) = extract(
+            &url,
+            &paper,
+            32_768,
+            (Sampling::Greedy, false, true),
+            &count,
+        );
+        let bodies = bodies.join().expect("the server");
+        assert_eq!((bodies.len(), stats.len()), (3, 3));
+        let years: Vec<_> = (x.rows.iter())
+            .map(|r| r.year.as_deref().unwrap())
+            .collect();
+        assert_eq!(years, ["2019", "2020", "2021", "2022"]);
+        assert!(!run::is_short(&x), "{:?}", x.error);
+        let first = bodies[0]["messages"][1]["content"]
+            .as_str()
+            .expect("a turn");
+        let rest = bodies[2]["messages"][1]["content"]
+            .as_str()
+            .expect("a turn");
+        assert_eq!(bodies[2]["messages"].as_array().map(Vec::len), Some(2));
+        assert!(rest.starts_with(first.trim_end()), "{rest}");
+        assert!(rest.contains("gave 3 rows"), "{rest}");
     }
 
     /// A thinking reading sends its think block's budget, its tokens less the answer's, as the
