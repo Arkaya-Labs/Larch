@@ -135,6 +135,13 @@ pub fn read(
         if env::var_os("DOCLING_RS_MODELS_DIR").is_none() && models.is_dir() {
             cmd.env("DOCLING_RS_MODELS_DIR", &models);
         }
+        // One page worker: each one holds its own models, and its default of one per two cores
+        // peaked at 5.4 GB on an M5, too much beside the 35B on a 16 GB Mac. One worker peaked
+        // at 1.1-1.4 GB on two papers (Linux, 1 Jan 2027) with the same output byte for byte.
+        // Revisit if reading speed matters more than memory.
+        if env::var_os("DOCLING_RS_PDF_WORKERS").is_none() {
+            cmd.env("DOCLING_RS_PDF_WORKERS", "1");
+        }
         cmd.args(["--no-ocr", "--to", "json", "--output-file"])
             .arg(out.path())
             .arg(pdf);
