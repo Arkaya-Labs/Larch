@@ -11,9 +11,11 @@
 //! `response_format`. Qwen 4 opens a JSON answer with a ```` ```json ```` fence, and the server's
 //! `response_format` holds the reply to `[` first, so m18 answered `[]` for every crop paper (Mac,
 //! 28 Dec): send no format for it. The in-process grammar (`ask_docs::list_grammar`) allows the
-//! fence; revisit when the server's does. With thinking on, the server ignores a thinking budget
-//! and renders a JSON answer with thinking off, so the turn asks for thinking
-//! (`enable_thinking`) with no `response_format` and samples as the model card says.
+//! fence; revisit when the server's does. With thinking on, the server renders a JSON answer with
+//! thinking off, so the turn asks for thinking (`enable_thinking`) with no `response_format` and
+//! samples as the model card says. It sends the turn's thinking budget (`thinking_budget`), which
+//! `larch serve` closes the think block at, as the app does in process; a server that ignores it
+//! lets a long think spend the answer's tokens, as two test readings did (Mac, 31 Dec and 1 Jan).
 
 use std::time::{Duration, Instant};
 
@@ -91,6 +93,17 @@ pub fn turn(
     max_tokens: u32,
     count: &dyn Fn(&str) -> usize,
 ) -> anyhow::Result<(Answer, TurnStat)> {
+    turn_within(url, messages, (sampling, format), (max_tokens, None), count)
+}
+
+/// [`turn`], a thinking turn's think block closed after `budget` tokens when given.
+fn turn_within(
+    url: &str,
+    messages: &[serde_json::Value],
+    (sampling, format): (Sampling, bool),
+    (max_tokens, budget): (u32, Option<u32>),
+    count: &dyn Fn(&str) -> usize,
+) -> anyhow::Result<(Answer, TurnStat)> {
     let mut body = serde_json::json!({
         "model": "local",
         "messages": messages,
@@ -130,6 +143,9 @@ pub fn turn(
         Sampling::Thinking(seed) => {
             body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": true});
             sampled(&mut body, (1.0, 0.95), seed);
+            if let Some(budget) = budget {
+                body["thinking_budget"] = budget.into();
+            }
         }
     }
     let agent = ureq::AgentBuilder::new()
@@ -386,8 +402,8 @@ pub fn skeleton(
 /// has turns of at most `run::thinking_tokens` plus an answer, or is read with thinking off,
 /// sampled with `seed`, where the pages leave no room to think. At 32K a long paper leaves none,
 /// though `extract` gives its thinking turn what is left of the context (about 13,500 tokens on
-/// the crop papers). The server takes no thinking budget, so a turn that thinks past it eats into
-/// its answer, where the app closes the thinking at the budget and still answers.
+/// the crop papers). Each thinking turn sends its budget, which `larch serve` closes the thinking
+/// at, as the app does, so the turn still answers.
 pub fn extract_as_app(
     url: &str,
     paper: &Paper,
@@ -462,17 +478,20 @@ fn extract_turns(
         serde_json::json!({"role": "user", "content": prompt}),
     ];
     let thinking = sampling.thinks();
-    let max = |messages: &[serde_json::Value]| -> u32 {
+    // A thinking turn's tokens and, as the app's, its think block's budget: what is left after
+    // the answer's, so a long think still leaves the answer its tokens.
+    let max = |messages: &[serde_json::Value]| -> (u32, Option<u32>) {
         if !thinking {
-            return answer;
+            return (answer, None);
         }
         let used: usize = (messages.iter())
             .map(|m| count(m["content"].as_str().unwrap_or("")) + 8)
             .sum();
-        think_most.min(ctx.saturating_sub(used as u32 + 512))
+        let most = think_most.min(ctx.saturating_sub(used as u32 + 512));
+        (most, Some(most.saturating_sub(answer)))
     };
     let (mut answers, mut stats, mut error) = (Vec::new(), Vec::new(), None);
-    match turn(url, &messages, (sampling, format), max(&messages), count) {
+    match turn_within(url, &messages, (sampling, format), max(&messages), count) {
         Ok((first, stat)) => {
             let again = feedback.then(|| run::retry_for(paper, &first)).flatten();
             messages.push(serde_json::json!({"role": "assistant", "content": first.text}));
@@ -480,7 +499,7 @@ fn extract_turns(
             stats.push(stat);
             if let Some(again) = again {
                 messages.push(serde_json::json!({"role": "user", "content": again}));
-                match turn(url, &messages, (sampling, format), max(&messages), count) {
+                match turn_within(url, &messages, (sampling, format), max(&messages), count) {
                     Ok((second, stat)) => {
                         answers.push(second);
                         stats.push(stat);
@@ -606,6 +625,39 @@ mod tests {
         assert!(at(run::SKELETON_HEAD) < at(sketch) && at(sketch) < at("[Page 1]"));
         assert!(bodies[1].get("response_format").is_some());
         assert_eq!((x.first, x.error), (Ok(Vec::new()), None));
+    }
+
+    /// A thinking reading sends its think block's budget, its tokens less the answer's, as the
+    /// app closes its thinking there; a reading with thinking off sends none.
+    #[test]
+    fn a_thinking_reading_sends_its_budget() {
+        let paper = Paper {
+            doc: source::doc(0, "trial.pdf", "", Rep::Pdf, "Four plots.\u{c}".into()),
+            cannot_check: Vec::new(),
+            question: "Biostimulant vs untreated control: grain yield.".into(),
+            cells: Vec::new(),
+            tables_note: None,
+            charts_note: None,
+            tables: Vec::new(),
+            rules: None,
+        };
+        let count = |t: &str| t.len() / 4;
+        let (url, bodies) = server(vec!["[]", "[]"]);
+        for sampling in [Sampling::Thinking(1), Sampling::Greedy] {
+            extract_prompt(
+                &url,
+                &paper,
+                ("Question: yield.".into(), false),
+                32_768,
+                (sampling, false, false),
+                &count,
+            );
+        }
+        let bodies = bodies.join().expect("the server");
+        let answer = run::answer_tokens(32_768);
+        assert_eq!(bodies[0]["max_tokens"], THINK_TURN_TOKENS);
+        assert_eq!(bodies[0]["thinking_budget"], THINK_TURN_TOKENS - answer);
+        assert!(bodies[1].get("thinking_budget").is_none(), "{}", bodies[1]);
     }
 
     /// With the rules picking, a turn of its own lists the other sets for the rows read, with no
