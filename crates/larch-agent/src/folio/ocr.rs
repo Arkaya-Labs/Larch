@@ -209,6 +209,18 @@ pub(super) fn vision(
     table::boxes(&String::from_utf8_lossy(&output_until(cmd, LIMIT, stop)?))
 }
 
+/// The words of page `page`'s picture with their boxes, for a table's rows and columns
+/// (`table::table`): by Vision on macOS, as `table::words` reads a page with no text layer. Off
+/// macOS, none: tesseract read a practice paper's table rules as "|" inside its words, and its
+/// rows held them as cells (cloud, 1 Jan 2027).
+pub fn words(pdf: &Path, page: usize, stop: &AtomicBool) -> Result<Vec<Word>, String> {
+    if cfg!(target_os = "macos") {
+        vision(pdf, page, "words", stop)
+    } else {
+        Err("OCR words are read on macOS only".into())
+    }
+}
+
 /// Page `page` rendered by poppler's pdftoppm and read by tesseract.
 fn tesseract(pdf: &Path, page: usize, stop: &AtomicBool) -> Result<Vec<Word>, String> {
     if !(installed("pdftoppm") && installed("tesseract")) {
