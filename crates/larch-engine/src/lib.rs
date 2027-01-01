@@ -1942,6 +1942,12 @@ thread_local! {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Fails the next header read, as a file that goes between a switch's check of it and the load.
+    static FAIL_HEADER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
 type FakeProps = std::rc::Rc<dyn Fn(DeviceProps) -> DeviceProps>;
 
 #[cfg(test)]
@@ -1977,6 +1983,10 @@ fn device_props(dev: &Device) -> Result<DeviceProps, larch_kernels::KError> {
 }
 
 fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadError> {
+    #[cfg(test)]
+    if FAIL_HEADER.take() {
+        return Err(LoadError::Io);
+    }
     // An automatic drafter: this loader plans with it, and the plain one (no drafter, the same
     // readings) loads wherever the drafter would cost a chat.
     let with;
@@ -4404,12 +4414,17 @@ impl EngineHandle {
     /// returns once it serves. No answer under way is lost: they go across with their KV and go on
     /// from the same token. Requests sent meanwhile queue, and one longer than the new window is refused. A plan the
     /// model cannot load under gives way to the one it runs. A newer call replaces one still waiting,
-    /// which returns Cancelled.
-    pub fn set_memory_plan(&self, plan: Option<MemoryPlan>) -> Result<(), EngineError> {
+    /// which returns Cancelled. `sent` runs once the call has its place among the others, before the wait.
+    pub fn set_memory_plan(
+        &self,
+        plan: Option<MemoryPlan>,
+        sent: impl FnOnce(),
+    ) -> Result<(), EngineError> {
         let (tx, rx) = sync_channel(1);
         self.tx
             .send(Msg::Plan(plan, tx))
             .map_err(|_| EngineError::NotReady(HealthState::Failed))?;
+        sent();
         self.shared
             .receive(&rx, None)
             .unwrap_or_else(|_| Err(EngineError::NotReady(self.health().state)))

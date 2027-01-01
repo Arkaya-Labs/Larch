@@ -417,7 +417,8 @@ pub enum ChatEvent {
         /// Oldest exchanges dropped to fit the context limit.
         dropped_exchanges: u32,
     },
-    /// The turn did not happen, or stopped on a fault; the user message is removed.
+    /// The turn did not happen, or stopped on a fault; the user message is removed, but for one that
+    /// waited for a summary of the chat.
     Error {
         message: String,
     },

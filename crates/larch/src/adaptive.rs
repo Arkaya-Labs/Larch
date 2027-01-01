@@ -741,7 +741,8 @@ impl Host for Follower {
     }
 
     fn switch(&self, plan: Option<MemoryPlan>) {
-        if let Err(e) = self.larch.set_memory_plan(plan) {
+        // Somebody may have asked for another plan since the look.
+        if let Err(e) = self.larch.switch_plan(plan, true) {
             eprintln!("larch: adaptive mode did not switch to {plan:?}: {e}");
         }
     }

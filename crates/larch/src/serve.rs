@@ -5896,7 +5896,16 @@ mod tests {
                 plan.into()
             };
             assert_eq!(asked(), want, "{plan}");
+            // A switch the follower decided on before that plan came, and begins only now.
+            follower.switch(Some(crate::MemoryPlan::Behind));
+            assert_eq!(asked(), want, "{plan}: a late switch");
         }
+        // And one while somebody's switch is still under way, which it would replace.
+        let larch = &f.server.larch;
+        larch.runtime.switching.fetch_add(1, Ordering::AcqRel);
+        let late = larch.switch_plan(Some(crate::MemoryPlan::Behind), true);
+        larch.runtime.switching.fetch_sub(1, Ordering::AcqRel);
+        assert_eq!(late, Err(EngineError::Cancelled));
     }
 
     #[test]

@@ -5932,11 +5932,17 @@ impl Engine {
                 l.free_weights(&self.s)
                     .map_err(|e| LoadError::Backend(e.code()))?;
             }
-            // Header errors leave the current model, parked KV, knobs and A/B trial intact.
-            let (load, weights) = match load {
-                Some(load) => (load, None),
-                None => model_loader(&opts)?,
+            let read = match load {
+                Some(load) => Ok((load, None)),
+                None => model_loader(&opts),
             };
+            // Header errors leave the current model, parked KV, knobs and A/B trial intact; where its
+            // weights went first, the plan it ran loads again below (`ways_back`).
+            if let Err(e) = &read
+                && !torn_down
+            {
+                return Err(*e);
+            }
             self.end_ab(AbEnd::Stop);
             self.guard = Guard::default();
             if !self.transition(HealthState::Loading) {
@@ -6029,7 +6035,7 @@ impl Engine {
             self.kv_stages.release(KV_STAGES_RELEASE_WAIT);
             if self.failed() {
                 // Teardown may outlive the watchdog. Unused captures can own failed resources.
-                std::mem::forget(load);
+                std::mem::forget(read);
                 self.drop_carry(carried);
                 return Err(LoadError::Backend(KError::DeviceLost.code()));
             }
@@ -6063,17 +6069,20 @@ impl Engine {
                     Ok(model)
                 })
             };
-            let cache_compatible = weights.is_some() || opts.prefix_cache_custom_compatible;
+            let cache_compatible = !custom_loader || opts.prefix_cache_custom_compatible;
             let (opts_before, cfg_before) = (opts.clone(), cfg);
-            let mut loaded = Loaded::load(
-                &mut opts,
-                &mut cfg,
-                guarded(load),
-                weights,
-                &self.s,
-                chunk_cap,
-                &mut self.partial,
-            );
+            let mut loaded = match read {
+                Ok((load, weights)) => Loaded::load(
+                    &mut opts,
+                    &mut cfg,
+                    guarded(load),
+                    weights,
+                    &self.s,
+                    chunk_cap,
+                    &mut self.partial,
+                ),
+                Err(e) => Err(e),
+            };
             if let Err(LoadError::DoesNotFit { need, have }) = &loaded
                 && opts_before.adaptive == Some(crate::MemoryPlan::Behind)
                 && let Some(b) = budget
@@ -17634,6 +17643,48 @@ mod tests {
             assert_eq!(h.memory().plan, Some(Behind));
             assert_eq!(drive(&mut e, &[mid])[0].ids, alone[0]);
             crate::FAKE_BUDGET.set(None);
+        }
+
+        /// A switch to a smaller budget frees the weights before it reads the header: where that read
+        /// fails, the plan that ran loads again and the answer under way goes on.
+        #[test]
+        fn a_header_error_after_the_weights_went_loads_the_old_plan() {
+            use crate::MemoryPlan::{Behind, Front};
+            let (mut e, h) = engine(
+                Arch::Qwen35Moe,
+                0,
+                Box::<SuffixDrafter>::default(),
+                64,
+                false,
+            );
+            std::fs::write(&e.opts.model, tiny::gguf(Arch::Qwen35Moe, 3)).unwrap();
+            let ask = |e: &mut Engine, plan, bytes| {
+                crate::FAKE_BUDGET.set(Some(bytes));
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                e.handle(crate::Msg::Plan(Some(plan), tx)).unwrap();
+                rx
+            };
+            let plan = ask(&mut e, Front, 1 << 40);
+            assert!(e.turn().unwrap());
+            assert_eq!(plan.try_recv(), Ok(Ok(())));
+            let greedy = || h.submit(Request::new(vec![1, 2, 3], 40)).unwrap();
+            let sent = greedy();
+            let alone = drive(&mut e, &[sent]).remove(0).ids;
+            let mid = greedy();
+            for _ in 0..5 {
+                assert!(e.turn().unwrap());
+            }
+            let plan = ask(&mut e, Behind, 1 << 39);
+            crate::FAIL_HEADER.set(true);
+            assert!(e.turn().unwrap());
+            assert!(!crate::FAIL_HEADER.get(), "the read failed");
+            assert_eq!(plan.try_recv(), Ok(Ok(())));
+            assert_eq!(h.health().state, HealthState::Ready);
+            let memory = h.memory();
+            assert_eq!((memory.plan, memory.budget), (Some(Front), Some(1 << 40)));
+            assert_eq!(drive(&mut e, &[mid]).remove(0).ids, alone);
+            crate::FAKE_BUDGET.set(None);
+            std::fs::remove_file(&e.opts.model).unwrap();
         }
 
         /// A plan switch holds the context, and the floor the fit may halve it to, at what the longest answer

@@ -3300,6 +3300,31 @@ fn a_stop_during_a_summary_keeps_the_chat_and_the_message() {
     }
 }
 
+/// A summary that fails, here in a context too short for any part of the chat, keeps the chat and the
+/// message that waited for it, once, as a stop does.
+#[test]
+fn a_summary_that_fails_keeps_the_chat_and_the_message() {
+    let (saved_in, id) = long_chat(&["a long story about the sea ".repeat(200)]);
+    // A summary's own room is 512 tokens, so none is left for a part.
+    let small = Fake::new(512);
+    let mut agent = Agent::open(&small.larch, &id, without_tools(&saved_in)).unwrap();
+    let opened = agent.history();
+    let got = events(agent.turn("hi").unwrap());
+    assert!(
+        matches!(got.last(), Some(AgentEvent::Notice(t)) if t.contains("too short to summarize")),
+        "{got:?}"
+    );
+    let kept = agent.history();
+    assert_eq!(kept[..opened.len()], opened[..]);
+    let [asked, cut] = &kept[opened.len()..] else {
+        panic!("{kept:?}")
+    };
+    assert_eq!((asked.content.as_str(), cut.content.as_str()), ("hi", ""));
+    assert!(cut.truncated);
+    drop(agent);
+    assert_eq!(saved(&saved_in, &id)[1..], kept[1..]);
+}
+
 /// A `write_file` that writes `tea.txt` and then fails, or breaks the audit log as it returns:
 /// a file where the log folder was.
 struct ScriptedWrite {

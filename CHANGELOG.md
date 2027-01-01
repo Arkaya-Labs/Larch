@@ -34,6 +34,7 @@ Fixes for 0.1.5, and:
 - A message sent while a model loads waits for it. Quitting names what it would stop, and asks first.
 - A download never replaces another model that has the same file name.
 - A message that could not be sent goes back to its own chat, with its pictures.
+- A message sent to a long chat is kept when summing up the chat's older messages fails.
 - Text fields have undo and redo, and the usual keys to move and select.
 - A second copy of the app says that Larch is already open, and ends.
 

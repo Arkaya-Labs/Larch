@@ -1066,13 +1066,29 @@ impl Larch {
     /// requests sent meanwhile queue, and parked conversations keep their KV
     /// ([`EngineHandle::set_memory_plan`]). On a Mac with 16 GB or less front runs as behind.
     pub fn set_memory_plan(&self, plan: Option<MemoryPlan>) -> Result<(), EngineError> {
+        self.switch_plan(plan, false)
+    }
+
+    /// [`Self::set_memory_plan`]. One that `follows` only sizes the plan asked for last: it is Cancelled
+    /// where that is another plan by now, or a switch is under way.
+    pub(crate) fn switch_plan(
+        &self,
+        plan: Option<MemoryPlan>,
+        follows: bool,
+    ) -> Result<(), EngineError> {
         let plan = runs_as(
             plan,
             small_mac(self.deployment().backend() == Backend::Metal),
         );
         let began = Instant::now();
+        // Held until the engine has the message, not for the reload: a plan somebody asks for is
+        // seen here, or reaches the engine after this one and wins.
+        let last = self.runtime.switched();
+        if follows && (self.switching() || last.asked != plan) {
+            return Err(EngineError::Cancelled);
+        }
         self.runtime.switching.fetch_add(1, Ordering::AcqRel);
-        let reloaded = self.runtime.engine.set_memory_plan(plan);
+        let reloaded = self.runtime.engine.set_memory_plan(plan, || drop(last));
         let ms = began.elapsed().as_millis() as u64;
         if reloaded.is_ok() {
             let now = SystemTime::now().duration_since(UNIX_EPOCH);

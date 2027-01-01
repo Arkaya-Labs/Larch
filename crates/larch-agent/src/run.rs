@@ -2795,13 +2795,13 @@ impl<'a> Turn<'a> {
         self.end_phase(Some((&beside.summary, terminal, metrics)))
     }
 
-    /// Ends a summing-up that was stopped in `state`: the chat is as it was, with the message that
-    /// waited for the summary and an empty answer, as a stop before an answer's first word leaves it.
+    /// Ends a summing-up that was stopped in `state`, or that failed (`State::End`): the chat is as
+    /// it was, with the message that waited for the summary and an empty answer, as a stop before an
+    /// answer's first word leaves it.
     fn stop_summary(&mut self, state: State) -> Result<(), String> {
         let a = &mut *self.agent;
         let beside = a.run.beside.take();
         let mut history = match state {
-            State::End => return Ok(()),
             // The chat's own session has the request for the summary.
             State::Step(step) if beside.is_none() => step.before,
             _ => a.session.history(),
