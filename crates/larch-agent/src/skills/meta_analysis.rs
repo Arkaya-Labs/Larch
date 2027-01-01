@@ -431,12 +431,24 @@ impl Review {
             .map_err(|e| ToolError::Io(audit_path.display().to_string(), e))?;
         let namespace = crate::namespace(&ctx.data_dir);
         let (mut done, mut skipped, mut resumed, mut stopped) = (Vec::new(), Vec::new(), 0, false);
+        // Every paper is read (PDF text, Docling, OCR, charts) before the first model turn, so
+        // those readers' memory is freed before the model's turns start, not held beside them
+        // (Docling's peaked at 3.6 GB on an M5, 1 Jan 2027; a 16 GB Mac plans 12 GB for all).
+        // Each reading is cached by the file's hash, so a resumed run reads them from disk.
+        let mut read = Vec::with_capacity(files.len());
         for (i, file) in files.iter().enumerate() {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            progress(&format!("Reading paper {} of {}", i + 1, files.len()));
+            read.push(Paper::read(&ctx.data_dir, file, i, question, false, stop));
+        }
+        for ((i, file), paper) in files.iter().enumerate().zip(read) {
             if stop.load(Ordering::Relaxed) {
                 stopped = true;
                 break;
             }
-            let paper = match Paper::read(&ctx.data_dir, file, i, question, false, stop) {
+            let paper = match paper {
                 Ok(mut p) => {
                     p.rules = rules.cloned();
                     p
