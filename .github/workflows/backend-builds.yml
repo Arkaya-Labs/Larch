@@ -290,12 +290,13 @@ jobs:
       # parallel rustc runs it out of memory. The last --threads wins.
       NVCC_APPEND_FLAGS: --threads=1
     steps:
-      # python3: the larch-agent tests run bench/agent/gen.py --check.
+      # python3: the larch-agent tests run bench/agent/gen.py --check. unzip: Larch reads Word files
+      # through it on Linux, and two of those tests read one.
       - name: build tools
         run: |
           apt-get update -qq
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-            ca-certificates curl git cmake ninja-build libclang-dev python3
+            ca-certificates curl git cmake ninja-build libclang-dev python3 unzip
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ inputs.tag }}
