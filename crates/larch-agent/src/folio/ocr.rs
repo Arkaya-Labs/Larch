@@ -17,7 +17,7 @@ use crate::{skills::read_papers::output_until, tool::no_window};
 
 /// Bumped whenever a script, `DPI` or the parsing changes, so no cache entry of an older OCR is
 /// read; a source record names it with the text it read.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// The resolution a page is rendered at for OCR: tesseract reads best at 300 dpi.
 // ponytail: one guess for all three engines; the Mac sets it from Vision's time and quality at
@@ -200,24 +200,45 @@ pub(super) fn vision(
     unit: &str,
     stop: &AtomicBool,
 ) -> Result<Vec<Word>, String> {
+    vision_in(pdf, page, unit, None, stop)
+}
+
+/// `vision`, of the part `part` of the page alone when there is one: its left, top, right and
+/// bottom edges in points from the page's top-left corner, as `Word` boxes are.
+fn vision_in(
+    pdf: &Path,
+    page: usize,
+    unit: &str,
+    part: Option<[f64; 4]>,
+    stop: &AtomicBool,
+) -> Result<Vec<Word>, String> {
     let mut cmd = Command::new("osascript");
     cmd.args(["-l", "JavaScript", "-e", VISION])
         .arg(pdf)
         .arg(page.to_string())
         .arg((DPI / 72.0).to_string())
-        .arg(unit);
+        .arg(unit)
+        .args(part.iter().flatten().map(f64::to_string));
     table::boxes(&String::from_utf8_lossy(&output_until(cmd, LIMIT, stop)?))
 }
 
-/// The words of page `page`'s picture with their boxes, for a table's rows and columns
-/// (`table::table`): by Vision on macOS, as `table::words` reads a page with no text layer. Off
-/// macOS, none: tesseract read a practice paper's table rules as "|" inside its words, and its
-/// rows held them as cells (cloud, 1 Jan 2027).
-pub fn words(pdf: &Path, page: usize, stop: &AtomicBool) -> Result<Vec<Word>, String> {
+/// The `"lines"` or `"words"` of the part `part` of page `page`'s picture (as `vision_in` takes
+/// it), read from that part alone, as Docling reads each part of a page it OCRs
+/// (`BaseOcrModel.get_ocr_rects`, then each OCR model renders its rect with a cropbox): read off
+/// the whole page, Vision left out a practice table's one-digit cells (Mac, 1 Jan 2027). macOS
+/// only, so a table's words come from Vision alone: tesseract read a practice paper's table rules
+/// as "|" inside its words, and its rows held them as cells (cloud, 1 Jan 2027).
+pub fn part(
+    pdf: &Path,
+    page: usize,
+    unit: &str,
+    part: [f64; 4],
+    stop: &AtomicBool,
+) -> Result<Vec<Word>, String> {
     if cfg!(target_os = "macos") {
-        vision(pdf, page, "words", stop)
+        vision_in(pdf, page, unit, Some(part), stop)
     } else {
-        Err("OCR words are read on macOS only".into())
+        Err("a part of a page is read on macOS only".into())
     }
 }
 
@@ -296,12 +317,14 @@ fn tesseract_lines(tsv: &str, k: f64) -> Result<Vec<Word>, String> {
 
 /// The JavaScript for Automation script that reads one page's picture by macOS Vision, as
 /// `table::boxes` reads it: argv is the file, the page index from 0, the scale from points to
-/// pixels, and "words" for each line's words in place of the lines. PDFKit renders the page as it
-/// is shown (turned when it is turned) into a bitmap of exact size, white under it; Vision's
-/// accurate text request, with language correction, gives lines in its reading order, each box
-/// turned from Vision's share of the image from its bottom-left into points from the page's
-/// top-left. Table words come from here too: PDFKit's `characterBoundsAtIndex` falls out of step
-/// with `page.string` on datasheets and 10-Ks, while the picture is what the page shows.
+/// pixels, "words" for each line's words in place of the lines, and then, to read one part of the
+/// page alone, that part's left, top, right and bottom in points. PDFKit renders the page as it
+/// is shown (turned when it is turned), moved so that the part fills it, into a bitmap of exact
+/// size, white under it; Vision's accurate text request, with language correction, gives lines in
+/// its reading order, each box turned from Vision's share of the image (of the part) from its
+/// bottom-left into points from the page's top-left. Table words come from here too: PDFKit's
+/// `characterBoundsAtIndex` falls out of step with `page.string` on datasheets and 10-Ks, while
+/// the picture is what the page shows.
 const VISION: &str = r#"ObjC.import("AppKit");
 ObjC.import("PDFKit");
 ObjC.import("Vision");
@@ -315,14 +338,22 @@ function run(argv) {
   var size = page.boundsForBox(0).size, w = size.width, h = size.height;
   if (page.rotation % 180 != 0) { var t = w; w = h; h = t; }
   var pw = Math.round(w * scale), ph = Math.round(h * scale);
-  var rect = { origin: { x: 0, y: 0 }, size: { width: pw, height: ph } };
+  // argv[4..8], when given, is the part of the page to read: left, top, right, bottom in points
+  // from the page's top-left as shown. The page is drawn so that part fills the bitmap.
+  var c = argv.length >= 8 ? [Number(argv[4]), Number(argv[5]), Number(argv[6]), Number(argv[7])] : [0, 0, w, h];
+  var cw = c[2] - c[0], ch = c[3] - c[1];
+  if (!(cw > 0 && ch > 0)) { throw new Error("the part of the page is empty"); }
+  var bw = Math.round(cw * scale), bh = Math.round(ch * scale);
+  var rect = { origin: { x: 0, y: 0 }, size: { width: bw, height: bh } };
+  // AppKit's origin is the bottom-left corner.
+  var full = { origin: { x: -c[0] * scale, y: -(h - c[3]) * scale }, size: { width: pw, height: ph } };
   // An image's own backing doubles on a Retina screen: the bitmap fixes the pixels.
-  var bitmap = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(null, pw, ph, 8, 4, true, false, "NSDeviceRGBColorSpace", 0, 0);
+  var bitmap = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(null, bw, bh, 8, 4, true, false, "NSDeviceRGBColorSpace", 0, 0);
   $.NSGraphicsContext.saveGraphicsState;
   $.NSGraphicsContext.setCurrentContext($.NSGraphicsContext.graphicsContextWithBitmapImageRep(bitmap));
   $.NSColor.whiteColor.setFill;
   $.NSBezierPath.fillRect(rect);
-  page.thumbnailOfSizeForBox(rect.size, 0).drawInRect(rect);
+  page.thumbnailOfSizeForBox(full.size, 0).drawInRect(full);
   $.NSGraphicsContext.restoreGraphicsState;
   var request = $.VNRecognizeTextRequest.alloc.init;
   request.recognitionLevel = 0; // VNRequestTextRecognitionLevelAccurate
@@ -334,7 +365,7 @@ function run(argv) {
   var out = [], results = request.results, words = argv[3] == "words";
   function points(b) {
     var x = b.origin.x, y = b.origin.y;
-    return [x * w, (1 - y - b.size.height) * h, (x + b.size.width) * w, (1 - y) * h];
+    return [c[0] + x * cw, c[1] + (1 - y - b.size.height) * ch, c[0] + (x + b.size.width) * cw, c[1] + (1 - y) * ch];
   }
   function emit(box, text) {
     out.push(box.map(function (v) { return v.toFixed(2); }).join("\t") + "\t" + text);

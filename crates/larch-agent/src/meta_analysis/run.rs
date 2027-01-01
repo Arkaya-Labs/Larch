@@ -564,15 +564,14 @@ fn with_picture_parts(
                 // A table's words, laid out in its rows and columns by the reader's own table
                 // builder, as for a page with no text layer (`table::words`): OCR's lines of a
                 // practice paper's table ran into one list of numbers with no row labels, and the
-                // model took another row's cell for 31 of 36 values (Mac, 1 Jan 2027).
-                let words = (!parts.is_empty())
-                    .then(|| ocr::words(file, i, stop).ok())
-                    .flatten();
+                // model took another row's cell for 31 of 36 values (Mac, 1 Jan 2027). The words
+                // are read off the part alone (`ocr::part`), as Docling OCRs each part it reads.
                 (parts.iter())
                     .map(|p| {
                         let part = bitmaps::Read::Parts(vec![*p]);
+                        let words = ocr::part(file, i, "words", [p.x0, p.y0, p.x1, p.y1], stop);
                         let grid =
-                            (words.as_ref()).and_then(|w| laid_out(&bitmaps::kept(w, page, &part)));
+                            (words.ok()).and_then(|w| laid_out(&bitmaps::kept(&w, page, &part)));
                         let text = match grid {
                             Some(t) => t,
                             None => ocr::Ocr {
