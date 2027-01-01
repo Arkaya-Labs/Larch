@@ -21,9 +21,9 @@ use super::{
     convert::{sd_from_ci, sd_from_cv},
     effect::{Arms, log_response_ratio},
     extract::{
-        Cited, Measure, Problem, Row, SpreadType, arms, better, check_row, ci_level, feedback,
-        flag, interval, label, named, note_after, pair_rows, readings_differ, row_schema, sd_of,
-        two_readers,
+        Cited, Measure, Problem, Row, SpreadType, arms, better, check_row, ci_level, cited,
+        feedback, flag, interval, label, named, note_after, pair_rows, readings_differ, row_schema,
+        sd_of, two_readers,
     },
     gaps::{self, PageTable},
     measures, protocol,
@@ -33,7 +33,8 @@ use crate::{
     folio::{
         Doc, Rep,
         cells::{self, PdfCell, PdfTable, PdfTables},
-        source,
+        cite::compared,
+        ocr, source,
     },
     parse::Family,
     skills::{
@@ -138,6 +139,16 @@ time points, two kinds of spread).";
 /// prompt) once no run needs the old one.
 pub fn pick_values() -> bool {
     std::env::var_os("LARCH_META_PICK").is_none_or(|v| v != "0")
+}
+
+/// Whether a paper's thin pages get the text OCR reads from their pictures (`ocr::needs_ocr`), as
+/// folio reads a document for ask_docs: on unless `LARCH_META_OCR=0`, where this machine has an OCR
+/// engine (`ocr::available`: Vision on a Mac, with nothing to install). In the fresh-paper check
+/// (Mac, 31 Dec) 36 of 74 crop values left to fill in were in one 1985 paper whose text layer
+/// holds its tables' titles but not their numbers, and a scanned paper was not read at all.
+/// The app, opened from Finder, gets no environment, so it is on by default.
+pub fn ocr() -> bool {
+    std::env::var_os("LARCH_META_OCR").is_none_or(|v| v != "0") && ocr::available()
 }
 
 /// Whether rows may give each arm's 95% confidence interval as its spread (`SpreadType::Ci`), for
@@ -434,7 +445,8 @@ pub struct Paper {
 
 impl Paper {
     /// The file at `file` as paper `index`, read as folio reads a file (through its extract cache
-    /// under `data_dir`), with the question it is read for. A PDF's fonts say which pages cannot
+    /// under `data_dir`, with the text OCR reads from its thin pages' pictures when `ocr`), with
+    /// the question it is read for. A PDF's fonts say which pages cannot
     /// be checked; a text file's form feeds, if any, split its pages, and every page can be.
     /// With `tables`, a PDF's tables (`cells::read`: Docling's, each cell compared with Larch's
     /// own reader) go before each page's text, one line per cell (`with_tables`).
@@ -446,11 +458,14 @@ impl Paper {
         tables: bool,
         stop: &AtomicBool,
     ) -> Result<Paper, String> {
-        let mut read = source::text(data_dir, file, stop, None)?;
-        // A scanned PDF's pages are empty: two readings of nothing give no rows, which reads as a
-        // paper with no data, so it is listed as not read, with why.
+        // No progress line for each page OCR reads: a page takes seconds, beside minutes a reading.
+        let quiet = |_: &str| {};
+        let pictures: Option<&dyn Fn(&str)> = ocr().then_some(&quiet);
+        let mut read = source::text(data_dir, file, stop, pictures)?;
+        // A scanned PDF's pages are empty without OCR: two readings of nothing give no rows, which
+        // reads as a paper with no data, so it is listed as not read, with why.
         if read.text.trim().is_empty() {
-            return Err(read_papers::no_text(false).into());
+            return Err(read_papers::no_text(pictures.is_some()).into());
         }
         let name = file.file_name().map_or_else(
             || file.display().to_string(),
@@ -598,9 +613,41 @@ pub fn checks(paper: &Paper, row: &Row) -> Vec<Problem> {
     let mut out = check_row(row, &paper.doc, &paper.cannot_check);
     out.extend(two_readers(row, &paper.cells));
     out.extend(charts::from_chart(row, &paper.doc));
+    out.extend(from_picture(row, &paper.doc));
     out.extend(measures::other_measures(row, &paper.tables));
     out.extend((paper.rules.as_ref()).map_or_else(Vec::new, |r| protocol::check(r, row)));
     out.extend(unsure(row));
+    out
+}
+
+/// The soft problems of `row` for values quoted from text OCR read from a picture of the page
+/// (`ocr::mark` and the lines after it, which `Paper::read` adds to thin pages): OCR can read a
+/// digit as another, and the quote then matches what OCR read, so a person should look at the page.
+/// A quote the page's own text layer holds too is printed, not read from the picture.
+pub fn from_picture(row: &Row, doc: &Doc) -> Vec<Problem> {
+    let mut out = Vec::new();
+    for (field, c) in cited(row) {
+        let Some(c) = c else { continue };
+        let Some(i) = (c.page as usize).checked_sub(1) else {
+            continue;
+        };
+        let Some(text) = (doc.pages.get(i)).and_then(|p| doc.text.get(p.start..p.end)) else {
+            continue;
+        };
+        let Some((printed, read)) = text.split_once(&ocr::mark(i)) else {
+            continue;
+        };
+        let quote = compared(&c.quote, false).0;
+        if !quote.is_empty()
+            && compared(read, false).0.contains(&quote)
+            && !compared(printed, false).0.contains(&quote)
+        {
+            out.push(Problem::FromPicture {
+                field,
+                page: c.page,
+            });
+        }
+    }
     out
 }
 
@@ -1512,6 +1559,44 @@ mod tests {
         let note = paper.charts_note.expect("says why");
         assert!(note.contains("charts were not read"), "{note}");
         assert!(plain.charts_note.is_none());
+    }
+
+    #[test]
+    fn values_quoted_from_text_ocr_read_are_flagged() {
+        let row: Row = serde_json::from_value(row("5.42")).unwrap();
+        // Printed text: no flag.
+        assert!(from_picture(&row, &paper().doc).is_empty());
+        // Page 2's text layer holds the caption and the p; its table is a picture OCR read.
+        let methods = "Materials and methods. Each treatment had four replicate plots.\n";
+        let caption = "Table 2. Grain yield (t ha-1). Values are means \u{b1} SE; p = 0.23\n";
+        let table = "Control 4.87 \u{b1} 0.28 b\nKelpak 5.42 \u{b1} 0.31 a\np = 0.23\n";
+        let text = format!("{methods}\u{c}{caption}{}\n{table}\u{c}", ocr::mark(1));
+        let doc = source::doc(0, "t.pdf", "", Rep::Pdf, text);
+        let found = from_picture(&row, &doc);
+        let fields: Vec<&str> = (found.iter())
+            .map(|p| match p {
+                Problem::FromPicture { field, page: 2 } => *field,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        // The means and spreads from the table; not the p, which the text layer prints too, nor
+        // the counts, which neither gives ("(n = 4)": a receipt's problem, not this one's).
+        assert_eq!(
+            fields,
+            [
+                "treatment_mean",
+                "treatment_spread",
+                "control_mean",
+                "control_spread"
+            ]
+        );
+        // The same quotes on a page OCR did not read are printed.
+        let text = format!(
+            "{methods}{}\n{table}\u{c}{caption}{table}\u{c}",
+            ocr::mark(0)
+        );
+        let doc = source::doc(0, "t.pdf", "", Rep::Pdf, text);
+        assert!(from_picture(&row, &doc).is_empty());
     }
 
     /// A three-page paper: methods, a results table, and references.
