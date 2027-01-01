@@ -239,6 +239,9 @@ SOFTWARE.
 The same file copies PDFFigures 2.0's caption start and caption number expressions and its caption
 line height limit (`CaptionDetector.scala`, Allen Institute for AI), licensed under the Apache License,
 Version 2.0, the same licence as this repository's `LICENSE`.
+Source: https://github.com/allenai/pdffigures2/blob/master/src/main/scala/org/allenai/pdffigures2/CaptionDetector.scala
+License: https://github.com/allenai/pdffigures2/blob/master/LICENSE.txt
+
 ## Chart figure captions (PDFFigures 2.0)
 
 `bench/charts/chart_text.py` copies PDFFigures 2.0's caption start and caption number expressions
