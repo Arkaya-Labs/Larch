@@ -84,7 +84,7 @@ impl OutputDev for Directions {
 }
 
 /// The `/Rotate` of page `id`, its own or the nearest parent's, in quarter turns clockwise.
-fn quarters(doc: &Document, id: ObjectId) -> i64 {
+pub(super) fn quarters(doc: &Document, id: ObjectId) -> i64 {
     let mut at = doc.get_dictionary(id).ok();
     for _ in 0..32 {
         let Some(dict) = at else { break };
