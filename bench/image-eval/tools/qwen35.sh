@@ -45,7 +45,7 @@ build|app)
       || { echo "The build failed; see the log." >&2; exit 1; }
   fi
   [ $cmd = build ] && { echo "Built: $APP"; exit 0; }
-  # Its own data folder: the everyday (gait) app can't read chats with images yet. Hard links, no extra disk.
+  # Its own data folder: the everyday app can't read chats with images yet. Hard links, no extra disk.
   T=$HOME/.local/share/larch-images-trial; D=$T/larch/models; mkdir -p $D
   for p in m14.gguf:Qwen3.5-0.8B-Q8_0.gguf mmproj-m14.gguf:mmproj-Qwen3.5-0.8B-F16.gguf \
            m15.gguf:Qwen3.5-2B-Q4_K_M.gguf mmproj-m15.gguf:mmproj-Qwen3.5-2B-F16.gguf; do

@@ -979,6 +979,48 @@ fn fault_flush_sees_final_records() {
     assert_eq!(records.unwrap(), (1, 1, true));
 }
 
+/// When the calling thread started, in clock ticks since boot.
+#[cfg(target_os = "linux")]
+fn started() -> u64 {
+    let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+    // The fields after the name, which may hold spaces: `starttime` is the 22nd of all.
+    let (_, rest) = stat.rsplit_once(") ").unwrap();
+    rest.split(' ').nth(19).unwrap().parse().unwrap()
+}
+
+/// The thread that runs the hook is there before the fault: one started at the fault waited past
+/// the hook's deadline for a processor on hosted Windows runners.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_flush_thread_is_started_before_the_fault() {
+    let e = start_with(
+        options(),
+        Box::new(|_, _, _| {
+            Ok(Box::new(Faulting {
+                inner: FakeModel::new(64),
+                failure: Some(KError::DeviceLost),
+                drop_wait: None,
+            }))
+        }),
+    )
+    .unwrap();
+    let (tx, rx) = sync_channel(1);
+    e.set_fault_flush(move |_, _| tx.send(started()).unwrap())
+        .unwrap();
+    // Several ticks (10 ms each) on both sides of a thread started between the engine and its fault.
+    std::thread::sleep(Duration::from_millis(100));
+    let between = std::thread::spawn(started).join().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let request = e.submit(Request::new(vec![1], 1)).unwrap();
+    assert_eq!(
+        request.events.recv_timeout(DEADLINE).unwrap(),
+        EngineEvent::Error(EngineError::DeviceLost)
+    );
+    let flush = rx.recv_timeout(DEADLINE).unwrap();
+    e.shutdown();
+    assert!(flush < between, "started at {flush}, after {between}");
+}
+
 #[test]
 fn fault_flush_is_bounded() {
     let mode = std::env::var("LARCH_RECOVERY_CHILD").unwrap_or_default();
@@ -1051,6 +1093,111 @@ fn fault_flush_is_bounded() {
         );
         assert!(gap <= 100_000_000, "exit gap {gap} ns");
     }
+}
+
+/// Runs `name` alone in a child process as `mode`, its stderr a pipe nobody reads, and hands it to
+/// `beside` once it runs. Its exit code (None: killed at the deadline) and what it printed.
+#[cfg(unix)]
+fn unread_child(
+    name: &str,
+    mode: &str,
+    beside: impl FnOnce(&std::process::Child),
+) -> (Option<i32>, String) {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env("LARCH_RECOVERY_CHILD", mode)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    beside(&child);
+    let until = Instant::now() + DEADLINE;
+    let code = loop {
+        match child.try_wait().unwrap() {
+            Some(status) => break status.code(),
+            None if Instant::now() > until => {
+                child.kill().unwrap();
+                break None;
+            }
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    };
+    let output = child.wait_with_output().unwrap();
+    (code, String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Ctrl-Z and `fg`, or a debugger: the process stood still past the step limit, and no step hung.
+#[cfg(unix)]
+#[test]
+fn a_stopped_and_continued_process_is_no_hang() {
+    struct Paced(FakeModel);
+    impl Model for Paced {
+        fn config(&self) -> &ModelConfig {
+            self.0.config()
+        }
+        fn forward(
+            &mut self,
+            s: &Stream,
+            b: &StepBatch,
+            kv: &KvPool,
+            logits: &Tensor,
+        ) -> Result<(), KError> {
+            std::thread::sleep(Duration::from_millis(20));
+            self.0.forward(s, b, kv, logits)
+        }
+    }
+    if std::env::var("LARCH_RECOVERY_CHILD").as_deref() == Ok("stopped") {
+        let mut opts = options();
+        opts.on_fault = larch_engine::OnFault::Exit;
+        opts.step_timeout_floor = Some(Duration::from_secs(1));
+        let load: Loader = Box::new(|_, _, _| Ok(Box::new(Paced(FakeModel::new(64)))));
+        let start = Instant::now();
+        let e = start_with(opts, load).unwrap();
+        // Steps for 9 s at least, so the stop lands among them however slow the machine is, and
+        // the request ends 20 steps after it.
+        let request = Request {
+            ignore_eos: true,
+            ..Request::new(vec![1], 450)
+        };
+        let request = e.submit(request).unwrap();
+        let (mut last, mut stopped, mut after) = (Instant::now(), false, 0);
+        while after < 20 {
+            let event = request.events.recv_timeout(DEADLINE);
+            let now = Instant::now();
+            let gap = now - std::mem::replace(&mut last, now);
+            assert!(
+                matches!(
+                    event,
+                    Ok(EngineEvent::Token { .. } | EngineEvent::Prefilled { .. })
+                ),
+                "stopped: {stopped}, then {event:?}"
+            );
+            stopped |= gap > Duration::from_secs(2);
+            after += usize::from(stopped);
+            // What the parent prints if this process never ends.
+            println!("{gap:?} to the event at {:?}", start.elapsed());
+        }
+        drop(request);
+        e.shutdown();
+        println!("shut down at {:?}", start.elapsed());
+        return;
+    }
+    let name = "a_stopped_and_continued_process_is_no_hang";
+    let (code, stdout) = unread_child(name, "stopped", |child| {
+        let signal = |signal: &str| {
+            let pid = child.id().to_string();
+            let kill = std::process::Command::new("kill")
+                .args([signal, &pid])
+                .status();
+            assert!(kill.unwrap().success());
+        };
+        std::thread::sleep(Duration::from_secs(1));
+        signal("-STOP");
+        std::thread::sleep(Duration::from_millis(2500));
+        signal("-CONT");
+    });
+    assert_eq!(code, Some(0), "3 is the watchdog's: {stdout}");
 }
 
 /// 9.11, D2: a CLI caller that ends its process once its run fails (`larch parity`) still exits 3.

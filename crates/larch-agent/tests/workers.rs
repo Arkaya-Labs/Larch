@@ -810,7 +810,7 @@ fn each_prompt_is_a_helper_that_waits_works_and_ends_with_its_group() {
         max_workers: 3,
         prefix_cache: false,
     };
-    telling(to, 0, || {
+    telling(to, Default::default(), || {
         let none = |_: &Answer| None;
         pool.run_helpers(
             &larch,
@@ -858,7 +858,7 @@ fn a_second_skill_in_a_turn_numbers_its_helpers_after_the_first() {
     };
     let none = |_: &Answer| None;
     // The board already holds 2 helpers of an earlier skill; this one runs its workers twice.
-    telling(to, 2, || {
+    telling(to, std::sync::Arc::new(2.into()), || {
         for _ in 0..2 {
             let p = params();
             pool.run_helpers(&larch, "", &prompts(), &tasks, &p, none, |_, _| {}, &stop);
@@ -866,4 +866,36 @@ fn a_second_skill_in_a_turn_numbers_its_helpers_after_the_first() {
     });
     let ids: std::collections::BTreeSet<usize> = heard.try_iter().map(|h| h.id).collect();
     assert_eq!(ids, (2..12).collect());
+}
+
+/// A reply's web searches run at once, each on its own thread: their helpers still have an id each,
+/// or the board would show one search's helper in the place of another's.
+#[test]
+fn skills_that_run_at_once_number_their_helpers_apart() {
+    use larch_agent::workers::telling;
+    let (larch, _, _) = engine();
+    let (to, heard) = std::sync::mpsc::channel();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let pool = Workers {
+        max_workers: 3,
+        prefix_cache: false,
+    };
+    // The board already holds 2 helpers of an earlier skill.
+    let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(2));
+    std::thread::scope(|s| {
+        for search in ["a", "b"] {
+            let (larch, stop, pool, to, next) = (&larch, &stop, &pool, to.clone(), next.clone());
+            s.spawn(move || {
+                let tasks: Vec<String> = (0..5).map(|i| format!("{search}{i}")).collect();
+                let (p, none) = (params(), |_: &Answer| None);
+                telling(to, next, || {
+                    pool.run_helpers(larch, "", &prompts(), &tasks, &p, none, |_, _| {}, stop)
+                });
+            });
+        }
+    });
+    let of: std::collections::BTreeSet<(usize, String)> =
+        heard.try_iter().map(|h| (h.id, h.task)).collect();
+    let ids: Vec<usize> = of.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, (2..12).collect::<Vec<_>>(), "{of:?}");
 }

@@ -8,7 +8,7 @@ mod disk;
 #[doc(hidden)]
 pub use dashboard::{CONNECTION_ITEMS, ConnectedServer, ConnectedServers};
 mod faster;
-pub mod handoff;
+mod fit;
 mod hf;
 pub use hf::is_moe;
 pub mod mcp;
@@ -21,6 +21,7 @@ use std::{
     fmt::Debug,
     fs::{self, File},
     io::{self, BufReader, Write},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
@@ -37,6 +38,7 @@ use larch::{
     api::{Class, Grammar, invalid},
     chat::{Metrics, Terminal, Transcript, transcript_path},
 };
+use larch_engine::Machine;
 use larch_model::{
     ModelConfig,
     gguf::{self, Gguf, ModelFile, TensorInfo, Value},
@@ -59,8 +61,6 @@ use larch_agent::{
     router::{self, Intent},
     runtime::inference::{SeatAdmission, Seated},
 };
-
-use handoff::fit_estimate;
 
 /// What the core sends the UI; [`Event::name`] and [`Event::payload`] are what Tauri emits.
 #[derive(Clone, Debug, PartialEq)]
@@ -330,9 +330,16 @@ struct Inner {
     /// The GPU's name, total and free memory, read the first time the UI asks (before a model
     /// takes any); None on the CPU reference or when the device cannot be read.
     gpu: OnceLock<Option<(String, u64, u64)>>,
+    /// The GPU, opened at the first reading and kept: Metal builds every kernel at an open.
+    opened: OnceLock<Option<larch_kernels::Device>>,
+    /// The last reading [`Inner::machine`] gives.
+    machine: Mutex<Option<Machine>>,
     /// Larch's model libraries: `<data>/models` first, then the folders the user added
     /// (`<data>/settings.json`). Models download into one of them.
     libraries: Mutex<Vec<PathBuf>>,
+    /// The documents being read at attach (`Inner::prepare`): each chat, path and stop, which
+    /// `detach` sets.
+    preparing: Mutex<Vec<(String, PathBuf, Arc<AtomicBool>)>>,
     /// "Let tasks use the web", kept in settings.json (on by default): a task saved while it is
     /// on may have its steps call web_search and fetch_page, while it stays on.
     web: Arc<AtomicBool>,
@@ -712,7 +719,9 @@ impl App {
         if self.inner.web.load(Ordering::Relaxed) {
             grants.extend(WEB_GRANTS.map(String::from));
         }
-        if tasks.is_none()
+        // Also when the one this app hosted has ended, as it does at once while another process's
+        // service holds the folder.
+        if !tasks.as_ref().is_some_and(task::Hosted::alive)
             && let Ok(client) = task::ServiceClient::connect(&self.inner.data)
         {
             return Ok(client.with_grants(grants));
@@ -722,9 +731,12 @@ impl App {
     }
 
     /// Task steps' tools as each step starts: trusted MCP servers', then the web's while the
-    /// switch is on, so turning it off takes them from every later step.
-    fn step_tools(&self) -> larch_agent::runtime::driver::StepToolSource {
+    /// switch is on, so turning it off takes them from every later step. On a loaded engine,
+    /// `larch`, the web's include web_answer (W2), which searches and opens its search's pages:
+    /// the switch grants both, and it is offered under the fetch grant.
+    fn step_tools(&self, larch: Option<Larch>) -> larch_agent::runtime::driver::StepToolSource {
         let (mcp, web) = (self.inner.mcp.step_tools(), self.inner.web.clone());
+        let data = self.inner.data.clone();
         Arc::new(move || {
             let mut tools = mcp();
             if web.load(Ordering::Relaxed) {
@@ -736,8 +748,14 @@ impl App {
                 });
                 tools.push(StepTool {
                     tool: effects::fetch_page_tool(),
-                    capability: fetch,
+                    capability: fetch.clone(),
                 });
+                if let Some(larch) = &larch {
+                    tools.push(StepTool {
+                        tool: effects::web_answer_tool(larch, &data),
+                        capability: fetch,
+                    });
+                }
             }
             tools
         })
@@ -774,8 +792,8 @@ impl App {
         tasks
             .insert(task::Hosted::start(
                 &self.inner.data,
-                larch,
-                self.step_tools(),
+                larch.clone(),
+                self.step_tools(larch),
             )?)
             .ready()
     }
@@ -843,8 +861,11 @@ impl App {
                 state: Mutex::default(),
                 hub,
                 building: Mutex::default(),
+                preparing: Mutex::default(),
                 others: Mutex::new(larch_fetch::other_model_dirs()),
                 gpu: OnceLock::new(),
+                opened: OnceLock::new(),
+                machine: Mutex::default(),
                 libraries: Mutex::new(libraries),
                 web: Arc::new(AtomicBool::new(saved_switch(&file, "tasks_web", true))),
                 code_mode: settings["code_mode"].as_bool().unwrap_or_default(),
@@ -1070,13 +1091,10 @@ impl App {
                     .map(|p| ("Larch".to_owned(), dir.clone(), p)),
             );
         }
-        for (app, dir, depth) in self
-            .inner
-            .others
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-        {
+        // Copied out of the lock: `app_state` waits for it with the state held, and a slow or
+        // sleeping drive would hold up every command, Stop among them.
+        let others = lock(&self.inner.others).clone();
+        for (app, dir, depth) in &others {
             let mut paths = Vec::new();
             if app == "Ollama" {
                 larch_fetch::ollama_models(dir, &mut paths);
@@ -1096,11 +1114,12 @@ impl App {
             _ => (fs::canonicalize(p).unwrap_or_else(|_| p.clone()), 0),
         };
         let mut seen = HashSet::new();
+        let machine = self.inner.machine();
         Ok(found
             .into_iter()
             .filter(|(_, _, p)| seen.insert(key(p)))
             .filter_map(|(app, dir, p)| {
-                self.model_entry(p).map(|m| ModelEntry {
+                self.model_entry(p, machine.as_ref()).map(|m| ModelEntry {
                     source: app,
                     library: dir.display().to_string(),
                     ..m
@@ -1191,14 +1210,15 @@ impl App {
         self.inner.stop_build(&file);
         larch::faster::clean(&copy);
         doomed.push(copy.clone());
-        for f in doomed {
-            match remove_model_file(&f) {
+        for f in &doomed {
+            match remove_model_file(f) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => {
                     return Err(format!("cannot delete {}: {e}", f.display()));
                 }
                 _ => {}
             }
         }
+        self.inner.unrecord(&doomed)?;
         // The model's files are gone: a lone generic projector now has no model beside it. In a
         // snapshot that means the whole snapshot, whose root projector its folders' models share.
         let mut others = Vec::new();
@@ -1219,6 +1239,7 @@ impl App {
                 }
                 _ => {}
             }
+            self.inner.unrecord(&[projector])?;
         }
         drop(st);
         Ok(())
@@ -1248,20 +1269,21 @@ impl App {
             .and_then(|()| fs::write(&probe, b""))
             .and_then(|()| fs::remove_file(&probe))
             .map_err(|e| format!("Larch cannot write to {}: {e}", dir.display()))?;
-        let mut libs = self.inner.libraries();
         let same = |d: &PathBuf| fs::canonicalize(d).ok() == fs::canonicalize(&dir).ok();
-        if libs.iter().any(same) {
+        if self.inner.libraries().iter().any(same) {
             return Err(format!("{} is already a library.", dir.display()));
         }
-        libs.push(dir);
-        self.inner.save_libraries(libs)
+        self.inner.change_libraries(|libs| {
+            if !libs.contains(&dir) {
+                libs.push(dir);
+            }
+        })
     }
 
     /// Stops listing an added library; its files stay on disk. The default one stays, and none is
     /// removed while a download runs, since it may be writing there.
     pub fn remove_library(&self, path: &str) -> Result<Vec<String>, String> {
-        let mut libs = self.inner.libraries();
-        let i = libs
+        let i = (self.inner.libraries())
             .iter()
             .position(|d| d.as_os_str() == path)
             .ok_or_else(|| format!("{path} is not a library."))?;
@@ -1273,8 +1295,8 @@ impl App {
                 "Wait for the downloads to finish, or cancel them, then remove the library.".into(),
             );
         }
-        libs.remove(i);
-        self.inner.save_libraries(libs)
+        self.inner
+            .change_libraries(|libs| libs.retain(|d| d.as_os_str() != path))
     }
 
     /// Replaces the other apps' folders list_models reads (tests point it at a temporary folder).
@@ -1286,7 +1308,14 @@ impl App {
             .unwrap_or_else(PoisonError::into_inner) = dirs;
     }
 
-    fn model_entry(&self, path: PathBuf) -> Option<ModelEntry> {
+    /// The machine fits are checked on where the app runs on the CPU reference, which has no GPU to
+    /// read (tests describe one).
+    #[doc(hidden)]
+    pub fn set_machine(&self, machine: Machine) {
+        *lock(&self.inner.machine) = Some(machine);
+    }
+
+    fn model_entry(&self, path: PathBuf, machine: Option<&Machine>) -> Option<ModelEntry> {
         let (file, g) = ModelFile::open(&path).ok()?;
         let size_bytes = file.len();
         let arch = g
@@ -1294,18 +1323,12 @@ impl App {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let supported = runnable(&g);
-        let fit = match supported
-            .then(|| fit_estimate(&LoadOptions::new(path.clone(), self.inner.device)))
-        {
-            Some(Ok(e)) => Fit::Fits {
-                kv_bytes: e.kv_bytes,
-                max_seqs: e.max_seqs_fit,
-            },
-            Some(Err(larch::LoadError::DoesNotFit { need, have })) => Fit::TooBig {
-                need_bytes: need,
-                have_bytes: have,
-            },
-            _ => Fit::Unknown,
+        let fit = match machine.filter(|_| supported) {
+            Some(m) => {
+                let opts = self.inner.load_options(&path);
+                fit::check(&g, size_bytes, file.file().is_some(), &opts, m)
+            }
+            None => Fit::Unknown,
         };
         let quant = quant_label(&g, &g.tensors);
         Some(ModelEntry {
@@ -1318,8 +1341,7 @@ impl App {
             fit,
             source: String::new(),
             library: String::new(),
-            vision: mmproj_beside(&path, ModelConfig::from_gguf(&g).ok().map(|c| c.d_model))
-                .is_some()
+            vision: mmproj_beside(&path, ModelConfig::from_gguf(&g).ok().as_ref()).is_some()
                 && !(self.inner.projector_errors.lock())
                     .unwrap_or_else(PoisonError::into_inner)
                     .contains_key(path.to_string_lossy().as_ref()),
@@ -1381,7 +1403,19 @@ impl App {
                 }
             });
         }
-        let loaded = self.load_engine(path);
+        // A panic (a bug) ends the load as a failure does: `loading` left set would refuse every
+        // later load until a restart.
+        let run = catch_unwind(AssertUnwindSafe(|| self.load_engine(path)));
+        let loaded = run.unwrap_or_else(|_| {
+            let mut st = self.inner.lock();
+            st.loading = false;
+            let empty = st.model.is_none();
+            drop(st);
+            if empty {
+                (self.inner.emit)(Event::Health(Health::Empty));
+            }
+            Err(format!("Cannot load {path}: Larch hit an internal error."))
+        });
         // Saved schedules run without the Tasks page ever opened: once there are tasks, a loaded
         // model hosts the service.
         let saved = larch_task::store::database_path(&self.inner.data).exists();
@@ -1403,20 +1437,17 @@ impl App {
         let emit = &self.inner.emit;
         emit(Event::Health(Health::Loading));
         let (arch, xml_body, name, experts) = gguf_chat_info(Path::new(path));
-        let mut opts = LoadOptions::new(path.into(), self.inner.device);
-        // LoadOptions::new has read the variable already, and an unparsable one as 0.
-        if !std::env::var("LARCH_PREFIX_CACHE_BLOCKS").is_ok_and(|v| v.parse::<usize>().is_ok()) {
-            opts.prefix_cache_blocks = PREFIX_CACHE_BLOCKS;
+        // The old engine is gone, so this is what the load finds; the next fits go by it while the
+        // model holds the device.
+        if let Some(device) = self.inner.opened() {
+            *lock(&self.inner.machine) = Machine::read(device);
         }
+        let mut opts = self.inner.load_options(Path::new(path));
         // The engine gives a GGUF model's prefix cache these blocks.
         let prefix_cache = opts.prefix_cache_blocks > 0;
         // A chat the pool is short of (an idle one, or a helper that gives way) moves its KV to
         // disk instead of losing it, and its next turn goes on from there.
         larch::set_kv_spill(&mut opts, Some(self.inner.data.as_path()));
-        // On a Mac its pages are 8-bit, so the drafter seats more chats (`larch::set_kv_dtype`;
-        // LARCH_KV_DTYPE=f16 keeps 16-bit).
-        larch::set_kv_dtype(&mut opts);
-        window(&mut opts, self.inner.max_context, self.inner.coding_on());
         // On a Mac a drafter beside the model guesses for the chats memory allows; the load plans
         // it and goes without it where it would cost a chat (LARCH_DRAFTER_BESIDE: 0 none, 1 off
         // a Mac too).
@@ -1436,7 +1467,8 @@ impl App {
         // leaves the model to load alone, as it did before projectors were looked for, and the app
         // says why (`AppState::vision_error`).
         let plain = opts.clone();
-        let beside = projector_beside(Path::new(path), model_width(Path::new(path)));
+        let config = model_config(Path::new(path));
+        let beside = projector_beside(Path::new(path), config.as_ref());
         opts.mmproj = match &beside {
             Some(Ok((p, true))) => Some(p.clone()),
             _ => None,
@@ -1446,8 +1478,11 @@ impl App {
         let mut vision_error = match &beside {
             // A projector of the model's own that this platform does not run is a gap in larch,
             // not in the user's files, and the message says so.
-            Some(Ok(_)) if !with_mmproj => {
-                Some(format!("{name} doesn't support image uploads on Mac yet."))
+            Some(Ok(_)) if !with_mmproj => Some(no_images_on_mac(&name)),
+            // A Mac does not download it, so there is none beside a Qwen that reads images (its
+            // positions have sections), and putting one there would not help.
+            None if MAC && config.as_ref().is_some_and(|c| c.rope.sections.is_some()) => {
+                Some(no_images_on_mac(&name))
             }
             // Another model's left beside it: NO_VISION's advice to put one there would be wrong.
             Some(Err(other)) => {
@@ -1549,7 +1584,6 @@ impl App {
         Ok(())
     }
 
-    /// Every transcript in `<data>/chat`, newest first.
     /// A page of the official MCP Registry's servers (the MCP tools page's search).
     pub fn mcp_search(&self, query: &str, cursor: Option<&str>) -> Result<McpSearch, String> {
         mcp::search(query, cursor)
@@ -1603,6 +1637,7 @@ impl App {
         self.inner.mcp.cancel_sign_in(id)
     }
 
+    /// Every transcript in `<data>/chat`, newest first.
     pub fn list_chats(&self) -> Result<Vec<ChatEntry>, String> {
         let st = self.inner.ready()?;
         let dir = self.inner.data.join("chat");
@@ -1796,15 +1831,23 @@ impl App {
 
     /// Deletes the chat's transcript; refused while a reply is being written.
     pub fn delete_chat(&self, id: &str) -> Result<(), String> {
+        let refused = |st: &State| -> Result<(), String> {
+            if st.busy(id) {
+                return Err(BUSY.into());
+            }
+            // Its worktree would stay on disk with nothing left to decide it; a change made in
+            // place is kept.
+            match st.packet_waits(id) {
+                true => Err(PARKED.into()),
+                false => Ok(()),
+            }
+        };
+        // A chat that stays keeps its read at attach. The state is let go while that read stops:
+        // it takes the state between pages.
+        refused(&*self.inner.ready()?)?;
+        self.inner.stop_preparing(id, None);
         let mut st = self.inner.ready()?;
-        if st.busy(id) {
-            return Err(BUSY.into());
-        }
-        // Its worktree would stay on disk with nothing left to decide it; a change made in
-        // place is kept.
-        if st.packet_waits(id) {
-            return Err(PARKED.into());
-        }
+        refused(&st)?;
         st.codes.remove(id);
         // Closing unlocks the transcript first.
         st.chats.remove(id);
@@ -1887,6 +1930,7 @@ impl App {
             list.push(real.clone());
         }
         self.inner.save_attached(chat_id, &list)?;
+        self.inner.prepare(chat_id, real.clone());
         let s = if n == 1 { "" } else { "s" };
         let line = format!("Attached {} ({n} file{s})", tilde(&real));
         Ok(Attached {
@@ -1901,6 +1945,7 @@ impl App {
         // As `shown` gives it: a folder's trailing separator is no part of the path.
         list.retain(|p| p != Path::new(path));
         self.inner.save_attached(chat_id, &list)?;
+        self.inner.stop_preparing(chat_id, Some(Path::new(path)));
         // After the list is saved, which `forget` reads to keep what another chat still holds.
         larch_agent::folio::forget(&self.inner.data, Path::new(path))
             .map_err(|e| format!("cannot forget what the chat read of {path}: {e}"))?;
@@ -1969,9 +2014,14 @@ impl App {
                     // The app's state is let go before the reply's last event: whoever sees that
                     // event can drop the app and open the chat's transcript again at once.
                     let emit = inner.emit.clone();
-                    let last = inner.reply(id, stream, stop, before);
+                    let last = catch_unwind(AssertUnwindSafe(|| {
+                        inner.reply(id.clone(), stream, &stop, before)
+                    }));
+                    let last = last.map_or_else(|_| inner.panicked(&id, &stop), Some);
                     drop(inner);
-                    emit(last);
+                    if let Some(last) = last {
+                        emit(last);
+                    }
                 })
                 .map(drop)
                 .map_err(|e| e.to_string())
@@ -2193,7 +2243,16 @@ impl App {
         let turn = stop.clone();
         std::thread::Builder::new()
             .name("larch-agent".into())
-            .spawn(move || inner.agent_turn(id, agent, turn, step))
+            .spawn(move || {
+                let run = catch_unwind(AssertUnwindSafe(|| {
+                    inner.agent_turn(id.clone(), agent, &turn, step);
+                }));
+                if run.is_err()
+                    && let Some(last) = inner.panicked(&id, &turn)
+                {
+                    (inner.emit)(last);
+                }
+            })
             .map_err(|e| e.to_string())?;
         // After the thread exists: a failed spawn must not leave the chat busy for good. The state
         // lock is held, so the turn cannot end before this.
@@ -2784,12 +2843,27 @@ impl Inner {
         }
     }
 
-    /// Writes the added libraries to settings.json, then uses them.
-    fn save_libraries(&self, libs: Vec<PathBuf>) -> Result<Vec<String>, String> {
-        let mut held = self
-            .libraries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+    /// Takes `files`, just deleted, out of the record of downloads: uninstalling deletes the files
+    /// it names, and one the user puts there later under the same name is theirs.
+    fn unrecord(&self, files: &[PathBuf]) -> Result<(), String> {
+        let failed = |e| format!("the model was deleted, but not from Larch's record of it: {e:#}");
+        for e in larch_fetch::index_read(&self.data).map_err(failed)? {
+            if files.iter().any(|f| f == Path::new(&e.file)) {
+                larch_fetch::index_remove(&self.data, &e.file).map_err(failed)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Changes the libraries: writes the added ones to settings.json, then uses them. `change`
+    /// works on them as they are under the lock, so two changes at once are both kept.
+    fn change_libraries(
+        &self,
+        change: impl FnOnce(&mut Vec<PathBuf>),
+    ) -> Result<Vec<String>, String> {
+        let mut held = lock(&self.libraries);
+        let mut libs = held.clone();
+        change(&mut libs);
         self.save_settings(&libs)?;
         let shown = libs.iter().map(|d| d.display().to_string()).collect();
         *held = libs;
@@ -2866,15 +2940,160 @@ impl Inner {
 
     /// The GPU's name, total and free memory, read once ([`Inner::gpu`]'s field).
     fn gpu(&self) -> &Option<(String, u64, u64)> {
-        let device = self.device;
         self.gpu.get_or_init(|| {
-            let p = (device != larch_kernels::CPU).then(|| {
-                larch_kernels::Device::open(device)
-                    .and_then(|d| d.props())
-                    .ok()
-            })??;
+            let p = self.opened()?.props().ok()?;
             Some((p.name, p.vram_total, p.vram_free))
         })
+    }
+
+    /// Reads the documents at `path`, just attached to chat `chat`, on a thread of its own (E1,
+    /// P8): their text into the extract cache and the chat's source record, and the pages with no
+    /// text layer from their pictures (`folio::prepare`), so a scan is read rather than left out
+    /// and the first question opens them from the caches. The chip says which pages it reads, then
+    /// `PREPARED`; what it leaves out is a notice. Pictures are read only while no reply is being
+    /// written in any chat: OCR slowed the 35B's decode 4-5 % (13 Nov). It holds no strong
+    /// reference to the app, which may go meanwhile: it stops then.
+    fn prepare(self: &Arc<Self>, chat: &str, path: PathBuf) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let ours = stop.clone();
+        let job = (chat.to_owned(), path.clone(), stop.clone());
+        (self
+            .preparing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner))
+        .push(job);
+        let (app, data, chat) = (Arc::downgrade(self), self.data.clone(), chat.to_owned());
+        let spawned = std::thread::Builder::new()
+            .name("larch-prepare".into())
+            .spawn(move || {
+                let tell = |event: ChatEvent| {
+                    if let Some(app) = app.upgrade() {
+                        (app.emit)(Event::Chat {
+                            id: chat.clone(),
+                            event,
+                        });
+                    }
+                };
+                let pictures = |line: &str| {
+                    loop {
+                        let Some(app) = app.upgrade() else {
+                            stop.store(true, Ordering::Relaxed);
+                            return;
+                        };
+                        if stop.load(Ordering::Relaxed) || !app.lock().any_busy() {
+                            break;
+                        }
+                        drop(app);
+                        std::thread::sleep(PREPARE_WAIT);
+                    }
+                    tell(ChatEvent::Documents {
+                        state: DocState::Preparing,
+                        text: line.to_owned(),
+                    });
+                };
+                let ctx = larch_agent::tool::ToolCtx {
+                    allowed: vec![path.clone()],
+                    data_dir: data,
+                    source: String::new(),
+                };
+                match larch_agent::folio::prepare(&ctx, &chat, &stop, &pictures) {
+                    Ok((read, left_out)) => {
+                        for (name, why) in left_out {
+                            let text = format!("{name} is left out of the documents: {why}.");
+                            tell(ChatEvent::Notice { text });
+                        }
+                        if read > 0 && !stop.load(Ordering::Relaxed) {
+                            tell(ChatEvent::Documents {
+                                state: DocState::Prepared,
+                                text: PREPARED.into(),
+                            });
+                        }
+                    }
+                    // Stopped by a detach or the app's end: nobody waits for it.
+                    Err(_) if stop.load(Ordering::Relaxed) => {}
+                    // The first question reads them again, and says why it cannot.
+                    Err(e) => tell(ChatEvent::Notice {
+                        text: format!("{} could not be read ahead: {e}", tilde(&path)),
+                    }),
+                }
+                if let Some(app) = app.upgrade() {
+                    let mut jobs = app.preparing.lock().unwrap_or_else(PoisonError::into_inner);
+                    jobs.retain(|(_, _, s)| !Arc::ptr_eq(s, &stop));
+                }
+            });
+        if spawned.is_err() {
+            // Nothing is lost: the first question reads them, as before attach read ahead.
+            let mut jobs = self
+                .preparing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            jobs.retain(|(_, _, s)| !Arc::ptr_eq(s, &ours));
+        }
+    }
+
+    /// Stops the chat's reads at attach (`prepare`), of `path` alone when one is given, and waits
+    /// for them (`STOPPING` at most), so they write nothing of the documents after what the chat
+    /// read of them is deleted. A read stops between files and pages, and takes the state between
+    /// pages: call this without it.
+    fn stop_preparing(&self, chat_id: &str, path: Option<&Path>) {
+        let preparing = || (self.preparing.lock()).unwrap_or_else(PoisonError::into_inner);
+        let stops: Vec<Arc<AtomicBool>> = (preparing().iter())
+            .filter(|(chat, p, _)| chat == chat_id && path.is_none_or(|path| p == path))
+            .map(|(_, _, stop)| stop.clone())
+            .collect();
+        stops.iter().for_each(|s| s.store(true, Ordering::Relaxed));
+        let until = Instant::now() + STOPPING;
+        let running =
+            || (preparing().iter()).any(|(_, _, s)| stops.iter().any(|t| Arc::ptr_eq(s, t)));
+        while running() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The GPU, for its memory readings; None on the CPU reference or where it does not open.
+    fn opened(&self) -> Option<&larch_kernels::Device> {
+        let device = self.device;
+        self.opened
+            .get_or_init(|| {
+                (device != larch_kernels::CPU)
+                    .then(|| larch_kernels::Device::open(device).ok())
+                    .flatten()
+            })
+            .as_ref()
+    }
+
+    /// The memory a model's fit is checked on: what a load would find now, or found while a model
+    /// is loaded or loading, whose memory the next load gets back.
+    fn machine(&self) -> Option<Machine> {
+        let idle = || {
+            let st = self.lock();
+            (st.model.is_none() && !st.loading).then_some(st.loads)
+        };
+        if let (Some(loads), Some(device)) = (idle(), self.opened()) {
+            let read = Machine::read(device);
+            // Not where a load that began meanwhile may be in it: that load reads its own.
+            if idle() == Some(loads) {
+                *lock(&self.machine) = read;
+            }
+        }
+        lock(&self.machine).clone()
+    }
+
+    /// What the app asks of a load of `path`, but for the files beside the model (a drafter, a
+    /// projector), which a load short of room goes without.
+    fn load_options(&self, path: &Path) -> LoadOptions {
+        let mut opts = LoadOptions::new(path.into(), self.device);
+        // LoadOptions::new has read the variable already, and an unparsable one as 0.
+        if !std::env::var("LARCH_PREFIX_CACHE_BLOCKS").is_ok_and(|v| v.parse::<usize>().is_ok()) {
+            opts.prefix_cache_blocks = PREFIX_CACHE_BLOCKS;
+        }
+        // On a Mac its pages are 8-bit, so the drafter seats more chats (`larch::set_kv_dtype`;
+        // LARCH_KV_DTYPE=f16 keeps 16-bit).
+        larch::set_kv_dtype(&mut opts);
+        window(&mut opts, self.max_context, self.coding_on());
+        // A load asks the switcher again, which knows its disk.
+        opts.adaptive = lock(&self.adaptive).load_plan();
+        opts
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -3130,7 +3349,7 @@ impl Inner {
 
     /// Runs one agent turn on its own thread: forwards its events and its helpers, then sends its
     /// end (`Done`, `Confirm` or `Error`). The agent saves its transcript after every step itself.
-    fn agent_turn(&self, id: String, agent: Arc<Mutex<Agent>>, stop: Arc<AtomicBool>, step: Step) {
+    fn agent_turn(&self, id: String, agent: Arc<Mutex<Agent>>, stop: &AtomicBool, step: Step) {
         let send = |event| {
             (self.emit)(Event::Chat {
                 id: id.clone(),
@@ -3147,7 +3366,7 @@ impl Inner {
                 AgentEvent::Notice(text) => send(ChatEvent::Notice { text }),
                 _ => {}
             };
-            let read = a.read_documents(&links, &stop, &mut |e| told(e), &mut || {
+            let read = a.read_documents(&links, stop, &mut |e| told(e), &mut || {
                 self.unpin_others(&id)
             });
             if let Err(e) = read {
@@ -3542,7 +3761,7 @@ impl Inner {
 
     /// Streams one reply on its own thread, saves the turn, then sends its terminal event.
     /// Streams a reply and saves it; returns its last event for the caller to emit.
-    fn reply(&self, id: String, mut stream: Seated, stop: Arc<AtomicBool>, before: usize) -> Event {
+    fn reply(&self, id: String, mut stream: Seated, stop: &AtomicBool, before: usize) -> Event {
         let mut end = None;
         // ponytail: a stop lands at the stream's next event (a token, or the end of the prefill);
         // TextStream's canceller is crate-private in larch. Stop mid-prefill once F4 exposes it.
@@ -3642,6 +3861,29 @@ impl Inner {
         }
         Event::Chat { id, event }
     }
+
+    /// Ends the turn `stop` marks in chat `id`, whose thread panicked (a bug), and returns the
+    /// error to send, or None when the turn had ended before the panic. Left as it was, the chat
+    /// would refuse every message, and the model every unload, until a restart. The chat closes
+    /// and reopens from its transcript: what it holds in memory may be half changed.
+    fn panicked(&self, id: &str, stop: &Arc<AtomicBool>) -> Option<Event> {
+        let ours = |t: &Option<Arc<AtomicBool>>| t.as_ref().is_some_and(|t| Arc::ptr_eq(t, stop));
+        let mut st = self.lock();
+        let chat = st.chats.get(id).is_some_and(|c| ours(&c.turn));
+        let agent = st.agents.get(id).is_some_and(|c| ours(&c.turn));
+        if chat {
+            st.chats.remove(id);
+        }
+        if agent {
+            st.agents.remove(id);
+        }
+        (chat || agent).then(|| Event::Chat {
+            id: id.into(),
+            event: ChatEvent::Error {
+                message: "The reply stopped on an internal error. Send the message again.".into(),
+            },
+        })
+    }
 }
 
 impl State {
@@ -3687,6 +3929,16 @@ impl State {
             (_, Some(chat)) => Ok(chat.session.history()),
             _ => Transcript::resume(path).map(|(_, snapshot)| snapshot.history),
         }
+    }
+
+    /// A reply, an agent turn or a code run is being written in any chat.
+    fn any_busy(&self) -> bool {
+        (self
+            .chats
+            .keys()
+            .chain(self.agents.keys())
+            .chain(self.codes.keys()))
+        .any(|id| self.busy(id))
     }
 
     /// A reply, an agent turn or a code run is being written in chat `id`.
@@ -3788,10 +4040,40 @@ with a short title for it: two to five words in Title Case, as a chat list shows
 \"Two-Player Connect-4 Game\" or \"Mount Fuji Essay\". Never answer the message or do what it \
 asks. Reply with the title alone.";
 
+/// The letters, marks and digits of a title, in any script, as the blocks that hold them, less the
+/// signs that end or part a sentence in the scripts chats are written in: ASCII's; Latin-1's
+/// letters, ordinals and small digits; the alphabets up to U+1FFF, cut at the Greek, Armenian,
+/// Arabic, Hindi, Burmese, Ethiopic, Ogham and Khmer signs; small digits (`CO₂`); CJK less its
+/// punctuation; full-width letters and digits; and the scripts past U+FFFF, less emoji.
+/// `[\p{L}\p{N}]` one by one in 100 places was a 17 MB automaton that took half a second to build,
+/// once for each loaded engine and with no way to stop it; blocks make it 2 MB and 25 ms. It also
+/// had no vowel signs, so a Hindi or Thai title could not be written.
+macro_rules! letters {
+    () => {
+        concat!(
+            r"0-9A-Za-z\x{AA}\x{B2}\x{B3}\x{B5}\x{B9}\x{BA}\x{BC}-\x{BE}\x{C0}-\x{D6}\x{D8}-\x{F6}",
+            r"\x{F8}-\x{37D}\x{37F}-\x{588}\x{58A}-\x{60B}\x{60D}-\x{61A}\x{620}-\x{6D3}\x{6D5}-\x{963}",
+            r"\x{966}-\x{1049}\x{1050}-\x{1360}\x{1369}-\x{167F}\x{1681}-\x{17D3}\x{17DB}-\x{1FFF}",
+            r"\x{2070}-\x{2079}\x{2080}-\x{2089}\x{2C00}-\x{2DFF}\x{2E80}-\x{2FEF}\x{3005}-\x{3007}",
+            r"\x{3040}-\x{31FF}\x{3400}-\x{D7FF}\x{F900}-\x{FDFF}\x{FE70}-\x{FEFC}\x{FF10}-\x{FF19}",
+            r"\x{FF21}-\x{FF3A}\x{FF41}-\x{FF5A}\x{FF66}-\x{FFDC}\x{10000}-\x{1CFFF}\x{1DF00}-\x{1EFFF}",
+            r"\x{20000}-\x{3FFFF}"
+        )
+    };
+}
+
 /// A title's words: letters and digits in any script, joined by spaces, hyphens and a few signs.
 /// At most five words of at most 20 characters each: an unbounded last word let a model that ran
 /// out of words glue the rest of a sentence into it ("dormantstratovolcanoinJapan…").
-const NAME_PATTERN: &str = r"[\p{L}\p{N}][\p{L}\p{N}'&+#.-]{0,19}( [\p{L}\p{N}'&+#.-]{1,20}){0,4}";
+const NAME_PATTERN: &str = concat!(
+    "[",
+    letters!(),
+    "][",
+    letters!(),
+    "'&+#.-]{0,19}( [",
+    letters!(),
+    "'&+#.-]{1,20}){0,4}"
+);
 
 /// The longest title kept, in characters: longer ones lose their last words. The chat list's
 /// fallback (`title`) is as long.
@@ -4124,8 +4406,8 @@ fn projector_refused(name: &str, e: &larch::LoadError) -> String {
 
 /// The vision projector beside the model at `model` that loads with it here: [`projector_beside`]'s,
 /// when this platform runs its kind.
-fn mmproj_beside(model: &Path, width: Option<u32>) -> Option<PathBuf> {
-    projector_beside(model, width)?
+fn mmproj_beside(model: &Path, of: Option<&ModelConfig>) -> Option<PathBuf> {
+    projector_beside(model, of)?
         .ok()
         .filter(|&(_, runs)| runs)
         .map(|(p, _)| p)
@@ -4135,14 +4417,14 @@ fn mmproj_beside(model: &Path, width: Option<u32>) -> Option<PathBuf> {
 /// `mmproj*.gguf` in its folder that [`pick_projector`] pairs with it, or the folder's one projector
 /// beside its one model when that projector's name names no model (`mmproj-model-f16.gguf`, as some
 /// repos ship it). Only a projector larch reads by its header (InternVL's, Qwen3-VL's or Inkling
-/// 2's). One whose rows are not the model's width (`width`, its `d_model`, which the caller has
-/// from the header it already read) is `Err`: the engine refuses it at load (`MISMATCH`), and it is
-/// another model's that a generic name paired. A model whose header does not read here (`width`
-/// None) keeps the projector, and its load says why. On a Mac only Inkling 2's runs, the
-/// one whose image gate has run on Metal (InternVL's and Qwen's encoders have not been checked there).
-// ponytail: Metal has every op InternVL's and Qwen's encoders use; widen this once their image gates
-// (vision.rs's and qwen_vision.rs's) pass on a Mac.
-fn projector_beside(model: &Path, width: Option<u32>) -> Option<Result<(PathBuf, bool), PathBuf>> {
+/// 2's). One that does not fit the model (`of`, its config, which the caller has from the header it
+/// already read; [`ProjectorConfig::fits`]) is `Err`: the engine refuses it at load (`MISMATCH`), and
+/// it is another model's that a generic name paired. A model whose header does not read here (`of`
+/// None) keeps the projector, and its load says why.
+fn projector_beside(
+    model: &Path,
+    of: Option<&ModelConfig>,
+) -> Option<Result<(PathBuf, bool), PathBuf>> {
     let base = model.file_name()?.to_str()?;
     let (projectors, models) = ggufs_beside(model);
     let names = || projectors.iter().filter_map(|p| p.file_name()?.to_str());
@@ -4157,19 +4439,35 @@ fn projector_beside(model: &Path, width: Option<u32>) -> Option<Result<(PathBuf,
         .iter()
         .find(|p| p.file_name() == Some(name.as_ref()))?;
     let config = vision_projector(path)?;
-    if width.is_some_and(|d| d != config.proj_dim()) {
+    if of.is_some_and(|m| !config.fits(m)) {
         return Some(Err(path.clone()));
     }
-    let runs = !cfg!(target_os = "macos") || matches!(config, ProjectorConfig::Inkling(_));
-    Some(Ok((path.clone(), runs)))
+    Some(Ok((path.clone(), runs(&config, MAC))))
 }
 
-/// The width of the model at `model` (its `d_model`), from its header; None when that does not read.
-fn model_width(model: &Path) -> Option<u32> {
+/// Whether this build runs its projectors on Metal.
+const MAC: bool = cfg!(target_os = "macos");
+
+/// Whether a projector of `config`'s kind runs, on a Mac when `mac`: only Inkling 2's does there,
+/// the one whose image gate has run on Metal (InternVL's and Qwen's encoders have not been checked
+/// there).
+// ponytail: Metal has every op InternVL's and Qwen's encoders use; widen this once their image gates
+// (vision.rs's and qwen_vision.rs's) pass on a Mac.
+fn runs(config: &ProjectorConfig, mac: bool) -> bool {
+    !mac || matches!(config, ProjectorConfig::Inkling(_))
+}
+
+/// Why the model `name`, whose projector does not run on a Mac ([`runs`]), reads no images there.
+fn no_images_on_mac(name: &str) -> String {
+    format!("{name} doesn't support image uploads on Mac yet.")
+}
+
+/// The configuration of the model at `model`, from its header; None when that does not read.
+fn model_config(model: &Path) -> Option<ModelConfig> {
     // Every shard's header, as the listing and the engine read it: a split model's first shard alone
     // can hold fewer tensors than its layers, which ModelConfig refuses.
     let (_, g) = ModelFile::open(model).ok()?;
-    ModelConfig::from_gguf(&g).ok().map(|c| c.d_model)
+    ModelConfig::from_gguf(&g).ok()
 }
 
 /// The projectors that may go with the model at `model`: those in its folder, then, for a model in
@@ -4300,9 +4598,9 @@ fn vision_projector(path: &Path) -> Option<ProjectorConfig> {
 }
 
 /// Whether the GGUF header `g` is a vision projector larch loads (InternVL's, Qwen3-VL's, which
-/// Qwen 3.5's mmproj is, or Inkling 2's).
+/// Qwen 3.5's mmproj is, or Inkling 2's) and [`runs`] here: a download takes no other.
 pub(crate) fn reads_images(g: &Gguf) -> bool {
-    ProjectorConfig::from_gguf(g).is_ok()
+    ProjectorConfig::from_gguf(g).is_ok_and(|config| runs(&config, MAC))
 }
 
 /// The header parses as a model larch runs and the file holds its first layer: an MTP draft file
@@ -4507,6 +4805,11 @@ fn saved_switch(file: &std::io::Result<Vec<u8>>, key: &str, default: bool) -> bo
         },
     }
 }
+
+/// What a chat's document chip says once the documents attached to it were read (`Inner::prepare`).
+const PREPARED: &str = "Ready to ask";
+/// How long a read at attach waits before it looks again whether a reply is still written.
+const PREPARE_WAIT: Duration = Duration::from_millis(250);
 
 /// The capabilities "Let tasks use the web" grants: web_search's and fetch_page's.
 const WEB_GRANTS: [&str; 2] = ["network.web_search", "network.fetch_page"];
@@ -5220,7 +5523,7 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let app = App::new(dir.clone(), larch_kernels::CPU, |_| {}).unwrap();
-        let tools = app.step_tools();
+        let tools = app.step_tools(None);
         // On in a new data folder: a task saved with it off made up the listings it was asked
         // to find (23 Nov).
         assert!(app.app_state().tasks_web);
@@ -5231,7 +5534,7 @@ mod tests {
         drop(app);
         let app = App::new(dir.clone(), larch_kernels::CPU, |_| {}).unwrap();
         assert!(!app.app_state().tasks_web, "off is kept across a restart");
-        let tools = app.step_tools();
+        let tools = app.step_tools(None);
         assert!(tools().is_empty());
         app.set_tasks_web(true).unwrap();
         assert_eq!(tools().len(), 2);
@@ -5275,7 +5578,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(super::SETTINGS), r#"{"tasks_web": false"#).unwrap();
         let app = App::new(dir.clone(), larch_kernels::CPU, |_| {}).unwrap();
-        assert!(!app.app_state().tasks_web && app.step_tools()().is_empty());
+        assert!(!app.app_state().tasks_web && app.step_tools(None)().is_empty());
         drop(app);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -5335,14 +5638,38 @@ mod tests {
         assert!(held("Mount Fuji Essay"));
         assert!(held("Écrire un Essai"));
         assert!(held("Internationalization Bug"));
+        for title in [
+            "हिन्दी निबंध",
+            "ที่พักในเชียงใหม่",
+            "人々の暮らし",
+            "東京旅行",
+            "رحلة إلى طوكيو",
+            "ＡＩ入門",
+            "ジョン・スミス",
+            "CO₂ in m²",
+            "𞤀𞤣𞤤𞤢𞤥",
+        ] {
+            assert!(held(title), "{title}");
+        }
+        for text in [
+            "🎉 Party",
+            "“Quoted” Title",
+            "Fuji — Essay",
+            "東京。",
+            "東京？",
+            "रिपोर्ट।",
+            "كيف الحال؟",
+            "2×2",
+        ] {
+            assert!(!held(text), "{text}");
+        }
         assert!(!held("Mount Fuji is a majestic dormant"));
         assert!(!held(
             "Mount Fuji is a majestic dormantstratovolcanoinJapan"
         ));
         assert!(!held(" Leading Space"));
-        // Held in Inkling 2's text message (`Runtime::framed`) it still compiles: it sits near
-        // the DFA size limit, and at 32 MiB it did not ("could not name this chat: invalid
-        // request 21").
+        // Held in Inkling 2's text message (`Runtime::framed`) it still compiles: an earlier
+        // pattern was past the DFA size limit there ("could not name this chat: invalid request 21").
         let framed = larch_engine::grammar::between(
             NAME_PATTERN,
             "<|message_model|><|content_text|>",
@@ -5436,15 +5763,20 @@ mod tests {
         assert!(pending.is_empty());
     }
 
-    /// Both projectors larch loads read images by their header, another kind does not; and Qwen
+    /// Both projectors larch loads read images by their header (on a Mac neither runs yet, so
+    /// neither is downloaded), another kind does not; and Qwen
     /// 3.5's repo layout (unsloth's `mmproj-F16.gguf`, a generic name beside the one model) pairs.
     #[test]
     fn either_projector_reads_images() {
         use larch_model::gguf::Value;
         use larch_model::tiny::Projector;
         let header = |b: Vec<u8>| Gguf::parse(&b).unwrap();
-        assert!(reads_images(&header(Projector::new(32, 1).gguf())));
-        assert!(reads_images(&header(Projector::qwen(32, 1).gguf())));
+        for projector in [Projector::new(32, 1), Projector::qwen(32, 1)] {
+            let g = header(projector.gguf());
+            assert_eq!(reads_images(&g), !MAC);
+            let config = ProjectorConfig::from_gguf(&g).unwrap();
+            assert!(runs(&config, false) && !runs(&config, true));
+        }
         let mut other = Projector::qwen(32, 1);
         other
             .kv
@@ -5470,9 +5802,9 @@ mod tests {
     #[test]
     fn inkling_projector_pairs_on_every_platform() {
         use larch_model::tiny::Projector;
-        assert!(reads_images(
-            &Gguf::parse(&Projector::inkling(32, 1).gguf()).unwrap()
-        ));
+        let g = Gguf::parse(&Projector::inkling(32, 1).gguf()).unwrap();
+        assert!(reads_images(&g));
+        assert!(runs(&ProjectorConfig::from_gguf(&g).unwrap(), true));
         let dir = std::env::temp_dir().join(format!("larch-inkling-pair-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let model = dir.join("Inkling-2-Mini-UD-Q4_K_M.gguf");
@@ -5487,28 +5819,38 @@ mod tests {
         assert_eq!(paired, Some(dir.join("mmproj-F16.gguf")));
     }
 
-    /// A projector its generic name pairs with the model, but of another width, is another model's:
-    /// it is named (`Err`) and does not load. One of the model's width pairs.
+    /// A projector its generic name pairs with the model, but of another width or another family, is
+    /// another model's: it is named (`Err`) and does not load. One of the model's own pairs.
     #[test]
-    fn a_projector_of_another_width_is_another_models() {
+    fn a_projector_that_does_not_fit_is_another_models() {
         use larch_model::tiny::{self, Projector};
         let dir = std::env::temp_dir().join(format!("larch-width-pair-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let model = dir.join("Inkling-2-Mini-UD-Q4_K_M.gguf");
         fs::write(&model, tiny::gguf(larch_model::Arch::Llama, 3)).unwrap();
         let projector = dir.join("mmproj-F16.gguf");
-        fs::write(&projector, Projector::inkling(32, 1).gguf()).unwrap();
-        let width = model_width(&model);
-        let other = (
-            projector_beside(&model, width),
-            mmproj_beside(&model, width),
-        );
-        fs::write(&projector, Projector::inkling(tiny::D as u32, 1).gguf()).unwrap();
-        let own = projector_beside(&model, width);
+        let of = model_config(&model);
+        let mut beside = |p: Projector| {
+            fs::write(&projector, p.gguf()).unwrap();
+            (
+                projector_beside(&model, of.as_ref()),
+                mmproj_beside(&model, of.as_ref()),
+            )
+        };
+        let d = tiny::D as u32;
+        let others = [
+            Projector::new(32, 1),
+            Projector::inkling(d, 1),
+            Projector::qwen(d, 1),
+        ]
+        .map(&mut beside);
+        let own = beside(Projector::new(d, 1)).0;
         fs::remove_dir_all(&dir).unwrap();
         assert_ne!(tiny::D, 32);
-        assert_eq!(other, (Some(Err(projector.clone())), None));
-        assert_eq!(own, Some(Ok((projector, true))));
+        for other in others {
+            assert_eq!(other, (Some(Err(projector.clone())), None));
+        }
+        assert_eq!(own, Some(Ok((projector, !cfg!(target_os = "macos")))));
     }
 
     /// A projector the device has no room for says so in plain words; any other refusal keeps the

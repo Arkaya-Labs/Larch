@@ -33,7 +33,7 @@ Start with the quickstart if you're new. Everything else is grouped by what you'
 
 | Page | Contents |
 |---|---|
-| [Architecture](../larch-architecture.md) | The full design, crate by crate |
+| [Architecture](../larch-architecture.md) | The October 2026 design record. Parts have changed since; its first lines say which |
 | [Performance](performance.md) | Published results, where Larch is slower, how to measure on your machine |
 | [Privacy and network](privacy.md) | Every network request Larch can make, and how to turn each one off |
 | [Building from source](build.md) | Toolchains and build options for Windows, macOS and Linux |

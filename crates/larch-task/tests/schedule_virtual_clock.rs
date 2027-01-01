@@ -68,8 +68,9 @@ fn interval_catchup_is_bounded_and_overlap_skips() {
         due(&s, "s", anchor, now, p, false, 0, 10).unwrap()
     );
 }
+/// The version a rule was saved with is information: the installed data computes it.
 #[test]
-fn rejects_unavailable_timezone_rules() {
+fn a_rule_saved_with_other_time_zone_data_is_computed_with_the_installed_one() {
     let s = Schedule::Calendar {
         start: NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
         time: NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
@@ -77,10 +78,54 @@ fn rejects_unavailable_timezone_rules() {
         rule_revision: "unavailable".into(),
         days: larch_task::schedule::EVERY_DAY,
     };
-    assert!(
-        s.next_at_or_after(Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap())
-            .is_err()
-    );
+    let midnight = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap();
+    assert_eq!(s.next_at_or_after(midnight), Ok(Some(midnight)));
+    assert_eq!(s.latest_at_or_before(midnight), Ok(Some(midnight)));
+}
+/// Every day has one occurrence, and a search from any moment between two finds the later one:
+/// also where the clocks change at midnight, so a skipped time falls on the next day (Nuuk).
+#[test]
+fn a_search_between_two_occurrences_never_skips_the_next() {
+    let start = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+    for timezone in [
+        chrono_tz::America::Nuuk,
+        chrono_tz::America::New_York,
+        chrono_tz::Africa::Cairo,
+        chrono_tz::Australia::Lord_Howe,
+        chrono_tz::Asia::Kolkata,
+    ] {
+        for (hour, minute) in [(0, 0), (0, 30), (2, 30), (23, 0), (23, 30)] {
+            let rule = Schedule::Calendar {
+                start,
+                time: NaiveTime::from_hms_opt(hour, minute, 0).unwrap(),
+                timezone,
+                rule_revision: chrono_tz::IANA_TZDB_VERSION.into(),
+                days: larch_task::schedule::EVERY_DAY,
+            };
+            let from = start.and_time(NaiveTime::MIN).and_utc() - chrono::Duration::days(2);
+            let mut at = rule.next_at_or_after(from).unwrap().unwrap();
+            for _ in 0..800 {
+                let next = (rule.next_at_or_after(at + chrono::Duration::nanoseconds(1)))
+                    .unwrap()
+                    .unwrap();
+                let gap = (next - at).num_minutes();
+                assert!(
+                    (22 * 60..=26 * 60).contains(&gap),
+                    "{timezone}: {at}, {next}"
+                );
+                for minutes in (30..gap).step_by(30) {
+                    let between = next - chrono::Duration::minutes(minutes);
+                    assert_eq!(
+                        rule.next_at_or_after(between),
+                        Ok(Some(next)),
+                        "{timezone} {hour}:{minute} from {between}"
+                    );
+                    assert_eq!(rule.latest_at_or_before(between), Ok(Some(at)));
+                }
+                at = next;
+            }
+        }
+    }
 }
 #[test]
 fn a_weekday_calendar_skips_the_days_it_does_not_name_both_ways() {

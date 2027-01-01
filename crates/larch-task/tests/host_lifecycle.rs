@@ -19,8 +19,10 @@ static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 struct TestDirectory(PathBuf);
 impl TestDirectory {
     fn new() -> Self {
+        // Short: the service's socket goes in it, whose path macOS caps at 104 bytes, 78 of them
+        // its default temp folder and the socket's own name.
         let path = std::env::temp_dir().join(format!(
-            "larch-host-life-{}-{}",
+            "lt-life-{}-{}",
             std::process::id(),
             NEXT_DIR.fetch_add(1, Ordering::Relaxed)
         ));
@@ -164,4 +166,27 @@ fn saved_paused_workflow_remains_paused_across_host_restart() {
     assert_eq!(restored.definition.goal, "saved goal");
     assert!(restored.graph.is_none());
     second.stop();
+}
+
+/// Loading a model takes longer than a client waits, and a request it gave up on would still run
+/// later: the service listens once it can answer.
+#[test]
+fn nobody_connects_before_the_components_are_built() {
+    let dir = TestDirectory::new();
+    let path = dir.0.clone();
+    let (built, load) = (mpsc::channel::<()>(), mpsc::channel::<()>());
+    let (loading, wait) = (built.0, load.1);
+    let server = thread::spawn(move || {
+        host::serve_with_components(&path, move |_, _| {
+            loading.send(()).unwrap();
+            wait.recv().unwrap();
+            Err("no model".into())
+        })
+    });
+    built.1.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(UnixStream::connect(dir.0.join("runtime-service/service.sock")).is_err());
+    load.0.send(()).unwrap();
+    assert_eq!(server.join().unwrap(), Err("no model".into()));
+    // Nor does a service that never came up leave something to connect to.
+    assert!(Client::connect(&dir.0).is_err());
 }

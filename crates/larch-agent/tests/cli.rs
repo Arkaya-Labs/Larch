@@ -227,6 +227,20 @@ fn chat_answers_saves_and_reopens() {
     );
 }
 
+/// A terminal chat reads a scan it may use before the first question, as the app does when one is
+/// attached, and says so page by page.
+#[test]
+fn chat_reads_a_scan_before_the_first_question() {
+    let dir = data_dir(TEMPLATE);
+    let scan = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pages/scanned.pdf");
+    let args = ["chat", "--allow", scan.to_str().unwrap()];
+    let out = agent(dir.path(), &args, "/quit\n");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    let said = stderr.contains("Reading scanned pages: 1 of 2\nReading scanned pages: 2 of 2\n");
+    assert_eq!(said, larch_agent::folio::ocr::available(), "{stderr}");
+}
+
 /// A tool-call prompt that expects no tool.
 fn line(id: &str, user: &str) -> serde_json::Value {
     json!({"id": id, "tools": [], "user": user, "expect": {"tool": null, "args_required": {}}})
@@ -743,9 +757,10 @@ fn ask_docs_takes_its_folders_from_the_current_one() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let shown = stdout
         .strip_prefix(
-            "The documents do not answer this question.\n\n_No .pdf, .md or .txt file was read from ",
+            "The documents do not answer this question.\n\n_No .pdf, .docx, .md or .txt file was read from ",
         )
-        .and_then(|s| s.strip_suffix("._\n"))
+        .and_then(|s| s.split_once("._\n\n_scan.pdf was not read: "))
+        .map(|(shown, _)| shown)
         .unwrap_or_else(|| panic!("{stdout}"));
     // The child reads its current folder back without links (macOS: /var is /private/var).
     assert_eq!(

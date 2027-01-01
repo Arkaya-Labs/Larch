@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use larch_kernels::{Buffer, DType, Device, DeviceProps, KError, Stream, Tensor};
 use larch_model::odds::{Acceptance, Label, POSITIONS, RowOdds};
+use larch_model::vision::IMAGE_TOKEN;
 use larch_model::{
     Ask, DflashDrafter, DraftCache, DraftContext, MTP_GUESSES, Model, MtpCache, MtpDrafter, Taps,
     Transformer,
@@ -219,25 +220,25 @@ pub(crate) struct Draft {
     /// Device rings no saved context holds, for the next [`Self::evict`]: a ring a restore put
     /// out of its seat, or a dropped context's, kept while they and `saved` fit `swap_bytes`.
     rings: Vec<Buffer>,
-    /// Contexts saved so far: `saved`'s order.
-    saves: u64,
+    /// Contexts that left a seat so far, kept or not: `saved`'s order.
+    evictions: u64,
     /// A chat without a context begins one at the position it is at ([`Self::begin`]): under
     /// adaptive mode and after it, as a change of size drops every seat.
     pub(crate) rejoin: bool,
 }
 
 /// A session's draft context off its seat ([`Draft::saved`]): its cache's positions and context
-/// rows, the tokens at those positions, and its place in the order of saves.
+/// rows, the tokens at those positions, and its place in the order of evictions.
 struct Saved {
     ctx: DraftContext,
     held: Vec<u32>,
     at: u64,
 }
 
-/// Saves after which a context no turn took back counts as its session's last ([`Draft::evict`]):
+/// Evictions after which a context no turn took back counts as its session's last ([`Draft::evict`]):
 /// four times the most seats, so a session of a load cycling through 32 conversations still finds
 /// its own.
-const STALE_SAVES: u64 = 4 * DRAFT_SEATS as u64;
+const STALE_EVICTIONS: u64 = 4 * DRAFT_SEATS as u64;
 
 /// LARCH_DRAFT_KV_Q8=1: a DFlash drafter's caches keep K and V in q8_0 pages where the target's
 /// pool does (`target`, which [`crate::engine::kv_dtype`] probed: a Mac's serve and app by
@@ -260,15 +261,6 @@ pub(crate) fn draft_kv(target: DType) -> DType {
     }
 }
 
-/// LARCH_DRAFT_SWAP_MIB: the MiB of host memory a load's drafter keeps of the draft contexts of
-/// sessions whose parked seat another chat took ([`Draft::saved`]); 0 keeps none, so such a
-/// session's later turns guess with the scheduler's drafter, as before. Default 384: the twelve
-/// parked sessions of 16 conversations on four seats, at 25 MiB a context (a d-2048 drafter's
-/// 2,048-position window and its context rows past it, [`larch_model::DraftShape::context_bytes`];
-/// 12.5 MiB with LARCH_DRAFT_RING_F16=1, so the same MiB keep twice the sessions).
-/// With every session's turn able to take a seat, at 16 conversations each turn after the first
-/// guesses with its drafter, not only the 4 sessions that last took a free seat.
-// ponytail: host memory, not files; move them to the KV spill files if swap shows on a small Mac.
 /// LARCH_DRAFT_SWAP_DEVICE: saved draft contexts ([`Draft::saved`]) stay on the device where its
 /// memory is the host's (unified memory, or the CPU reference), within the same
 /// [`draft_swap_bytes`]; `0` keeps them on the host, as before. A discrete GPU keeps them on the
@@ -281,6 +273,15 @@ pub(crate) fn draft_swap_device(dev: &Device) -> Result<bool, KError> {
     Ok(p.backend == larch_kernels::Backend::Cpu || p.flags & DeviceProps::CAP_UNIFIED != 0)
 }
 
+/// LARCH_DRAFT_SWAP_MIB: the MiB of host memory a load's drafter keeps of the draft contexts of
+/// sessions whose parked seat another chat took ([`Draft::saved`]); 0 keeps none, so such a
+/// session's later turns guess with the scheduler's drafter, as before. Default 384: the twelve
+/// parked sessions of 16 conversations on four seats, at 25 MiB a context (a d-2048 drafter's
+/// 2,048-position window and its context rows past it, [`larch_model::DraftShape::context_bytes`];
+/// 12.5 MiB with LARCH_DRAFT_RING_F16=1, so the same MiB keep twice the sessions).
+/// With every session's turn able to take a seat, at 16 conversations each turn after the first
+/// guesses with its drafter, not only the 4 sessions that last took a free seat.
+// ponytail: host memory, not files; move them to the KV spill files if swap shows on a small Mac.
 pub(crate) fn draft_swap_bytes() -> u64 {
     static MIB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let mib = *MIB.get_or_init(|| {
@@ -367,7 +368,7 @@ impl Draft {
             swap_bytes: draft_swap_bytes(),
             device_swap: draft_swap_device(dev)?,
             rings: Vec::new(),
-            saves: 0,
+            evictions: 0,
             rejoin: false,
         })
     }
@@ -390,7 +391,7 @@ impl Draft {
             swap_bytes: 0,
             device_swap: false,
             rings: Vec::new(),
-            saves: 0,
+            evictions: 0,
             rejoin: false,
         })
     }
@@ -593,7 +594,7 @@ impl Draft {
 
     /// Keeps the context of the session parked in seat `i`, which another chat is taking, in
     /// [`Self::saved`]: its next turn puts it back ([`Self::swap_in`]). Past [`Self::swap_bytes`]
-    /// the contexts no turn took back within [`STALE_SAVES`] saves go first (their sessions ended),
+    /// the contexts no turn took back within [`STALE_EVICTIONS`] go first (their sessions ended),
     /// and then this one is not kept: dropping the oldest instead would drop, of chats taking turns
     /// in a cycle longer than the budget holds, each context just before its turn. Nothing for a
     /// free or live seat or a drafter without a ring.
@@ -604,11 +605,16 @@ impl Draft {
             return Ok(());
         };
         let bytes = caches[i].context_bytes();
+        if bytes == 0 {
+            return Ok(());
+        }
+        // Counted whether or not it is kept, so that the contexts of a full budget still age.
+        self.evictions += 1;
         let used = |saved: &HashMap<u64, Saved>| saved.values().map(|v| v.ctx.bytes()).sum::<u64>();
         if used(&self.saved) + bytes > self.swap_bytes {
-            let now = self.saves;
+            let now = self.evictions;
             let stale: Vec<u64> = (self.saved.iter())
-                .filter(|(_, v)| v.at + STALE_SAVES < now)
+                .filter(|(_, v)| v.at + STALE_EVICTIONS < now)
                 .map(|(k, _)| *k)
                 .collect();
             for k in stale {
@@ -617,7 +623,7 @@ impl Draft {
                 }
             }
         }
-        if bytes == 0 || used(&self.saved) + bytes > self.swap_bytes {
+        if used(&self.saved) + bytes > self.swap_bytes {
             return Ok(());
         }
         let t0 = std::time::Instant::now();
@@ -646,9 +652,8 @@ impl Draft {
         let Some(ctx) = ctx else {
             return Ok(());
         };
-        self.saves += 1;
         let held = self.held[i].clone();
-        let at = self.saves;
+        let at = self.evictions;
         self.saved.insert(session, Saved { ctx, held, at });
         if crate::engine::verify_time_on() {
             eprintln!("larch_draft_swap,out,{},{bytes}", t0.elapsed().as_micros());
@@ -796,7 +801,12 @@ impl Draft {
                     if !range.clone().eq(rows.iter().copied()) {
                         return Err(KError::InvalidArg);
                     }
-                    d.observe(t, s, &mut caches[*i], n, range, tokens)?;
+                    // The block embeds ids, and an image's rows have none: they go as token 0, as
+                    // the step packs them. That only makes the guesses near an image worse.
+                    let ids: Vec<u32> = (tokens.iter())
+                        .map(|&t| if t & IMAGE_TOKEN != 0 { 0 } else { t })
+                        .collect();
+                    d.observe(t, s, &mut caches[*i], n, range, &ids)?;
                 }
                 Ok(())
             }
@@ -876,6 +886,14 @@ impl Draft {
     #[cfg(test)]
     pub(crate) fn kept(&self) -> Vec<u64> {
         self.saved.keys().copied().collect()
+    }
+
+    /// The sessions whose contexts are saved off their seats, with their bytes (tests).
+    #[cfg(test)]
+    pub(crate) fn swapped(&self) -> Vec<(u64, u64)> {
+        (self.saved.iter())
+            .map(|(k, v)| (*k, v.ctx.bytes()))
+            .collect()
     }
 
     /// The sessions parked (tests).

@@ -3092,6 +3092,7 @@ __device__ void rms_row(const float* x, const float* w, int64_t w_ld, float eps,
   __syncthreads();
 }
 
+constexpr int NORM_PARTS = 32;  // norm_proj_k's static shared floats, which come out of the same 48 KB as its rows
 // rmsnorm of x's rows (rms_k's launch shape V, threads) into shared memory, block 0 also into h (when given), or
 // without x h's rows as they are; then each warp one column of the projections, every row (fused_moe_in,
 // fused_gdn_in).
@@ -3099,7 +3100,7 @@ __global__ void __launch_bounds__(ID_THREADS) norm_proj_k(const float* x, int64_
                                                          float eps, int64_t k, int V, int threads, int rows, __half* h,
                                                          int64_t h_ld, projs ps) {
   extern __shared__ __half hs[];
-  __shared__ float part[32];
+  __shared__ float part[NORM_PARTS];
   if (!x) {
     for (int64_t i = threadIdx.x; i < rows * k; i += blockDim.x) hs[i] = h[i / k * h_ld + i % k];
     __syncthreads();
@@ -3169,7 +3170,8 @@ static void norm_proj(const stream& s, const view& x, const view& nw, float eps,
   if (rows > (gemm ? GEMM_ROWS : MMVQ_ROWS)) throw failure{LARCH_ERR_UNSUPPORTED, "rows past gemm_rows_k's or mmvq's"};
   if (k % 8) throw failure{LARCH_ERR_UNSUPPORTED, "h rows not 16-byte aligned in shared memory"};
   const uint64_t smem = uint64_t(rows * k) * 2;
-  if (smem > 48 * 1024) throw failure{LARCH_ERR_UNSUPPORTED, "h past a block's shared memory"};
+  if (smem + NORM_PARTS * sizeof(float) > 48 * 1024)
+    throw failure{LARCH_ERR_UNSUPPORTED, "h past a block's shared memory"};
   int64_t cols = 0;
   for (int p = 0; p < ps.count; p += ps.p[p].pair ? 2 : 1) cols += ps.p[p].n;
   if ((cols + warps - 1) / warps > INT_MAX) throw failure{LARCH_ERR_UNSUPPORTED, "too many columns"};
