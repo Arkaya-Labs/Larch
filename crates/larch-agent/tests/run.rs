@@ -4761,10 +4761,12 @@ fn a_replies_several_web_searches_all_run() {
     let mut agent = Agent::new(&fake.larch, qwen3).unwrap();
     let asked = Arc::default();
     agent.replace_tool(Box::new(SearchEmpty(Arc::clone(&asked))));
+    // The questions carry this year, so no search runs again with it.
+    let year = &today()[..4];
     let questions = [
-        "Apple iPhone 2026 prices",
-        "Google Pixel 2026 prices",
-        "Samsung Galaxy 2026 prices",
+        format!("Apple iPhone {year} prices"),
+        format!("Google Pixel {year} prices"),
+        format!("Samsung Galaxy {year} prices"),
     ];
     let web: Vec<(&str, Value)> = (questions.iter())
         .map(|q| ("web_answer", json!({ "question": q })))
@@ -5374,15 +5376,17 @@ fn a_meta_analysis_reads_the_papers_attached_one_by_one() {
     );
 }
 
-/// A scanned PDF, with no text layer, is listed as a paper not read, with why, and the model is
-/// never asked to read its empty pages: two readings of nothing gave no rows, which the report
-/// showed as a paper with no data.
+/// A scanned PDF with no text, in its text layer or in its pictures, is listed as a paper not
+/// read, with why, and the model is never asked to read its empty pages: two readings of nothing
+/// gave no rows, which the report showed as a paper with no data. The scan is of a blank page, so
+/// the paper has no text whether or not this machine can OCR (a Mac always can, and there a scan
+/// with printed words is read through OCR).
 #[test]
 fn a_meta_analysis_lists_a_scanned_paper_as_not_read_without_reading_it() {
     let fake = Fake::new(32768);
     fs::create_dir_all(fake.files()).unwrap();
     let scanned = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/pages/image-only.pdf");
+        .join("tests/fixtures/pages/blank-scan.pdf");
     fs::copy(scanned, fake.files().join("scanned.pdf")).unwrap();
     let mut agent = fake.agent();
     // The review's rules come first; skipped, the run reads the folder.

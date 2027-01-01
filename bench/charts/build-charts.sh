@@ -64,7 +64,7 @@ cat "$W/smoke.json"; echo
 import json, re, sys
 lines = json.load(open(sys.argv[1]))["pages"].get("1", [])
 assert lines and "READ FROM A CHART" in lines[0], "no chart line read"
-vals = [float(m.group(1)) for l in lines[1:] for m in [re.search(r": ([0-9.]+) ± ", l)] if m]
+vals = [float(m.group(1)) for l in lines[1:] for m in [re.search(r": ([0-9.]+) (?:± |\(read to within )", l)] if m]
 truth = [20.65, 11.12, 10.71]
 near = [t for t in truth if any(abs(v - t) <= 0.02 * t + 0.3 for v in vals)]
 print(f"smoke: {len(lines) - 1} mark lines, {len(vals)} values read; first three bars (truth 20.65, 11.12, 10.71) found: {len(near)} of 3")
