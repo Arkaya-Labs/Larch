@@ -34,7 +34,7 @@ use crate::{
         Doc, Rep, bitmaps,
         cells::{self, PdfCell, PdfTable, PdfTables},
         cite::compared,
-        ocr, source,
+        docling, fixed, ocr, source,
         table::{self, Table},
     },
     parse::Family,
@@ -468,6 +468,17 @@ impl Paper {
         if read.text.trim().is_empty() {
             return Err(read_papers::no_text(pictures.is_some()).into());
         }
+        // With `LARCH_META_PAGES=docling`, Docling's text and tables stand in for Larch's own page
+        // text (`docling_pages`); a reader that fails leaves Larch's, with why.
+        let mut pages_note = None;
+        if docling_pages() && read.rep == Rep::Pdf {
+            match docling_text(file, &read.sha256, &read.text, data_dir, stop) {
+                Ok(text) => read.text = text,
+                Err(e) => {
+                    pages_note = Some(format!("its pages were read by Larch's own reader: {e}"))
+                }
+            }
+        }
         if pictures.is_some() && read.rep == Rep::Pdf {
             read.text = with_picture_parts(file, &read.sha256, &read.text, data_dir, stop);
         }
@@ -512,7 +523,7 @@ impl Paper {
             cannot_check,
             question: question.to_owned(),
             cells,
-            tables_note,
+            tables_note: tables_note.or(pages_note),
             charts_note,
             tables: Vec::new(),
             rules: protocol::rules().as_ref().ok().cloned().flatten(),
@@ -523,6 +534,77 @@ impl Paper {
         }
         Ok(paper)
     }
+}
+
+/// Whether a PDF's page text is Docling's instead of Larch's own reader's (`docling_text`):
+/// `LARCH_META_PAGES=docling`. Off by default. Larch's reader prints many tables one cell per
+/// line, so a row's values lose their row: on the 10 born-digital crop practice papers a key
+/// mean shared a table row or column with its other arm in 48 of 447 cases, and in 307 with
+/// Docling (cloud, no model, 1 Jan 2027). Revisit (make it the default, or drop it) once a Mac
+/// smoke test on practice papers says whether the model gets more values right from it.
+pub fn docling_pages() -> bool {
+    std::env::var("LARCH_META_PAGES").is_ok_and(|v| v == "docling")
+}
+
+/// `own`, a PDF's text with a form feed between pages, with each page that has text replaced by
+/// Docling's reading of it (`docling::read`, text layer only): its paragraphs in reading order and
+/// each table where it sits, as a Markdown table with its caption and notes (`Table::markdown`).
+/// A page Docling reads as empty, or that OCR read (`ocr::mark`: a scan, a page of pictures),
+/// keeps `own`, so scans keep this machine's OCR. Docling reads the copy with repaired symbol
+/// fonts and turned pages when those fixes are on (`fixed::readable`), as `cells::read` does.
+/// Err when Docling is not installed, fails, or gives a different number of pages, so page
+/// numbers (and the quotes checked against this text) stay the PDF's.
+fn docling_text(
+    file: &Path,
+    sha256: &str,
+    own: &str,
+    data_dir: &Path,
+    stop: &AtomicBool,
+) -> Result<String, String> {
+    let program = docling::program(data_dir)
+        .ok_or("Docling is not installed (scripts/install-table-readers.sh)")?;
+    let bytes = read_papers::bytes_of(file)?;
+    let read = fixed::readable(file, &bytes);
+    let copy_sha = (read.is_copy()).then(|| larch::bench::hex(&larch::bench::sha256(&read.bytes)));
+    let reading = docling::read(
+        &program,
+        &read.path,
+        copy_sha.as_deref().unwrap_or(sha256),
+        data_dir,
+        stop,
+    )
+    .map_err(|e| format!("Docling could not read it: {e}"))?;
+    let own: Vec<&str> = own.split('\u{c}').collect();
+    if reading.pages.len() != own.len() {
+        return Err(format!(
+            "Docling read {} pages, the PDF has {}",
+            reading.pages.len(),
+            own.len()
+        ));
+    }
+    let mut marks = BTreeMap::new();
+    let mut on_page: BTreeMap<usize, usize> = BTreeMap::new();
+    for t in &reading.tables {
+        let index = on_page.entry(t.page).or_default();
+        marks.insert(
+            docling::mark(t.page, *index),
+            Table::Rows(t.grid.clone()).markdown(),
+        );
+        *index += 1;
+    }
+    let pages: Vec<String> = (reading.pages.iter().zip(&own).enumerate())
+        .map(|(i, (theirs, own))| {
+            let text: String = (theirs.lines())
+                .map(|line| marks.get(line).map_or(line, String::as_str))
+                .collect::<Vec<_>>()
+                .join("\n");
+            match text.trim().is_empty() || own.contains(&ocr::mark(i)) {
+                true => (*own).to_owned(),
+                false => format!("{text}\n"),
+            }
+        })
+        .collect();
+    Ok(pages.join("\u{c}"))
 }
 
 /// `text`, a PDF's with a form feed between pages, with the lines OCR reads in the pictures of each
