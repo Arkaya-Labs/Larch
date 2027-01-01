@@ -515,9 +515,9 @@ fn bears_on(problem: &Problem, field: &str) -> bool {
             "measure" | "time_point" => true,
             f => from.contains(&f),
         },
-        Problem::FromChart { field: f, .. } | Problem::OtherMeasure { field: f, .. } => {
-            from.contains(f)
-        }
+        Problem::FromChart { field: f, .. }
+        | Problem::FromPicture { field: f, .. }
+        | Problem::OtherMeasure { field: f, .. } => from.contains(f),
         Problem::SpreadNamed { .. }
         | Problem::SdRatio
         | Problem::CiUnnamed { .. }

@@ -330,9 +330,14 @@ impl Review {
             (
                 "pdf",
                 format!(
-                    "symbols {} upright {}",
+                    "symbols {} upright {} ocr {}",
                     crate::folio::symbols::enabled(),
-                    crate::folio::upright::enabled()
+                    crate::folio::upright::enabled(),
+                    if run::ocr() {
+                        crate::folio::ocr::VERSION
+                    } else {
+                        0
+                    }
                 ),
             ),
         ];
@@ -392,6 +397,7 @@ impl Review {
             "charts": crate::meta_analysis::charts::reader(&ctx.data_dir),
             "pdf_symbols": crate::folio::symbols::enabled(),
             "pdf_upright": crate::folio::upright::enabled(),
+            "pdf_ocr": run::ocr(),
             "pick": run::pick_values(),
             "rules": rules.map(Rules::lines).unwrap_or_default(),
         });
