@@ -21,6 +21,12 @@
 //! are then judged against whichever one answer fits them best, and the report counts the right
 //! fields that are right only through one. With no "alts" the scores are as before.
 //!
+//! Each gold row is scored against one model row, each model row used once. By default the
+//! pairs are taken best first (`matched`); `LARCH_SCORE_PAIR_ALL=1` chooses them all at once,
+//! labels first and values only between choices whose labels fit equally, with a model row's
+//! site, year, time point and unit among its labels (`all_at_once`). A frozen score stays on the
+//! default, so a rescore reports both.
+//!
 //! usage: meta_extract <manifest.jsonl> --model <gguf> [--out <dir>] [--limit <papers>]
 //!        [--skip <papers>] [--part <name>] [--text pdf|clean] [--max-context <tokens>]
 //!        [--workers <n>] [--gpu] [--thinking <tokens>] [--set <knob=value>]... [--serve <url>]
@@ -362,6 +368,17 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether gold rows are paired with model rows all at once (`LARCH_SCORE_PAIR_ALL=1`, see
+/// [`all_at_once`]), with each model row's site, year, time point and unit among its labels.
+/// Off, the pairs are taken best first, as before, so a frozen score stays as it was.
+fn pair_all() -> bool {
+    std::env::var("LARCH_SCORE_PAIR_ALL").is_ok_and(|v| v == "1")
+}
+
+/// How well a gold row and a model row fit, best first: the words their outcomes share, the
+/// words their treatment and control share, the right values, the right counts.
+type Rank = (usize, usize, usize, usize);
+
 /// For each gold row, the model row it is scored against (each used once). Each pair is ranked
 /// by the words its outcomes share, then the shared words of treatment and control, then the
 /// right values, then the right counts, and the best pairs are taken first, so an early gold row
@@ -372,35 +389,17 @@ fn words(text: &str) -> Vec<String> {
 /// generic labels ("biostimulant 1", "fresh yield") leave the values to decide, so its arm
 /// words skip numbers: a review sheet's dose code ("None 1") shared the "1" of a model's
 /// "CH-1 200 mg/ha" row, outranked the row whose response ratio was right, and two right
-/// values counted as wrong (Mac, p4-old, lx042, 30 Dec).
+/// values counted as wrong (Mac, p4-old, lx042, 30 Dec). With [`pair_all`], the pairs are chosen
+/// together instead ([`all_at_once`]).
 fn matched(gold: &[Gold], rows: &[Row]) -> Vec<Option<usize>> {
-    let shared = |a: &str, b: &str, numbers: bool| {
-        let have = words(b);
-        (words(a).iter())
-            .filter(|w| numbers || !w.chars().all(|c| c.is_ascii_digit()))
-            .filter(|w| have.contains(w))
-            .count()
-    };
-    let mut pairs = Vec::new();
-    for (k, g) in gold.iter().enumerate() {
-        for (i, r) in rows.iter().enumerate() {
-            let marks = marks(g, r);
-            let right = |counts: bool| {
-                (marks.iter())
-                    .filter(|(f, m)| *m == Mark::Right && f.ends_with("_n") == counts)
-                    .count()
-            };
-            let outcome = shared(&g.outcome, &r.outcome, true);
-            let arms = shared(
-                &format!("{} {}", g.treatment, g.control),
-                &format!("{} {}", r.treatment, r.control),
-                g.compare != Compare::Lnrr,
-            );
-            let rank = (outcome, arms, right(false), right(true));
-            if rank != (0, 0, 0, 0) {
-                pairs.push((rank, k, i));
-            }
-        }
+    matched_as(gold, rows, pair_all())
+}
+
+/// [`matched`], all at once when `all`.
+fn matched_as(gold: &[Gold], rows: &[Row], all: bool) -> Vec<Option<usize>> {
+    let mut pairs = ranks(gold, rows, all);
+    if all {
+        return all_at_once(gold.len(), rows.len(), &pairs);
     }
     // Best rank first; between equals, the earlier gold row, then the earlier model row.
     pairs.sort_by(|p, q| q.0.cmp(&p.0).then((p.1, p.2).cmp(&(q.1, q.2))));
@@ -412,6 +411,180 @@ fn matched(gold: &[Gold], rows: &[Row]) -> Vec<Option<usize>> {
         }
     }
     out
+}
+
+/// The rank of each pair of a gold row `k` and a model row `i` that shares a word or a right
+/// field, as `(rank, k, i)`. With `context`, a model row's site, year and time point count as
+/// words of both its outcome and its arms, and its unit as a word of its outcome: a review sheet
+/// puts "day 42" or "2012" in the outcome or the arm, where the model gives it its own field, so
+/// the rows of every day or year shared the same words and the day could not decide. With
+/// `context` too, an ordinal is its number ("42nd" is "42", `ordinal`), and a word ending in f
+/// or fe matches its plural ("leaf", "leaves", `f_plural`): a gold "leaf yield" shared only
+/// "yield" with the model's "Yield of leaves" row and with its "Yield of roots" row alike
+/// (Mac, practice ps01, run 21, 1 Jan).
+fn ranks(gold: &[Gold], rows: &[Row], context: bool) -> Vec<(Rank, usize, usize)> {
+    let label = |text: &str| -> Vec<String> {
+        let all = words(text);
+        match context {
+            true => all.into_iter().map(ordinal).collect(),
+            false => all,
+        }
+    };
+    let shared = |a: &str, b: &str, numbers: bool| {
+        let have = label(b);
+        (label(a).iter())
+            .filter(|w| numbers || !w.chars().all(|c| c.is_ascii_digit()))
+            .filter(|w| (have.iter()).any(|h| h == *w || (context && f_plural(h, w))))
+            .count()
+    };
+    let mut pairs = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        let labels = |with: &[&Option<String>]| -> String {
+            (with.iter().filter(|_| context))
+                .filter_map(|s| s.as_deref())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let when = labels(&[&r.site, &r.year, &r.time_point]);
+        let unit = labels(&[&r.unit]);
+        let outcome_text = format!("{} {when} {unit}", r.outcome);
+        let arms_text = format!("{} {} {when}", r.treatment, r.control);
+        for (k, g) in gold.iter().enumerate() {
+            let marks = marks(g, r);
+            let right = |counts: bool| {
+                (marks.iter())
+                    .filter(|(f, m)| *m == Mark::Right && f.ends_with("_n") == counts)
+                    .count()
+            };
+            let outcome = shared(&g.outcome, &outcome_text, true);
+            let arms = shared(
+                &format!("{} {}", g.treatment, g.control),
+                &arms_text,
+                g.compare != Compare::Lnrr,
+            );
+            let rank = (outcome, arms, right(false), right(true));
+            if rank != (0, 0, 0, 0) {
+                pairs.push((rank, k, i));
+            }
+        }
+    }
+    pairs
+}
+
+/// `word` with an ordinal's letters taken off ("42nd", "1st", "3rd" and "5th" as "42", "1", "3"
+/// and "5"), so a time point printed as "42nd day" shares its number with a gold row's "day 42".
+fn ordinal(word: String) -> String {
+    let digits = word.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let suffix = &word[digits.len()..];
+    match !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit())
+        && ["st", "nd", "rd", "th"].contains(&suffix)
+    {
+        true => digits.to_owned(),
+        false => word,
+    }
+}
+
+/// Whether `a` and `b` are one word, singular and plural, where English makes a plural of a word
+/// ending in f or fe with "ves" ("leaf" and "leaves", "knife" and "knives"; `words` has already
+/// taken the plural's s off, so "leaves" is "leave" here).
+fn f_plural(a: &str, b: &str) -> bool {
+    let plural_of = |singular: &str, plural: &str| {
+        (plural.strip_suffix("ve"))
+            .is_some_and(|stem| singular == format!("{stem}f") || singular == format!("{stem}fe"))
+    };
+    plural_of(a, b) || plural_of(b, a)
+}
+
+/// One model row for each of `golds` gold rows, each model row used once, chosen together so
+/// that the pairs share the most outcome words in all, then the most arm words, then have the
+/// most right values, then the most right counts: a level below counts only between choices
+/// equal on every level above, so right values never make up for a label that fits less well.
+/// This is the assignment problem, solved by the Hungarian method (H. W. Kuhn, 1955, in its
+/// O(n³) form with potentials as cp-algorithms.com gives it). Taken best first instead, one
+/// gold row took the model row that another gold row fitted and left that row the rest; both
+/// were then scored against the wrong rows (Mac, cut-list smoke, 1 Jan). A pair ranked in no
+/// way (`ranks` leaves it out) is never taken.
+fn all_at_once(golds: usize, rows: usize, pairs: &[(Rank, usize, usize)]) -> Vec<Option<usize>> {
+    let size = golds.max(rows);
+    let level = |r: &Rank, l: usize| [r.0, r.1, r.2, r.3][l] as i128;
+    // Each gold row's best on each level, summed: no choice's total on a level reaches it, so a
+    // weight with this base compares the levels' totals in order.
+    let mut best = vec![[0i128; 4]; golds];
+    for (rank, k, _) in pairs {
+        for (l, b) in best[*k].iter_mut().enumerate() {
+            *b = (*b).max(level(rank, l));
+        }
+    }
+    let base = 1
+        + (0..4)
+            .map(|l| best.iter().map(|b| b[l]).sum::<i128>())
+            .max()
+            .unwrap_or(0);
+    let mut weight = vec![vec![0i128; size]; size];
+    for (rank, k, i) in pairs {
+        weight[*k][*i] = (0..4).fold(0, |w, l| w * base + level(rank, l));
+    }
+    let column = hungarian(&weight);
+    (0..golds)
+        .map(|k| (weight[k][column[k]] > 0).then_some(column[k]))
+        .collect()
+}
+
+/// For a square matrix of weights, the column given to each row, each column once, so the
+/// weights taken sum to the most: the Hungarian method with potentials, O(n³), as
+/// cp-algorithms.com ("Hungarian algorithm for solving the assignment problem") gives it, on
+/// costs that are the weights negated, with rows and columns counted from 1 and column 0 as the
+/// row being placed.
+fn hungarian(weight: &[Vec<i128>]) -> Vec<usize> {
+    let n = weight.len();
+    let cost = |i: usize, j: usize| -weight[i - 1][j - 1];
+    let (mut u, mut v) = (vec![0i128; n + 1], vec![0i128; n + 1]);
+    let (mut row_of, mut way) = (vec![0usize; n + 1], vec![0usize; n + 1]);
+    for i in 1..=n {
+        row_of[0] = i;
+        let mut j0 = 0;
+        let (mut least, mut used) = (vec![i128::MAX; n + 1], vec![false; n + 1]);
+        loop {
+            used[j0] = true;
+            let (i0, mut delta, mut j1) = (row_of[j0], i128::MAX, 0);
+            for j in 1..=n {
+                if !used[j] {
+                    let reduced = cost(i0, j) - u[i0] - v[j];
+                    if reduced < least[j] {
+                        least[j] = reduced;
+                        way[j] = j0;
+                    }
+                    if least[j] < delta {
+                        delta = least[j];
+                        j1 = j;
+                    }
+                }
+            }
+            for j in 0..=n {
+                if used[j] {
+                    u[row_of[j]] += delta;
+                    v[j] -= delta;
+                } else {
+                    least[j] -= delta;
+                }
+            }
+            j0 = j1;
+            if row_of[j0] == 0 {
+                break;
+            }
+        }
+        while j0 != 0 {
+            let j1 = way[j0];
+            row_of[j0] = row_of[j1];
+            j0 = j1;
+        }
+    }
+    let mut column = vec![0; n];
+    for (j, &i) in row_of.iter().enumerate().skip(1) {
+        column[i - 1] = j - 1;
+    }
+    column
 }
 
 /// Counts over fields, for one paper or a whole run.
@@ -1326,7 +1499,9 @@ mod tests {
             row("Sodium quiz score", "Traffic light label", "93.5", "42.6"),
             row("Sugars quiz score", "Front-of-pack label", "81.2", "40.1"),
         ];
-        assert_eq!(matched(&gold, &rows), vec![Some(1), Some(0)]);
+        for all in [false, true] {
+            assert_eq!(matched_as(&gold, &rows, all), vec![Some(1), Some(0)]);
+        }
     }
 
     /// The best pairs are taken first: a gold row that shares two words with a row does not
@@ -1346,7 +1521,9 @@ mod tests {
             ),
             row("Pain on walking", "Traffic light label", "5.0", "6.0"),
         ];
-        assert_eq!(matched(&gold, &rows), vec![Some(1), Some(0)]);
+        for all in [false, true] {
+            assert_eq!(matched_as(&gold, &rows, all), vec![Some(1), Some(0)]);
+        }
     }
 
     /// A crop gold row's dose code is not a word to match on: "None 1" shares the "1" of the
@@ -1370,7 +1547,9 @@ mod tests {
             row("Tuber yield", "CHH 558 mg/ha", "40.23", "32.95"),
             row("Tuber yield", "CHH 325 mg/ha", "37.11", "32.95"),
         ];
-        assert_eq!(matched(&sheet, &rows), vec![Some(1), Some(2)]);
+        for all in [false, true] {
+            assert_eq!(matched_as(&sheet, &rows, all), vec![Some(1), Some(2)]);
+        }
         // A trial's dose in its labels still counts.
         assert_eq!(
             matched(
@@ -1512,5 +1691,128 @@ mod tests {
         assert_eq!(words("Sugars quiz scores"), words("sugar quiz score"));
         assert_eq!(words("B cells"), vec!["b", "cell"]);
         assert_eq!(words("grass mass"), vec!["grass", "mass"]);
+    }
+
+    /// A crop gold row with its ratio, its arms as a review sheet names them.
+    fn ratio_gold(treatment: &str, outcome: &str, t: f64, c: f64) -> Gold {
+        Gold {
+            treatment: treatment.into(),
+            control: "untreated control".into(),
+            compare: Compare::Lnrr,
+            ..gold(outcome, t, c)
+        }
+    }
+
+    /// `row` with a time point.
+    fn row_at(outcome: &str, when: &str, t: &str, c: &str) -> Row {
+        Row {
+            time_point: Some(when.into()),
+            ..row(outcome, "Laser", t, c)
+        }
+    }
+
+    /// Chosen all at once, two gold rows whose labels fit two model rows alike both get the row
+    /// whose ratio is right, though the first gold row's ratio is also right, by chance, on the
+    /// row the second needs. Taken best first, the first took that row and left the second the
+    /// row whose ratio is wrong (Mac, practice ps01, root yield, runs 19 and 21).
+    #[test]
+    fn rows_chosen_together_give_each_gold_row_its_right_row() {
+        let sheet = [
+            ratio_gold("laser 1", "root yield", 20.0, 10.0),
+            ratio_gold("laser 3", "root yield", 20.1, 10.0),
+        ];
+        // Row 0's ratio (2.005) is within 0.01 of both gold rows', row 1's (1.985) of the first's.
+        let rows = [
+            row("Yield of roots", "laser single", "20.05", "10"),
+            row("Yield of roots", "laser triple", "19.85", "10"),
+        ];
+        assert_eq!(matched_as(&sheet, &rows, false), vec![Some(0), Some(1)]);
+        assert_eq!(matched_as(&sheet, &rows, true), vec![Some(1), Some(0)]);
+    }
+
+    /// Chosen all at once, a right value never makes up for a label: with two model rows' values
+    /// swapped, each gold row still gets the row of its own outcome, and its values are wrong.
+    /// With the values where they belong, all are right.
+    #[test]
+    fn swapped_values_are_scored_wrong() {
+        let sheet = [
+            ratio_gold("inoculated", "plant height", 20.0, 10.0),
+            ratio_gold("inoculated", "root length", 9.0, 3.0),
+        ];
+        let right = [
+            row("Plant height", "inoculated", "20", "10"),
+            row("Root length", "inoculated", "9", "3"),
+        ];
+        let swapped = [
+            row("Plant height", "inoculated", "9", "3"),
+            row("Root length", "inoculated", "20", "10"),
+        ];
+        for (rows, want) in [(&right, Mark::Right), (&swapped, Mark::Wrong)] {
+            let pairs = matched_as(&sheet, rows, true);
+            assert_eq!(pairs, vec![Some(0), Some(1)]);
+            for (g, i) in sheet.iter().zip(pairs) {
+                assert_eq!(marks(g, &rows[i.unwrap()]), vec![("lnrr", want)]);
+            }
+        }
+        // The rows' labels swapped instead of their values: the same.
+        let relabelled = [
+            row("Root length", "inoculated", "20", "10"),
+            row("Plant height", "inoculated", "9", "3"),
+        ];
+        let pairs = matched_as(&sheet, &relabelled, true);
+        assert_eq!(pairs, vec![Some(1), Some(0)]);
+        for (g, i) in sheet.iter().zip(pairs) {
+            assert_eq!(
+                marks(g, &relabelled[i.unwrap()]),
+                vec![("lnrr", Mark::Wrong)]
+            );
+        }
+    }
+
+    /// Chosen all at once, a model row's time point is among its labels, its ordinal read as a
+    /// number: a gold row's "at 42 days" takes the "42nd day" row, not the earlier day's, though
+    /// both rows' values are wrong and their outcomes alike.
+    #[test]
+    fn a_time_point_of_its_own_is_a_label() {
+        let sheet = [ratio_gold("laser", "plant height at 42 days", 30.0, 20.0)];
+        let rows = [
+            row_at("Plant height", "21st day", "11", "10"),
+            row_at("Plant height", "42nd day", "32", "20"),
+        ];
+        assert_eq!(matched_as(&sheet, &rows, false), vec![Some(0)]);
+        assert_eq!(matched_as(&sheet, &rows, true), vec![Some(1)]);
+        assert_eq!(ordinal("42nd".into()), "42");
+        assert_eq!(ordinal("1st".into()), "1");
+        for same in ["and", "nd", "4x", "h2nd"] {
+            assert_eq!(ordinal(same.into()), same);
+        }
+    }
+
+    /// Chosen all at once, "leaf" matches "leaves": a gold leaf yield takes the leaf row, though
+    /// the root row's ratio is right by chance; best first, the root row won on its value.
+    #[test]
+    fn a_leaf_is_its_leaves() {
+        let sheet = [ratio_gold("laser", "leaf yield", 20.0, 10.0)];
+        let rows = [
+            row("Yield of roots", "laser", "20", "10"),
+            row("Yield of leaves", "laser", "25", "10"),
+        ];
+        assert_eq!(matched_as(&sheet, &rows, false), vec![Some(0)]);
+        assert_eq!(matched_as(&sheet, &rows, true), vec![Some(1)]);
+        assert!(f_plural("leaf", "leave") && f_plural("knive", "knife"));
+        assert!(
+            !f_plural("leaf", "root") && !f_plural("leaf", "leaf") && !f_plural("wave", "wave")
+        );
+    }
+
+    /// The Hungarian method takes the pairs whose weights sum to the most, where the heaviest
+    /// pair first would not: 4 + 4 over 5 + 1. A model row no gold row fits stays unused.
+    #[test]
+    fn the_assignment_sums_to_the_most() {
+        assert_eq!(hungarian(&[vec![5, 4], vec![4, 1]]), vec![1, 0]);
+        let pairs = [((1, 0, 0, 0), 0, 0), ((1, 0, 1, 0), 0, 1)];
+        assert_eq!(all_at_once(1, 3, &pairs), vec![Some(1)]);
+        assert_eq!(all_at_once(2, 1, &pairs[..1]), vec![Some(0), None]);
+        assert_eq!(all_at_once(0, 0, &[]), Vec::<Option<usize>>::new());
     }
 }
