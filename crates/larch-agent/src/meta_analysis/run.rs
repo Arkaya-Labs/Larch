@@ -1049,6 +1049,37 @@ fn continue_for(rows: &[Row]) -> String {
     )
 }
 
+/// `rows`, a cut list, with `rest`, the rows the model gave after it, joined on: each rest row
+/// that repeats one of `rows` (the same labels and the same values, whatever its quotes) is left
+/// out. The rest of a practice paper's cut list began 8 rows before the row it was asked to go on
+/// from, and both copies were kept, so one comparison stood twice in the paper's rows (Mac,
+/// hold-out pd02, 1 Jan 2027).
+fn join(rows: &mut Vec<Row>, rest: Vec<Row>) {
+    fn same(a: &Row, b: &Row) -> bool {
+        let values = |r: &Row| cited(r).map(|(_, c)| c.map(|c| c.value.clone()));
+        (
+            &a.treatment,
+            &a.control,
+            &a.outcome,
+            &a.site,
+            &a.year,
+            &a.unit,
+        ) == (
+            &b.treatment,
+            &b.control,
+            &b.outcome,
+            &b.site,
+            &b.year,
+            &b.unit,
+        ) && (&a.time_point, a.measure, a.spread_type) == (&b.time_point, b.measure, b.spread_type)
+            && values(a) == values(b)
+    }
+    let new: Vec<Row> = (rest.into_iter())
+        .filter(|r| !rows.iter().any(|seen| same(seen, r)))
+        .collect();
+    rows.extend(new);
+}
+
 /// What the run made of one paper.
 #[derive(Clone, Debug, Serialize)]
 pub struct Extracted {
@@ -1263,16 +1294,16 @@ pub fn judged(
             ),
             Some(a) => match (rows_of(a), whole_rows(a)) {
                 (Ok(rest), _) => {
-                    rows.extend(rest);
+                    join(&mut rows, rest);
                     error.map(|e| e.to_string())
                 }
                 (Err(_), Some(rest)) => {
-                    rows.extend(rest);
+                    join(&mut rows, rest);
                     Some("the rest of the list was cut off at the token limit too".into())
                 }
                 (Err(e), None) => match bare_rows(a) {
                     Some((rest, all)) => {
-                        rows.extend(rest);
+                        join(&mut rows, rest);
                         match (a.finish, all) {
                             (Finish::Length, _) => Some(
                                 "the rest of the list was cut off at the token limit too".into(),
@@ -2036,7 +2067,11 @@ mod tests {
         assert!(fb.starts_with("Your list was cut off"), "{fb}");
         assert!(fb.contains("after Row 2 (Kelpak vs Control"), "{fb}");
         assert!(fb.contains("from Row 3 to the last"), "{fb}");
-        let rest = serde_json::to_string(&json!([row("5.42")])).unwrap();
+        // The rest's rows are another year's, so none repeats a row of the cut list.
+        let mut next = row("5.42");
+        next["year"] = json!("2022");
+        let whole = serde_json::to_string_pretty(&next).unwrap();
+        let rest = serde_json::to_string(&json!([next])).unwrap();
         let x = judged(&p, false, &[cut(2), answer(&rest)], None);
         assert_eq!(x.first.as_ref().map(Vec::len), Ok(3));
         assert_eq!(x.rows.len(), 3);
@@ -2046,7 +2081,11 @@ mod tests {
                 .is_some_and(|f| f.starts_with("Your list was cut off"))
         );
         // A rest that is cut too keeps its whole rows, and says so.
-        let x = judged(&p, false, &[cut(2), cut(1)], None);
+        let cut_rest = Answer {
+            finish: Finish::Length,
+            ..answer(&format!("[\n{whole},\n{}", &whole[..whole.len() / 2]))
+        };
+        let x = judged(&p, false, &[cut(2), cut_rest], None);
         assert_eq!(x.rows.len(), 3);
         assert!(
             x.error
@@ -2085,6 +2124,41 @@ mod tests {
         };
         let fb = retry_for(&p, &none).expect("feedback");
         assert!(fb.starts_with("Your answer could not be read"), "{fb}");
+    }
+
+    /// A rest that starts again before the row it was asked to go on from keeps only its new rows:
+    /// a row with the same labels and values is the same comparison, whatever its quote.
+    #[test]
+    fn a_rest_that_repeats_rows_of_the_cut_list_adds_only_its_new_ones() {
+        let p = paper();
+        let year = |y: &str| {
+            let mut r = row("5.42");
+            r["year"] = json!(y);
+            r
+        };
+        let whole = |y: &str| serde_json::to_string_pretty(&year(y)).unwrap();
+        let cut = Answer {
+            finish: Finish::Length,
+            ..answer(&format!(
+                "[\n{},\n{},\n{}",
+                whole("2020"),
+                whole("2021"),
+                &whole("2022")[..20]
+            ))
+        };
+        let mut again = year("2021");
+        again["treatment_mean"]["quote"] = json!("5.42 \u{b1} 0.31 a");
+        let mut other = year("2021");
+        other["control_mean"] = cited("4.78", 2, "Control 4.87 \u{b1} 0.28 b");
+        let rest = serde_json::to_string(&json!([again, year("2022"), other])).unwrap();
+        let x = judged(&p, false, &[cut, answer(&rest)], None);
+        let years: Vec<_> = (x.rows.iter()).map(|r| r.year.as_deref()).collect();
+        assert_eq!(
+            years,
+            [Some("2020"), Some("2021"), Some("2022"), Some("2021")]
+        );
+        assert_eq!(x.rows[3].control_mean.as_ref().unwrap().value, "4.78");
+        assert!(x.error.is_none(), "{:?}", x.error);
     }
 
     /// A turn that spent its whole limit thinking is told so, and when the whole list it then
