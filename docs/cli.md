@@ -79,7 +79,8 @@ larch serve -m <dir>/m4.gguf
 | `--name <name>` | The model name `/v1/models` shows. The default is the file name without `.gguf` |
 | `--tool-format <f>` | `qwen3`, `llama3` or `mistral`, for a model whose GGUF names the wrong one (Mistral GGUFs say `llama`) |
 | `--tool-grammar` | Constrain tool calls to their schema, as the agent does |
-| `--seats <n>` | Chats answered at once. Fewer stream each chat faster while the others wait longer to start; more finish more in total. The default is one for manually selected contexts above 32,768; otherwise the `max_batch_seqs` knob's, 16, or 8 with a DFlash drafter found beside the model (`LARCH_DRAFTER_BESIDE`); on one 24 GB M5 Mac with a 35B model, a drafter and 16 chats, `--seats 4` streamed each chat about 1.6 times faster than `--seats 8` for about 6% less in total; `--set max_batch_seqs` wins over `--seats`; a Qwen 3.5/3.6 model answers at most 8 at once |
+| `--seats <n>` | Chats answered at once. Fewer stream each chat faster while the others wait longer to start; more finish more in total. The default is one with `--adaptive` and for manually selected contexts above 32,768; otherwise the `max_batch_seqs` knob's, 16, or 8 with a DFlash drafter found beside the model (`LARCH_DRAFTER_BESIDE`); on one 24 GB M5 Mac with a 35B model, a drafter and 16 chats, `--seats 4` streamed each chat about 1.6 times faster than `--seats 8` for about 6% less in total; `--set max_batch_seqs` wins over `--seats`; a Qwen 3.5/3.6 model answers at most 8 at once |
+| `--adaptive` | On a Mac: use only the memory your other apps leave ([adaptive mode](app.md#memory-beside-your-other-apps)). One chat at once unless `--seats` says otherwise |
 | `--set <knob>=<value>` | Knob value at startup. You can repeat it |
 | `--mmproj <file>` | Vision projector GGUF for the model, so requests may carry images. Refused on a Mac for now |
 | `--thinking <on or off>` | Whether a thinking model thinks when the request doesn't say. Unset, OpenAI requests follow the chat template and Anthropic requests don't think |
@@ -150,7 +151,8 @@ context gets Anthropic's `prompt is too long` message on every API, and the code
 | `-m <model>` | The model to serve when no server is running, as `serve -m` takes it. With a server running, it must be the model that server serves |
 | `--port <n>` | The port of the server to use or start. The default is `8080` |
 | `--seats <n>` | Seats for a new server; defaults to serve's seat policy |
-| `--context <n>` | Requested context for a new server; above 32,768, retry smaller windows on memory refusal. Stop the existing server or choose a different port before changing seats or context |
+| `--context <n>` | Requested context for a new server; above 32,768, retry smaller windows on memory refusal. Stop the existing server or choose a different port before changing seats, context or adaptive mode |
+| `--adaptive` | Start the new server with `larch serve --adaptive` |
 | `-- <args>` | Passed to the agent |
 
 `LARCH_API_KEY`, when set, is sent to the server and handed to the agent. Anthropic doesn't endorse

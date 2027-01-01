@@ -467,7 +467,7 @@ fn macos_memory() -> Option<SystemMemory> {
             name: *const c_char,
             old: *mut c_void,
             old_len: *mut usize,
-            new: *const c_void,
+            new: *mut c_void,
             new_len: usize,
         ) -> c_int;
     }
@@ -504,7 +504,7 @@ fn macos_memory() -> Option<SystemMemory> {
             c"hw.memsize".as_ptr(),
             (&raw mut total).cast(),
             &mut len,
-            std::ptr::null(),
+            std::ptr::null_mut(),
             0,
         )
     };
@@ -522,7 +522,7 @@ fn macos_memory() -> Option<SystemMemory> {
                 name.as_ptr(),
                 (&raw mut n).cast(),
                 &mut len,
-                std::ptr::null(),
+                std::ptr::null_mut(),
                 0,
             )
         };

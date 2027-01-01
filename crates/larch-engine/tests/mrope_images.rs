@@ -368,7 +368,7 @@ fn grid_positions_of(
 }
 
 /// A model that guesses with its own MTP block reads an image: the block embeds tokens, which an
-/// image's rows have none of, so the chat leaves its draft context there. The answer is the one
+/// image's rows have none of, so they go to it as token 0. The answer is the one
 /// without guesses. Before, the step that fed the image stopped the engine.
 #[test]
 fn an_image_beside_the_models_own_drafter() {

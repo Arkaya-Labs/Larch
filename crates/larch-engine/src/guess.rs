@@ -296,7 +296,7 @@ pub(crate) fn draft_swap_bytes() -> u64 {
 /// position `start`, of its tokens `seq` (the MTP block reads them). A draft tree's kept branch
 /// skips rows: row `rows[0] + t` holds the token at `start + t`, and the branch's rows go to the
 /// positions from `start` on. `background`: nobody waits on it. `untapped`: the step ran without the
-/// drafter's taps, or fed what the drafter cannot read, so the request loses its seat.
+/// drafter's taps, so the request loses its seat.
 pub(crate) struct Fed<'a> {
     pub(crate) id: u64,
     pub(crate) session: u64,

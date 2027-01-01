@@ -7482,8 +7482,14 @@ impl Ecl {
         self.call(
             cx,
             move |c| c.set_adaptive(on),
-            move |s, a, _| {
+            move |s, a, cx| {
                 s.st.adaptive = a;
+                // Whether a model fits depends on it.
+                s.refresh(cx);
+                if s.hf.searched {
+                    s.hf_forget();
+                    s.hf_search(cx);
+                }
                 s.say(if on {
                     "Adaptive mode is on. Larch uses only the memory your other apps do not need. Turn it off for full speed at any time."
                 } else {

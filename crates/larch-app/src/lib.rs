@@ -3092,7 +3092,7 @@ impl Inner {
         larch::set_kv_dtype(&mut opts);
         window(&mut opts, self.max_context, self.coding_on());
         // A load asks the switcher again, which knows its disk.
-        opts.adaptive = lock(&self.adaptive).load_plan();
+        opts.adaptive = (lock(&self.adaptive).on).then_some(larch::MemoryPlan::Behind);
         opts
     }
 

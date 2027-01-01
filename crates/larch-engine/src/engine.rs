@@ -16438,7 +16438,7 @@ mod tests {
             assert_eq!(step.recv(), Ok(0));
             assert!(e.turn().unwrap());
             assert_eq!(step.recv_timeout(Duration::from_secs(9)), Ok(5));
-            std::fs::remove_file(&e.opts.model).unwrap();
+            remove_documents_files(&e);
         }
 
         /// A pin file's import that is open keeps the documents plan however long the engine idled

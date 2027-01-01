@@ -319,7 +319,17 @@ impl<'a> Plan<'a> {
         let share = asked.unwrap_or_else(|| {
             let seats_all = || self.layers_for(&first, self.cap.max(1)) == 0;
             let budgeted = self.before.budget.is_some();
-            let fits = |s| (self.moe).is_some_and(|m| self.store(&first, m, s).is_ok());
+            // The loader's rule: a few chats' seats, with its margin.
+            let routed = crate::routed_layers(self.header, &self.c);
+            let seats = self.cap.clamp(1, crate::PRICED_SEATS);
+            let fits = |s| {
+                self.moe.is_some_and(|m| {
+                    let resident = crate::store_resident(&routed, m, s, None, None);
+                    let left = crate::store_split(self.header, &resident, m.experts).0;
+                    let bytes = first.bytes.saturating_sub(left) + crate::SHARE_MARGIN;
+                    self.layers_for(&RowTerms { bytes, ..first }, seats) == 0
+                })
+            };
             crate::store_default(self.c.arch, self.before.backend, budgeted, seats_all, fits)
         });
         if let (Some(m), Some(share)) = (self.moe, share) {
