@@ -474,7 +474,7 @@ impl Paper {
         // With `LARCH_META_PAGES=docling`, Docling's text and tables stand in for Larch's own page
         // text (`docling_pages`); a reader that fails leaves Larch's, with why.
         let mut pages_note = None;
-        if docling_pages() && read.rep == Rep::Pdf {
+        if docling_pages(data_dir) && read.rep == Rep::Pdf {
             match docling_text(file, &read.sha256, &read.text, data_dir, stop) {
                 Ok(text) => read.text = text,
                 Err(e) => {
@@ -539,14 +539,20 @@ impl Paper {
     }
 }
 
-/// Whether a PDF's page text is Docling's instead of Larch's own reader's (`docling_text`):
-/// `LARCH_META_PAGES=docling`. Off by default. Larch's reader prints many tables one cell per
-/// line, so a row's values lose their row: on the 10 born-digital crop practice papers a key
-/// mean shared a table row or column with its other arm in 48 of 447 cases, and in 307 with
-/// Docling (cloud, no model, 1 Jan 2027). Revisit (make it the default, or drop it) once a Mac
-/// smoke test on practice papers says whether the model gets more values right from it.
-pub fn docling_pages() -> bool {
-    std::env::var("LARCH_META_PAGES").is_ok_and(|v| v == "docling")
+/// Whether a PDF's page text is Docling's instead of Larch's own reader's (`docling_text`): on
+/// when docling.rs (the Rust port) is installed in `<data_dir>/docling-rs` or `LARCH_DOCLING`
+/// names it, or with `LARCH_META_PAGES=docling` (any Docling); `LARCH_META_PAGES=0` turns it off.
+/// On by default because the app opened from Finder gets no environment. Larch's reader prints
+/// many tables one cell per line, so a row's values lose their row: on the 19 crop practice
+/// papers a key mean shared a table row or column with its other arm in 146 of 775 cases, and in
+/// 390 with Docling, Python or Rust alike (cloud, no model, 1 Jan 2027). Revisit if a Mac test
+/// shows the model gets fewer values right from it.
+pub fn docling_pages(data_dir: &Path) -> bool {
+    match std::env::var("LARCH_META_PAGES").as_deref() {
+        Ok("docling") => true,
+        Ok("0") => false,
+        _ => docling::program(data_dir).is_some_and(|p| docling::is_rust(&p)),
+    }
 }
 
 /// `own`, a PDF's text with a form feed between pages, with each page that has text replaced by

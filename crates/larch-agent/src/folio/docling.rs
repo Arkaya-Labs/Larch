@@ -87,7 +87,7 @@ pub fn program(data_dir: &Path) -> Option<PathBuf> {
 
 /// Whether `program` is docling.rs rather than Python Docling: its file is named `docling-rs`.
 /// The two take different arguments.
-fn is_rust(program: &Path) -> bool {
+pub fn is_rust(program: &Path) -> bool {
     program.file_stem().is_some_and(|s| s == "docling-rs")
 }
 
