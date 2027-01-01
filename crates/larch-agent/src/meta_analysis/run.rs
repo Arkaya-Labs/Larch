@@ -760,15 +760,23 @@ pub fn from_picture(row: &Row, doc: &Doc) -> Vec<Problem> {
 /// Two readings of `paper` as one list, as two people extract a paper and compare: the first
 /// reading's rows, each value the second gave otherwise flagged (`Problem::ReadingsDiffer`), then
 /// the second's rows the first lacks, flagged (`Problem::OneReading`), each row with its checks
-/// too. No value changes: a person decides each flagged one.
+/// too. No value the first reading gave changes: a person decides each flagged one. A value the
+/// first left empty and the paired second row gives is filled in (`fill_blanks`), still flagged
+/// as the readings differing, so it reaches the person to check rather than staying a blank.
 pub fn two_readings(paper: &Paper, first: &[Row], second: &[Row]) -> (Vec<Row>, Vec<Vec<Problem>>) {
     let pairs = pair_rows(first, second);
     let mut rows = first.to_vec();
-    let mut problems: Vec<Vec<Problem>> = (first.iter().zip(&pairs))
-        .map(|(row, pair)| {
+    for (row, pair) in rows.iter_mut().zip(&pairs) {
+        if let Some(j) = pair {
+            fill_blanks(row, &second[*j]);
+        }
+    }
+    let mut problems: Vec<Vec<Problem>> = (rows.iter().zip(first).zip(&pairs))
+        .map(|((row, read), pair)| {
             let mut out = checks(paper, row);
             match pair {
-                Some(j) => out.extend(readings_differ(row, &second[*j])),
+                // Compared with what the first reading gave, so a filled value keeps its flag.
+                Some(j) => out.extend(readings_differ(read, &second[*j])),
                 None => out.push(Problem::OneReading),
             }
             out
@@ -783,6 +791,34 @@ pub fn two_readings(paper: &Paper, first: &[Row], second: &[Row]) -> (Vec<Row>, 
         }
     }
     (rows, problems)
+}
+
+/// Fills each value `row` leaves empty that `other`, a second reading of the same comparison,
+/// gives: a mean, spread, count or p value with its own page and quote, which `checks` then
+/// checks as any value. A spread comes with its name when `row` names none. Double extraction
+/// resolves a value one extractor left blank and the other gave by checking it in the paper
+/// (Cochrane Handbook 5.5.2); keeping the blank lost values the second reading read right: a rice
+/// trial's yields (both means empty in reading 1, 9964.6 and 10193.8 in reading 2; Mac, ps04, 1 Jan).
+fn fill_blanks(row: &mut Row, other: &Row) {
+    let spread_before = row.treatment_spread.is_some() || row.control_spread.is_some();
+    let pairs = [
+        (&mut row.treatment_mean, &other.treatment_mean),
+        (&mut row.treatment_spread, &other.treatment_spread),
+        (&mut row.treatment_n, &other.treatment_n),
+        (&mut row.control_mean, &other.control_mean),
+        (&mut row.control_spread, &other.control_spread),
+        (&mut row.control_n, &other.control_n),
+        (&mut row.p_value, &other.p_value),
+    ];
+    for (mine, theirs) in pairs {
+        if mine.is_none() && theirs.is_some() {
+            mine.clone_from(theirs);
+        }
+    }
+    let spread_after = row.treatment_spread.is_some() || row.control_spread.is_some();
+    if !spread_before && spread_after && row.spread_type == SpreadType::None {
+        row.spread_type = other.spread_type;
+    }
 }
 
 /// The numbers with a decimal point in `text`: results and tables have many, an introduction
@@ -2557,6 +2593,37 @@ mod tests {
         // Readings that agree add no flag.
         let (_, problems) = two_readings(&p, std::slice::from_ref(&a), std::slice::from_ref(&a));
         assert_eq!(problems, [checks(&p, &a)]);
+    }
+
+    /// A value the first reading left empty and the paired second gives is filled in, flagged
+    /// as the readings differing; a value the first gave is never replaced.
+    #[test]
+    fn two_readings_fill_what_the_first_left_empty() {
+        let p = paper();
+        let mut a: Row = serde_json::from_value(row("5.42")).unwrap();
+        let other = a.clone();
+        a.control_mean = None;
+        a.treatment_spread = None;
+        a.control_spread = None;
+        a.spread_type = SpreadType::None;
+        let mut b = other.clone();
+        b.treatment_mean.as_mut().unwrap().value = "5.24".into();
+        let (rows, problems) = two_readings(&p, std::slice::from_ref(&a), std::slice::from_ref(&b));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].treatment_mean.as_ref().unwrap().value, "5.42");
+        assert_eq!(rows[0].control_mean, other.control_mean);
+        assert_eq!(rows[0].treatment_spread, other.treatment_spread);
+        assert_eq!(rows[0].spread_type, other.spread_type);
+        for (field, value) in [("treatment_mean", "\"5.24\""), ("control_mean", "\"")] {
+            assert!(
+                problems[0]
+                    .iter()
+                    .any(|q| matches!(q, Problem::ReadingsDiffer { field: f, other }
+                    if *f == field && other.starts_with(value))),
+                "{field}: {:?}",
+                problems[0]
+            );
+        }
     }
 
     /// A year given as a number is read as its text.
