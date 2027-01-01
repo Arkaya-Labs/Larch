@@ -56,12 +56,16 @@ else
   cargo install --locked --root "$tmp/root" docling-cli --version "=$version"
   cp "$tmp/root/bin/docling-rs" "$dest/"
 fi
-git clone -q --depth 1 --branch "v$version" "$repo" "$tmp/src"
-(cd "$tmp" && sh "$tmp/src/scripts/install/download_dependencies.sh" \
-  --no-asr --no-chunk --no-int8 --no-onnxruntime >/dev/null)
-rm -rf "$dest/models.new" && mkdir -p "$dest/models.new"
-cp "$tmp/.models/layout_heron.onnx" "$tmp/.models/MODELS_NOTICE.md" "$tmp/.models"/LICENSE-* "$dest/models.new/"
-cp -R "$tmp/.models/tableformer" "$dest/models.new/"
+# Each model straight from the release (its own download script stopped on macOS at an empty
+# optional asset, 1 Jan 2027), then checked against the sums above.
+rm -rf "$dest/models.new" && mkdir -p "$dest/models.new/tableformer"
+printf '%s\n' "$models_sums" | while read -r _ file; do
+  curl -fsSL -o "$dest/models.new/$file" "$repo/releases/download/models-v1/${file#tableformer/}"
+done
+# Their license notices, which ship with them.
+for f in MODELS_NOTICE.md LICENSE-Apache-2.0.txt LICENSE-CDLA-Permissive-2.0.txt; do
+  curl -fsSL -o "$dest/models.new/$f" "$repo/releases/download/models-v1/$f"
+done
 printf '%s\n' "$models_sums" > "$dest/models.new/SHA256SUMS"
 (cd "$dest/models.new" && sha256 -c SHA256SUMS >/dev/null) \
   || fail 'a docling.rs model has changed since Larch measured it; not installed'
