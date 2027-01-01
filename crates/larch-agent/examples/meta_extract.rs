@@ -508,7 +508,7 @@ fn bears_on(problem: &Problem, field: &str) -> bool {
     match problem {
         Problem::Receipt { field: f, .. }
         | Problem::NotACount { field: f, .. }
-        | Problem::QuoteLoose { field: f }
+        | Problem::QuoteLoose { field: f, .. }
         | Problem::ReadersDiffer { field: f, .. }
         | Problem::ReadingsDiffer { field: f, .. } => match *f {
             // Where the numbers come from bears on all of them.

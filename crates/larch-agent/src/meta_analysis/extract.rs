@@ -492,6 +492,27 @@ fn page_text(doc: &Doc, index: usize) -> &str {
     doc.text.get(p.start..p.end).unwrap_or("")
 }
 
+/// Whether `quote`'s words are all on one line of `page`, in order: for a quote the page does not
+/// hold word for word, the row's label and then a cell further along its line, as a model cites a
+/// table cell ("LREX 5.1 \u{b1} 0.2 a", or with "\u{2026}" between them). Of the practice values a
+/// loose quote flagged (Mac, 31 Dec), 108 of 109 quotes were such, and 11 of the 37 scored were
+/// wrong, mostly another column of the right row, so the flag says to check the column.
+fn along_a_line(quote: &str, page: &str) -> bool {
+    let words = |text: &str| -> Vec<String> {
+        let text = text.replace('\u{2026}', " ").replace("...", " ");
+        (compared(&text, false).0.split(' '))
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let quote = words(quote);
+    quote.len() >= 2
+        && page.lines().any(|line| {
+            let mut line = words(line).into_iter();
+            quote.iter().all(|w| line.any(|x| x == *w))
+        })
+}
+
 /// The number a p value's text stands for: "0.03", "p = 0.03", "<0.05", "P < .001", "> 0.05",
 /// "ns" (taken as p > 0.05).
 pub fn reported_p(value: &str) -> Option<ReportedP> {
@@ -813,6 +834,9 @@ pub enum Problem {
     QuoteLoose {
         /// The field.
         field: &'static str,
+        /// Whether the quote's words are on one line of the page with others between them
+        /// (`along_a_line`): a row's label joined to a cell further along the row.
+        along: bool,
     },
     /// Soft: the value is quoted from a table cell that two PDF readers read differently
     /// (`folio::cells::Second::Differs`), so a person should look at the cell.
@@ -971,7 +995,13 @@ pub fn check_row(row: &Row, doc: &Doc, cannot_check: &[bool]) -> Vec<Problem> {
         };
         match r {
             Receipt::Holds | Receipt::CannotCheck => {}
-            Receipt::OnPage => loose.push(Problem::QuoteLoose { field }),
+            Receipt::OnPage => loose.push(Problem::QuoteLoose {
+                field,
+                along: (c.page as usize)
+                    .checked_sub(1)
+                    .filter(|&i| i < doc.pages.len())
+                    .is_some_and(|i| along_a_line(&c.quote, page_text(doc, i))),
+            }),
             _ => out.push(Problem::Receipt {
                 field,
                 value: c.value.clone(),
@@ -1411,7 +1441,7 @@ fn key(problem: &Problem) -> (&'static str, Option<&'static str>) {
         Problem::NotACount { field, .. } => ("not_a_count", Some(*field)),
         Problem::PMismatch { .. } => ("p_mismatch", None),
         Problem::SdRatio => ("sd_ratio", None),
-        Problem::QuoteLoose { field } => ("quote_loose", Some(*field)),
+        Problem::QuoteLoose { field, .. } => ("quote_loose", Some(*field)),
         Problem::ReadersDiffer { field, .. } => ("readers_differ", Some(*field)),
         Problem::ReadingsDiffer { field, .. } => ("readings_differ", Some(*field)),
         Problem::OneReading => ("one_reading", None),
@@ -1482,7 +1512,11 @@ pub fn soft_note(problem: &Problem) -> Option<String> {
             "A t test on the row's numbers gives p = {computed:.3}, but the paper prints p \
              {printed}: check the test the paper used and the row's values."
         )),
-        Problem::QuoteLoose { field } => Some(format!(
+        Problem::QuoteLoose { field, along: true } => Some(format!(
+            "{field}: the quote joins a row's label to a cell further along its line: check \
+             that the value is from the right column."
+        )),
+        Problem::QuoteLoose { field, along: false } => Some(format!(
             "{field}: the value is on its page, but the quote is not word for word."
         )),
         Problem::ReadersDiffer {
@@ -1963,6 +1997,43 @@ mod tests {
         crate::folio::source::doc(0, "t.pdf", "", Rep::Pdf, text.into())
     }
 
+    /// A loose quote that joins a row's label to a later cell of its line says to check the
+    /// column; another loose quote keeps the plain note.
+    #[test]
+    fn a_label_joined_to_a_later_cell_asks_for_the_column() {
+        let mean = |quote: &str, text: &str| {
+            let r = Row {
+                treatment_mean: c("6.3", 1, quote),
+                treatment_spread: None,
+                treatment_n: None,
+                control_mean: None,
+                control_spread: None,
+                control_n: None,
+                p_value: None,
+                ..row()
+            };
+            check_row(&r, &page(text), &[])
+        };
+        let loose = |along: bool| {
+            vec![Problem::QuoteLoose {
+                field: "treatment_mean",
+                along,
+            }]
+        };
+        let table =
+            "Site Treatment 2012 2013\nShandaweel LREX 5.1 \u{b1} 0.2 a 6.3 \u{b1} 0.4 ab\n";
+        assert_eq!(mean("LREX 6.3 \u{b1} 0.4 ab", table), loose(true));
+        assert_eq!(mean("LREX \u{2026} 6.3 \u{b1} 0.4 ab", table), loose(true));
+        assert_eq!(mean("Shandaweel ... 6.3", table), loose(true));
+        // Word for word: no flag.
+        assert_eq!(mean("5.1 \u{b1} 0.2 a 6.3 \u{b1} 0.4 ab", table), vec![]);
+        // Words from two lines, or written otherwise, are not one line's cells.
+        assert_eq!(mean("2013 6.3", table), loose(false));
+        assert_eq!(mean("LREX: 6.3 (0.4)", table), loose(false));
+        let note = soft_note(&loose(true)[0]).unwrap();
+        assert!(note.contains("right column"), "{note}");
+    }
+
     #[test]
     fn a_p_value_printed_as_a_mark_is_checked_as_text() {
         let p = |value: &str, quote: &str, text: &str| {
@@ -1998,7 +2069,10 @@ mod tests {
         // A quote not word for word, on a page that prints the mark, passes loosely.
         assert_eq!(
             p("ns", "Height: 101, 99 (ns)", table),
-            vec![Problem::QuoteLoose { field: "p_value" }]
+            vec![Problem::QuoteLoose {
+                field: "p_value",
+                along: false
+            }]
         );
         // "means" holds no "ns", and the page prints no stars.
         let plain = "Values are means of four replicates.\n";
