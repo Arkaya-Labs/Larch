@@ -1503,6 +1503,18 @@ fn a_step_whose_context_shrank_while_it_waited_runs_again() {
         ..Default::default()
     };
     let mut registry = ActivityRegistry::new();
+    // A step asks for its tools once it has read the window, before it takes a seat.
+    let (asks, asked) = std::sync::mpsc::channel();
+    let tools = Arc::new(move || {
+        let _ = asks.send(());
+        Vec::new()
+    });
+    let context = larch_agent::tool::ToolCtx {
+        allowed: Vec::new(),
+        data_dir: Default::default(),
+        source: String::new(),
+    };
+    registry.offer_step_tools(tools, context).unwrap();
     registry
         .register_model(
             "model",
@@ -1535,8 +1547,8 @@ fn a_step_whose_context_shrank_while_it_waited_runs_again() {
                 std::thread::sleep(Duration::from_millis(5));
             }
         });
-        // The step reads the window first, then waits for the seat.
-        std::thread::sleep(Duration::from_millis(300));
+        // The step has read the window, and waits for the seat.
+        asked.recv_timeout(Duration::from_secs(60)).unwrap();
         let shorter = larch_engine::ReloadChange {
             max_context: Some(1024),
             ..Default::default()

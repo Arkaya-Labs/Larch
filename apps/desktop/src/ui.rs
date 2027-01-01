@@ -1741,7 +1741,12 @@ impl Ecl {
         let rev = self.chats_rev;
         self.try_call(
             cx,
-            |c| Ok((c.app_state(), c.list_models()?, c.list_chats()?)),
+            // The state last: the lists can take seconds, and an older state landing after them
+            // would undo what adaptive mode's events said meanwhile.
+            |c| {
+                let (models, chats) = (c.list_models()?, c.list_chats()?);
+                Ok((c.app_state(), models, chats))
+            },
             move |s, (st, models, chats), cx| {
                 let loaded = st.model.is_some() && st.model != s.st.model;
                 if st.health == Health::Failed {
