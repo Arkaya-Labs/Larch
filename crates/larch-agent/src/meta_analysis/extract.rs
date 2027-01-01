@@ -91,6 +91,7 @@ pub struct Cited {
 /// `"treatment_n": "456"` and `"p_value": "<0.001"` with thinking on, and two papers' whole lists
 /// could not be read (Mac, held-out run, 30 Dec). Such a value is kept with page 0 and no quote,
 /// so its receipt fails (`Receipt::NoSuchPage`) and the feedback asks for its page and quote.
+/// Either way, the value loses the letters after its number (`without_letters`).
 impl<'de> Deserialize<'de> for Cited {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         /// The form the instructions ask for.
@@ -102,7 +103,7 @@ impl<'de> Deserialize<'de> for Cited {
             quote: String,
         }
         let alone = |value: String| Cited {
-            value,
+            value: without_letters(value),
             page: 0,
             quote: String::new(),
         };
@@ -113,7 +114,7 @@ impl<'de> Deserialize<'de> for Cited {
                 let f = Form::deserialize(form).map_err(D::Error::custom)?;
                 let value = f.value.ok_or_else(|| D::Error::custom("a value of null"))?;
                 Ok(Cited {
-                    value,
+                    value: without_letters(value),
                     page: f.page,
                     quote: f.quote,
                 })
@@ -122,6 +123,24 @@ impl<'de> Deserialize<'de> for Cited {
                 "invalid type: {other}, expected a value with its page and quote"
             ))),
         }
+    }
+}
+
+/// The most letters read as a mean's separation letters ("abcd").
+const MOST_LETTERS: usize = 4;
+
+/// `value` without the mean-separation letters after its number: "45.8a", "12.3 bc" and "7.1ᵃᵇ"
+/// read as "45.8", "12.3" and "7.1". Crop tables print the letters beside each mean, and the model
+/// copies them into the value as printed, which was then not a number: no row of a practice paper
+/// could be pooled, and all 54 of its ratios were lost (Mac, hold-out pd02, 1 Jan 2027). The quote
+/// keeps the letters. Any other value, and one with more letters than `MOST_LETTERS`, is left as
+/// it is.
+fn without_letters(value: String) -> String {
+    let number = value.trim_end_matches(|c: char| c.is_alphabetic() || c.is_whitespace());
+    let letters = value[number.len()..].chars().filter(|c| c.is_alphabetic());
+    match (1..=MOST_LETTERS).contains(&letters.count()) && Printed::parse(number).is_some() {
+        true => number.trim().to_owned(),
+        false => value,
     }
 }
 
@@ -1668,6 +1687,37 @@ mod tests {
             ],
             text,
         }
+    }
+
+    /// A mean copied with its separation letters is its number, and its quote, which keeps the
+    /// letters, still holds it; a value that is not a number and letters stays as it was.
+    #[test]
+    fn a_mean_s_letters_are_not_its_value() {
+        let cited = |v: &str| -> Cited {
+            serde_json::from_value(
+                serde_json::json!({"value": v, "page": 2, "quote": "Kelpak 5.42 \u{b1} 0.31 a"}),
+            )
+            .unwrap()
+        };
+        for (printed, value) in [
+            ("5.42 a", "5.42"),
+            ("5.42a", "5.42"),
+            ("5.42 ab", "5.42"),
+            ("5.42\u{1d43}\u{1d47}", "5.42"),
+            ("5.42 a b", "5.42"),
+            ("12.3 abcd", "12.3"),
+            ("\u{2212}0.4 bc", "\u{2212}0.4"),
+            ("5.42", "5.42"),
+            ("ns", "ns"),
+            ("<0.05", "<0.05"),
+            ("5.42 abcde", "5.42 abcde"),
+            ("a 5.42", "a 5.42"),
+        ] {
+            assert_eq!(cited(printed).value, value, "{printed}");
+        }
+        assert_eq!(receipt(&cited("5.42 a"), &doc(), &[]), Receipt::Holds);
+        let alone: Cited = serde_json::from_value(serde_json::json!("4.87b")).unwrap();
+        assert_eq!(alone.value, "4.87");
     }
 
     /// A threshold's sign is the result: the other one fails even when the number is in the
