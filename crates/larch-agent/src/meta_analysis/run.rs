@@ -1055,14 +1055,22 @@ fn continue_for(rows: &[Row]) -> String {
 pub const ROWS_MAY_BE_MISSING: &str = "rows may be missing";
 
 /// The note for a list that `why` left short, whose rows are `rows`: where it stops, by the last
-/// row's labels, as the report numbers rows after pairing, not as the reading did.
+/// row's labels, as the report numbers rows after pairing, not as the reading did, and its page,
+/// since the labels may fit a row of another table too (two varieties' tables of a practice
+/// paper, Mac, 1 Jan 2027).
 fn short_list(rows: &[Row], why: &str) -> String {
     let last = match rows.last() {
         None => "none".to_owned(),
         Some(r) => {
             let place = [&r.site, &r.year, &r.time_point].into_iter().flatten();
             let place: String = place.map(|p| format!(", {p}")).collect();
-            format!("{} vs {}, {}{place}", r.treatment, r.control, r.outcome)
+            let page = (cited(r).into_iter())
+                .find_map(|(_, c)| c.filter(|c| c.page > 0).map(|c| c.page))
+                .map_or(String::new(), |p| format!(", on page {p}"));
+            format!(
+                "{} vs {}, {}{place}{page}",
+                r.treatment, r.control, r.outcome
+            )
         }
     };
     format!(
@@ -2079,7 +2087,9 @@ mod tests {
         // The note says rows may be missing, and where the list stops.
         assert!(e.starts_with(ROWS_MAY_BE_MISSING), "{e}");
         assert!(
-            e.contains("The last whole row it holds is Kelpak vs Control, grain yield, 2021;"),
+            e.contains(
+                "The last whole row it holds is Kelpak vs Control, grain yield, 2021, on page 2;"
+            ),
             "{e}"
         );
         // A cut list with no turn for its rest says so too.
