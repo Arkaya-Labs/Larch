@@ -142,6 +142,12 @@ pub fn read(
         if env::var_os("DOCLING_RS_PDF_WORKERS").is_none() {
             cmd.env("DOCLING_RS_PDF_WORKERS", "1");
         }
+        // No ONNX Runtime arena: every tensor is its own allocation and freed when done. On three
+        // papers it cut the peak another 29-34% (1.4 -> 1.0 GB on pd02) with the same output byte
+        // for byte and about the same time (Linux, 1 Jan 2027).
+        if env::var_os("DOCLING_RS_NO_ARENA").is_none() {
+            cmd.env("DOCLING_RS_NO_ARENA", "1");
+        }
         cmd.args(["--no-ocr", "--to", "json", "--output-file"])
             .arg(out.path())
             .arg(pdf);
