@@ -34,7 +34,7 @@ use crate::{
         Doc, Rep, bitmaps,
         cells::{self, PdfCell, PdfTable, PdfTables},
         cite::compared,
-        docling, fixed, ocr, source,
+        docling, fixed, ocr, paddle, source,
         table::{self, Table},
     },
     parse::Family,
@@ -482,6 +482,19 @@ impl Paper {
         if pictures.is_some() && read.rep == Rep::Pdf {
             read.text = with_picture_parts(file, &read.sha256, &read.text, data_dir, stop);
         }
+        // With `LARCH_META_SCANS=paddle`, PaddleOCR-VL reads the pages OCR read (`paddle_text`); a
+        // reader that fails leaves this machine's OCR, with why.
+        let mut scans_note = None;
+        if scans_paddle() && read.rep == Rep::Pdf {
+            match paddle_text(file, &read.sha256, &read.text, data_dir, stop) {
+                Ok(text) => read.text = text,
+                Err(e) => {
+                    scans_note = Some(format!(
+                        "its scanned pages were read by this machine's OCR: {e}"
+                    ))
+                }
+            }
+        }
         let name = file.file_name().map_or_else(
             || file.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
@@ -523,7 +536,7 @@ impl Paper {
             cannot_check,
             question: question.to_owned(),
             cells,
-            tables_note: tables_note.or(pages_note),
+            tables_note: tables_note.or(pages_note).or(scans_note),
             charts_note,
             tables: Vec::new(),
             rules: protocol::rules().as_ref().ok().cloned().flatten(),
@@ -604,6 +617,55 @@ fn docling_text(
             }
         })
         .collect();
+    Ok(pages.join("\u{c}"))
+}
+
+/// Whether PaddleOCR-VL reads the pages OCR reads (`paddle_text`): `LARCH_META_SCANS=paddle`. Off by
+/// default. On 4 scanned and picture-table crop practice pages it kept a key mean with its other
+/// arm 182 times of 226 against 58 for OCR lines, and found 223 key means against 212 (cloud,
+/// tesseract in place of Vision, no model, 1 Jan 2027). Revisit (make it the default, or drop it)
+/// once a Mac smoke test on practice scans says whether the model gets more values right, and how
+/// long a page takes there.
+pub fn scans_paddle() -> bool {
+    std::env::var("LARCH_META_SCANS").is_ok_and(|v| v == "paddle")
+}
+
+/// `text`, a PDF's with a form feed between pages, with each page that OCR read (it holds
+/// `ocr::mark`) read again by PaddleOCR-VL (`paddle::pages`), under the same mark, so its values
+/// are still flagged as read from a picture. A page whose text layer is too thin
+/// (`ocr::needs_ocr`: a scan) gets PaddleOCR-VL's whole page; a page of text with a table kept as a
+/// picture keeps its text and gets PaddleOCR-VL's tables in place of the OCR lines. A page the
+/// reader gives nothing for keeps its OCR. Err when the reader is not installed or fails.
+fn paddle_text(
+    file: &Path,
+    sha256: &str,
+    text: &str,
+    data_dir: &Path,
+    stop: &AtomicBool,
+) -> Result<String, String> {
+    let mut pages: Vec<String> = text.split('\u{c}').map(str::to_owned).collect();
+    let read: Vec<usize> = (0..pages.len())
+        .filter(|&i| pages[i].contains(&ocr::mark(i)))
+        .collect();
+    if read.is_empty() {
+        return Ok(text.to_owned());
+    }
+    let program = paddle::program(data_dir)
+        .ok_or("PaddleOCR-VL is not installed (scripts/paddle-pages.py)")?;
+    let found = paddle::pages(&program, file, sha256, &read, data_dir, stop)?;
+    for (i, page) in found {
+        let mark = ocr::mark(i);
+        let Some(at) = pages[i].find(&mark) else {
+            continue;
+        };
+        let before = pages[i][..at].to_owned();
+        let body = match ocr::needs_ocr(&before) {
+            true if !page.text.trim().is_empty() => page.text,
+            false if !page.tables.is_empty() => page.tables.join("\n\n"),
+            _ => continue,
+        };
+        pages[i] = format!("{before}{mark}\n{}\n", body.trim_end());
+    }
     Ok(pages.join("\u{c}"))
 }
 
