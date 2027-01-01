@@ -140,8 +140,14 @@ fn launch_looks_for_the_agent_before_it_starts_a_server() {
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
     let port = port.unwrap().port().to_string();
     let args = ["launch", "codex", "-m", "nothing:1b", "--port", &port];
+    // PATH without the folders that hold a codex. The rest stays: a CUDA build of larch.exe loads
+    // its runtime DLLs from it, and without them it ends before it says anything.
+    let paths = std::env::var_os("PATH").unwrap_or_default();
+    let names = ["codex", "codex.exe", "codex.cmd"];
+    let rest = std::env::split_paths(&paths)
+        .filter(|dir| !names.iter().any(|name| dir.join(name).is_file()));
     let out = larch_command(&home, &args, None)
-        .env("PATH", &home)
+        .env("PATH", std::env::join_paths(rest).unwrap())
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
