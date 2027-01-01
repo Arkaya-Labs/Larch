@@ -31,7 +31,7 @@ use super::{
 use crate::{
     config::Thinking,
     folio::{
-        Doc, Rep,
+        Doc, Rep, bitmaps,
         cells::{self, PdfCell, PdfTable, PdfTables},
         cite::compared,
         ocr, source,
@@ -467,6 +467,9 @@ impl Paper {
         if read.text.trim().is_empty() {
             return Err(read_papers::no_text(pictures.is_some()).into());
         }
+        if pictures.is_some() && read.rep == Rep::Pdf {
+            read.text = with_picture_parts(file, &read.sha256, &read.text, data_dir, stop);
+        }
         let name = file.file_name().map_or_else(
             || file.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
@@ -519,6 +522,50 @@ impl Paper {
         }
         Ok(paper)
     }
+}
+
+/// `text`, a PDF's with a form feed between pages, with the lines OCR reads in the pictures of each
+/// page that Docling's rule reads (`bitmaps::to_read`), that a table's caption names
+/// (`bitmaps::tables`) and that the page's own text lacks (`bitmaps::kept`), after that page's text
+/// and marked as read from a picture (`ocr::mark`): a table kept as a picture on a page of text. A
+/// page OCR already read whole (`ocr::needs_ocr`), or that the file or OCR fails on, keeps its text;
+/// a page whose pictures are all figures by their captions is not read.
+fn with_picture_parts(
+    file: &Path,
+    sha256: &str,
+    text: &str,
+    data_dir: &Path,
+    stop: &AtomicBool,
+) -> String {
+    let Some(pages) = (read_papers::bytes_of(file).ok()).and_then(|b| bitmaps::pages(&b).ok())
+    else {
+        return text.to_owned();
+    };
+    let mut texts: Vec<String> = text.split('\u{c}').map(str::to_owned).collect();
+    for (i, page) in pages.iter().enumerate() {
+        let Some(own) = texts.get(i) else { break };
+        let read = bitmaps::to_read(page);
+        let worth = match &read {
+            bitmaps::Read::Nothing => false,
+            bitmaps::Read::Whole => true,
+            bitmaps::Read::Parts(parts) => {
+                (parts.iter()).any(|p| bitmaps::captioned(p, page) != Some(false))
+            }
+        };
+        if own.contains(&ocr::mark(i)) || !worth {
+            continue;
+        }
+        let Ok(found) = ocr::read(Some(file), sha256, i, data_dir, stop) else {
+            continue;
+        };
+        let read = bitmaps::tables(read, page, &found.lines);
+        let lines = bitmaps::kept(&found.lines, page, &read);
+        if !lines.is_empty() {
+            let marked = ocr::Ocr { page: i, lines }.marked();
+            texts[i] = format!("{}\n{marked}\n", own.trim_end());
+        }
+    }
+    texts.join("\u{c}")
 }
 
 /// What heads a page's tables in a prompt: how to read a cell line and how to quote one.

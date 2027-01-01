@@ -19,6 +19,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+pub mod bitmaps;
 pub mod cache;
 pub mod cells;
 pub mod cite;

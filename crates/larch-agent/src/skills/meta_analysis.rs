@@ -330,14 +330,15 @@ impl Review {
             (
                 "pdf",
                 format!(
-                    "symbols {} upright {} ocr {}",
+                    "symbols {} upright {} ocr {} pictures {}",
                     crate::folio::symbols::enabled(),
                     crate::folio::upright::enabled(),
                     if run::ocr() {
                         crate::folio::ocr::VERSION
                     } else {
                         0
-                    }
+                    },
+                    crate::folio::bitmaps::VERSION
                 ),
             ),
         ];
