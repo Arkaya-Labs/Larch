@@ -37,8 +37,11 @@ value, which the model can quote:
 
 ```
 [p3.c0.0 chart] Values below were READ FROM A CHART (picture on page 3), not printed. ...
-[p3.c0.0.m1] 2016 | LSS: 319.8 ± 1.9; error bar half-length 7.3 ± 1.8
+[p3.c0.0.m1] 2016 | LSS: 319.8 (read to within 1.9); error bar half-length 7.3 (read to within 1.8)
 ```
+
+How closely a value was read is written in words, not as "±", so the model does not take it for
+the paper's SD or SE.
 
 ## Measured (30 Dec 2026, cloud, Linux)
 
