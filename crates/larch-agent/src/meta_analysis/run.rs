@@ -659,12 +659,29 @@ fn paddle_text(
             continue;
         };
         let before = pages[i][..at].to_owned();
-        let body = match ocr::needs_ocr(&before) {
-            true if !page.text.trim().is_empty() => page.text,
-            false if !page.tables.is_empty() => page.tables.join("\n\n"),
+        pages[i] = match ocr::needs_ocr(&before) {
+            true if !page.text.trim().is_empty() => {
+                format!("{before}{mark}\n{}\n", page.text.trim_end())
+            }
+            false if !page.tables.is_empty() => {
+                // Each table its own block, as `picture_block` writes them; the caption lines the
+                // OCR blocks had (`bitmaps::table_caption`) stay with their tables when there are as
+                // many tables as captions, so the model reads each table's numbers as that table's.
+                let captions: Vec<&str> = (pages[i][at..].lines())
+                    .filter(|l| l.starts_with(CAPTION_LINE))
+                    .collect();
+                let blocks: Vec<String> = (page.tables.iter().enumerate())
+                    .map(|(n, t)| match captions.get(n) {
+                        Some(c) if captions.len() == page.tables.len() => {
+                            format!("{mark}\n{c}\n{}", t.trim_end())
+                        }
+                        _ => format!("{mark}\n{}", t.trim_end()),
+                    })
+                    .collect();
+                format!("{before}{}\n", blocks.join("\n"))
+            }
             _ => continue,
         };
-        pages[i] = format!("{before}{mark}\n{}\n", body.trim_end());
     }
     Ok(pages.join("\u{c}"))
 }
@@ -755,15 +772,15 @@ fn laid_out(words: &[table::Word]) -> Option<String> {
     }
 }
 
+/// What starts the line under a picture block's mark that gives its table's caption.
+const CAPTION_LINE: &str = "Its caption, printed on the page: ";
+
 /// OCR's `text` of a picture on page `page` (from 0), marked as read from a picture
 /// (`ocr::mark`), under its table's `caption` as the page prints it when there is one, so the
 /// model reads the numbers as that table's.
 fn picture_block(page: usize, text: &str, caption: Option<&str>) -> String {
     match caption {
-        Some(c) => format!(
-            "{}\nIts caption, printed on the page: {c}\n{text}",
-            ocr::mark(page)
-        ),
+        Some(c) => format!("{}\n{CAPTION_LINE}{c}\n{text}", ocr::mark(page)),
         None => format!("{}\n{text}", ocr::mark(page)),
     }
 }
