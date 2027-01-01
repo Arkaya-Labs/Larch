@@ -9,11 +9,18 @@ const STEP_TIMED_OUT: &str = "the step ran past its 10-minute time limit";
 const STEP_ATTEMPTS: u32 = 3;
 
 /// A model step's answer once its watcher is done: a cancel wins over the answer; the time limit
-/// fails only an answer it stopped, so one that finished as the limit passed is kept.
-fn step_verdict<T>(answer: Result<T, String>, cancelled: bool, late: bool) -> Result<T, String> {
+/// fails only an answer it stopped, so one that finished as the limit passed is kept. A failure in a
+/// context that `shrank` under the step runs again, and one that lasts shows itself then.
+fn step_verdict<T>(
+    answer: Result<T, String>,
+    cancelled: bool,
+    late: bool,
+    shrank: bool,
+) -> Result<T, String> {
     match answer {
         _ if cancelled => Err("cancelled".into()),
         Err(_) if late => Err(STEP_TIMED_OUT.into()),
+        Err(_) if shrank => Err(STEP_SHRANK.into()),
         answer => answer,
     }
 }
@@ -1190,9 +1197,13 @@ impl ActivityRegistry {
                 }
             }
             let cancelled = stop.load(Ordering::Acquire) || request.cancellation.is_cancelled();
-            let answer = step_verdict(answer, cancelled, timed_out.load(Ordering::Acquire))?;
+            let shrank = (larch.deployment().ctx_max as usize) < context_tokens;
+            let answer = step_verdict(answer, cancelled, timed_out.load(Ordering::Acquire), shrank)?;
             if matches!(answer.finish, larch::Finish::Length) {
-                return Err(format!("the answer reached its {}-token limit before it finished", params.max_tokens));
+                return Err(match shrank {
+                    true => STEP_SHRANK.into(),
+                    false => format!("the answer reached its {}-token limit before it finished", params.max_tokens),
+                });
             }
             if answer.text.trim().is_empty() {
                 return Err(redrawn(STEP_BLANK, &params));
@@ -1274,8 +1285,17 @@ const STEP_BLANK: &str = "the model gave no answer";
 /// The failure of a step whose tool call still did not read after it was told so once: the markup
 /// itself was saved as the step's result, and sent on in a later step's write.
 const STEP_BAD_CALL: &str = "the step answered with a tool call that does not read";
+/// The failure of a step whose context a memory plan made shorter than the one it was sized for,
+/// while it waited for a seat or ran a tool: it runs again, sized for the new one.
+const STEP_SHRANK: &str = "the model's context became shorter while the step ran";
 /// The failures of a model step that another draw may mend, so it runs again (`retry_delay`).
-const STEP_REDRAWN: [&str; 4] = [STEP_TIMED_OUT, STEP_ECHOED, STEP_BLANK, STEP_BAD_CALL];
+const STEP_REDRAWN: [&str; 5] = [
+    STEP_TIMED_OUT,
+    STEP_ECHOED,
+    STEP_BLANK,
+    STEP_BAD_CALL,
+    STEP_SHRANK,
+];
 /// `reason`, one of `STEP_REDRAWN`, as a step sampled with `params` reports it: at temperature 0
 /// it is final, as the same prompt draws the same answer.
 fn redrawn(reason: &str, params: &larch::GenParams) -> String {
@@ -2920,20 +2940,31 @@ mod tests {
 
     #[test]
     fn the_time_limit_fails_only_a_step_it_stopped() {
-        let stopped = Err::<&str, _>("cancelled".to_string());
+        let stopped = || Err::<&str, _>("cancelled".to_string());
         assert_eq!(
-            step_verdict(stopped, false, true),
+            step_verdict(stopped(), false, true, false),
             Err(STEP_TIMED_OUT.into())
         );
         // The answer finished as the watcher saw the limit pass: it is kept, not run again.
-        assert_eq!(step_verdict(Ok("answer"), false, true), Ok("answer"));
+        assert_eq!(step_verdict(Ok("answer"), false, true, false), Ok("answer"));
         assert_eq!(
-            step_verdict(Ok("answer"), true, true),
+            step_verdict(Ok("answer"), true, true, false),
             Err("cancelled".into())
         );
+        let busy = || Err::<&str, _>("busy".to_string());
         assert_eq!(
-            step_verdict(Err::<&str, _>("busy".into()), false, false),
+            step_verdict(busy(), false, false, false),
             Err("busy".into())
+        );
+        // A context that shrank fails only a step that failed, and never hides a cancel.
+        assert_eq!(
+            step_verdict(busy(), false, false, true),
+            Err(STEP_SHRANK.into())
+        );
+        assert_eq!(step_verdict(Ok("answer"), false, false, true), Ok("answer"));
+        assert_eq!(
+            step_verdict(busy(), true, false, true),
+            Err("cancelled".into())
         );
     }
 

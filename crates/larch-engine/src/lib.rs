@@ -726,6 +726,9 @@ pub struct EngineOptions {
     /// The budget the first try of a plan's load read: the next adds [`Self::budget_more`] to it, and does
     /// not read the machine again, which counts the refused load's memory as the other apps' for a while.
     pub(crate) budget_first: Arc<std::sync::OnceLock<u64>>,
+    /// The window the chats under way need, for a plan switch's load with a projector: its fit halves the
+    /// context down to [`VISION_MIN_CONTEXT`], whatever [`Self::context_floor`] says, but not below this.
+    pub(crate) context_kept: u32,
     /// The KV pool's pages: `DType::F16` (the default), or `DType::Q8_0`, 8 bits a value and an f16
     /// scale a 32 (larch.h `larch_kv_pool`), 17 / 32 of the bytes, so the same pool holds about 1.9x
     /// the tokens. A backend without Q8_0 pages (CUDA and HIP today), a model whose head_dim is
@@ -968,6 +971,7 @@ impl EngineOptions {
             },
             budget_more: 0,
             budget_first: Arc::default(),
+            context_kept: 0,
             kv_dtype: match std::env::var("LARCH_KV_DTYPE").as_deref() {
                 Ok("q8_0") => DType::Q8_0,
                 _ => DType::F16,
@@ -3279,7 +3283,8 @@ fn store_resident(
                 return -1.0;
             };
             let c = of(i).unwrap_or_default();
-            let all: u64 = c.iter().sum();
+            // The profile's file is untrusted: its counts may not fit a sum.
+            let all = c.iter().fold(0u64, |a, &n| a.saturating_add(n));
             c.get(x as usize)
                 .map_or(0.0, |&n| n as f64 / all.max(1) as f64)
         });
@@ -5418,6 +5423,11 @@ mod tests {
         let uneven = Some((3, &same[..]));
         let kept = super::store_resident(&routed, m, 0.5, Some(&counts), uneven);
         assert!(kept[0].contains(&4) && kept[0].contains(&9), "{kept:?}");
+        // A crafted profile's counts past a u64's sum still read as picks on two experts.
+        let mut huge = counts;
+        huge[4] = u64::MAX;
+        huge[9] = u64::MAX;
+        assert_eq!(split(Some(&huge), 0.5, 3, same), [7, 16, 9, 7]);
         // No layer keeps more than its experts.
         counts[2 * 16..3 * 16].fill(1_000_000);
         assert_eq!(split(Some(&counts), 0.9, 3, same), [14, 16, 16, 14]);

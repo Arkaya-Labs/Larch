@@ -294,6 +294,11 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
         !(cfg!(target_os = "macos") && opts.mmproj.is_some()),
         "--mmproj: images are not supported on Mac yet"
     );
+    // Elsewhere Larch cannot read what the other apps hold: it would only answer one chat at a time.
+    ensure!(
+        cfg!(target_os = "macos") || !opts.adaptive,
+        "--adaptive works on a Mac only for now"
+    );
     let key = env::var("LARCH_API_KEY").ok().filter(|k| !k.is_empty());
     // Checked before the weights load, so a bad --host fails fast under the supervisor.
     let reachable = (opts.host.as_str(), opts.port)
@@ -5841,6 +5846,13 @@ mod tests {
         );
     }
 
+    #[test]
+    fn adaptive_mode_is_refused_off_a_mac() {
+        let cli = Cli::parse_from(["serve", "-m", "missing.gguf", "--adaptive", "--cpu"]);
+        let e = format!("{:#}", run(cli.serve, &mut Vec::new()).unwrap_err());
+        assert_eq!(e.contains("Mac only"), !cfg!(target_os = "macos"), "{e}");
+    }
+
     /// `/api/status` names adaptive mode's plan, budget and last switch, and answers during a
     /// switch without waiting for the engine. (The CPU machine's own memory decides whether the
     /// plan fits, so the plan it runs is one of the two outcomes.)
@@ -5887,8 +5899,12 @@ mod tests {
             ("off", false),
             ("behind", true),
         ] {
+            *follower.switcher().past() = 4 << 30;
             assert_eq!(f.post("/api/memory-plan", &json!({"plan": plan})).0, 200);
             assert_eq!(follower.look().is_some(), follows, "{plan}");
+            if !follows {
+                assert_eq!(*follower.switcher().past(), 0, "{plan}: tries kept");
+            }
             thread::sleep(Duration::from_millis(700));
             let want = if plan == "off" {
                 Value::Null

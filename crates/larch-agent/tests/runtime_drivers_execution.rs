@@ -487,6 +487,11 @@ fn fake_larch() -> larch::Larch {
 /// The fake answers each prompt's last token + 1 where a grammar allows it, else the first token
 /// it allows: a judge's packet ends in `}`, so it says FAIL, and a `template` ending in `O` says PASS.
 fn fake_larch_with(template: &str) -> larch::Larch {
+    fake_engine(template).1
+}
+
+/// `fake_larch_with`, and its engine, which a test reloads.
+fn fake_engine(template: &str) -> (larch_engine::EngineHandle, larch::Larch) {
     use larch_engine::{EngineOptions, start_with};
     use larch_kernels::CPU;
     use larch_model::{ChatTemplate, FakeModel, Tokenizer, gguf::Gguf, tiny};
@@ -499,7 +504,8 @@ fn fake_larch_with(template: &str) -> larch::Larch {
         Box::new(|_, _, _| Ok(Box::new(FakeModel::new(512)))),
     )
     .unwrap();
-    larch::Larch::from_engine(engine, tokenizer, template)
+    let larch = larch::Larch::from_engine(engine.clone(), tokenizer, template);
+    (engine, larch)
 }
 
 #[test]
@@ -1467,3 +1473,82 @@ fn a_job_survives_ten_switches_and_a_chat() {
 
 /// Long enough that a switch finds a step at work.
 const LETTERS: u32 = 700;
+
+/// A context that shrinks while a step waits for its seat does not stop the run: the step, sized for
+/// the longer one, runs again in the one there is.
+#[test]
+fn a_step_whose_context_shrank_while_it_waited_runs_again() {
+    use larch_agent::runtime::inference::{Admission, SeatAdmission};
+    use larch_task::types::RunStatus;
+    use std::{sync::atomic::AtomicBool, time::Duration};
+    let (engine, larch) = fake_engine("{{ messages[-1].content }}");
+    let window = larch.deployment().ctx_max;
+    assert_eq!(window, 4096);
+    let actor = ActorHandle::start(":memory:", 8).unwrap();
+    let mut def = definition(false);
+    def.initial_graph = Some(Graph {
+        nodes: vec![graph().nodes.remove(0)],
+    });
+    actor
+        .create("create".into(), RunState::new("run".into(), def).unwrap())
+        .unwrap();
+    let seats = SeatAdmission::new(1).unwrap();
+    let params = larch::GenParams {
+        max_tokens: 3000,
+        temperature: Some(0.0),
+        grammar: Some(larch::api::Grammar {
+            trigger: None,
+            pattern: "ok".into(),
+        }),
+        ..Default::default()
+    };
+    let mut registry = ActivityRegistry::new();
+    registry
+        .register_model(
+            "model",
+            actor.clone(),
+            larch.clone(),
+            seats.clone(),
+            params,
+            window as usize,
+            1,
+            Arc::default(),
+        )
+        .unwrap();
+    let executor = Executor::new(actor.clone(), Arc::new(registry));
+    let step = ActivityDescriptor {
+        kind: "model".into(),
+        payload: json!({"instruction": "say ok"}),
+    };
+    let plan = ExecutionPlan {
+        graph_revision: 0,
+        activities: BTreeMap::from([("first".into(), step)]),
+    };
+    executor.install_plan("run", plan).unwrap();
+    let state = || actor.get("run".into()).unwrap().unwrap();
+    std::thread::scope(|s| {
+        // Held in here, so a failure below frees the seat and the step's thread ends.
+        let held = seats.acquire("other", 1, &AtomicBool::new(false)).unwrap();
+        s.spawn(|| {
+            while matches!(state().status, RunStatus::Ready | RunStatus::Running) {
+                executor.tick("run").unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        // The step reads the window first, then waits for the seat.
+        std::thread::sleep(Duration::from_millis(300));
+        let shorter = larch_engine::ReloadChange {
+            max_context: Some(1024),
+            ..Default::default()
+        };
+        let load = Box::new(|_: &_, _: &_, _| {
+            Ok(Box::new(larch_model::FakeModel::new(512)) as Box<dyn larch_model::Model>)
+        });
+        engine.reload_with(shorter, load).unwrap();
+        assert_eq!(larch.deployment().ctx_max, 1024);
+        drop(held);
+    });
+    let state = state();
+    assert_eq!(state.status, RunStatus::Succeeded, "{:?}", state.result);
+    assert_eq!(state.last_epoch, 2, "the step ran a second time");
+}

@@ -3599,7 +3599,7 @@ pub fn settings(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
                 .child(setrow(th, "Tree in chats", seg(th, "sun-small", &["Full size", "Always small"], if p.sun_small { 1 } else { 0 }, set(cx, |s, i, _| s.prefs.sun_small = i == 1))))
                 .child(setrow(th, "Animation", seg(th, "anim", &["On", "Still"], if p.animate { 0 } else { 1 }, set(cx, |s, i, _| s.prefs.animate = i == 0))))
                 .child(setrow(th, "Speech bubbles", seg(th, "bubbles", &["When it needs you", "Off"], if p.bubbles { 0 } else { 1 }, set(cx, |s, i, _| s.prefs.bubbles = i == 0))))
-                .child(setrow(th, "Notify me", seg(th, "notify", &["When it needs you", "Off"], if p.notify { 0 } else { 1 }, set(cx, |s, i, _| s.prefs.notify = i == 0))))
+                .child(setrow(th, "Notify me", seg(th, "notify", &["When it needs you or is done", "Off"], if p.notify { 0 } else { 1 }, set(cx, |s, i, _| s.prefs.notify = i == 0))))
                 .child(setrow(th, "Sound", seg(th, "sound", &["Soft chime", "Off"], if p.sound { 0 } else { 1 }, set(cx, |s, i, _| s.prefs.sound = i == 0))))
         }
         STab::Models => {

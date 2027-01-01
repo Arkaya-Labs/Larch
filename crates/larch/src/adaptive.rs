@@ -154,6 +154,8 @@ pub struct Look {
     pub asked: Option<MemoryPlan>,
     /// The bytes that plan let the engine hold, None where it runs without a budget.
     pub given: Option<u64>,
+    /// The bytes it held after its load ([`Self::needs`]).
+    pub held: u64,
     /// The share of the experts in memory; None for a model without the store, whose KV alone (or,
     /// for an MoE loaded whole, a store) makes it smaller.
     pub share: Option<f64>,
@@ -190,6 +192,7 @@ impl Look {
             busy,
             asked: plan.asked,
             given: plan.running.budget,
+            held: plan.running.held,
             share: plan.running.store_share,
             cut: plan.running.cut,
             least: plan.running.least,
@@ -200,6 +203,16 @@ impl Look {
             theirs: room.theirs,
             returned: room.returned,
             pushed_out: room.pushed_out,
+        }
+    }
+
+    /// The room under which a smaller budget than `given` frees memory. A model without the store may hold far
+    /// less than its budget, for its KV pool is capped: with room for that and a load's margin it would only
+    /// load again at the same size.
+    fn needs(&self, given: u64) -> u64 {
+        match self.share {
+            Some(_) => given,
+            None => given.min(self.held + SHORT),
         }
     }
 }
@@ -355,6 +368,12 @@ impl Switcher {
         self.ear.learned()
     }
 
+    /// What the engine has past the count, for a test of its host.
+    #[cfg(test)]
+    pub(crate) fn past(&mut self) -> &mut u64 {
+        &mut self.ear.past
+    }
+
     /// Whether there was work in the last [`WORK_ENDS`], as of the last [`Self::step`].
     pub fn at_work(&self, now: Instant) -> bool {
         (self.worked).is_some_and(|t| now.duration_since(t) < WORK_ENDS)
@@ -400,6 +419,8 @@ impl Switcher {
             self.loaded(now);
             self.ear.given = Some(given);
         }
+        // From here on, what the engine makes use of: what it gives back is to come from that.
+        let given = look.needs(given);
         // Quiet proves nothing while a person uses no other app. With nobody there nothing needs a proof.
         let there = !look.asleep && look.idle.is_none_or(|t| t < UNSEEN);
         let used = self.away || (!self.focused && there);
@@ -548,7 +569,8 @@ impl Switcher {
         let grows = step >= SHORT || goes_on;
         let lack =
             lasted(&mut self.short, short >= SHORT, SHORT_FOR, now) || short >= SHORT_NOW || grows;
-        if lack && look.share.is_none_or(|s| s > LEAST) && !refused {
+        let frees = room < look.needs(given);
+        if lack && frees && look.share.is_none_or(|s| s > LEAST) && !refused {
             self.ear.tried = 0;
             return true;
         }
@@ -723,6 +745,12 @@ impl Follower {
 
     /// A plan was asked for from outside: the engine is another size now.
     pub fn asked(&self) {
+        // The thread does not look under another plan, so the tries are forgotten here, as the app's are when
+        // the mode goes off: the next behind plan starts from the count.
+        if self.larch.memory_plan().asked != Some(MemoryPlan::Behind) {
+            let (past, most) = self.switcher().forget_tries();
+            self.learned(past, most);
+        }
         // The thread is there as long as this is.
         let _ = self.signals.send(Signal::Loaded);
     }
@@ -776,6 +804,7 @@ mod tests {
             idle: Some(Duration::ZERO),
             asked: Some(Behind),
             given: Some(12 * G),
+            held: 12 * G,
             share: Some(0.6),
             room: Some(12 * G),
             ..Look::default()
@@ -961,6 +990,35 @@ mod tests {
         assert_ne!(s.step(&bare(6), t), again, "as the load left it");
         assert_ne!(s.step(&bare(7), late), again);
         assert_eq!(s.step(&bare(8), late), again);
+    }
+
+    /// A model without the store that holds far less than its budget is not loaded again at the same size for an
+    /// app that has the room already. It gives back once that app wants what it holds, and where the other apps
+    /// miss memory the count does not show.
+    #[test]
+    fn a_model_with_room_to_spare_is_not_loaded_again_for_nothing() {
+        let t = Instant::now();
+        let again = Step::Switch(Some(Behind));
+        let at = |room| Look {
+            share: None,
+            given: Some(15 * G),
+            held: 8 * G,
+            room: Some(room),
+            ..shared()
+        };
+        let mut s = Switcher::new(true);
+        s.focus(false);
+        for i in 0..60 {
+            assert_ne!(s.step(&at(11 * G), t + i * SEC), again, "it holds 8 GB");
+        }
+        assert_eq!(s.step(&at(8 * G), t + 60 * SEC), again);
+
+        let mut mac = Mac::at(11 * G, 0);
+        (mac.look.share, mac.look.given, mac.look.held) = (None, Some(15 * G), 8 * G);
+        let asked = mac.work(40, |s| [5, 200_000][usize::from(s == 7 || s == 17)]);
+        let left = 8 * G + SHORT - GIVES;
+        assert_eq!(asked, [(17, Step::Learned(0, left)), (17, again)]);
+        assert_eq!(mac.look.given, Some(left));
     }
 
     /// What the engine refused for one model says nothing of the next: a dense one gives memory back though the

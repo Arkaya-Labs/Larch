@@ -3428,7 +3428,7 @@ impl Loaded {
             let projector = opts.mmproj.is_some();
             // The context halves down to a floor with a projector, or when the caller set one.
             let floor = match projector {
-                true => Some(crate::VISION_MIN_CONTEXT),
+                true => Some(crate::VISION_MIN_CONTEXT.max(opts.context_kept)),
                 false => opts.context_floor,
             };
             // A plan that fits only at a speed cost: decode graphs on and none kept whole, or the
@@ -5897,6 +5897,7 @@ impl Engine {
                     // Where memory is short the fit halves a context down to this floor: not below what an
                     // answer under way needs, which would end it there.
                     opts.context_floor = opts.context_floor.map(|f| f.max(self.longest));
+                    opts.context_kept = self.longest;
                 }
                 opts.adaptive = plan;
             }
@@ -5919,6 +5920,11 @@ impl Engine {
             let budget = crate::plan_budget(self.s.device(), opts.adaptive);
             let taken = crate::taken(self.s.device().held().unwrap_or(0));
             let smaller = switch && matches!((budget, ran), (Some(b), Some(ran)) if b < ran);
+            // The load reads the projector only after the teardown: one that went is refused here, while the
+            // old model still serves.
+            if let Some(path) = &opts.mmproj {
+                Projector::width(path)?;
+            }
             // Another app waits for the memory, and with little left the header alone takes 0.2 to 0.4 s: the
             // weights go before it is read, where it is the one they came from.
             if smaller
@@ -6124,6 +6130,7 @@ impl Engine {
             }
             if switch {
                 (opts.max_context, opts.context_floor) = asked_context;
+                opts.context_kept = 0;
             }
             let mut loaded = match loaded {
                 Ok(loaded) => loaded,
@@ -6230,15 +6237,11 @@ impl Engine {
                 return Ok(false);
             }
             let info = self.loaded.as_ref().expect("rebuilt engine").info;
+            // A memory plan sizes the window itself: no person set it, and no undo puts it back.
+            let cause = if switch { Cause::Reload } else { Cause::Human };
             for knob in [knob_id::MAX_CONTEXT, knob_id::KV_POOL_FRACTION] {
                 if cfg.values[knob as usize] != self.value(knob) {
-                    self.revise(
-                        knob,
-                        cfg.values[knob as usize],
-                        Cause::Human,
-                        0,
-                        self.sh.now(),
-                    );
+                    self.revise(knob, cfg.values[knob as usize], cause, 0, self.sh.now());
                 }
             }
             // The plan or the loader's kind decides these, not a person. Against what clients were
@@ -11736,6 +11739,41 @@ mod tests {
         );
         assert_eq!(*loads.lock().unwrap(), 1, "the weights were read once");
         engine.shutdown();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// With a projector the context halves no further than the chats under way need: where the device
+    /// cannot hold that, the load is refused and a plan switch tries a larger budget.
+    #[test]
+    fn with_a_projector_the_context_keeps_what_the_chats_need() {
+        let d = FakeModel::new(64).config().d_model;
+        let dir = std::env::temp_dir().join(format!("larch-ctx-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mmproj = dir.join("mmproj.gguf");
+        std::fs::write(&mmproj, tiny::Projector::new(d, 3).gguf()).unwrap();
+        let start = |kept: u32| {
+            let load = Box::new(move |_: &_, _: &_, _| {
+                let f = FakeModel::new(64);
+                let mut c = f.config().clone();
+                (
+                    c.n_layers,
+                    c.kv_layers,
+                    c.n_kv_heads,
+                    c.head_dim,
+                    c.ctx_train,
+                ) = (32, 32, 8, 128, 131_072);
+                Ok(Box::new(Shaped(f, c)) as Box<dyn Model>)
+            });
+            let mut opts = EngineOptions::new(PathBuf::from("fake"), CPU);
+            opts.max_context = 131_072;
+            opts.mmproj = Some(mmproj.clone());
+            opts.context_kept = kept;
+            start_with(opts, load)
+        };
+        let engine = start(0).expect("a smaller context fits");
+        assert!(engine.deployment().ctx_max < 65_536);
+        engine.shutdown();
+        assert!(matches!(start(65_536), Err(LoadError::DoesNotFit { .. })));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -17499,6 +17537,20 @@ mod tests {
             let tight = switch(&mut e, Some(Behind), least - crate::shortfall(0, 0));
             assert!(tight.cut && !tight.least, "{tight:?}");
             assert!(!switch(&mut e, Some(Behind), roomy).cut);
+            // The cut and the growth back are the plan's, not a person's to undo.
+            let mut reader = h.ring().reader(larch_records::ReadFrom::Oldest);
+            let mut causes = Vec::new();
+            while let larch_records::Read::Record(r) = reader.next() {
+                if let larch_records::Record::ConfigurationRevision(_, r) = r
+                    && r.knob == knob_id::MAX_CONTEXT
+                {
+                    causes.push(r.cause());
+                }
+            }
+            assert!(
+                !causes.is_empty() && causes.iter().all(|&c| c == Cause::Reload),
+                "{causes:?}"
+            );
             assert!(bare(switch(&mut e, None, roomy)));
             std::fs::remove_file(&e.opts.model).unwrap();
         }
@@ -17632,6 +17684,21 @@ mod tests {
                 end,
                 Some(EngineEvent::Error(EngineError::PromptTooLong { .. }))
             ));
+            // A projector that went is found before the weights go, as the model's own file is.
+            let mid = h.submit(greedy()).unwrap();
+            for _ in 0..5 {
+                assert!(e.turn().unwrap());
+            }
+            e.opts.mmproj = Some(std::env::temp_dir().join("larch-no-such-projector.gguf"));
+            crate::FAKE_BUDGET.set(Some(1 << 39));
+            plan = ask(&mut e, Some(Front));
+            assert!(e.turn().unwrap());
+            assert!(matches!(plan.try_recv(), Ok(Err(_))));
+            assert_eq!(h.health().state, HealthState::Ready);
+            assert_eq!(h.memory().plan, Some(Behind));
+            e.opts.mmproj = None;
+            crate::FAKE_BUDGET.set(Some(1 << 40));
+            assert_eq!(drive(&mut e, &[mid])[0].ids, alone[0]);
             let mid = h.submit(greedy()).unwrap();
             for _ in 0..5 {
                 assert!(e.turn().unwrap());

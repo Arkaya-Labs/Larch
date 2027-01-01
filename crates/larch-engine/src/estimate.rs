@@ -332,12 +332,21 @@ impl<'a> Plan<'a> {
             };
             crate::store_default(self.c.arch, self.before.backend, budgeted, seats_all, fits)
         });
-        if let (Some(m), Some(share)) = (self.moe, share) {
-            match self.store(&first, m, share) {
-                // A default store that does not fit gives way to whole layers.
-                Err((LoadError::DoesNotFit { .. }, _))
-                    if asked.is_none() && !(small && self.before.budget.is_some()) => {}
-                got => return got.map_err(|r| r.0),
+        if let (Some(m), Some(mut share)) = (self.moe, share) {
+            let budgeted = self.before.budget.is_some();
+            loop {
+                let got = self.store(&first, m, share);
+                if asked.is_some() || !matches!(got, Err((LoadError::DoesNotFit { .. }, _))) {
+                    return got.map_err(|r| r.0);
+                }
+                // A default store that does not fit gives way to whole layers, under a budget after the
+                // smaller shares, as in the loader: a split file's margin is more than the choice counts.
+                let smaller = crate::ADAPTIVE_SHARES.into_iter().find(|&s| s < share);
+                match smaller {
+                    Some(s) if budgeted => share = s,
+                    None if budgeted && small => return got.map_err(|r| r.0),
+                    _ => break,
+                }
             }
         }
         let small = (!self.chunk_set)
@@ -1085,18 +1094,21 @@ mod tests {
     #[test]
     fn adaptive_mode_fits_m18_on_a_16_gb_mac() {
         let (g, len) = big(Arch::Qwen4);
-        let fit = |adaptive, vram: u64| {
+        let fit = |adaptive, vram: u64, one_file| {
             let mut opts = options(std::path::Path::new("35b.gguf"), PLAIN);
             opts.adaptive = adaptive;
             let mut mac = machine(card(Backend::Metal, vram, vram));
             mac.ram = Some(16 << 30);
-            let e = fit_estimate(&g, len, true, &opts, &mac)?;
+            let e = fit_estimate(&g, len, one_file, &opts, &mac)?;
             mac.holds(&e).map(|()| e)
         };
-        let behind = Some(crate::MemoryPlan::Behind);
-        let e = fit(behind, 11_453_246_122).unwrap();
-        assert!(e.host_layers == 0 && e.ssd_bytes > 0, "{e:?}");
-        for refused in [fit(None, 11_453_246_122), fit(behind, 6 << 30)] {
+        let (behind, gpu) = (Some(crate::MemoryPlan::Behind), 11_453_246_122);
+        // A split file is copied, not mapped, which takes a larger margin and so a smaller share.
+        for one_file in [true, false] {
+            let e = fit(behind, gpu, one_file).unwrap();
+            assert!(e.host_layers == 0 && e.ssd_bytes > 0, "{one_file}: {e:?}");
+        }
+        for refused in [fit(None, gpu, true), fit(behind, 6 << 30, true)] {
             assert!(
                 matches!(refused, Err(LoadError::DoesNotFit { .. })),
                 "{refused:?}"
