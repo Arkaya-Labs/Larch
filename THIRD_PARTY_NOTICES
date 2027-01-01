@@ -204,6 +204,14 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Chart figure captions (PDFFigures 2.0)
+
+`bench/charts/chart_text.py` copies PDFFigures 2.0's caption start and caption number expressions
+(`CaptionDetector.scala`, Allen Institute for AI), licensed under the Apache License, Version 2.0, the
+same licence as this repository's `LICENSE`.
+Source: https://github.com/allenai/pdffigures2/blob/master/src/main/scala/org/allenai/pdffigures2/CaptionDetector.scala
+License: https://github.com/allenai/pdffigures2/blob/master/LICENSE.txt
+
 ## Bundled fonts
 
 These fonts remain under the SIL Open Font License, Version 1.1 (OFL-1.1).
