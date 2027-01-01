@@ -129,16 +129,27 @@ impl<'de> Deserialize<'de> for Cited {
 /// The most letters read as a mean's separation letters ("abcd").
 const MOST_LETTERS: usize = 4;
 
+/// Letters OCR reads in place of a 1 or a 0 ("0.0l" for 0.01, "0.000 l" for 0.0001, on practice
+/// papers' picture tables, Mac, 1 Jan 2027): a value ending in one is left as it is, so it is not
+/// read as a shorter number that its quote, which holds the same digits, would confirm.
+const DIGIT_LIKE: [char; 4] = ['l', 'I', 'O', 'o'];
+
 /// `value` without the mean-separation letters after its number: "45.8a", "12.3 bc" and "7.1ᵃᵇ"
 /// read as "45.8", "12.3" and "7.1". Crop tables print the letters beside each mean, and the model
 /// copies them into the value as printed, which was then not a number: no row of a practice paper
 /// could be pooled, and all 54 of its ratios were lost (Mac, hold-out pd02, 1 Jan 2027). The quote
-/// keeps the letters. Any other value, and one with more letters than `MOST_LETTERS`, is left as
-/// it is.
+/// keeps the letters. Any other value, one with more letters than `MOST_LETTERS` and one with a
+/// letter of `DIGIT_LIKE`, is left as it is.
 fn without_letters(value: String) -> String {
     let number = value.trim_end_matches(|c: char| c.is_alphabetic() || c.is_whitespace());
-    let letters = value[number.len()..].chars().filter(|c| c.is_alphabetic());
-    match (1..=MOST_LETTERS).contains(&letters.count()) && Printed::parse(number).is_some() {
+    let letters: Vec<char> = (value[number.len()..].chars())
+        .filter(|c| c.is_alphabetic())
+        .collect();
+    let digit_like = letters.iter().any(|c| DIGIT_LIKE.contains(c));
+    match (1..=MOST_LETTERS).contains(&letters.len())
+        && !digit_like
+        && Printed::parse(number).is_some()
+    {
         true => number.trim().to_owned(),
         false => value,
     }
@@ -1711,6 +1722,10 @@ mod tests {
             ("ns", "ns"),
             ("<0.05", "<0.05"),
             ("5.42 abcde", "5.42 abcde"),
+            ("0.0l", "0.0l"),
+            ("0.000 l", "0.000 l"),
+            ("4.O", "4.O"),
+            ("12.5 bI", "12.5 bI"),
             ("a 5.42", "a 5.42"),
         ] {
             assert_eq!(cited(printed).value, value, "{printed}");
