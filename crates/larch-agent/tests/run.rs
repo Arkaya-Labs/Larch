@@ -1880,12 +1880,7 @@ fn a_reply_that_denies_web_access_is_withdrawn_and_web_answer_runs() {
     let fake = Fake::new(32768);
     let mut agent = fake.agent();
     agent.replace_tool(Box::new(SearchDown));
-    // A paced engine runs at most one pass after the cancel; it takes the newline the grammar
-    // lets a forced call start with, or the forced step does.
-    fake.pace(Duration::from_millis(20));
-    let denial = fake.tokenizer.encode("I can't access the internet.", false);
-    fake.say_tokens(&denial);
-    fake.say_tokens(&fake.tokenizer.encode("\n", false));
+    fake.say_until_stopped("I can't access the internet.");
     fake.say(&spaced(
         "web_answer",
         json!({"question": "the last F1 race"}),
@@ -1893,7 +1888,6 @@ fn a_reply_that_denies_web_access_is_withdrawn_and_web_answer_runs() {
     fake.say("The search is down.");
     // Not about the latest, which a first message would force.
     let got = events(agent.turn("who won the F1 race in Austin?").unwrap());
-    fake.pace(Duration::ZERO);
     assert!(
         got.contains(&AgentEvent::Notice(CORRECTION.into())),
         "{got:?}"
@@ -7082,21 +7076,14 @@ fn a_documents_answer_whose_sentence_fails_its_check_is_written_again_from_there
     let mut agent = fake.agent();
     agent.pin_documents(Some(pinned_docs())).unwrap();
     let start = "The lease ends 3 March 2027 [p. 1]. ";
-    // The check runs as the next sentence's first letter comes, one token, and stops the try
-    // there. A paced engine runs at most one pass after the cancel; it takes the newline, or the
-    // retry does, whose leading space is no part of the answer.
-    fake.pace(Duration::from_millis(20));
-    let tried = format!("{start}Rent is $1,500 a month [p. 1]. ");
-    fake.say_tokens(&fake.tokenizer.encode(&tried, false));
-    fake.say_tokens(&[fake.byte(b'T')]);
-    fake.say_tokens(&fake.tokenizer.encode("\n", false));
+    // The check runs as the next sentence's first letter comes, and stops the try there.
+    fake.say_until_stopped(&format!("{start}Rent is $1,500 a month [p. 1]. T"));
     fake.say("Rent is $1,200 a month [p. 1].");
     let got = events(
         agent
             .turn("When does the lease end, and what is the rent?")
             .unwrap(),
     );
-    fake.pace(Duration::ZERO);
     let answer = format!("{start}Rent is $1,200 a month [p. 1].");
     assert_eq!(text(&got), answer, "{got:?}");
     assert!(
