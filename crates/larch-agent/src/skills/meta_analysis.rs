@@ -590,10 +590,7 @@ impl Review {
             write(&out, (question, &section), &done, &skipped)?;
         }
         let markdown = write(&out, (question, &section), &done, &skipped)?;
-        let short = (done.iter())
-            .filter(|x| (x.error.as_deref()).is_some_and(|e| e.contains(run::ROWS_MAY_BE_MISSING)))
-            .map(|x| x.paper.clone())
-            .collect();
+        let short = short(&done);
         Ok(Outcome {
             out,
             papers: done.len(),
@@ -774,6 +771,14 @@ impl crate::tool::Tool for MetaTool {
         )?;
         Ok(summary(&o))
     }
+}
+
+/// The papers of `done` whose notes say rows may be missing (`run::ROWS_MAY_BE_MISSING`).
+fn short(done: &[Extracted]) -> Vec<String> {
+    (done.iter())
+        .filter(|x| (x.error.as_deref()).is_some_and(|e| e.contains(run::ROWS_MAY_BE_MISSING)))
+        .map(|x| x.paper.clone())
+        .collect()
 }
 
 /// The chat's result for a run: its head lines and the files it wrote.
@@ -1347,13 +1352,45 @@ mod tests {
             engine_failed: false,
         };
         let real = summary(&Outcome {
-            markdown: report::markdown("q", &[x]),
+            markdown: report::markdown("q", std::slice::from_ref(&x)),
             ..o
         });
         assert!(real.contains("1 paper, 2 rows"), "{real}");
         assert!(real.contains("Pooled log response ratio"), "{real}");
         assert!(real.contains("no interval clustered by paper"), "{real}");
         assert!(!real.contains("## a.pdf"), "{real}");
+        // A paper whose list the token limit cut, as the run judges it: its report section has the
+        // note, and the chat's answer names it; a paper with no such note is not named.
+        let cut = run::Extracted {
+            paper: "long.pdf".into(),
+            error: Some(format!(
+                "first reading: {}: the list was cut off at the token limit",
+                run::ROWS_MAY_BE_MISSING
+            )),
+            ..x.clone()
+        };
+        let done = [x, cut];
+        let markdown = report::markdown("q", &done);
+        assert!(
+            markdown.contains("## long.pdf\n\nNote: first reading: rows may be missing:"),
+            "{markdown}"
+        );
+        let named = summary(&Outcome {
+            out: "/papers/meta-analysis".into(),
+            papers: 2,
+            resumed: 0,
+            skipped: Vec::new(),
+            stopped: false,
+            short: short(&done),
+            markdown,
+        });
+        assert!(
+            named.contains(
+                "Rows may be missing from 1 of the papers, because the token limit cut \
+                            their lists: long.pdf."
+            ),
+            "{named}"
+        );
     }
 
     /// The chat writes the questions into the folder for one yes; a changed line shows them again;
