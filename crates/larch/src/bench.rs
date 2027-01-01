@@ -71,7 +71,7 @@ pub struct Options {
     /// server caches prefixes, which it keeps between runs).
     #[arg(long, value_delimiter = ',', default_value = "1")]
     pub concurrency: Vec<usize>,
-    /// Workload file; default the workload's own under bench/prompts.
+    /// Workload file; default the workload's own of bench/prompts, which the binary carries.
     #[arg(long)]
     pub prompts: Option<PathBuf>,
     /// Fixed shape: prompt tokens per sequence.
@@ -147,15 +147,27 @@ pub enum Workload {
     Fixed,
 }
 
+/// A frozen file of bench/prompts by name, with its bytes: an installed binary has no checkout to
+/// read it from.
+macro_rules! frozen {
+    ($name:literal) => {
+        (
+            $name,
+            include_bytes!(concat!("../../../bench/prompts/", $name)),
+        )
+    };
+}
+
 impl Workload {
-    fn file(self) -> &'static str {
+    /// Its frozen file; none for the fixed shape.
+    fn file(self) -> (&'static str, &'static [u8]) {
         match self {
-            Self::Chat => "w1-chat.jsonl",
-            Self::Chats => "w2-chats.jsonl",
-            Self::Agent => "w3-agent.jsonl",
-            Self::Batch => "chat.jsonl",
-            Self::Longprompt => "w5-longprompt.jsonl",
-            Self::Fixed => "",
+            Self::Chat => frozen!("w1-chat.jsonl"),
+            Self::Chats => frozen!("w2-chats.jsonl"),
+            Self::Agent => frozen!("w3-agent.jsonl"),
+            Self::Batch => frozen!("chat.jsonl"),
+            Self::Longprompt => frozen!("w5-longprompt.jsonl"),
+            Self::Fixed => ("", b""),
         }
     }
 
@@ -240,7 +252,12 @@ struct LineMessage {
 /// Reads a workload with the llama.cpp driver's rules, so both engines refuse the same files.
 pub fn load_workload(path: &Path) -> Result<WorkloadFile> {
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let text = std::str::from_utf8(&bytes).with_context(|| path.display().to_string())?;
+    parse_workload(path, &bytes)
+}
+
+/// [`load_workload`] of a file's `bytes`; `path` names it.
+fn parse_workload(path: &Path, bytes: &[u8]) -> Result<WorkloadFile> {
+    let text = std::str::from_utf8(bytes).with_context(|| path.display().to_string())?;
     let mut convs = Vec::new();
     for (i, line) in text.lines().enumerate().filter(|(_, l)| !l.is_empty()) {
         let at = format!("{}:{}", path.display(), i + 1);
@@ -290,7 +307,7 @@ pub fn load_workload(path: &Path) -> Result<WorkloadFile> {
     ensure!(!convs.is_empty(), "{}: no conversations", path.display());
     Ok(WorkloadFile {
         name: file_name(path),
-        sha256: hex(&sha256(&bytes)),
+        sha256: hex(&sha256(bytes)),
         convs,
     })
 }
@@ -798,13 +815,13 @@ fn check(opts: &Options) -> Result<(Workload, Option<WorkloadFile>)> {
     if workload == Workload::Fixed {
         return Ok((workload, None));
     }
-    let path = opts.prompts.clone().unwrap_or_else(|| {
-        // The frozen files of the checkout this binary was built from, wherever it runs.
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../bench/prompts")
-            .join(workload.file())
-    });
-    let file = load_workload(&path)?;
+    let file = match &opts.prompts {
+        Some(path) => load_workload(path)?,
+        None => {
+            let (name, bytes) = workload.file();
+            parse_workload(Path::new(name), bytes)?
+        }
+    };
     if let Some((_, n)) = opts.slice {
         // More parts than conversations: a part would run nothing.
         ensure!(
@@ -2450,6 +2467,29 @@ mod tests {
             .capture_marker_samples = 2;
         assert!(stats.step_profile(0)["graph_captures"].is_null());
         assert!(RingStats::default().step_profile(0)["graph_captures"].is_null());
+    }
+
+    /// The binary carries bench/prompts, byte for byte: an installed one has no checkout to read.
+    #[test]
+    fn every_workload_runs_without_a_checkout() {
+        let prompts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/prompts");
+        for w in [
+            Workload::Chat,
+            Workload::Chats,
+            Workload::Agent,
+            Workload::Batch,
+            Workload::Longprompt,
+        ] {
+            let (name, bytes) = w.file();
+            assert!(
+                !bytes.contains(&b'\r'),
+                "{name}: a checkout changed its line ends"
+            );
+            let carried = parse_workload(Path::new(name), bytes).unwrap();
+            let file = load_workload(&prompts.join(name)).unwrap();
+            assert_eq!((&carried.name, &carried.sha256), (&file.name, &file.sha256));
+            assert_eq!(carried.convs.len(), file.convs.len());
+        }
     }
 
     #[test]

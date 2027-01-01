@@ -496,3 +496,27 @@ mod http {
         assert_ne!(token(tempfile::tempdir().unwrap().path()).unwrap(), first);
     }
 }
+
+/// On revision 2025-03-26, which this server agrees to, a client may send a batch: its requests are
+/// answered in one array, and what is no request has no answer in it.
+#[test]
+fn a_batch_is_answered_in_one_array() {
+    let (server, _data) = server(Settings::default());
+    let mut init = init();
+    init["params"]["protocolVersion"] = "2025-03-26".into();
+    let batch = json!([
+        {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        3,
+    ]);
+    let quiet = json!([{"jsonrpc": "2.0", "method": "notifications/initialized"}]);
+    let lines = session(server, &[init, batch, quiet, json!([])]);
+    assert_eq!(lines.len(), 3, "{lines:#?}");
+    assert_eq!(lines[0]["result"]["protocolVersion"], "2025-03-26");
+    let ids: Vec<&Value> = (lines[1].as_array().unwrap().iter())
+        .map(|m| &m["id"])
+        .collect();
+    assert_eq!(ids, [&json!(1), &json!(2), &Value::Null]);
+    assert_eq!(lines[2]["error"]["code"], -32600);
+}

@@ -5,6 +5,7 @@
 //! readers work alone, and no model step merges them.
 
 use std::{
+    collections::HashSet,
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -179,8 +180,8 @@ pub const MAX_FILE_BYTES: u64 = 64 << 20;
 /// The character between a PDF's pages in `text_of`'s text: pdftotext's, which every reader here gives.
 pub const PAGE_BREAK: char = '\u{c}';
 
-/// Files a folder gives: papers and plain text.
-const EXTENSIONS: [&str; 5] = ["pdf", "txt", "md", "tex", "text"];
+/// Files a folder gives: papers, Word documents and plain text.
+const EXTENSIONS: [&str; 6] = ["pdf", "docx", "txt", "md", "tex", "text"];
 
 /// Every reader's system prompt; the user's focus, when given, follows it.
 pub const READER_SYSTEM: &str = "You read one research paper, essay, article or other long \
@@ -217,7 +218,7 @@ impl Default for Papers {
 }
 
 /// A paper as a reader gets it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Paper {
     /// The file, as the user's folder names it, or the page's URL; a part of a lone long document
     /// has "(part 2 of 5)" after its name.
@@ -228,6 +229,19 @@ pub struct Paper {
     pub shown: String,
     /// The text was cut to the budget.
     pub cut: bool,
+    /// It is a part of a longer document, whose references went before it was split.
+    pub part: bool,
+}
+
+impl Paper {
+    /// The text a reader's extract is of: without its references, which a part no longer has (its
+    /// contents page may name them in its second half).
+    fn body(&self) -> &str {
+        match self.part {
+            true => &self.text,
+            false => without_references(&self.text),
+        }
+    }
 }
 
 /// One reader's work.
@@ -340,7 +354,8 @@ const PDFTOTEXT_LIMIT: Duration = Duration::from_secs(60);
 
 /// The text of `file`: a PDF through poppler's `pdftotext` when it is installed, else the
 /// built-in reader, then macOS's PDFKit, each page followed by a form feed as pdftotext gives
-/// it; any other file as UTF-8 (lossy). `stop` ends `pdftotext` and PDFKit.
+/// it; a Word document (`.docx`) as `docx_text` reads it; any other file as UTF-8 (lossy).
+/// `stop` ends `pdftotext`, PDFKit and the Word readers.
 pub fn text_of(file: &Path, stop: &AtomicBool) -> Result<String, String> {
     text_in(file, &bytes_of(file)?, stop)
 }
@@ -368,12 +383,119 @@ pub(crate) fn is_pdf(file: &Path, bytes: &[u8]) -> bool {
             .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
 }
 
+/// Whether `file` is a Word document, by its extension: one without it is read as text.
+pub(crate) fn is_docx(file: &Path) -> bool {
+    (file.extension().and_then(|e| e.to_str())).is_some_and(|e| e.eq_ignore_ascii_case("docx"))
+}
+
+/// The text of the Word document `file`: macOS's `textutil` reads it on a Mac; elsewhere, or
+/// when it fails or finds no text (to it, a damaged file is an empty one), the body's XML from the
+/// archive, through `unzip` or (Windows 10 and later, and macOS) `tar`, which Rust turns into
+/// lines (`docx_lines`). No page breaks: Word sets its pages when it lays a document out, and the
+/// file does not keep them.
+// ponytail: the body alone, no headers, footers, footnotes or comments; read those parts too
+// when a question about one misses
+fn docx_text(file: &Path, stop: &AtomicBool) -> Result<String, String> {
+    if cfg!(target_os = "macos") {
+        let mut cmd = Command::new("textutil");
+        cmd.args(["-convert", "txt", "-stdout"]).arg(file);
+        if let Ok(out) = output_until(cmd, PDFTOTEXT_LIMIT, stop)
+            && !out.trim_ascii().is_empty()
+        {
+            return Ok(String::from_utf8_lossy(&out).into_owned());
+        }
+    }
+    let mut unzip = Command::new("unzip");
+    crate::tool::no_window(&mut unzip)
+        .arg("-p")
+        .arg(file)
+        .arg("word/document.xml");
+    let mut tar = Command::new("tar");
+    crate::tool::no_window(&mut tar)
+        .arg("-xOf")
+        .arg(file)
+        .arg("word/document.xml");
+    let mut last = String::new();
+    for cmd in [unzip, tar] {
+        match output_until(cmd, PDFTOTEXT_LIMIT, stop) {
+            Ok(xml) if !xml.is_empty() => return Ok(docx_lines(&String::from_utf8_lossy(&xml))),
+            Ok(_) => last = "the file holds no Word document body".into(),
+            Err(e) => last = e,
+        }
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+    }
+    Err(format!(
+        "cannot read this Word document ({last}): save it as a PDF or a text file"
+    ))
+}
+
+/// The text of a Word document's body XML (`word/document.xml`): each paragraph on a line of
+/// its own, a table's row on one line with a tab between its cells, as `textutil` gives them.
+/// Only text runs count, so field codes and deleted text are left out.
+fn docx_lines(xml: &str) -> String {
+    let (mut out, mut rest, mut in_text, mut cells) = (String::new(), xml, false, 0usize);
+    while let Some(open) = rest.find('<') {
+        if in_text {
+            out.push_str(&crate::web::extract::decode(&rest[..open]));
+        }
+        let Some(close) = rest[open..].find('>') else {
+            break;
+        };
+        let tag = &rest[open + 1..open + close];
+        rest = &rest[open + close + 1..];
+        let name = tag
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .find(|n| !n.is_empty());
+        match (tag.starts_with('/'), name.unwrap_or("")) {
+            (false, "w:t") => in_text = !tag.ends_with('/'),
+            (true, "w:t") => in_text = false,
+            (false, "w:tab") => out.push('\t'),
+            (false, "w:br" | "w:cr") => out.push('\n'),
+            (false, "w:tc") => cells += 1,
+            (true, "w:tc") => {
+                cells = cells.saturating_sub(1);
+                // The space after the cell's last paragraph.
+                if out.ends_with(' ') {
+                    out.pop();
+                }
+                out.push('\t');
+            }
+            (true, "w:tr") => {
+                // The tab after the row's last cell.
+                out.pop();
+                out.push('\n');
+            }
+            (true, "w:p") => out.push(if cells > 0 { ' ' } else { '\n' }),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// `text_of` for `file`, whose bytes `bytes_of` read.
 // ponytail: the built-in reader runs in this thread and does not see `stop`; its input is at
 // most MAX_FILE_BYTES. Move it to a child process if a stop ever waits on it.
 pub(crate) fn text_in(file: &Path, bytes: &[u8], stop: &AtomicBool) -> Result<String, String> {
+    if is_docx(file) {
+        return docx_text(file, stop);
+    }
     if !is_pdf(file, bytes) {
-        return Ok(String::from_utf8_lossy(bytes).into_owned());
+        // Read as text, a Word file's zipped bytes went to the model as its words.
+        if bytes.starts_with(b"PK\x03\x04") {
+            return Err(
+                "it is a Word, Excel or other zipped file, which this app cannot read: \
+                        save it as a PDF or a text file"
+                    .into(),
+            );
+        }
+        let text = ask_docs::decoded(bytes);
+        // A stray one further in does not make a text file another kind, as `read_file` reads it.
+        return match text.chars().take(8000).any(|c| c == '\0') {
+            true => Err("it is not a text file".into()),
+            false => Ok(text),
+        };
     }
     let mut poppler = || {
         // Another pdftotext gives no reason worth showing: the built-in reader's error is.
@@ -472,8 +594,12 @@ fn pdfkit(_: &Path, _: &AtomicBool) -> Option<String> {
     None
 }
 
+/// The most of a failed child's standard error its error keeps, in bytes.
+const SAID_BYTES: usize = 300;
+
 /// `cmd`'s output, at most `MAX_FILE_BYTES`, when it exits with success within `limit`; past
-/// the limit, or once `stop` is set, it is killed and this is an error.
+/// the limit, or once `stop` is set, it is killed and this is an error. One that fails says why in
+/// the first words of its standard error, or the error would hold an exit code alone.
 pub fn output_until(
     mut cmd: Command,
     limit: Duration,
@@ -482,9 +608,17 @@ pub fn output_until(
     let mut child = (cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null()))
+        .stderr(Stdio::piped()))
     .spawn()
     .map_err(|e| e.to_string())?;
+    let mut err = child.stderr.take().expect("stderr is piped");
+    let said = thread::spawn(move || {
+        let mut start = Vec::new();
+        let _ = (&mut err).take(4096).read_to_end(&mut start);
+        // The rest is read too: a full pipe would stall the child, and a closed one end it.
+        let _ = std::io::copy(&mut err, &mut std::io::sink());
+        start
+    });
     let out = child.stdout.take().expect("stdout is piped");
     // Read on a thread of its own: a full pipe would stall the child while it is waited on.
     let reader = thread::spawn(move || {
@@ -511,10 +645,17 @@ pub fn output_until(
         let _ = child.wait();
     }
     let bytes = reader.join().map_err(|_| "its reader failed".to_owned())?;
-    match ended? {
-        status if status.success() => bytes.map_err(|e| e.to_string()),
-        status => Err(format!("it failed: {status}")),
+    let said = said.join().unwrap_or_default();
+    let status = ended?;
+    if status.success() {
+        return bytes.map_err(|e| e.to_string());
     }
+    let said = String::from_utf8_lossy(&said);
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    Err(match &said[..said.floor_char_boundary(SAID_BYTES)] {
+        "" => format!("it failed: {status}"),
+        why => format!("it failed: {status}: {why}"),
+    })
 }
 
 /// A PDF's text by the built-in reader, each page followed by a form feed as pdftotext gives it.
@@ -529,6 +670,7 @@ pub fn pdf_text(bytes: &[u8]) -> Result<String, String> {
         if doc.is_encrypted() && doc.encryption_state.is_none() {
             doc.decrypt("")?;
         }
+        list_widths(&mut doc);
         let mut out = String::new();
         for n in doc.get_pages().into_keys() {
             let mut page = String::new();
@@ -674,6 +816,61 @@ pub fn unmapped_fonts(bytes: &[u8]) -> Result<Vec<Vec<String>>, String> {
         .unwrap_or_else(|_| Err("the PDF's fonts could not be read".into()))
 }
 
+/// The most widths `list_widths` writes for a file: four fonts that hold every character code.
+const LISTED_WIDTHS: usize = 4 << 16;
+
+/// Writes the widths that `doc`'s fonts give a run of characters ("48 57 556": 48 to 57 are each
+/// 556 wide) as the list that says the same ("48 [556 556 ...]"). pdf-extract 0.12.1 passes over a
+/// run, so its characters had the font's default width. Where that is 0, a space came after each
+/// that ended a string: NVIDIA's 10-K read "up 1 14%" and "Ta b le o f C o n ten ts".
+// ponytail: goes when pdf-extract reads runs itself (`PdfCIDFont::new` in its lib.rs).
+fn list_widths(doc: &mut pdf_extract::Document) {
+    use pdf_extract::Object;
+    let mut left = LISTED_WIDTHS;
+    let fonts: Vec<_> = (doc.objects.iter())
+        .filter_map(|(&id, o)| Some((id, o.as_dict().ok()?.get(b"W").ok()?)))
+        .map(|(id, widths)| widths.as_reference().unwrap_or(id))
+        .collect();
+    for id in fonts {
+        let widths = match doc.objects.get_mut(&id) {
+            Some(Object::Dictionary(font)) => font.get_mut(b"W").ok(),
+            own => own,
+        };
+        if let Some(Object::Array(widths)) = widths
+            && let Some(listed) = listed(widths, &mut left)
+        {
+            *widths = listed;
+        }
+    }
+}
+
+/// `widths`, a font's, with each run as a list (`list_widths`); none when it is not such an array,
+/// or its runs hold more characters than `left`, which counts them off.
+fn listed(
+    mut widths: &[pdf_extract::Object],
+    left: &mut usize,
+) -> Option<Vec<pdf_extract::Object>> {
+    use pdf_extract::Object;
+    let mut out = Vec::new();
+    loop {
+        widths = match widths {
+            [] => return Some(out),
+            [first, list @ Object::Array(_), rest @ ..] => {
+                out.extend([first.clone(), list.clone()]);
+                rest
+            }
+            [first, last, width, rest @ ..] => {
+                let run = first.as_i64().ok()?..=last.as_i64().ok()?;
+                let long = usize::try_from(run.end().checked_sub(*run.start())?).ok()? + 1;
+                *left = left.checked_sub(long)?;
+                out.extend([first.clone(), Object::Array(vec![width.clone(); long])]);
+                rest
+            }
+            _ => return None,
+        };
+    }
+}
+
 /// `text` without its references: everything from the last line that is only a references
 /// heading, when that line is in the second half; a paper's appendix after it goes too.
 pub fn without_references(text: &str) -> &str {
@@ -682,7 +879,7 @@ pub fn without_references(text: &str) -> &str {
     for line in text.split_inclusive('\n') {
         let word = line
             .trim()
-            .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' ')
+            .trim_start_matches(|c: char| c.is_ascii_digit() || "#. ".contains(c))
             .trim_end_matches(':')
             .to_ascii_lowercase();
         if REFERENCES.contains(&word.as_str()) {
@@ -794,6 +991,16 @@ pub(crate) fn heading(line: &str) -> Option<String> {
     (numbered || SECTIONS.contains(&lower.as_str())).then_some(lower)
 }
 
+/// `line` without the marks of a Markdown heading: "Results" of "## Results", and "#1 pick" as it
+/// is. For `extract` alone: Folio's map, `blocks`' other caller, reads the marks as levels.
+fn unmarked(line: &str) -> &str {
+    let rest = line.trim_start().trim_start_matches('#');
+    match rest.starts_with(' ') {
+        true => rest,
+        false => line,
+    }
+}
+
 /// Whether a line starts a caption: "Table 2: ...", "Figure 3. ...", "Fig. 1 ...", "TABLE IV".
 fn caption(line: &str) -> bool {
     let lower = line.to_lowercase();
@@ -813,6 +1020,11 @@ fn caption(line: &str) -> bool {
 
 /// `text`'s blocks: paragraphs, each heading and each caption on its own, the appendix too.
 pub(crate) fn blocks(text: &str) -> Vec<Block<'_>> {
+    blocks_as(text, |line| line)
+}
+
+/// `blocks`, each line read as a heading as `shown` gives it.
+fn blocks_as(text: &str, shown: fn(&str) -> &str) -> Vec<Block<'_>> {
     let mut out: Vec<Block> = Vec::new();
     let mut section = String::new();
     let mut nth = 0;
@@ -860,7 +1072,7 @@ pub(crate) fn blocks(text: &str) -> Vec<Block<'_>> {
         let end = offset + line.len();
         if line.trim().is_empty() {
             close(text, &mut out, &mut open, offset, &section, &mut nth);
-        } else if let Some(name) = heading(line) {
+        } else if let Some(name) = heading(shown(line)) {
             close(text, &mut out, &mut open, offset, &section, &mut nth);
             headed = true;
             section = name;
@@ -898,10 +1110,13 @@ pub fn extract(text: &str, tokens: u32, focus: Option<&str>) -> (String, bool) {
     if text.len() <= budget {
         return (text.to_owned(), false);
     }
-    let mut blocks = blocks(text);
-    // An appendix holds proofs and extra tables; a summary stops before it.
+    let mut blocks = blocks_as(text, unmarked);
+    // An appendix holds proofs and extra tables; a summary stops before it. One in the first fifth
+    // is a line of the contents page. A long appendix starts before the middle.
     if let Some(at) = (blocks.iter()).position(|b| {
-        b.part == Part::Heading && matches!(b.section.as_str(), "appendix" | "appendices")
+        b.part == Part::Heading
+            && b.start >= text.len() / 5
+            && matches!(b.section.as_str(), "appendix" | "appendices")
     }) {
         blocks.truncate(at);
     }
@@ -1040,29 +1255,53 @@ pub fn read(
 
 /// `text` as a reader gets it, fitted to `tokens` for the user's `focus`.
 fn paper(file: PathBuf, text: String, tokens: u32, focus: Option<&str>) -> Paper {
-    let (shown, cut) = extract(without_references(&text), tokens, focus);
-    Paper {
+    let mut paper = Paper {
         file,
         text,
-        shown,
-        cut,
-    }
+        ..Paper::default()
+    };
+    (paper.shown, paper.cut) = extract(paper.body(), tokens, focus);
+    paper
 }
 
-/// `text` cut at paragraph ends into parts of about `tokens`, at most `max`: past that, the parts
-/// share the text out, and the last takes the rest, which its reader's extract then cuts.
+/// `text` cut into parts of about `tokens`, at most `max`: past that, the parts share the text out,
+/// and the last takes the rest, which its reader's extract then cuts. A part ends at a paragraph's
+/// end, or at a line's or a word's where the next paragraph is longer than a part (the text of
+/// many PDFs is one paragraph) or would leave this one less than half full (a title alone).
 pub fn parts(text: &str, tokens: u32, max: usize) -> Vec<&str> {
     let budget = (tokens as usize * TOKEN_BYTES).max(text.len().div_ceil(max.max(1)));
-    let (mut out, mut start, mut end) = (Vec::new(), 0, 0);
-    for p in text.split_inclusive("\n\n") {
-        if end > start && end + p.len() - start > budget && out.len() + 1 < max {
-            out.push(&text[start..end]);
-            start = end;
+    let mut starts = vec![0];
+    cut_parts(text, 0, &["\n\n", "\n", " "], budget, max, &mut starts);
+    let ends = starts.iter().skip(1).copied().chain([text.len()]);
+    (starts.iter().zip(ends))
+        .map(|(&start, end)| &text[start..end])
+        .collect()
+}
+
+/// Adds to `starts` where new parts start in `piece`, which is at byte `at` of the text: before
+/// the first of its pieces, as `marks` end them, that the part open there has no room for.
+fn cut_parts(
+    piece: &str,
+    mut at: usize,
+    marks: &[&str],
+    budget: usize,
+    max: usize,
+    starts: &mut Vec<usize>,
+) {
+    let Some((mark, finer)) = marks.split_first() else {
+        return;
+    };
+    for p in piece.split_inclusive(mark) {
+        let held = at - starts.last().copied().unwrap_or_default();
+        if held + p.len() > budget && starts.len() < max {
+            match finer.is_empty() || (p.len() <= budget && held >= budget / 2) {
+                true if held > 0 => starts.push(at),
+                true => {}
+                false => cut_parts(p, at, finer, budget, max, starts),
+            }
         }
-        end += p.len();
+        at += p.len();
     }
-    out.push(&text[start..]);
-    out
 }
 
 /// The URL of a paper `papers` names when it is a web link, which is fetched, not a file: an
@@ -1151,80 +1390,163 @@ pub fn arxiv(url: &str) -> Option<String> {
     (!id.is_empty()).then(|| id.to_owned())
 }
 
-/// The numbers `summary` gives, as written, that `text` does not have: each run of digits with
-/// its decimal point, at least two characters, with a point, or one digit before "%" or "x" (a
-/// result, where a lone digit is mostly a list's "1." or a "Table 3"); a number is found only
-/// whole, give or take trailing zeros: "93.4" in "93.40" and "93.4%", "95" in "95.0", never "95"
-/// in "950" or "193.4".
-pub fn unchecked(summary: &str, text: &str) -> Vec<String> {
-    let squash = |s: &str| s.replace([',', '\u{202f}', '\u{a0}'], "");
-    let text = squash(text);
-    let summary = squash(summary);
-    let mut out: Vec<String> = Vec::new();
-    for number in numbers(&summary) {
-        let found = text.match_indices(&number).any(|(i, _)| {
-            let before = text[..i].chars().next_back();
-            let after: String = (text[i + number.len()..].chars())
-                .take_while(|c| c.is_ascii_digit() || *c == '.')
-                .collect();
-            // A point that ends a sentence is not part of the number.
-            let after = after.strip_suffix('.').unwrap_or(&after);
-            let zeros = match number.contains('.') {
-                true => after.bytes().all(|b| b == b'0'),
-                false => {
-                    after.is_empty()
-                        || after
-                            .strip_prefix('.')
-                            .is_some_and(|z| z.bytes().all(|b| b == b'0'))
-                }
-            };
-            !before.is_some_and(|c| c.is_ascii_digit() || c == '.') && zeros
-        });
-        if !found && !out.contains(&number) {
-            out.push(number);
+/// A number as a text writes it: digits, with the commas and points between them.
+static NUMBER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[0-9]+(?:[.,][0-9]+)*").expect("a valid pattern"));
+
+/// Digits grouped by a plain space, "12 500", which two numbers side by side look like too.
+static SPACED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b[0-9]{1,3}(?: [0-9]{3})+\b").expect("a valid pattern"));
+
+/// Units written right after their number, "250ms": other letters there name a thing ("GPT4", "3B").
+const UNITS: [&str; 21] = [
+    "ms", "kg", "mg", "km", "cm", "mm", "gb", "mb", "kb", "tb", "hz", "khz", "mhz", "ghz", "kw",
+    "kwh", "mah", "mph", "lbs", "px", "fps",
+];
+
+/// `text` with each number in one piece: without the thin or no-break space or the apostrophe that
+/// groups its digits or stands before its "%", and with the zero a decimal point may lack (".038").
+fn joined(text: &str) -> String {
+    static GROUPS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"([0-9])(?:[\u{a0}\u{202f}\u{2009}]([0-9%])|['\u{2019}]([0-9]{3})\b)")
+            .expect("a valid pattern")
+    });
+    static POINT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(^|[^0-9A-Za-z.,)\]])\.([0-9])").expect("a valid pattern"));
+    let text = GROUPS.replace_all(text, "$1$2$3");
+    POINT.replace_all(&text, "${1}0.$2").into_owned()
+}
+
+/// What `run`, a match of `NUMBER`, may say, the likeliest first, each as the numbers it gives: a
+/// comma or point before each three digits groups them ("1,200", "1.234,56"), a comma before others
+/// is a decimal one ("3,5"), and other commas part a list ("10,50,100").
+fn readings(run: &str) -> Vec<Vec<String>> {
+    static FORMS: LazyLock<[Regex; 5]> = LazyLock::new(|| {
+        [
+            r"^[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?$",
+            r"^[0-9]{1,3}(?:\.[0-9]{3})+,[0-9]+$",
+            r"^[0-9]+,[0-9]+$",
+            // India's groups: "12,34,567".
+            r"^[0-9]{1,2}(?:,[0-9]{2})+,[0-9]{3}(?:\.[0-9]+)?$",
+            r"^[0-9]{1,3}(?:\.[0-9]{3})+$",
+        ]
+        .map(|p| Regex::new(p).expect("a valid pattern"))
+    });
+    let [grouped, european, decimal, indian, points] = &*FORMS;
+    let without = |c: char| vec![run.replace(c, "")];
+    let parts = |c: char| run.split(c).map(str::to_owned).collect::<Vec<_>>();
+    let mut out = Vec::new();
+    if grouped.is_match(run) {
+        out.push(without(','));
+    } else if european.is_match(run) {
+        out.push(vec![run.replace('.', "").replace(',', ".")]);
+    }
+    if decimal.is_match(run) {
+        out.push(vec![run.replace(',', ".")]);
+        if !grouped.is_match(run) {
+            out.push(parts(','));
+        }
+    } else if indian.is_match(run) {
+        out.extend([without(','), parts(',')]);
+    } else if out.is_empty() && run.contains(',') {
+        out.push(parts(','));
+    } else if !run.contains(',') {
+        out.push(vec![run.to_owned()]);
+        if points.is_match(run) {
+            out.push(without('.'));
+        }
+        // A date ("3.3.2027").
+        if run.matches('.').count() > 1 {
+            out.push(parts('.'));
         }
     }
     out
+}
+
+/// `number` as `Held` keeps it: "93.40" is "93.4".
+fn plain(number: &str) -> &str {
+    match number.matches('.').count() {
+        1 => number.trim_end_matches('0').trim_end_matches('.'),
+        _ => number,
+    }
+}
+
+/// The numbers of a text, in each way it may write them (`readings`), to look an answer's up in.
+pub(crate) struct Held(HashSet<String>);
+
+impl Held {
+    pub(crate) fn of(text: &str) -> Held {
+        let text = joined(text);
+        let runs = NUMBER.find_iter(&text).map(|m| m.as_str());
+        let mut held: HashSet<String> = (runs.flat_map(readings).flatten())
+            .map(|n| plain(&n).to_owned())
+            .collect();
+        held.extend((SPACED.find_iter(&text)).map(|m| m.as_str().replace(' ', "")));
+        Held(held)
+    }
+
+    /// Whether the text gives `number`, as [`unchecked`] writes it: whole, give or take trailing
+    /// zeros after the point.
+    pub(crate) fn has(&self, number: &str) -> bool {
+        self.0.contains(plain(number))
+    }
+}
+
+/// The numbers `summary` gives that `text` does not have (`missing`).
+pub fn unchecked(summary: &str, text: &str) -> Vec<String> {
+    missing(summary, &Held::of(text))
+}
+
+/// The numbers `summary` gives that `held` lacks, without the commas that group their digits: each
+/// of two characters or more, with a point, or one digit before "%" or "x" (a result, where a lone
+/// digit is mostly a list's "1." or a "Table 3"); a number is found only whole, give or take trailing
+/// zeros: "93.4" in "93.40" and "93.4%", "95" in "95.0", never "95" in "950" or "193.4". One that may
+/// be read in more than one way ("3,5") is held in any.
+pub(crate) fn missing(summary: &str, held: &Held) -> Vec<String> {
+    let summary = joined(summary);
+    let mut out: Vec<String> = Vec::new();
+    for m in NUMBER.find_iter(&summary) {
+        let before = summary[..m.start()].chars().next_back();
+        if before.is_some_and(|c| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let after = &summary[m.end()..];
+        let letters = after.len()
+            - after
+                .trim_start_matches(|c: char| c.is_ascii_alphanumeric())
+                .len();
+        let word = &after[..letters];
+        // "3x" and "2.5x" are results; "x" then a letter is a word.
+        let times = word == "x" || after.starts_with('\u{d7}');
+        // A number glued to letters ("GPT4", "3B") names a thing, not a result; a unit is none.
+        let unit = UNITS.iter().any(|u| word.eq_ignore_ascii_case(u));
+        if word.starts_with(|c: char| c.is_ascii_alphabetic()) && !times && !unit {
+            continue;
+        }
+        let result = times || after.starts_with('%');
+        let ways = readings(m.as_str());
+        if ways.iter().any(|way| way.iter().all(|n| held.has(n))) {
+            continue;
+        }
+        for n in &ways[0] {
+            if checkable(n, result) && !held.has(n) && !out.contains(n) {
+                out.push(n.clone());
+            }
+        }
+    }
+    out
+}
+
+/// `number`, one that `missing` found in `text`, as the text writes it ("1,500" for "1500").
+pub(crate) fn as_written<'a>(number: &str, text: &'a str) -> Option<&'a str> {
+    (NUMBER.find_iter(text).map(|m| m.as_str()))
+        .find(|run| (readings(run).iter().flatten()).any(|n| plain(n) == plain(number)))
 }
 
 /// Whether a summary's `number` is checked: two characters or more, or a `result` ("3x", "5%"); a
 /// lone digit is mostly a list's "1." or a "Table 3".
 pub(crate) fn checkable(number: &str, result: bool) -> bool {
     number.len() >= 2 || result
-}
-
-fn numbers(text: &str) -> Vec<String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if !bytes[i].is_ascii_digit() || (i > 0 && (bytes[i - 1].is_ascii_alphanumeric())) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-        }
-        let number = &text[start..i];
-        // "3x" and "2.5x" are results; "x" then a letter is a word.
-        let times = bytes.get(i) == Some(&b'x')
-            && !bytes.get(i + 1).is_some_and(u8::is_ascii_alphanumeric)
-            || text[i..].starts_with('\u{d7}');
-        // A digit run glued to letters ("GPT4", "3B") names a thing, not a result.
-        let glued = bytes.get(i).is_some_and(u8::is_ascii_alphabetic) && !times;
-        let result = times || bytes.get(i) == Some(&b'%');
-        if checkable(number, result) && !glued {
-            out.push(number.to_owned());
-        }
-    }
-    out
 }
 
 /// Cuts `paper` again when its extract, `real` tokens long, runs past `tokens`: the extract
@@ -1238,7 +1560,7 @@ pub fn refit(paper: &mut Paper, tokens: u32, real: u64, focus: Option<&str>) {
     // first budget by a smaller overshoot would cut longer than the pass before.
     let shown = (paper.shown.len() / TOKEN_BYTES) as u64;
     let scaled = shown * u64::from(tokens) / real;
-    let (shown, cut) = extract(without_references(&paper.text), scaled as u32, focus);
+    let (shown, cut) = extract(paper.body(), scaled as u32, focus);
     paper.shown = shown;
     paper.cut |= cut;
 }
@@ -1468,12 +1790,15 @@ impl Papers {
         // (the demo's time); share the parts out when a summary of several misses a long one's
         // middle
         let parted = match &papers[..] {
-            [Ok(p)] => Some(parts(without_references(&p.text), tokens, MAX_PAPERS))
-                .filter(|parts| parts.len() > 1)
-                .map(|parts| {
-                    let n = parts.len();
-                    // Every part's reader sees the document's title first, as the first part's does.
-                    let title = p.text.lines().next().filter(|l| l.starts_with("# "));
+            [Ok(p)] if p.cut => {
+                // Every part's reader sees the document's title first, as the first part's does.
+                let title = p.text.lines().next().filter(|l| l.starts_with("# "));
+                // Which takes its room of each part's.
+                let titled = title.map_or(0, |t| (t.len() + 2).div_ceil(TOKEN_BYTES));
+                let room = (tokens as usize).saturating_sub(titled) as u32;
+                let parts = parts(p.body(), room, MAX_PAPERS);
+                let n = parts.len();
+                (n > 1).then(|| {
                     (1..)
                         .zip(parts)
                         .map(|(i, text)| {
@@ -1482,10 +1807,18 @@ impl Papers {
                                 Some(title) if i > 1 => format!("{title}\n\n{text}"),
                                 _ => text.into(),
                             };
-                            paper(p.file.with_file_name(named), text, tokens, focus)
+                            let (shown, cut) = extract(&text, tokens, focus);
+                            Paper {
+                                file: p.file.with_file_name(named),
+                                text,
+                                shown,
+                                cut,
+                                part: true,
+                            }
                         })
                         .collect::<Vec<_>>()
-                }),
+                })
+            }
             _ => None,
         };
         if let Some(parted) = &parted {
@@ -1999,6 +2332,113 @@ fn add(data: &Path, chat: &str, read: &Added, stop: &AtomicBool) -> Result<Doc, 
 #[cfg(test)]
 mod tests {
 
+    /// Paragraphs are lines, a table's row is one line with its cells apart, entities read as
+    /// their characters, and a field's code and deleted words are left out.
+    #[test]
+    fn a_word_documents_body_reads_as_lines() {
+        let xml = concat!(
+            r#"<?xml version="1.0"?><w:document><w:body>"#,
+            r#"<w:p><w:pPr><w:tabs/></w:pPr><w:r><w:t>Rent</w:t></w:r><w:r><w:tab/>"#,
+            r#"<w:t xml:space="preserve"> $1,850 &amp; "fees" &#x2014; due</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:instrText> PAGE </w:instrText><w:delText>old</w:delText>"#,
+            r#"<w:t>Kept</w:t><w:br/><w:t>after a break</w:t></w:r></w:p>"#,
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Fee</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>$75</w:t></w:r></w:p><w:p><w:r><w:t>late</w:t></w:r></w:p>"#,
+            r#"</w:tc></w:tr></w:tbl><w:p><w:r><w:t>Last &lt;line&gt;</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        assert_eq!(
+            super::docx_lines(xml),
+            "Rent\t $1,850 & \"fees\" \u{2014} due\nKept\nafter a break\nFee\t$75 late\nLast <line>\n"
+        );
+    }
+
+    /// A body of bare "&" signs, which no Word file has but a made one may, takes time by its
+    /// length, not by its square (minutes for this one).
+    #[test]
+    fn a_word_body_of_ampersands_reads_in_linear_time() {
+        let xml = format!("<w:p><w:t>{};</w:t></w:p>", "&".repeat(2_000_000));
+        let start = std::time::Instant::now();
+        assert_eq!(super::docx_lines(&xml).len(), 2_000_002);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    /// The PDF file of `objects`, numbered from 1, whose first is its catalog.
+    fn file(objects: &[String]) -> Vec<u8> {
+        let mut file = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objects.iter().enumerate() {
+            offsets.push(file.len());
+            file.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).bytes());
+        }
+        let (xref, size) = (file.len(), objects.len() + 1);
+        file.extend(format!("xref\n0 {size}\n0000000000 65535 f \n").bytes());
+        for o in offsets {
+            file.extend(format!("{o:010} 00000 n \n").bytes());
+        }
+        file.extend(
+            format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").bytes(),
+        );
+        file
+    }
+
+    /// As NVIDIA's 10-K does it: a font whose default width is 0 gives its digits' and letters'
+    /// widths as runs, and each string has its place. It read "up 1 14%" with pdf-extract alone.
+    #[test]
+    fn letters_whose_widths_are_a_run_get_no_space_between_them() {
+        let hex = |text: &str| -> String { text.bytes().map(|b| format!("{b:04x}")).collect() };
+        let shown = |text: &str, wide: f64| format!("<{}> Tj {wide} 0 Td", hex(text));
+        // At size 10: a digit is 5.56 wide, a letter 5, a space 2.78, "%" 8.89.
+        let stream = [
+            "BT /F1 10 Tf 72 720 Td".to_owned(),
+            shown("up 1", 18.34),
+            shown("14% ", 22.79),
+            shown("to", 10.0),
+            shown("tal", 17.78),
+            shown("sales", 25.0),
+            "ET".to_owned(),
+        ]
+        .join(" ");
+        let to_unicode = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+             1 begincodespacerange <0000> <ffff> endcodespacerange \
+             1 beginbfrange <0020> <007e> <0020> endbfrange endcmap end end";
+        let stream_of = |s: &str| format!("<< /Length {} >>\nstream\n{s}\nendstream", s.len());
+        let pdf = |widths: &str, rest: &[String]| {
+            let mut objects = vec![
+                "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+                 /Resources << /Font << /F1 5 0 R >> >> >>"
+                    .to_owned(),
+                stream_of(&stream),
+                "<< /Type /Font /Subtype /Type0 /BaseFont /ArialMT /Encoding /Identity-H \
+                 /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>"
+                    .to_owned(),
+                format!(
+                    "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ArialMT /DW 0 /W {widths} \
+                     /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> \
+                     /FontDescriptor 8 0 R >>"
+                ),
+                stream_of(to_unicode),
+                "<< /Type /FontDescriptor /FontName /ArialMT /Flags 4 >>".to_owned(),
+            ];
+            objects.extend_from_slice(rest);
+            pdf_text(&file(&objects)).unwrap()
+        };
+        let runs = "[32 [278] 37 37 889 48 57 556 97 122 500]";
+        let read = pdf(runs, &[]);
+        assert!(read.contains("up 114% total sales"), "{read:?}");
+        // The widths may be an object of their own.
+        assert_eq!(pdf("9 0 R", &[runs.to_owned()]), read);
+        // Runs that name far more letters than a font has stay as they are, and the text reads.
+        let many = format!("[{}]", "0 65535 500 ".repeat(5));
+        assert!(pdf(&many, &[]).contains("sales"));
+    }
+
     /// An AES-256 (R6) file with an empty user password, as manuals ship: the load decrypts it,
     /// and its text reads once, not decrypted twice into an error.
     #[test]
@@ -2019,20 +2459,7 @@ mod tests {
                 stream.len()
             ),
         ];
-        let mut plain = b"%PDF-1.7\n".to_vec();
-        let mut offsets = Vec::new();
-        for (i, o) in objects.iter().enumerate() {
-            offsets.push(plain.len());
-            plain.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).bytes());
-        }
-        let xref = plain.len();
-        plain.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
-        for o in offsets {
-            plain.extend(format!("{o:010} 00000 n \n").bytes());
-        }
-        plain.extend(
-            format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").bytes(),
-        );
+        let plain = file(&objects);
         let mut doc = Document::load_mem(&plain).unwrap();
         let filter: Arc<dyn CryptFilter> = Arc::new(Aes256CryptFilter);
         let state = EncryptionState::try_from(EncryptionVersion::V5 {

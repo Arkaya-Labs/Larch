@@ -42,6 +42,12 @@ def valid_version(value):
     return all(int(v) <= 2**64 - 1 for v in core.split(".")) and not any(p.isdigit() and len(p) > 1 and p.startswith("0") for p in pre.split("."))
 
 
+def version_order(value):
+    """Sort key of a valid_version() string in semver order: a prerelease comes before its release."""
+    core, _, pre = value.partition("-")
+    return [int(v) for v in core.split(".")], not pre, [(not p.isdigit(), int(p) if p.isdigit() else p) for p in pre.split(".")]
+
+
 def run(*args, **kwargs):
     """Treat a native tool failure as a release failure."""
     return subprocess.run([str(a) for a in args], check=True, **kwargs)
@@ -411,7 +417,7 @@ def api(path, token, body=None, method=None):
     def call():
         with request("https://api.github.com/repos/" + REPO + "/" + path, token=token, data=json.dumps(body).encode() if body is not None else None, method=method) as response:
             return json.load(response) if response.status != 204 else None
-    # ponytail: only reads retry (a retried POST or DELETE can repeat a write); retry writes too if a stage step dies on a 5xx.
+    # ponytail: only reads retry here (a retried POST or DELETE can repeat a write); upload() has its own safe retry.
     return retried(call) if body is None and method is None else call()
 
 
@@ -426,25 +432,148 @@ def release_by_tag(tag, token):
         page += 1
 
 
+# The workflows a push to dev runs, which test a release's commit: release.yml repeats only part of their tests.
+DEV_CI = ("ci.yml", "macos.yml", "backend-builds.yml")
+# A push to dev that changes only these runs no macos.yml or backend-builds.yml: their paths-ignore lists.
+DOCS_ONLY = re.compile(r"[^/]+\.md|docs/.*|LICENSE|NOTICE|\.github/(ISSUE_TEMPLATE/.*|PULL_REQUEST_TEMPLATE\.md)")
+
+
+class Pending(ValueError):
+    """A dev CI run of the tagged commit has not finished yet."""
+
+
+class NoRun(ValueError):
+    """No dev CI run vouches for the tagged commit; one of a push just made may not be listed yet."""
+
+
+def on_dev(version, token):
+    """The tag's commit, refused unless it is on dev: only a commit there was reviewed and ran dev's CI."""
+    sha = api("commits/v" + version, token)["sha"]
+    if api(f"compare/{sha}...dev", token)["status"] not in ("ahead", "identical"):
+        raise ValueError(f"v{version} ({sha[:12]}) is not on dev: merge it there and tag a commit of dev")
+    return sha
+
+
+def docs_only(diff):
+    """Whether a compare answer moves forward and changes only docs; GitHub lists at most 300 files."""
+    files = diff.get("files", [])
+    return diff["status"] in ("ahead", "identical") and len(files) < 300 and all(
+        DOCS_ONLY.fullmatch(f["filename"]) and DOCS_ONLY.fullmatch(f.get("previous_filename", f["filename"])) for f in files)
+
+
+def dev_ci(version, token, stage="draft"):
+    """Refuse a tag whose commit is not on dev or whose push to dev did not pass every DEV_CI workflow.
+
+    A workflow that a docs-only push skipped needs a green run on an earlier dev commit since which only
+    docs changed. Returns one line per workflow naming the run that vouches for it. A run that ended badly
+    is reported before one that is missing, and that before one still going; `stage` is where the message
+    says to resume the release."""
+    sha = on_dev(version, token)
+    resume = f"then resume with: gh workflow run release.yml -f tag=v{version} -f from={stage}"
+    lines, missing, pending = [], None, None
+
+    def going(workflow, run):
+        return Pending(f"{workflow} is still running on {run['head_sha'][:12]}, {run['html_url']}: wait until it is green, {resume}")
+
+    for workflow in DEV_CI:
+        path = f"actions/workflows/{workflow}/runs?branch=dev&event=push"
+        runs = api(f"{path}&head_sha={sha}&per_page=20", token)["workflow_runs"]
+        if runs:
+            run = max(runs, key=lambda found: found["run_number"])
+            if run["status"] != "completed":
+                pending = pending or going(workflow, run)
+                continue
+            if run["conclusion"] != "success":
+                # Later pushes to dev cancel a run that still waits for its turn: it has no failed job.
+                again = f"gh run rerun {run['id']}" + ("" if run["conclusion"] == "cancelled" else " --failed")
+                raise ValueError(f"{workflow} ended as {run['conclusion']} on {sha[:12]}, {run['html_url']}: fix dev and tag a new commit, "
+                                 f"or if the commit was not at fault, run '{again}' until it is green, {resume}")
+            lines.append(f"{workflow}: {run['html_url']}")
+            continue
+        for run in api(f"{path}&status=success&per_page=30", token)["workflow_runs"]:
+            if docs_only(api(f"compare/{run['head_sha']}...{sha}", token)):
+                lines.append(f"{workflow}: {run['html_url']} (only docs changed since {run['head_sha'][:12]})")
+                break
+        else:
+            # The commit before a docs-only one may have been pushed just before it.
+            for run in api(f"{path}&per_page=30", token)["workflow_runs"]:
+                if run["status"] != "completed" and docs_only(api(f"compare/{run['head_sha']}...{sha}", token)):
+                    pending = pending or going(workflow, run)
+                    break
+            else:
+                missing = missing or NoRun(f"{workflow} has no green run of a push to dev for {sha[:12]}: wait for it or fix dev, {resume}")
+    if missing or pending:
+        raise missing or pending
+    return lines
+
+
+def dev_ci_so_far(version, token, stage):
+    """dev_ci() before the builds: a run that ended badly stops the release here, not in its last job hours
+    later. That job waits for the runs still going, which this returns a line about."""
+    try:
+        return "\n".join(dev_ci(version, token, stage))
+    except (Pending, NoRun) as unknown:
+        return str(unknown).partition(": wait")[0] + "; the draft job checks it again"
+
+
+def wait_dev_ci(version, token, minutes):
+    """dev_ci(), waiting up to `minutes` for runs still going: a tag pushed right after its merge gets
+    here before the slowest dev build is done."""
+    deadline = time.monotonic() + minutes * 60
+    while True:
+        try:
+            return dev_ci(version, token)
+        except Pending as pending:
+            if time.monotonic() >= deadline:
+                raise
+            print(str(pending).partition(": wait")[0] + "; checking again in 2 minutes", flush=True)
+            time.sleep(120)
+
+
 def upload(release, path, token):
-    """Replace one draft asset while streaming its bytes."""
+    """Replace one draft asset while streaming its bytes. A failed try is repeated from the release's
+    current assets: it may have deleted the old file already, or left a half-uploaded one in its place."""
     import urllib.parse
-    for asset in release.get("assets", []):
-        if asset["name"] == path.name:
-            api("releases/assets/" + str(asset["id"]), token, method="DELETE")
     url = release["upload_url"].split("{")[0] + "?name=" + urllib.parse.quote(path.name, safe="")
-    with path.open("rb") as stream, request(url, token=token, data=stream, size=path.stat().st_size, method="POST", content_type="application/octet-stream") as response:
-        return json.load(response)
+    assets = release.get("assets", [])
+    for wait in (5, 20, 60, None):
+        try:
+            if assets is None:
+                assets = api("releases/" + str(release["id"]), token)["assets"]
+            for asset in assets:
+                if asset["name"] == path.name:
+                    try:
+                        api("releases/assets/" + str(asset["id"]), token, method="DELETE")
+                    except urllib.error.HTTPError as error:
+                        if error.code != 404:  # 404: already gone
+                            raise
+            with path.open("rb") as stream, request(url, token=token, data=stream, size=path.stat().st_size, method="POST", content_type="application/octet-stream") as response:
+                return json.load(response)
+        except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError) as error:
+            # 422: an asset of this name exists, such as the half-uploaded one of a lost connection.
+            if wait is None or isinstance(error, urllib.error.HTTPError) and error.code < 500 and error.code != 422:
+                raise
+            assets = None
+            time.sleep(wait)
+
+
+def fetch(url, path, size=None, **kwargs):
+    """Download one whole file, retrying as retried() does; without a known `size` the server's Content-Length counts."""
+    def call():
+        with request(url, **kwargs) as response, path.open("wb") as out:
+            length = size if size is not None else int(response.headers["Content-Length"] or -1)
+            shutil.copyfileobj(response, out)
+        # A connection closed early ends the copy without an error, so the size decides.
+        if length not in (-1, path.stat().st_size):
+            raise ConnectionError(f"download of {path.name} ended at {path.stat().st_size} of {length} bytes")
+    retried(call)
 
 
 def download(asset, path, token):
     """Download only repository assets without forwarding credentials."""
     if not re.fullmatch(r"https://api\.github\.com/repos/" + re.escape(REPO) + r"/releases/assets/[0-9]+", asset["url"]):
         raise ValueError("asset URL is outside the release repository")
-    def call():
-        with request(asset["url"], token=token, accept="application/octet-stream") as response, path.open("wb") as out:
-            shutil.copyfileobj(response, out)
-    retried(call)
+    fetch(asset["url"], path, asset["size"], token=token, accept="application/octet-stream")
 
 
 def open_draft(version, token, fresh=False):
@@ -504,8 +633,10 @@ def extract_package(path, dest):
 
 def redist(components, target, prefix):
     """Verify each pinned NVIDIA archive before unpacking it."""
-    with request(f"{CUDA}/redistrib_{CUDA_VERSION}.json") as response:
-        upstream = json.load(response)
+    def index():
+        with request(f"{CUDA}/redistrib_{CUDA_VERSION}.json") as response:
+            return json.load(response)
+    upstream = retried(index)
     prefix.mkdir(parents=True, exist_ok=True)
     provenance = []
     windows = "windows" in target
@@ -515,8 +646,7 @@ def redist(components, target, prefix):
             item = upstream[component][platform]
             url = CUDA + "/" + item["relative_path"]
             download = Path(temp) / Path(item["relative_path"]).name
-            with request(url) as response, download.open("wb") as out:
-                shutil.copyfileobj(response, out)
+            fetch(url, download)
             if sha(download) != item["sha256"]:
                 raise ValueError("NVIDIA redistributable SHA-256 mismatch")
             if windows:
@@ -724,7 +854,7 @@ def assemble(args):
             # larch-setup refuses an unpinned revision at download time; refuse it here, before signing.
             if not re.fullmatch(r"[0-9a-f]{40}", model["revision"]) or model["display"] in ("", alias):
                 raise ValueError(f"catalog model {alias} needs a pinned revision and a display name")
-            manifest["models"].append({k:model[k] for k in ("display", "repo", "file", "revision", "sha256", "size", "min_mem_gb")} | {"license_url":model["license_url"].format(repo=model["repo"], revision=model["revision"])})
+            manifest["models"].append({k:model[k] for k in ("display", "repo", "file", "revision", "sha256", "size", "min_mem_gb", "gpu_gb")} | {"license_url":model["license_url"].format(repo=model["repo"], revision=model["revision"])})
     if args.audit:
         manifest["features"], packages = audit(args, manifest)
         if args.report:
@@ -764,12 +894,14 @@ def assemble(args):
                 for name in names:
                     if target + "-" + flavour not in manifest["runtimes"].get(name, {}):
                         raise ValueError("missing declared runtime flavour")
-            raw = args.archives / ("larch-setup-" + target + (".exe" if "windows" in target else ""))
-            if not raw.is_file():
-                raise ValueError("missing bootstrap executable")
-            binary_name = "larch-setup" + (".exe" if "windows" in target else "")
-            if (binary_name, sha(raw), raw.stat().st_size) not in manifest["components"]["setup"][target + "-cpu"]["files"]:
-                raise ValueError("bootstrap executable differs from audited setup package")
+            suffix = ".exe" if "windows" in target else ""
+            # The Mac's window ships as a disk image, which only a Mac can open: release-sign compares it.
+            for binary, label in [("larch-setup", "bootstrap executable")] + ([] if "apple" in target else [("larch-installer", "installer window")]):
+                raw = args.archives / (binary + "-" + target + suffix)
+                if not raw.is_file():
+                    raise ValueError("missing " + label)
+                if (binary + suffix, sha(raw), raw.stat().st_size) not in manifest["components"]["setup"][target + "-cpu"]["files"]:
+                    raise ValueError(label + " differs from audited setup package")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     encoded = json.dumps(manifest, indent=2) + "\n"
     if len(encoded.encode()) > 8 * 1024 * 1024:
@@ -808,6 +940,9 @@ def main():
     parser.add_argument("--open-draft", action="store_true")
     parser.add_argument("--stage", type=Path, nargs="+")
     parser.add_argument("--unstage", action="store_true")
+    parser.add_argument("--on-dev", action="store_true", help="refuse a tag whose commit is not on dev, or already failed dev's CI")
+    parser.add_argument("--from", dest="stage", default="build", help="with --on-dev: the stage this release run starts from")
+    parser.add_argument("--dev-ci", type=int, metavar="MINUTES", help="refuse a tag whose commit did not pass dev's CI, waiting this long for runs still going")
     args = parser.parse_args()
     if not valid_version(args.version) or not re.fullmatch(r"[A-Za-z0-9_-]+", args.channel):
         parser.error("invalid version or channel")
@@ -819,6 +954,10 @@ def main():
         build(args)
     elif args.runtimes:
         runtimes(args)
+    elif args.on_dev:
+        print(dev_ci_so_far(args.version, os.environ["RELEASES_WRITE"], args.stage))
+    elif args.dev_ci is not None:
+        print("\n".join(wait_dev_ci(args.version, os.environ["RELEASES_WRITE"], args.dev_ci)))
     elif args.open_draft:
         open_draft(args.version, os.environ["RELEASES_WRITE"], fresh=True)
     elif args.stage:

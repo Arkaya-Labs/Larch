@@ -6,7 +6,7 @@ use std::{
     panic,
     sync::{
         Arc, Mutex, PoisonError, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     time::{Duration, Instant},
@@ -43,26 +43,39 @@ pub enum HelperState {
 }
 
 thread_local! {
-    /// Where this thread's workers say how their helpers stand, and the id their next run's
-    /// first helper takes: set on a chat's skill thread (`telling`), so a skill names its helpers
-    /// without a sender through every call between.
-    static HELPERS: std::cell::RefCell<Option<(mpsc::Sender<Helper>, usize)>> =
+    /// Where this thread's workers say how their helpers stand, and the turn's next free helper
+    /// id: set on a chat's skill thread (`telling`), so a skill names its helpers without a
+    /// sender through every call between.
+    static HELPERS: std::cell::RefCell<Option<(mpsc::Sender<Helper>, Arc<AtomicUsize>)>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// `f`, with the workers it runs on this thread telling `to` how their helpers stand, numbered
-/// from `from` (the helpers the turn already has), so each id names one helper of the turn.
-pub fn telling<T>(to: mpsc::Sender<Helper>, from: usize, f: impl FnOnce() -> T) -> T {
-    HELPERS.with(|h| *h.borrow_mut() = Some((to, from)));
+/// from `next` on (at first the count of helpers the turn already has). The turn's skills that
+/// run at once share one `next`, so each id names one helper of the turn.
+pub fn telling<T>(to: mpsc::Sender<Helper>, next: Arc<AtomicUsize>, f: impl FnOnce() -> T) -> T {
+    HELPERS.with(|h| *h.borrow_mut() = Some((to, next)));
     let out = f();
     HELPERS.with(|h| *h.borrow_mut() = None);
     out
 }
 
-/// Tells this thread's listener, if any, that the helpers `ids` of `tasks` are at `state`.
-fn tell(tasks: &[String], ids: std::ops::Range<usize>, state: impl Fn(usize) -> HelperState) {
+/// Takes the ids of the next `n` helpers this thread's workers run; returns the first.
+fn number(n: usize) -> usize {
+    HELPERS
+        .with(|h| (h.borrow().as_ref()).map_or(0, |(_, next)| next.fetch_add(n, Ordering::Relaxed)))
+}
+
+/// Tells this thread's listener, if any, that the helpers `ids` of `tasks`, whose first has the
+/// id `from`, are at `state`.
+fn tell(
+    from: usize,
+    tasks: &[String],
+    ids: std::ops::Range<usize>,
+    state: impl Fn(usize) -> HelperState,
+) {
     HELPERS.with(|h| {
-        let Some((to, from)) = &*h.borrow() else {
+        let Some((to, _)) = &*h.borrow() else {
             return;
         };
         for id in ids.filter(|&id| id < tasks.len()) {
@@ -259,7 +272,8 @@ impl Workers {
         mut live: impl FnMut(usize, &TextEvent),
         stop: &AtomicBool,
     ) -> Vec<(Vec<Answer>, Option<EngineError>)> {
-        tell(tasks, 0..prompts.len(), |_| HelperState::Queued);
+        let from = number(tasks.len());
+        tell(from, tasks, 0..prompts.len(), |_| HelperState::Queued);
         let seats = SeatAdmission::of(larch);
         let most = self.group(larch, p.class);
         let blocks = first_blocks(larch, system, prompts, p);
@@ -281,8 +295,8 @@ impl Workers {
         let mut answers: Vec<(Vec<Answer>, Option<EngineError>)> =
             Vec::with_capacity(prompts.len());
         // Each prompt of a group, done once its answers are in: failed when it has none.
-        let ended = |answers: &[(Vec<Answer>, Option<EngineError>)], from: usize| {
-            tell(tasks, from..answers.len(), |id| {
+        let ended = |answers: &[(Vec<Answer>, Option<EngineError>)], done: usize| {
+            tell(from, tasks, done..answers.len(), |id| {
                 match answers[id].0.is_empty() {
                     true => HelperState::Failed,
                     false => HelperState::Done,
@@ -321,7 +335,9 @@ impl Workers {
                     continue;
                 }
             };
-            tell(tasks, done..done + chunk.len(), |_| HelperState::Working);
+            tell(from, tasks, done..done + chunk.len(), |_| {
+                HelperState::Working
+            });
             let streams: Vec<_> = (sessions.iter_mut().zip(chunk).zip(held))
                 .map(|((session, prompt), seat)| {
                     let sent = seat.hold(session.send(prompt, p.clone()));
@@ -377,12 +393,6 @@ impl Workers {
             }));
             ended(&answers, done);
         }
-        // The next run on this thread (a second skill call's, a later stage's) numbers after these.
-        HELPERS.with(|h| {
-            if let Some((_, from)) = &mut *h.borrow_mut() {
-                *from += tasks.len();
-            }
-        });
         answers
     }
 }
