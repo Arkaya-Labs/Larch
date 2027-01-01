@@ -172,6 +172,9 @@ pub struct Outcome {
     pub skipped: Vec<(String, String)>,
     /// Whether the run was stopped before every paper was read.
     pub stopped: bool,
+    /// The papers whose lists may lack rows the paper has (`run::ROWS_MAY_BE_MISSING`): the
+    /// token limit cut them.
+    pub short: Vec<String>,
     /// The report, as report.md has it.
     pub markdown: String,
 }
@@ -587,12 +590,17 @@ impl Review {
             write(&out, (question, &section), &done, &skipped)?;
         }
         let markdown = write(&out, (question, &section), &done, &skipped)?;
+        let short = (done.iter())
+            .filter(|x| (x.error.as_deref()).is_some_and(|e| e.contains(run::ROWS_MAY_BE_MISSING)))
+            .map(|x| x.paper.clone())
+            .collect();
         Ok(Outcome {
             out,
             papers: done.len(),
             resumed,
             skipped,
             stopped,
+            short,
             markdown,
         })
     }
@@ -788,6 +796,15 @@ fn summary(o: &Outcome) -> String {
         out.push_str(&format!(
             "\n\n{} papers could not be read; the report lists why.",
             o.skipped.len()
+        ));
+    }
+    if !o.short.is_empty() {
+        out.push_str(&format!(
+            "\n\nRows may be missing from {} of the papers, because the token limit cut their \
+             lists: {}. The report says under each paper where its list stops; look in the paper \
+             for the rows after it.",
+            o.short.len(),
+            o.short.join(", ")
         ));
     }
     if o.stopped {
@@ -1278,6 +1295,7 @@ mod tests {
             resumed: 1,
             skipped: vec![("bad.pdf".into(), "no text".into())],
             stopped: true,
+            short: vec!["long.pdf".into()],
             markdown: "# Meta-analysis: q\n\n3 papers, 9 rows.\n\nPooled log response ratio ...\n\n## a.pdf\n".into(),
         };
         let s = summary(&o);
@@ -1291,6 +1309,13 @@ mod tests {
             "{s}"
         );
         assert!(s.contains("1 papers could not be read"), "{s}");
+        assert!(
+            s.contains(
+                "Rows may be missing from 1 of the papers, because the token limit cut \
+                        their lists: long.pdf."
+            ),
+            "{s}"
+        );
         assert!(s.contains("Ask again to go on"), "{s}");
         assert!(s.contains("/papers/meta-analysis/rows.csv"), "{s}");
         // On a report as report::markdown writes it, the chat gets the pooled line and its

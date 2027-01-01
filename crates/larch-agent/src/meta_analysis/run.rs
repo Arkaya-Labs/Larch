@@ -1080,6 +1080,28 @@ fn join(rows: &mut Vec<Row>, rest: Vec<Row>) {
     rows.extend(new);
 }
 
+/// What a paper's note starts with when its list may lack rows the paper has, because the token
+/// limit cut it or its rest could not be read whole. The report gives the note under the paper,
+/// and the chat's answer names the paper, so a person knows to look for the rest.
+pub const ROWS_MAY_BE_MISSING: &str = "rows may be missing";
+
+/// The note for a list that `why` left short, whose rows are `rows`: where it stops, by the last
+/// row's labels, as the report numbers rows after pairing, not as the reading did.
+fn short_list(rows: &[Row], why: &str) -> String {
+    let last = match rows.last() {
+        None => "none".to_owned(),
+        Some(r) => {
+            let place = [&r.site, &r.year, &r.time_point].into_iter().flatten();
+            let place: String = place.map(|p| format!(", {p}")).collect();
+            format!("{} vs {}, {}{place}", r.treatment, r.control, r.outcome)
+        }
+    };
+    format!(
+        "{ROWS_MAY_BE_MISSING}: {why}. The last whole row it holds is {last}; look in the paper for \
+         the rows after it"
+    )
+}
+
 /// What the run made of one paper.
 #[derive(Clone, Debug, Serialize)]
 pub struct Extracted {
@@ -1286,12 +1308,13 @@ pub fn judged(
     // A cut list and its rest are one answer: the turn after it was no feedback on checks.
     if let Some(mut rows) = answers.first().and_then(whole_rows) {
         let sent = answers.get(1).map(|_| continue_for(&rows));
+        let cut_too = "the list was cut off at the token limit, and the rest of the list was cut \
+                       off at the token limit too";
         let error = match answers.get(1) {
-            None => Some(
-                error.map_or("the list was cut off at the token limit".into(), |e| {
-                    e.to_string()
-                }),
-            ),
+            None => {
+                let note = short_list(&rows, "the list was cut off at the token limit");
+                Some(error.map_or(note.clone(), |e| format!("{note}; {e}")))
+            }
             Some(a) => match (rows_of(a), whole_rows(a)) {
                 (Ok(rest), _) => {
                     join(&mut rows, rest);
@@ -1299,22 +1322,24 @@ pub fn judged(
                 }
                 (Err(_), Some(rest)) => {
                     join(&mut rows, rest);
-                    Some("the rest of the list was cut off at the token limit too".into())
+                    Some(short_list(&rows, cut_too))
                 }
                 (Err(e), None) => match bare_rows(a) {
                     Some((rest, all)) => {
                         join(&mut rows, rest);
                         match (a.finish, all) {
-                            (Finish::Length, _) => Some(
-                                "the rest of the list was cut off at the token limit too".into(),
-                            ),
+                            (Finish::Length, _) => Some(short_list(&rows, cut_too)),
                             (_, true) => error.map(|e| e.to_string()),
-                            (_, false) => Some(format!(
-                                "the rest of the list could be read only in part: {e}"
+                            (_, false) => Some(short_list(
+                                &rows,
+                                &format!("the rest of the list could be read only in part: {e}"),
                             )),
                         }
                     }
-                    None => Some(format!("the rest of the list could not be read: {e}")),
+                    None => Some(short_list(
+                        &rows,
+                        &format!("the rest of the list could not be read: {e}"),
+                    )),
                 },
             },
         };
@@ -1360,7 +1385,8 @@ pub fn judged(
             let why = format!(
                 "the list after feedback was cut off at the token limit after {n} whole rows"
             );
-            (rows, Some(why))
+            let note = short_list(&rows, &why);
+            (rows, Some(note))
         }
         // The named rows alone, in their order: each takes its row's place.
         (Some(Ok(again)), Ok(_), _) => {
@@ -2087,9 +2113,21 @@ mod tests {
         };
         let x = judged(&p, false, &[cut(2), cut_rest], None);
         assert_eq!(x.rows.len(), 3);
+        let e = x.error.expect("a note");
+        assert!(e.contains("cut off at the token limit too"), "{e}");
+        // The note says rows may be missing, and where the list stops.
+        assert!(e.starts_with(ROWS_MAY_BE_MISSING), "{e}");
         assert!(
+            e.contains("The last whole row it holds is Kelpak vs Control, grain yield, 2022;"),
+            "{e}"
+        );
+        // A cut list with no turn for its rest says so too.
+        let x = judged(&p, false, &[cut(2)], None);
+        assert!(
+            (x.error.as_deref())
+                .is_some_and(|e| e.starts_with("rows may be missing: the list was cut off")),
+            "{:?}",
             x.error
-                .is_some_and(|e| e.contains("cut off at the token limit too"))
         );
         // A rest that goes on with the next object and leaves out the list's `[` is joined too.
         let bare = format!("```json\n  {whole},\n  {whole}\n]\n```");
