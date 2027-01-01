@@ -139,10 +139,11 @@ pub fn with_charts(text: &str, charts: &ChartLines) -> String {
     pages.join("\u{c}")
 }
 
-/// A chart line as `with_charts` puts it at the head of a page: "[p3.c0.0 chart] ..." or
-/// "[p3.c0.0.m1] ...".
+/// A chart line as `with_charts` puts it at the head of a page: "[p3.c0.0 chart] ...",
+/// "[p3.c0.0.m1] ...", or, with `LARCH_CHARTS_UNCERTAIN=1`, an uncertain mean "[p3.c0.0.m1u] ..."
+/// and its error bar "[p3.c0.0.m1e] ..." (`uncertain`).
 static CHART_LINE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\[(p\d+\.c\d+\.\d+)(?: chart|\.m\d+)\] ").expect("a valid pattern")
+    Regex::new(r"^\[(p\d+\.c\d+\.\d+)(?: chart|\.m\d+[ue]?)\] ").expect("a valid pattern")
 });
 
 /// `page` without the chart lines `with_charts` put before its text.
@@ -179,9 +180,18 @@ pub fn panels(page: &str) -> Vec<&str> {
         .collect()
 }
 
-/// A chart mark's id as the reader prints it, "[p3.c0.0.m1]": page, picture, panel, mark.
-static MARK_ID: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[p(\d+)\.c(\d+)\.(\d+)\.m(\d+)\]").expect("a valid pattern"));
+/// A chart mark's id as the reader prints it, "[p3.c0.0.m1]": page, picture, panel, mark, and
+/// "u" or "e" for an uncertain mean or error bar (`uncertain`).
+static MARK_ID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\[p(\d+)\.c(\d+)\.(\d+)\.m(\d+)[ue]?\]").expect("a valid pattern")
+});
+
+/// Whether chart mark `mark` ("p3.c0.0.m1u") is one the reader would leave out by default and
+/// gives only with `LARCH_CHARTS_UNCERTAIN=1`: a mean ("u") or error bar ("e") a person must check
+/// by eye. On generated charts 57 of 58 such means were within 2% (bench/charts/README.md).
+pub fn uncertain(mark: &str) -> bool {
+    mark.ends_with(['u', 'e'])
+}
 
 /// The soft problems of `row` for values quoted from a chart line of `doc`: each such value was
 /// read from a picture, not printed, so a person should look at the chart. A quote is from a chart
@@ -374,5 +384,60 @@ mod tests {
             ..cite("2016 | C: 248.3").unwrap()
         });
         assert!(from_chart(&row, &doc).is_empty());
+    }
+
+    #[test]
+    fn uncertain_chart_values_are_their_own_marks() {
+        let lines = [
+            "[p3.c0.0 chart] Values below were READ FROM A CHART.",
+            "[p3.c0.0.m0] 2016 | C: 248.3 (read to within 1.9)",
+            "[p3.c0.0.m1u] 2016 | LSS: 319.8 (read to within 7.0) UNCERTAIN",
+            "[p3.c0.0.m1e] 2016 | LSS: error bar half-length 7.3 UNCERTAIN",
+        ];
+        let charts = ChartLines::from([(3, lines.iter().map(|l| l.to_string()).collect())]);
+        let text = with_charts("one\u{c}two\u{c}Fig. 1. Yield.", &charts);
+        let page = text.split('\u{c}').nth(2).unwrap();
+        assert_eq!(without_charts(page), "Fig. 1. Yield.");
+        assert_eq!(panels(page), [lines.join("\n")]);
+        let doc = source::doc(0, "t.pdf", "", Rep::Pdf, text.clone());
+        let quoted = |quote: &str| Row {
+            treatment: "LSS".into(),
+            control: "C".into(),
+            outcome: "seed yield".into(),
+            site: None,
+            year: None,
+            unit: None,
+            time_point: None,
+            measure: None,
+            spread_type: SpreadType::Se,
+            treatment_mean: Some(Cited {
+                value: "319.8".into(),
+                page: 3,
+                quote: quote.into(),
+            }),
+            treatment_spread: None,
+            treatment_n: None,
+            control_mean: None,
+            control_spread: None,
+            control_n: None,
+            p_value: None,
+            note: None,
+        };
+        for (quote, mark) in [
+            ("[p3.c0.0.m1u] 2016 | LSS: 319.8", "p3.c0.0.m1u"),
+            ("2016 | LSS: 319.8", "p3.c0.0.m1u"),
+            (
+                "[p3.c0.0.m1e] 2016 | LSS: error bar half-length 7.3",
+                "p3.c0.0.m1e",
+            ),
+        ] {
+            let found = from_chart(&quoted(quote), &doc);
+            assert!(
+                matches!(&found[..], [Problem::FromChart { field: "treatment_mean", mark: m }] if m == mark),
+                "{quote}: {found:?}"
+            );
+            assert!(uncertain(mark));
+        }
+        assert!(!uncertain("p3.c0.0.m0") && !uncertain("p3.c0.0"));
     }
 }

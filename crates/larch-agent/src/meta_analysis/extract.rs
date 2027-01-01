@@ -1486,6 +1486,9 @@ fn key(problem: &Problem) -> (&'static str, Option<&'static str>) {
         Problem::ReadingsDiffer { field, .. } => ("readings_differ", Some(*field)),
         Problem::OneReading => ("one_reading", None),
         Problem::FoundLate { field } => ("found_late", *field),
+        Problem::FromChart { field, mark } if super::charts::uncertain(mark) => {
+            ("from_chart_uncertain", Some(*field))
+        }
         Problem::FromChart { field, .. } => ("from_chart", Some(*field)),
         Problem::FromPicture { field, .. } => ("from_picture", Some(*field)),
         Problem::CiUnnamed { .. } => ("ci_unnamed", None),
@@ -1578,6 +1581,10 @@ pub fn soft_note(problem: &Problem) -> Option<String> {
         Problem::FoundLate { field: None } => {
             Some("Only the extra reading of what was missing gave this row.".into())
         }
+        Problem::FromChart { field, mark } if super::charts::uncertain(mark) => Some(format!(
+            "{field}: read from a chart ({mark}) and UNCERTAIN: the chart reader would leave it out \
+             by default, so check it by eye against the chart."
+        )),
         Problem::FromChart { field, mark } => Some(format!(
             "{field}: read from a chart ({mark}), not printed: check it against the chart."
         )),

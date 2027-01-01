@@ -187,7 +187,23 @@ def read_paper(pdf_path, dpi=300):
     return charts
 
 
-def lines(charts):
+# With LARCH_CHARTS_UNCERTAIN=1 (off by default) a left-out value is given after all, as an UNCERTAIN mark a
+# person must check by eye, when every reason it was left out is one of these. On generated charts (seeds 77, 91) 57 of
+# 58 such means were within 2% of the truth, while left-out values with any other reason (a bar that seems hidden, no
+# error bar seen, touching the legend) were within 2% only 50 times in 104. Its mean and its error bar are separate
+# marks ("m3u" and "m3e"), so a person can take one and not the other. On a fresh seed (123) the rule gave 67 of
+# 67 means within 2% and 64 of 67 error bars within 20% (worst 31%); dropping error bars 4x off the panel's median removed
+# none there, so every error bar is kept, marked uncertain. Revisit with real charts that have known values.
+UNCERTAIN_OK = ("value range too wide", "axis placed from label centres", "bar top uneven")
+
+
+def uncertain_ok(m):
+    return m["status"] == "left_out" and bool(m["notes"]) and all(n.startswith(UNCERTAIN_OK) for n in m["notes"])
+
+
+def lines(charts, uncertain=None):
+    if uncertain is None:
+        uncertain = os.environ.get("LARCH_CHARTS_UNCERTAIN") == "1"
     out = []
     for c in charts:
         tag = f"p{c['page']}.c{c['picture']}.{c['panel']}"
@@ -200,6 +216,18 @@ def lines(charts):
                    + (f" Its figure's caption, printed on the page: {c['caption']}" if c.get("caption") else ""))
         for i, m in enumerate(c["marks"]):
             who = " | ".join(x for x in (m.get("group"), m.get("series")) if x) or f"mark {i + 1} from the left"
+            if m["status"] == "left_out" and uncertain and uncertain_ok(m):
+                why = "; ".join(m["notes"])
+                out.append(f"[{tag}.m{i}u] {who}: {fmt(m['value'], m['value_unc'])} "
+                           f"(read to within {fmt(m['value_unc'], m['value_unc'])}) UNCERTAIN: the reader would leave "
+                           f"this value out ({why}); check it against the chart by eye")
+                if m.get("err_up") is None:
+                    out.append(f"[{tag}.m{i}e] {who}: no error bar read")
+                else:
+                    out.append(f"[{tag}.m{i}e] {who}: error bar half-length {fmt(m['err_up'], m['err_unc'])} "
+                               f"(read to within {fmt(m['err_unc'], m['err_unc'])}) UNCERTAIN: check it against the "
+                               f"chart by eye")
+                continue
             if m["status"] == "left_out":
                 out.append(f"[{tag}.m{i}] {who}: left out ({'; '.join(m['notes'])})")
                 continue

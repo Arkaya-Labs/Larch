@@ -141,3 +141,18 @@ models fetched once into it, `chart_text.py` and `read_chart.py`, then a smoke t
 checked); run from a checkout, it takes `chart_text.py` and `read_chart.py` from beside itself instead. Copy the folder to
 `~/Library/Application Support/larch/charts`: `/meta-analysis` then reads charts with no settings
 (`meta_analysis::charts`), and each run's `runs.jsonl` names the reader under `charts`.
+
+## Uncertain values (`LARCH_CHARTS_UNCERTAIN=1`, off by default)
+
+With this switch `chart_text.py` also gives a left-out value when every reason it was left out is "value range too
+wide", "axis placed from label centres" or "bar top uneven". Its mean is mark `m3u` and its error bar a separate mark
+`m3e`, both marked UNCERTAIN; Larch flags each value quoted from one (`from_chart_uncertain`) for a person to check by
+eye. Other left-out values (a bar that seems hidden, no error bar seen, touching the legend) stay left out.
+
+| Generated set | rule-pass means within 2% | error bars within 20% |
+|---|---|---|
+| seeds 77 + 91 (rule chosen here) | 57 of 58 (one 93% off) | 53 of 58 |
+| seed 123 (fresh, rule unchanged) | 67 of 67 (worst 2.0%) | 64 of 67 (worst 31%) |
+
+Left-out values failing the rule: 50 of 104 within 2% (seeds 77 + 91). Real practice charts with known values (drawn
+charts measured from the PDF's own paths, numbers printed over bars, review values): 17 of 17 left-out values within 2%.
