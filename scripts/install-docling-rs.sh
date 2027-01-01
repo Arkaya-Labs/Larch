@@ -60,7 +60,9 @@ fi
 # optional asset, 1 Jan 2027), then checked against the sums above.
 rm -rf "$dest/models.new" && mkdir -p "$dest/models.new/tableformer"
 printf '%s\n' "$models_sums" | while read -r _ file; do
-  curl -fsSL -o "$dest/models.new/$file" "$repo/releases/download/models-v1/${file#tableformer/}"
+  curl -fsSL -o "$dest/models.new/$file" "$repo/releases/download/models-v1/${file#tableformer/}" \
+    || fail "could not download the model $file"
+  [ -s "$dest/models.new/$file" ] || fail "the model $file came down empty; not installed"
 done
 # Their license notices, which ship with them.
 for f in MODELS_NOTICE.md LICENSE-Apache-2.0.txt LICENSE-CDLA-Permissive-2.0.txt; do
