@@ -80,7 +80,7 @@ larch serve -m <dir>/m4.gguf
 | `--tool-format <f>` | `qwen3`, `llama3` or `mistral`, for a model whose GGUF names the wrong one (Mistral GGUFs say `llama`) |
 | `--tool-grammar` | Constrain tool calls to their schema, as the agent does |
 | `--seats <n>` | Chats answered at once. Fewer stream each chat faster while the others wait longer to start; more finish more in total. The default is one with `--adaptive` and for manually selected contexts above 32,768; otherwise the `max_batch_seqs` knob's, 16, or 8 with a DFlash drafter found beside the model (`LARCH_DRAFTER_BESIDE`); on one 24 GB M5 Mac with a 35B model, a drafter and 16 chats, `--seats 4` streamed each chat about 1.6 times faster than `--seats 8` for about 6% less in total; `--set max_batch_seqs` wins over `--seats`; a Qwen 3.5/3.6 model answers at most 8 at once |
-| `--adaptive` | On a Mac: use only the memory your other apps leave ([adaptive mode](app.md#memory-beside-your-other-apps)). One chat at once unless `--seats` says otherwise |
+| `--adaptive` | On a Mac: use only the memory your other apps leave ([adaptive mode](app.md#memory-beside-your-other-apps)). One chat at once unless `--seats` says otherwise. Use it on a Mac with 16 GB for a mixture of experts larger than the GPU's memory, such as Qwen 4 35B: without it the model can take more memory than the Mac has |
 | `--set <knob>=<value>` | Knob value at startup. You can repeat it |
 | `--mmproj <file>` | Vision projector GGUF for the model, so requests may carry images. Refused on a Mac for now |
 | `--thinking <on or off>` | Whether a thinking model thinks when the request doesn't say. Unset, OpenAI requests follow the chat template and Anthropic requests don't think |

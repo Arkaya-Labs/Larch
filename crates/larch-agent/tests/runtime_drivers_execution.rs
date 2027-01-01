@@ -1552,3 +1552,64 @@ fn a_step_whose_context_shrank_while_it_waited_runs_again() {
     assert_eq!(state.status, RunStatus::Succeeded, "{:?}", state.result);
     assert_eq!(state.last_epoch, 2, "the step ran a second time");
 }
+
+/// A plan whose context shrank while it waited for a seat asks for an answer the new one holds.
+#[test]
+fn a_plan_whose_context_shrank_while_it_waited_is_still_asked_for() {
+    use larch_agent::runtime::inference::{Admission, SeatAdmission};
+    use larch_agent::runtime::planner::{InitialPlanner, LarchPlanner};
+    use larch_task::types::RunStatus;
+    use std::{sync::atomic::AtomicBool, time::Duration};
+    let (engine, larch) = fake_engine("{{ messages[-1].content }}");
+    assert_eq!(larch.deployment().ctx_max, 4096);
+    let actor = ActorHandle::start(":memory:", 8).unwrap();
+    actor
+        .create(
+            "create".into(),
+            RunState::new("run".into(), definition(true)).unwrap(),
+        )
+        .unwrap();
+    let seats = SeatAdmission::new(1).unwrap();
+    let planner = LarchPlanner {
+        larch: larch.clone(),
+        seats: seats.clone(),
+        params: larch::GenParams {
+            max_tokens: 2048,
+            temperature: Some(0.0),
+            ..Default::default()
+        },
+        context_tokens: 4096,
+        capacity: 1,
+        max_nodes: 2,
+        allowed_kinds: ["model".to_string()].into(),
+        step_tools: Arc::new(Vec::new),
+        stop: Arc::default(),
+    };
+    let planned = std::thread::scope(|s| {
+        // Held in here, so a failure below frees the seat and the planner's thread ends.
+        let held = seats.acquire("other", 1, &AtomicBool::new(false)).unwrap();
+        let planning = s.spawn(|| planner.plan(&actor, "run"));
+        // The attempt starts once the window was read; then it waits for the seat.
+        while actor.get("run".into()).unwrap().unwrap().status == RunStatus::Ready {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let shorter = larch_engine::ReloadChange {
+            max_context: Some(1024),
+            ..Default::default()
+        };
+        let load = Box::new(|_: &_, _: &_, _| {
+            Ok(Box::new(larch_model::FakeModel::new(512)) as Box<dyn larch_model::Model>)
+        });
+        engine.reload_with(shorter, load).unwrap();
+        assert_eq!(larch.deployment().ctx_max, 1024);
+        drop(held);
+        planning.join().unwrap()
+    });
+    // The fake model's plan may be cut or not parse; the engine must have taken the request.
+    assert!(
+        !planned
+            .as_ref()
+            .is_err_and(|e| e.contains("model inference failed")),
+        "{planned:?}"
+    );
+}

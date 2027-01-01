@@ -1102,10 +1102,25 @@ pub(crate) fn context_cap(c: &ModelConfig) -> u32 {
 /// 131,072 tokens on the 24 GB M5 and wired 19.3 GB (20 Dec 2026).
 pub(crate) fn grown_context(c: &ModelConfig, backend: Backend, budgeted: bool) -> u32 {
     match backend {
-        _ if budgeted => context_cap(c).min(DISCRETE_GROWN_CONTEXT),
+        _ if budgeted => context_cap(c).min(plan_context()),
         Backend::Cuda | Backend::Hip => context_cap(c).min(DISCRETE_GROWN_CONTEXT),
         _ => context_cap(c),
     }
+}
+
+/// The most context a load grows to by itself under a memory budget.
+fn plan_context() -> u32 {
+    #[cfg(test)]
+    if let Some(most) = FAKE_PLAN_CONTEXT.get() {
+        return most;
+    }
+    DISCRETE_GROWN_CONTEXT
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Stands in for the context a plan grows to, for a model whose own is shorter.
+    pub(crate) static FAKE_PLAN_CONTEXT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// The most context a CUDA or HIP load grows to by itself. Their decode attention (`attend` in

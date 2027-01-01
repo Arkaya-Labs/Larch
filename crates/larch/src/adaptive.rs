@@ -253,8 +253,10 @@ pub struct Switcher {
     last: Option<Instant>,
     /// The room a switch could not shrink the engine to, and when.
     refused: Option<(u64, Instant)>,
-    /// The most the engine was given so far.
+    /// The most the engine was given since [`Self::forget_tries`].
     most: u64,
+    /// The largest budget this model had, and the bytes it held under it.
+    full: (u64, u64),
     /// When the engine's memory was last brought back, None since a switch or a new focus.
     warmed: Option<Instant>,
     /// What the other apps miss ([`Self::listen`]).
@@ -341,6 +343,7 @@ impl Switcher {
             last: None,
             refused: None,
             most: 0,
+            full: (0, 0),
             warmed: None,
             ear: Ear::default(),
         }
@@ -364,7 +367,7 @@ impl Switcher {
     /// plan, starts from the count. What it may have past it and at most, then.
     pub fn forget_tries(&mut self) -> (u64, u64) {
         (self.ear.past, self.ear.tried, self.ear.unseen) = (0, 0, 0);
-        self.refused = None;
+        (self.refused, self.most, self.full) = (None, 0, (0, 0));
         self.ear.learned()
     }
 
@@ -456,7 +459,18 @@ impl Switcher {
         };
         ear.came = fill(ear.came, came, look.returned);
         ear.went = fill(ear.went, went, look.pushed_out);
-        if !wired || room + SHORT <= given {
+        if !wired {
+            return None;
+        }
+        // Before the look at the room, which this cap may itself hold under the model's smallest load.
+        let over = ear
+            .hurt
+            .is_some_and(|(_, theirs, at)| look.theirs + SHORT <= theirs || since(at, HURT_FOR));
+        if over {
+            ear.hurt = None;
+            return Some(Step::Learned(ear.past, u64::MAX));
+        }
+        if room + SHORT <= given {
             return None;
         }
         if ear.came.min(ear.went) >= MISSED && look.share.is_none_or(|s| s > LEAST) {
@@ -469,12 +483,8 @@ impl Switcher {
             let (past, most) = ear.learned();
             return Some(Step::Learned(past, most));
         }
-        if let Some((_, theirs, at)) = ear.hurt {
-            let over = look.theirs + SHORT <= theirs || now.duration_since(at) >= HURT_FOR;
-            return over.then(|| {
-                ear.hurt = None;
-                Step::Learned(ear.past, u64::MAX)
-            });
+        if ear.hurt.is_some() {
+            return None;
         }
         // Nor is a growing app's need idle memory, before it has grown enough for `resize`.
         if ear.came > CALM || room + SHORT / 2 <= given {
@@ -553,6 +563,9 @@ impl Switcher {
             return lost || room >= at + SHORT;
         };
         self.most = self.most.max(given);
+        if given >= self.full.0 {
+            self.full = (given, look.held);
+        }
         if look.least {
             // The load tried already: a switch to the same size would only hold up the answers.
             self.refused.get_or_insert((room, now));
@@ -574,8 +587,11 @@ impl Switcher {
             self.ear.tried = 0;
             return true;
         }
+        // It held no more under a larger budget: its KV pool is capped. Two loads of one size differ by some MB.
+        let whole = given < self.full.0 && look.held + (128 << 20) >= self.full.1;
         // Without a store, more memory is more KV: only what it had before, or for a context cut short.
-        let smaller = (look.share).map_or(given < self.most || look.cut, |s| s < MOST);
+        let more = given < self.most && !whole;
+        let smaller = (look.share).map_or(more || look.cut, |s| s < MOST);
         let spare = room.saturating_sub(given) >= SPARE && smaller;
         lasted(&mut self.spare, spare, SPARE_FOR, now) && self.may_grow(look, now)
     }
@@ -948,6 +964,7 @@ mod tests {
         let dense = |given, room| Look {
             share: None,
             given: Some(given * G),
+            held: given * G,
             room: Some(room * G),
             ..shared()
         };
@@ -1021,6 +1038,37 @@ mod tests {
         assert_eq!(mac.look.given, Some(left));
     }
 
+    /// Nor for more room, once it holds what it held under its largest budget.
+    #[test]
+    fn a_model_at_its_full_size_is_not_loaded_again_for_more_room() {
+        let t = Instant::now();
+        let again = Step::Switch(Some(Behind));
+        let at = |given: u64, held: u64, room: u64| Look {
+            share: None,
+            given: Some(given * G),
+            held: held * G,
+            room: Some(room * G),
+            ..shared()
+        };
+        let mut s = Switcher::new(true);
+        s.focus(false);
+        assert_eq!(
+            s.step(&at(15, 8, 8), t),
+            again,
+            "an app wants what it holds"
+        );
+        s.switched(Some(8 * G), Some(8 * G), t);
+        let late = t + GROW_GAP * 2;
+        s.step(&at(8, 7, 10), late);
+        let grown = s.step(&at(8, 7, 10), late + SPARE_FOR);
+        assert_eq!(grown, again, "back to its full size");
+        s.switched(Some(10 * G), Some(10 * G), late + SPARE_FOR);
+        let later = late + GROW_GAP * 4;
+        s.step(&at(10, 8, 12), later);
+        let whole = s.step(&at(10, 8, 12), later + SPARE_FOR);
+        assert_ne!(whole, again, "it holds all it can use");
+    }
+
     /// What the engine refused for one model says nothing of the next: a dense one gives memory back though the
     /// one before it could not.
     #[test]
@@ -1043,6 +1091,36 @@ mod tests {
         );
         s.forget_tries();
         assert!(smaller(&mut s));
+    }
+
+    /// What the last model was given says nothing of the next: it is not loaded again for that.
+    #[test]
+    fn another_model_is_not_loaded_again_for_what_the_last_one_had() {
+        let t = Instant::now();
+        let again = Step::Switch(Some(Behind));
+        let dense = |given: Option<u64>, room: u64| Look {
+            share: None,
+            given,
+            held: 6 * G,
+            room: Some(room),
+            ..shared()
+        };
+        let mut s = Switcher::new(true);
+        s.focus(false);
+        let large = Look {
+            given: Some(15 * G),
+            room: Some(15 * G),
+            ..shared()
+        };
+        s.step(&large, t);
+        s.forget_tries();
+        let step = s.step(&dense(None, 6 * G), t);
+        assert_ne!(step, again, "as the load left it");
+        s.forget_tries();
+        let roomy = dense(Some(9 * G), 14 * G);
+        s.step(&roomy, t + SEC);
+        let step = s.step(&roomy, t + SEC + SPARE_FOR);
+        assert_ne!(step, again, "no more KV");
     }
 
     /// Larch grows into memory left for a minute, unseen, and not soon after another switch.
@@ -1187,6 +1265,20 @@ mod tests {
         ];
         assert_eq!(asked, steps);
         assert_eq!(mac.look.given, Some(15 * G));
+    }
+
+    /// What the apps missed caps a model at its smallest load only until they hold less, though the cap is
+    /// under that load.
+    #[test]
+    fn a_model_at_its_smallest_load_grows_again_after_the_apps_missed_memory() {
+        let mut mac = Mac::at(10 * G, 0);
+        mac.floor = 10 * G;
+        mac.work(40, |s| [5, 200_000][usize::from(s == 17)]);
+        let got = (mac.look.given, mac.room());
+        assert_eq!(got, (Some(10 * G), 10 * G - GIVES));
+        (mac.count, mac.look.theirs) = (14 * G, 7 * G);
+        mac.work(60, |_| 5);
+        assert_eq!(mac.look.given, Some(14 * G));
     }
 
     /// The first read after a load takes back what the load pushed out, and an engine that rested gets

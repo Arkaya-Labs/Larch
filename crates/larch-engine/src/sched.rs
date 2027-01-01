@@ -1019,6 +1019,9 @@ pub(crate) struct Req {
     mark: Option<u32>,
     prompt_len: usize,
     max_tokens: u32,
+    /// `max_tokens` as the caller asked it, which a window that grows back gives again
+    /// ([`Scheduler::hold_to_window`]).
+    asked_tokens: u32,
     generated: u32,
     pub(crate) stop_tokens: Vec<u32>,
     pub(crate) ignore_eos: bool,
@@ -1274,6 +1277,7 @@ impl Req {
             pin_mark: 0,
             mark: None,
             max_tokens: r.max_tokens,
+            asked_tokens: r.max_tokens,
             generated: 0,
             stop_tokens: r.stop_tokens,
             ignore_eos: r.ignore_eos,
@@ -2826,7 +2830,7 @@ impl Scheduler {
             if tokens > window {
                 over.push((r.id, tokens as u32, !r.observe && r.generated > 0));
             } else if !r.observe {
-                r.max_tokens = r.max_tokens.min((window - r.prompt_len) as u32);
+                r.max_tokens = r.asked_tokens.min((window - r.prompt_len) as u32);
             }
         }
         for &(id, tokens, answered) in &over {
@@ -2904,14 +2908,18 @@ impl Scheduler {
     /// and its state's and snapshot's slots, which the engine fills from its copies: running as it
     /// ran. One `lost` (not copied), with nothing computed, or short of room goes to the queue to
     /// recompute its tokens instead, as a preemption does (None).
+    /// `later` more states resume after this one: they have their slots before its snapshot, without which it
+    /// parks its state at its turn's end, as after [`Self::steal_snapshot`].
     pub(crate) fn resume(
         &mut self,
         s: Suspended,
         lost: bool,
+        later: usize,
     ) -> Option<(Vec<u32>, Option<u32>, Option<u32>)> {
         let Suspended { mut req, running } = s;
         let id = req.id;
-        let (state, snap) = (req.state_slot.take().is_some(), req.snap.take().is_some());
+        let (state, snapped) = (req.state_slot.take().is_some(), req.snap.take().is_some());
+        let snap = snapped && self.free_slots.len() > usize::from(state) + later;
         // A pin read's mark is a block of the old pool.
         req.mark = None;
         let slots = usize::from(state) + usize::from(snap);
@@ -2930,6 +2938,9 @@ impl Scheduler {
             self.waiting.push_back(id);
             self.reqs.insert(id, req);
             return None;
+        }
+        if snapped && !snap {
+            req.history_end = 0;
         }
         for b in &mut req.seq.blocks {
             *b = self.blocks.alloc().expect("counted free");
@@ -9743,6 +9754,10 @@ mod tests {
         assert_eq!(s.req(1).unwrap().max_tokens, 20);
         assert_eq!(s.req(2).unwrap().max_tokens, 38);
         assert!(s.req(3).is_none() && s.req(4).is_none());
+        // The window grows back: each has what it asked for again, and no more.
+        assert!(!s.hold_to_window(200, 0));
+        assert_eq!(s.req(1).unwrap().max_tokens, 20);
+        assert_eq!(s.req(2).unwrap().max_tokens, 90);
         let end = |rx: &std::sync::mpsc::Receiver<EngineEvent>| rx.try_iter().last();
         assert!(matches!(
             end(&rx[2]),
@@ -11942,6 +11957,59 @@ mod tests {
         assert_eq!(answers, again);
         assert!(answers.iter().all(|a| a.len() == 100), "{answers:?}");
         assert_eq!((parked, parked_again), (vec![32, 32], vec![32, 32]));
+    }
+
+    /// After a reload to fewer state slots every answer under way has a slot for its state before any
+    /// has one for its history-end snapshot; with slots enough both keep both.
+    #[test]
+    fn resumed_states_go_before_snapshots() {
+        let limits = lim(Policy::DecodeFirst, 4, 512, 0.95);
+        for (slots, kept) in [(2, [false, false]), (3, [true, false]), (4, [true, true])] {
+            let mut s = Scheduler::new(64);
+            s.set_state_slots(4);
+            let (mut t, mut rx) = (0, Vec::new());
+            for c in 1..=2u32 {
+                let (mut r, events, _) = req(u64::from(c), conversation(c, 40), 60, u64::from(c));
+                r.history_end = 32;
+                s.admit(r);
+                rx.push(events);
+                for _ in 0..4 {
+                    step(&mut s, &limits, &[90], &mut t);
+                }
+                assert!(
+                    s.reqs[&u64::from(c)].snap.is_some(),
+                    "chat {c} holds its snapshot"
+                );
+            }
+            let before = s.tot.preemptions;
+            let out = s.suspend();
+            // The engine copies each state from its old slot to its new one.
+            let old = std::mem::take(&mut s.shadow);
+            s.reset_pool(64);
+            s.set_state_slots(slots);
+            for (i, st) in out.into_iter().enumerate() {
+                let (_, was, was_snap) = st.homes();
+                let (_, state, snap) = s.resume(st, false, 1 - i).expect("it goes on");
+                for (from, to) in [(was, state), (was_snap, snap)] {
+                    if let (Some(from), Some(to)) = (from, to) {
+                        s.shadow.insert(to, old[&from].clone());
+                    }
+                }
+                assert_eq!(
+                    (state.is_some(), snap.is_some()),
+                    (true, kept[i]),
+                    "{slots} slots"
+                );
+                let end = s.reqs[&(i as u64 + 1)].history_end;
+                assert_eq!(end, if kept[i] { 32 } else { 0 });
+            }
+            assert_eq!((s.n_running(), s.tot.preemptions), (2, before));
+            s.check();
+            run_all(&mut s, &limits, &[90], &mut t);
+            for (i, kept) in kept.into_iter().enumerate() {
+                assert_eq!(s.parked[&(i as u64 + 1)].n_kv == 32, kept, "{slots} slots");
+            }
+        }
     }
 
     /// A chat cancelled while its KV is out of the pool, after it gave way, ends as any cancel

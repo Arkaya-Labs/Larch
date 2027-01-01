@@ -779,9 +779,10 @@ impl LarchPlanner {
             .acquire(run_id, context_tokens as u64, &local_stop)
         {
             Err(e) => Err(format!("model seat unavailable: {e}")),
+            // A memory plan may have made the context shorter while the seat was awaited.
             Ok(seat) => match session.send_reserved(
                 &packet.render(),
-                params.clone(),
+                super::driver::window_now(&self.larch, context_tokens, &params).1,
                 context_tokens as u64,
                 &local_stop,
             ) {
