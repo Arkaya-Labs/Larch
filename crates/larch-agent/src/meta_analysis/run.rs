@@ -558,14 +558,45 @@ fn with_picture_parts(
         let Ok(found) = ocr::read(Some(file), sha256, i, data_dir, stop) else {
             continue;
         };
-        let read = bitmaps::tables(read, page, &found.lines);
-        let lines = bitmaps::kept(&found.lines, page, &read);
-        if !lines.is_empty() {
-            let marked = ocr::Ocr { page: i, lines }.marked();
-            texts[i] = format!("{}\n{marked}\n", own.trim_end());
+        let blocks: Vec<String> = match bitmaps::tables(read, page, &found.lines) {
+            bitmaps::Read::Parts(parts) => (parts.iter())
+                .map(|p| {
+                    let lines = bitmaps::kept(&found.lines, page, &bitmaps::Read::Parts(vec![*p]));
+                    (lines, bitmaps::table_caption(p, page))
+                })
+                .filter(|(lines, _)| !lines.is_empty())
+                .map(|(lines, caption)| {
+                    picture_block(ocr::Ocr { page: i, lines }, caption.as_deref())
+                })
+                .collect(),
+            read => {
+                let lines = bitmaps::kept(&found.lines, page, &read);
+                (!lines.is_empty())
+                    .then(|| picture_block(ocr::Ocr { page: i, lines }, None))
+                    .into_iter()
+                    .collect()
+            }
+        };
+        if !blocks.is_empty() {
+            texts[i] = format!("{}\n{}\n", own.trim_end(), blocks.join("\n"));
         }
     }
     texts.join("\u{c}")
+}
+
+/// OCR's lines of a picture, marked as read from a picture (`ocr::mark`), under its table's
+/// `caption` as the page prints it when there is one, so the model reads the numbers as that
+/// table's.
+fn picture_block(read: ocr::Ocr, caption: Option<&str>) -> String {
+    let block = read.marked();
+    match caption {
+        Some(c) => block.replacen(
+            '\n',
+            &format!("\nIts caption, printed on the page: {c}\n"),
+            1,
+        ),
+        None => block,
+    }
 }
 
 /// What heads a page's tables in a prompt: how to read a cell line and how to quote one.
