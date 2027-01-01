@@ -15,8 +15,9 @@ model once took it for the paper's SE on all 7 rows of a practice paper (pb05, M
 and a bare ± also reads as an SD under the review's rules.
 A chart's first line also carries its figure's caption as the page prints it (PDFFigures 2.0's caption
 rule), on every chart of the figure, so a panel kept alone in a prompt keeps it too. A panel is often
-named only "(a)" in the picture, and its caption says what (a) measures. Without it the model matched pb05's enzyme panels to the wrong enzymes, differently on
-each run (Mac, 1 Jan 2027). A figure whose caption sits beside it, or on a turned page, gets none.
+named only "(a)" in the picture, and its caption says what (a) measures. Without it the model
+matched pb05's enzyme panels to the wrong enzymes, differently on each run (Mac, 1 Jan 2027). A
+figure whose caption sits beside it, or on a turned page, gets none.
 """
 import json, os, re, sys, tempfile
 import numpy as np
