@@ -1082,11 +1082,13 @@ fn short_list(rows: &[Row], why: &str) -> String {
     )
 }
 
-/// How many fresh readings may go on with a list still short after its rest turn (`rest_prompt`):
-/// each holds two answers' rows, about 46 rows of a practice paper at 32K. A practice paper's list
-/// stopped 6 rows short of its 54, and another's stopped before its last time point's rows, with
-/// both answers at the token limit (Mac, hold-out, 1 Jan 2027).
-pub const REST_READINGS: usize = 2;
+/// The most fresh readings that go on with a list still short after its rest turn (`rest_prompt`).
+/// A list goes on until it ends or a reading adds no row it lacks; this limit only stops a reading
+/// that never ends, and a list it stops keeps its note that rows may be missing. Each reading holds
+/// two answers' rows, about 46 rows of a practice paper at 32K, so 8 hold about 370 more. Two
+/// practice papers' lists stopped at 48 of 63 rows and 46 of 72, with both answers at the token
+/// limit (Mac, hold-out, 1 Jan 2027).
+pub const REST_READINGS: usize = 8;
 
 /// The most tokens the earlier rows' labels take in a rest reading's turn: within the room the
 /// reading kept for its feedback (`FEEDBACK_TOKENS`), with the turn that asks for the rest of a

@@ -669,8 +669,9 @@ mod tests {
         assert_eq!((x.first, x.error), (Ok(Vec::new()), None));
     }
 
-    /// A reading whose list the token limit leaves short after its rest turn goes on in a fresh
-    /// reading of its own turn and the rows' labels, as the app's does, and the rows are joined.
+    /// A reading whose list the token limit leaves short after its rest turn goes on in fresh
+    /// readings of its own turn and the rows' labels, as the app's does, until the list ends, more
+    /// than two readings if it needs them, and the rows are joined.
     #[test]
     fn a_short_list_goes_on_over_the_server() {
         let text = "Table 2. Yield. Kelpak 5.42 and Control 4.87 (n = 4).\u{c}";
@@ -696,16 +697,16 @@ mod tests {
             all.join(",\n")
         };
         let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        let cut =
+            |years: &[&str]| -> &'static str { leak(format!("[\n{},\n{{\"treat", rows(years))) };
         let (url, bodies) = server_ending(vec![
-            (
-                leak(format!("[\n{},\n{{\"treat", rows(&["2019", "2020"]))),
-                "length",
-            ),
-            (
-                leak(format!("[\n{},\n{{\"treat", rows(&["2021"]))),
-                "length",
-            ),
-            (leak(format!("[\n{}\n]", rows(&["2022"]))), "stop"),
+            (cut(&["2019", "2020"]), "length"),
+            (cut(&["2021"]), "length"),
+            (cut(&["2022"]), "length"),
+            (cut(&["2023"]), "length"),
+            (cut(&["2024"]), "length"),
+            (cut(&["2025"]), "length"),
+            (leak(format!("[\n{}\n]", rows(&["2026"]))), "stop"),
         ]);
         let count = |t: &str| t.len() / 4;
         let (x, stats) = extract(
@@ -716,11 +717,15 @@ mod tests {
             &count,
         );
         let bodies = bodies.join().expect("the server");
-        assert_eq!((bodies.len(), stats.len()), (3, 3));
+        // The first reading and two rest readings each end at the limit; a third ends the list.
+        assert_eq!((bodies.len(), stats.len()), (7, 7));
         let years: Vec<_> = (x.rows.iter())
             .map(|r| r.year.as_deref().unwrap())
             .collect();
-        assert_eq!(years, ["2019", "2020", "2021", "2022"]);
+        let all = [
+            "2019", "2020", "2021", "2022", "2023", "2024", "2025", "2026",
+        ];
+        assert_eq!(years, all);
         assert!(!run::is_short(&x), "{:?}", x.error);
         let first = bodies[0]["messages"][1]["content"]
             .as_str()
@@ -731,6 +736,12 @@ mod tests {
         assert_eq!(bodies[2]["messages"].as_array().map(Vec::len), Some(2));
         assert!(rest.starts_with(first.trim_end()), "{rest}");
         assert!(rest.contains("gave 3 rows"), "{rest}");
+        // Each later rest reading names all the rows read before it.
+        for (body, given) in [(4, 5), (6, 7)] {
+            let turn = bodies[body]["messages"][1]["content"].as_str();
+            let turn = turn.expect("a turn");
+            assert!(turn.contains(&format!("gave {given} rows")), "{turn}");
+        }
     }
 
     /// A thinking reading sends its think block's budget, its tokens less the answer's, as the
