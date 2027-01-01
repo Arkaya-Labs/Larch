@@ -18,6 +18,11 @@
 //! 14 practice crop papers (cloud, 1 Jan 2027) 8 drew charts large enough to read, whose OCR was
 //! axis numbers and broken legends, and it pushed pages of the paper's text out of the prompt.
 //!
+//! A part's text then goes under its caption (`table_caption`), as Docling's export keeps a table
+//! with its caption and PDFFigures 2.0 returns a figure with its caption's paragraph. On a practice
+//! rice paper the OCR came last on its page, far from its caption, and the model put one site's
+//! table on the other site's rows.
+//!
 //! Limits, as in Docling: a table picture under 5% of its page (with the 10 points around it) is
 //! not read, as two small tables of a practice paper were not; nor is a picture with no caption
 //! across from it that OCR does not find one in. Revisit the share if such tables prove common.
@@ -33,8 +38,9 @@ use regex::Regex;
 
 use super::{table::Word, upright};
 
-/// Bumped when which lines are kept changes, so a paper read before is read again.
-pub const VERSION: u32 = 2;
+/// Bumped when which lines are kept, or how they reach the prompt, changes, so a paper read
+/// before is read again.
+pub const VERSION: u32 = 3;
 
 /// Over this share of the page, pictures make it a scan, read whole (`BITMAP_COVERAGE_TRESHOLD`).
 const WHOLE: f64 = 0.75;
@@ -227,13 +233,49 @@ fn caption(line: &str) -> Option<bool> {
 /// figure, by the nearest of the page's captions above or below it and across from it; `None`
 /// when no caption is across from it.
 pub fn captioned(part: &Rect, page: &Page) -> Option<bool> {
+    nearest_caption(part, page).map(|(table, _)| table)
+}
+
+/// `captioned`'s caption: whether it names a table, and its line in `page.lines`.
+fn nearest_caption(part: &Rect, page: &Page) -> Option<(bool, usize)> {
     let across = |r: &Rect| r.x0 < part.x1 && part.x0 < r.x1;
     let gap = |r: &Rect| (r.y0 - part.y1).max(part.y0 - r.y1).max(0.0);
-    (page.lines.iter())
-        .filter(|(_, r)| r.y1 - r.y0 < CAPTION_HEIGHT && across(r))
-        .filter_map(|(text, r)| Some((caption(text)?, gap(r))))
+    (page.lines.iter().enumerate())
+        .filter(|(_, (_, r))| r.y1 - r.y0 < CAPTION_HEIGHT && across(r))
+        .filter_map(|(i, (text, r))| Some((caption(text)?, gap(r), i)))
         .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(table, _)| table)
+        .map(|(table, _, i)| (table, i))
+}
+
+/// The most lines a caption runs to, its first included.
+const CAPTION_LINES: usize = 8;
+
+/// The caption of `part` when it names a table (`captioned`), as the page prints it: its first
+/// line and each line just under the one before, across from it, as PDFFigures 2.0 takes a
+/// caption's paragraph, so the table's site or year in its caption goes with its numbers. On a
+/// practice rice paper, OCR's Table 3 at the end of its page went to the other site's rows.
+pub fn table_caption(part: &Rect, page: &Page) -> Option<String> {
+    let (true, first) = nearest_caption(part, page)? else {
+        return None;
+    };
+    let (mut text, column) = page.lines[first].clone();
+    let mut last = column;
+    for _ in 1..CAPTION_LINES {
+        let height = last.y1 - last.y0;
+        let next = (page.lines.iter())
+            .filter(|(_, r)| {
+                r.x0 < column.x1
+                    && column.x0 < r.x1
+                    && r.y0 >= last.y1 - 0.5 * height
+                    && r.y0 <= last.y1 + 0.5 * height
+            })
+            .min_by(|a, b| a.1.y0.total_cmp(&b.1.y0));
+        let Some((line, r)) = next else { break };
+        text.push(' ');
+        text.push_str(line);
+        last = *r;
+    }
+    Some(text)
 }
 
 /// The parts of `read` whose caption names a table (the module's comment): by `captioned`, or else
@@ -768,6 +810,34 @@ mod tests {
             Read::Parts(vec![])
         );
         assert_eq!(tables(Read::Whole, &page(vec![]), &[]), Read::Whole);
+    }
+
+    #[test]
+    fn a_table_s_caption_is_its_first_line_and_the_lines_just_under_it() {
+        let part = rect(50.0, 130.0, 250.0, 230.0);
+        let page = |lines: Vec<(&str, Rect)>| Page {
+            width: 612.0,
+            height: 792.0,
+            pictures: vec![],
+            chars: vec![],
+            lines: lines.into_iter().map(|(t, r)| (t.into(), r)).collect(),
+        };
+        let first = ("Table 3. Weevils per core", rect(50.0, 85.0, 250.0, 95.0));
+        let second = (
+            "and yield, in Stuttgart, 2008.",
+            rect(50.0, 97.0, 230.0, 107.0),
+        );
+        // Beside the caption, in the other column, and under a gap: not the caption.
+        let beside = ("rice was flooded at", rect(300.0, 97.0, 500.0, 107.0));
+        let body = ("Seeds were drilled", rect(50.0, 116.0, 250.0, 126.0));
+        let lines = vec![body, beside, second, first];
+        assert_eq!(
+            table_caption(&part, &page(lines.clone())).as_deref(),
+            Some("Table 3. Weevils per core and yield, in Stuttgart, 2008.")
+        );
+        let figure = ("Figure 3. Weevils per core", first.1);
+        assert_eq!(table_caption(&part, &page(vec![figure, second])), None);
+        assert_eq!(table_caption(&part, &page(vec![second, beside])), None);
     }
 
     #[test]
