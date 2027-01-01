@@ -31,7 +31,8 @@ the app calls it yet.
    supported yet.
 
 `chart_text.py` reads a whole PDF. It reads every large embedded picture at the picture's own
-resolution. A page with drawn charts and no picture is rendered at 300 dpi. It prints one line per
+resolution. A page with drawn charts is rendered at 300 dpi, with those pictures painted white, so a
+drawn chart on a page that also holds a photo is read too. It prints one line per
 value, which the model can quote:
 
 ```
