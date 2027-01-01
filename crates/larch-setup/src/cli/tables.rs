@@ -57,6 +57,19 @@ pub(super) fn installed(roots: &Roots, a: &Artifact) -> Result<bool> {
     Ok(record(&roots.data_dir())?.is_some_and(|r| r.sha256.eq_ignore_ascii_case(&a.sha256)))
 }
 
+/// Deletes a file or a whole folder, if it is there. Unlike a purge, which goes on past what it
+/// cannot delete, a failure here stops the install: the readers must not unpack over leftovers.
+fn remove(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => fs::remove_dir_all(path)?,
+        Ok(_) => fs::remove_file(path)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    txn::sync_parent(path)?;
+    Ok(())
+}
+
 /// Whether every reader folder holds exactly the files `files` lists for it.
 fn intact(data: &Path, files: &[(String, String, u64)]) -> bool {
     READERS.iter().all(|name| {
@@ -107,7 +120,7 @@ pub(super) fn get(
             .file_name()
             .is_some_and(|f| f.to_string_lossy().starts_with(&name))
         {
-            models::known_tree(&path)?;
+            remove(&path)?;
         }
     }
     if !fs::metadata(&archive).is_ok_and(|m| m.len() == a.size)
@@ -181,7 +194,7 @@ pub(super) fn get(
             files,
         })?,
     )?;
-    models::known_tree(&staging)?;
+    remove(&staging)?;
     eprintln!(
         "Installed the PDF table readers of release {} in {}",
         manifest.version,
@@ -192,14 +205,13 @@ pub(super) fn get(
 
 /// `larch-setup tables get` under the installation lock, with the saved signed release.
 pub(super) fn command(roots: &Roots, root: &Path, args: &Args) -> Result<()> {
-    let t = acquire(root, args.txn_child)?;
+    let t = acquire(root, args.txn_child, args.txn_child)?;
     if cfg!(windows) && !args.txn_child {
         let child = running::restart(&t, &id(), Os::current()?, None, args)?;
         drop(t);
         return running::forward(child);
     }
-    running::clean_old(&t)?;
-    recover(&t, roots)?;
+    begin(&t, roots, args.json)?;
     let machine = detect::detect_machine()?;
     let mut client = Client::from_env()?;
     let manifest = saved(&client, t.root())?;

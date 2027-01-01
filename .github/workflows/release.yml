@@ -19,19 +19,23 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: release-${{ inputs.tag || github.ref }}
+  # The tag's name either way: a tag push's github.ref is refs/tags/vX.Y.Z, a dispatch passes vX.Y.Z.
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 env:
   CARGO_TERM_COLOR: always
   LARCH_CMAKE_GENERATOR: Ninja
 jobs:
   version:
-    # Every job below needs this one, so the `release` environment's required reviewer (set in the
-    # repository settings) approves the whole run before any runner builds or touches the draft.
+    # Every job below needs this one, so a required reviewer on the `release` environment would approve
+    # the whole run before any runner builds or touches the draft. It has none today, so a pushed tag
+    # starts at once; RELEASING.md's one-time setup says how to add one.
     environment: release
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      # The tag's check reads the workflow runs of its commit on dev.
+      actions: read
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
@@ -42,6 +46,9 @@ jobs:
       runtimes: ${{ steps.version.outputs.runtimes }}
       runners: ${{ steps.version.outputs.runners }}
       backends: ${{ steps.version.outputs.backends }}
+      cuda_windows: ${{ steps.version.outputs.cuda_windows }}
+      cuda_linux: ${{ steps.version.outputs.cuda_linux }}
+      hip_linux: ${{ steps.version.outputs.hip_linux }}
       metal: ${{ steps.version.outputs.metal }}
       tables: ${{ steps.version.outputs.tables }}
     steps:
@@ -69,14 +76,24 @@ jobs:
                'cpu':[{'runner':runner[t], 'target':t} for t, fs in flavours.items() if 'cpu' in fs],
                'runtimes':[{'runner':runner[t], 'target':t, 'flavour':f} for t, fs in flavours.items() for f in fs if f in ('cuda', 'hip')],
                'runners':sorted({runner[t] for t in flavours}),
-               # backend-builds.yml builds every CUDA and HIP flavour together, so any one of them runs it.
+               # backend-builds.yml runs if any CUDA or HIP flavour is declared, and builds only those that are.
                'backends':any(f in ('cuda', 'hip') for fs in flavours.values() for f in fs),
+               'cuda_windows':'cuda' in flavours.get('x86_64-pc-windows-msvc', []),
+               'cuda_linux':'cuda' in flavours.get('x86_64-unknown-linux-gnu', []),
+               'hip_linux':'hip' in flavours.get('x86_64-unknown-linux-gnu', []),
                'metal':'metal' in flavours.get('aarch64-apple-darwin', []),
                # The PDF table readers setup offers, for each target readers.toml pins (only macOS).
                'tables':'aarch64-apple-darwin' in flavours}
           with Path(os.environ['GITHUB_OUTPUT']).open('a') as stream:
             for key, value in out.items(): stream.write(key+'='+(value if isinstance(value, str) else json.dumps(value))+'\n')
           PY
+      # A run of dev's CI that is still going is waited for in the draft job, so the builds overlap with it.
+      - name: Refuse a tag that is not on dev or already failed there
+        env:
+          RELEASES_WRITE: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          FROM: ${{ inputs.from || 'build' }}
+        run: python3 scripts/release-manifest.py --version "$VERSION" --on-dev --from "$FROM"
       # The jobs below hand files to each other as this draft's assets, not as Actions artifacts:
       # one release outgrows the artifact quota. A re-tag starts from an empty draft; a dispatch from a
       # later stage keeps it, so a packaging fix on dev re-runs only that stage and the ones after it.
@@ -98,6 +115,9 @@ jobs:
       release: true
       tag: ${{ needs.version.outputs.tag }}
       version: ${{ needs.version.outputs.version }}
+      cuda_windows: ${{ needs.version.outputs.cuda_windows == 'true' }}
+      cuda_linux: ${{ needs.version.outputs.cuda_linux == 'true' }}
+      hip_linux: ${{ needs.version.outputs.hip_linux == 'true' }}
   metal:
     needs: version
     permissions:
@@ -186,7 +206,11 @@ jobs:
           python scripts/release-manifest.py --version "$VERSION" --stage dist/setup-*.tar.zst dist/larch-setup-* dist/larch-installer-*
   runtimes:
     needs: [version, cpu, setup, backends, metal]
-    if: ${{ !failure() && !cancelled() && (!inputs.from || inputs.from == 'build' || inputs.from == 'runtimes') && needs.version.outputs.runtimes != '[]' }}
+    # The stages from here on also run when the jobs before them were skipped (a resume from a later
+    # stage), but not after a failed or cancelled one. cancelled() covers the whole run only, not one
+    # job that never got a runner, and a cancelled job makes the next stage skipped, not cancelled:
+    # so each stage names every job before it and looks at their results.
+    if: ${{ !failure() && !cancelled() && !contains(needs.*.result, 'cancelled') && (!inputs.from || inputs.from == 'build' || inputs.from == 'runtimes') && needs.version.outputs.runtimes != '[]' }}
     strategy:
       fail-fast: false
       matrix:
@@ -247,7 +271,7 @@ jobs:
   # Python, hash-locked packages and pinned models, signed on the Mac they run on.
   tables:
     needs: version
-    if: ${{ !failure() && !cancelled() && (!inputs.from || inputs.from == 'build' || inputs.from == 'runtimes') && needs.version.outputs.tables == 'true' }}
+    if: ${{ !failure() && !cancelled() && !contains(needs.*.result, 'cancelled') && (!inputs.from || inputs.from == 'build' || inputs.from == 'runtimes') && needs.version.outputs.tables == 'true' }}
     runs-on: macos-26
     permissions:
       contents: write
@@ -270,8 +294,8 @@ jobs:
           shopt -s failglob
           python scripts/release-manifest.py --version "$VERSION" --stage dist/tables-aarch64-apple-darwin-*.tar.zst dist/tables-aarch64-apple-darwin-*.provenance.json
   audit:
-    needs: [version, runtimes, tables]
-    if: ${{ !failure() && !cancelled() && inputs.from != 'draft' }}
+    needs: [version, cpu, setup, backends, metal, runtimes, tables]
+    if: ${{ !failure() && !cancelled() && !contains(needs.*.result, 'cancelled') && inputs.from != 'draft' }}
     strategy:
       fail-fast: false
       matrix:
@@ -326,11 +350,13 @@ jobs:
           shopt -s failglob
           python scripts/release-manifest.py --version "$VERSION" --stage dist/reports/*.json
   draft:
-    needs: [version, audit]
-    if: ${{ !failure() && !cancelled() }}
+    needs: [version, cpu, setup, backends, metal, runtimes, tables, audit]
+    if: ${{ !failure() && !cancelled() && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      # The dev CI step reads the workflow runs of the tagged commit.
+      actions: read
       # The build provenance step below signs with this run's OIDC identity and stores the result.
       id-token: write
       attestations: write
@@ -339,6 +365,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/release-tools
+      # The builds above test only part of what a push to dev does, so the commit must have passed there.
+      # A backend-builds run on dev takes about 3 hours; past the wait, the error names the command that
+      # resumes from this job.
+      - name: Require green dev CI on the tagged commit
+        timeout-minutes: 200
+        env:
+          RELEASES_WRITE: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: python scripts/release-manifest.py --version "$VERSION" --dev-ci 180
       - name: Fetch the staged files from the draft release
         shell: bash
         env:

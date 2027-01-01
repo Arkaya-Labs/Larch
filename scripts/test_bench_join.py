@@ -104,10 +104,20 @@ class Join(unittest.TestCase):
                       [A, {**B, "build": "c" * 64}], [A, {**B, "system_info": "Cuda dev1"}], [A, {**B, "knob_timeline": live}],
                       # Other startup settings: the same binary and device, configured differently.
                       [A, {**B, "knob_timeline": [{"at_s": None, "knob": "prefill_chunk_tokens", "reply": "startup", "value": 1024.0}]}],
+                      # Other kernel routes, answers that may stop early, or tokens timed at another boundary.
+                      [{**A, "routes": {"mixed_graphs": False}}, {**B, "routes": {"mixed_graphs": True}}],
+                      [{**A, "ignore_eos": True}, {**B, "ignore_eos": False}],
+                      [{**A, "stream_boundary": "in-process-tokens"}, {**B, "stream_boundary": "http-text-chunks"}],
                       # A summary that does not count the part's own requests.
                       [A, {**B, "summary": {**B["summary"], "requests": 2}}]):
             with self.assertRaises(SystemExit, msg=parts):
                 bj.join(parts)
+
+    def test_more_than_one_client_refuses(self):
+        # Every part starts and drains its own clients, so the summed wall time is longer than one run's.
+        with self.assertRaises(SystemExit) as e:
+            bj.join([{**A, "concurrency": 16}, {**B, "concurrency": 16}])
+        self.assertIn("--concurrency 1", str(e.exception))
 
     def test_main_writes_the_joined_file(self):
         with tempfile.TemporaryDirectory() as d:

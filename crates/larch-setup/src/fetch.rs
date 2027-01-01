@@ -155,10 +155,9 @@ impl Client {
             larch_fetch::get(&agent, &url, self.token.as_deref(), &headers).map_err(|e| {
                 let code = (*e).into_response().map(|r| r.status());
                 self.error(match code {
-                    // ponytail: drop this hint when larch-releases goes public (architecture 9.5).
-                    Some(404) if self.token.is_none() => "release request failed: HTTP 404; while \
-                        the release repository is private, set LARCH_RELEASES_TOKEN to a read token"
-                        .into(),
+                    Some(404) => {
+                        "release request failed: HTTP 404; check the channel and version".into()
+                    }
                     Some(code) => format!("release request failed: HTTP {code}"),
                     None => {
                         "release request failed: transport error; check the connection and proxy"
@@ -255,6 +254,12 @@ impl Client {
         let signature = String::from_utf8(signature)
             .map_err(|_| self.error("pointer signature is not UTF-8"))?;
         self.verified_pointer(response.body, signature, response.etag, channel)
+            .map_err(|e| {
+                // GitHub caches the two files apart, for up to five minutes.
+                self.error(format!(
+                    "{e}; if a release came out just now, try again in a few minutes"
+                ))
+            })
     }
     fn asset_url(&mut self, url: &str) -> Result<String> {
         if self.token.is_none() {
@@ -342,7 +347,13 @@ impl Client {
         let explicit = version.is_some_and(|v| v != head.pointer.version);
         let selected = version.unwrap_or(&head.pointer.version);
         let url = if explicit {
-            format!("{DOWNLOAD}v{selected}/manifest.json")
+            // scripts/release-sign keeps the candidate's manifest beside the stable one.
+            let name = if channel == "candidate" {
+                "manifest-candidate.json"
+            } else {
+                "manifest.json"
+            };
+            format!("{DOWNLOAD}v{selected}/{name}")
         } else {
             head.pointer.manifest_url.clone()
         };

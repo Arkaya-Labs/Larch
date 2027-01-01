@@ -95,7 +95,7 @@ fn linux() -> Result<Machine> {
             "--format=csv,noheader,nounits",
         ],
     )? {
-        gpus = nvidia_smi(&csv)?;
+        gpus = nvidia_gpus(&csv);
     }
     if gpus.is_empty()
         && let Ok(version) = fs::read_to_string("/proc/driver/nvidia/version")
@@ -214,6 +214,7 @@ $controllers=@(Get-CimInstance Win32_VideoController | ForEach-Object {
         }
     }
     let mut gpus = windows_amd(&controllers.to_string(), &qwords)?;
+    let mut nvidia = Vec::new();
     if let Some(csv) = command::text(
         "nvidia-smi",
         &[
@@ -221,8 +222,12 @@ $controllers=@(Get-CimInstance Win32_VideoController | ForEach-Object {
             "--format=csv,noheader,nounits",
         ],
     )? {
-        gpus.extend(nvidia_smi(&csv)?);
+        nvidia = nvidia_gpus(&csv);
     }
+    if nvidia.is_empty() {
+        nvidia = windows_nvidia(&controllers.to_string())?;
+    }
+    gpus.extend(nvidia);
     let os_version = v["build"]
         .as_str()
         .ok_or_else(|| bad("Windows build", &text))?

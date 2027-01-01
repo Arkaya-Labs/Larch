@@ -34,7 +34,9 @@ fn raw(endpoint: &Path) -> std::io::Result<larch_sys::pipe::PipeStream> {
 }
 /// A running service in a fresh directory, and a client that reached it.
 fn start(tag: &str) -> (PathBuf, thread::JoinHandle<Result<(), String>>, Client) {
-    let dir = std::env::temp_dir().join(format!("larch-transport-{tag}-{}", std::process::id()));
+    // Short: the service's socket goes in it, whose path macOS caps at 104 bytes, 78 of them its
+    // default temp folder and the socket's own name.
+    let dir = std::env::temp_dir().join(format!("lt-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let target = dir.clone();

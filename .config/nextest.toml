@@ -1,5 +1,5 @@
-# cargo-nextest, as ci.yml runs it (`cargo nextest run --profile ci`). Each test runs in its own
-# process, and the test binaries run side by side.
+# cargo-nextest, as ci.yml, macos.yml and backend-builds.yml run it (`cargo nextest run --profile ci`).
+# Each test runs in its own process, and the test binaries run side by side.
 
 [profile.ci]
 # Every test runs, so one failure does not hide the rest (cargo test --no-fail-fast before).
@@ -16,4 +16,11 @@ failure-output = "immediate-final"
 # (#23's run; the chat CLI's fault-line test in #24's run), so they run with the machine to themselves.
 [[profile.ci.overrides]]
 filter = "(package(larch-engine) & (binary(fault_inject) | binary(recovery))) | (package(larch) & binary(facade) & test(=chat_cli_fault_reports_fault_line_and_caller_error_before_exit))"
+threads-required = "num-test-threads"
+
+# macOS counts the process cap over every process of the user (sandbox/macos.rs), so another test's
+# process that ends during the fork bomb gives it its place (16 started under a cap of 16 in #115's
+# run). The lock in the test holds only the tests of its own process, and here each has its own.
+[[profile.ci.overrides]]
+filter = "package(larch-agent) & binary(sandbox) & test(=a_fork_bomb_hits_the_process_cap)"
 threads-required = "num-test-threads"
