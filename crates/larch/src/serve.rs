@@ -1436,6 +1436,10 @@ struct ChatIn {
     chat_template_kwargs: Option<Value>,
     /// Ollama's: `false` turns thinking off; `true` or an effort turns it on.
     think: Option<Value>,
+    /// The most tokens a think block may take before it is closed and the answer follows
+    /// ([`GenParams::thinking_budget`]), as Alibaba Cloud Model Studio's and SGLang's Qwen APIs
+    /// name it; only a request that thinks takes it.
+    thinking_budget: Option<u32>,
     /// llama-server's: run to the cap, past the model's end of turn ([`GenParams::ignore_eos`]).
     #[serde(default, deserialize_with = "or_default")]
     ignore_eos: bool,
@@ -1727,6 +1731,7 @@ fn chat(server: &Server, raw: &[u8], conn: &TcpStream, out: &mut &TcpStream) -> 
         stop: Stop::strings(req.stop),
         grammar,
         stream_thinking: shows,
+        thinking_budget: req.thinking_budget.filter(|_| shows),
         ignore_eos: req.ignore_eos,
         ..GenParams::default()
     };
@@ -3799,6 +3804,42 @@ mod tests {
             &json!({"max_tokens": 1, "messages": user, "thinking": {"type": "sometimes"}}),
         );
         assert_eq!(status, 400);
+    }
+
+    /// A chat request's `thinking_budget` closes its think block there, and the answer follows,
+    /// as the app's turns close theirs (`GenParams::thinking_budget`).
+    #[test]
+    fn a_thinking_budget_closes_the_block_and_the_answer_follows() {
+        let f = Fixture::with_tokens(None, Duration::ZERO, &["<think>", "</think>"], |s| {
+            s.thinks = true;
+        });
+        let g = Gguf::parse(&std::fs::read(tiny::TOKENIZER_GGUF).unwrap()).unwrap();
+        let open = g
+            .get("tokenizer.ggml.tokens")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .len() as u32;
+        let user = json!([{"role": "user", "content": "hi"}]);
+        let ask = |budget: Option<u32>| {
+            f.said.lock().unwrap().clear();
+            f.said.lock().unwrap().push_back(open);
+            f.say(" one two three four five six seven eight nine ten");
+            let mut req = json!({"messages": user, "max_tokens": 200});
+            if let Some(b) = budget {
+                req["thinking_budget"] = b.into();
+            }
+            let (_, body) = f.post("/v1/chat/completions", &req);
+            let m = json(&body)["choices"][0]["message"].clone();
+            let text = |k: &str| m[k].as_str().unwrap_or("").to_owned();
+            (text("reasoning_content"), text("content"))
+        };
+        // With no budget the block runs on to the end of the script.
+        let (thought, _) = ask(None);
+        assert!(thought.contains("ten"), "{thought:?}");
+        let (thought, answer) = ask(Some(4));
+        assert!(!thought.contains("ten"), "{thought:?}");
+        assert!(answer.contains("ten"), "{answer:?}");
     }
 
     /// The request's choice reaches the template: Qwen 3.5 renders an empty think block with

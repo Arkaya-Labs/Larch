@@ -76,6 +76,12 @@ before 1.0, a minor version can change interfaces and file formats.
 - A GPU fault's log names the GPU's own reason on a `larch fault detail:` line, such as Metal's
   `Insufficient Memory` or a GPU timeout.
 
+### Server
+- `/v1/chat/completions` takes `thinking_budget`, the name Alibaba Cloud Model Studio's and
+  SGLang's Qwen APIs use: a request that thinks closes its think block after that many tokens and
+  then answers, as the app's own turns do. Before, a long think could use the whole `max_tokens`
+  and leave no answer.
+
 ## 0.1.1
 
 Larch for Windows, and fixes for the Mac install.
