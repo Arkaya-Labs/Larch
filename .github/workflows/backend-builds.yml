@@ -9,8 +9,8 @@ name: backend-builds
 # `scope` job's list), or when it has the `ci:kernels` label. Adding that label starts them through
 # backend-builds-label.yml, so adding any other label never starts a run here whose skipped jobs
 # would hide this commit's results. A PR build skips the Rust tests, which ci.yml runs on the CPU
-# reference. Every push to dev that changes more than docs, every manual run and every release runs
-# everything, the tests included.
+# reference. Every push to dev that changes more than docs and every manual run runs everything, the
+# tests included. A release only builds here: its tag must have passed that push to dev (release.yml).
 on:
   pull_request:
     branches: [dev]
@@ -38,6 +38,17 @@ on:
       version:
         type: string
         default: ''
+      # Which GPU flavours a release builds: those rules.json's `flavours` table declares. One built but
+      # not declared has no runtime package, so the release's audit would fail on it hours later.
+      cuda_windows:
+        type: boolean
+        default: true
+      cuda_linux:
+        type: boolean
+        default: true
+      hip_linux:
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -79,7 +90,7 @@ jobs:
 
   cuda-windows:
     needs: scope
-    if: needs.scope.outputs.run == 'true'
+    if: needs.scope.outputs.run == 'true' && (!inputs.release || inputs.cuda_windows)
     runs-on: windows-2025
     # The workflow token stages a release's archives on the draft release in this repository.
     permissions:
@@ -88,8 +99,8 @@ jobs:
     concurrency:
       group: backend-builds-cuda-windows-${{ github.ref }}${{ inputs.release && '-release' || '' }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' && !inputs.release }}
-    # A release runs the tests (~65 min) and then builds the fat-binary archives (over 55 min) on a
-    # hosted runner without the caches; 0.1.1's run hit a 120-minute limit in the archive build.
+    # A push to dev runs the tests (~65 min) and then builds. A release builds the fat-binary archives
+    # (over 55 min) without the caches; 0.1.1's run, which still ran the tests, hit a 120-minute limit.
     timeout-minutes: 300
     env:
       LARCH_BACKEND: CUDA
@@ -131,7 +142,7 @@ jobs:
           if (-not (Test-Path "$root.complete")) {
             if (Test-Path $root) { Remove-Item $root -Recurse -Force }
             $base = "https://developer.download.nvidia.com/compute/cuda/redist"
-            $manifest = Invoke-RestMethod "$base/redistrib_13.4.2.json"
+            $manifest = Invoke-RestMethod "$base/redistrib_13.4.2.json" -MaximumRetryCount 5 -RetryIntervalSec 15
             $unzip = Join-Path $env:RUNNER_TEMP cuda-archives
             foreach ($c in "cuda_nvcc", "cuda_crt", "libnvvm", "cccl", "cuda_cudart", "libcublas", "cuda_cuobjdump") {
               $p = $manifest.$c
@@ -139,8 +150,18 @@ jobs:
               $a = $p.'windows-x86_64'
               if (-not $a) { throw "redistrib_13.4.2.json has no windows-x86_64 archive for $c (it lists: $($p.PSObject.Properties.Name -join ', '))" }
               $zip = Join-Path $env:RUNNER_TEMP (Split-Path $a.relative_path -Leaf)
-              Invoke-WebRequest "$base/$($a.relative_path)" -OutFile $zip
-              if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $a.sha256) { throw "$c sha256 mismatch" }
+              # -MaximumRetryCount covers error answers only; a dropped or cut-short download retries here.
+              for ($try = 1; ; $try++) {
+                try {
+                  Invoke-WebRequest "$base/$($a.relative_path)" -OutFile $zip
+                  if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $a.sha256) { throw "$c sha256 mismatch" }
+                  break
+                } catch {
+                  if ($try -eq 4) { throw }
+                  Write-Host "$c, try ${try}: $_"
+                  Start-Sleep 20
+                }
+              }
               Expand-Archive $zip $unzip
             }
             # Each archive holds one <component>-archive directory; together they form the toolkit tree.
@@ -166,10 +187,19 @@ jobs:
       # Tests first: the workspace build unifies features (cuprum turns on larch-records/schema)
       # and relinks release\larch*, so the build after it leaves the -p binaries that ship.
       # Not on a PR: ci.yml runs the same tests on the CPU reference there. Not in a release either:
-      # the tag's commit already passed them on its PR and its dev push.
+      # the tag's commit passed them on its push to dev, which release.yml's draft job checks.
+      # nextest as in ci.yml: it gives the tests with a time limit the machine to themselves
+      # (.config/nextest.toml). It runs no doctests, so cargo test runs those.
+      - uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
+        if: github.event_name != 'pull_request' && !inputs.release
+        with:
+          tool: cargo-nextest@0.9.150
       - name: test on the CPU reference (no GPU on the runner)
         if: github.event_name != 'pull_request' && !inputs.release
-        run: cargo test --release --workspace
+        run: cargo nextest run --locked --release --workspace --profile ci
+      - name: doctests
+        if: github.event_name != 'pull_request' && !inputs.release
+        run: cargo test --locked --release --workspace --doc --no-fail-fast
       # A release builds the canonical archives instead (last steps); release.yml's audit runs these
       # checks on them.
       - name: build
@@ -243,7 +273,7 @@ jobs:
 
   cuda-linux:
     needs: scope
-    if: needs.scope.outputs.run == 'true'
+    if: needs.scope.outputs.run == 'true' && (!inputs.release || inputs.cuda_linux)
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -288,10 +318,19 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       # Tests first, as on Windows: the build after them leaves the -p binaries that ship.
       # Not on a PR: ci.yml runs the same tests on the CPU reference there. Not in a release either:
-      # the tag's commit already passed them on its PR and its dev push.
+      # the tag's commit passed them on its push to dev, which release.yml's draft job checks.
+      # nextest as in ci.yml: it gives the tests with a time limit the machine to themselves
+      # (.config/nextest.toml). It runs no doctests, so cargo test runs those.
+      - uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
+        if: github.event_name != 'pull_request' && !inputs.release
+        with:
+          tool: cargo-nextest@0.9.150
       - name: test on the CPU reference (no GPU on the runner)
         if: github.event_name != 'pull_request' && !inputs.release
-        run: cargo test --release --workspace
+        run: cargo nextest run --locked --release --workspace --profile ci
+      - name: doctests
+        if: github.event_name != 'pull_request' && !inputs.release
+        run: cargo test --locked --release --workspace --doc --no-fail-fast
       # A release builds the canonical archives instead (below); release.yml's audit runs these
       # checks on them.
       - name: build
@@ -354,7 +393,7 @@ jobs:
   # free disk, so the job frees space first and runs it with docker instead of `container:`.
   hip-linux:
     needs: scope
-    if: needs.scope.outputs.run == 'true'
+    if: needs.scope.outputs.run == 'true' && (!inputs.release || inputs.hip_linux)
     runs-on: ubuntu-24.04
     permissions:
       contents: write

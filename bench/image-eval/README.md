@@ -1,5 +1,7 @@
 # Image eval v2 and the image optimization trials (work in progress)
 
+Pull request numbers, branch names and `~/larch-…` folders in these notes refer to private development before this repository.
+
 Phase 1 (settings, caps, quantization, warm-up, encoder kernels) finished 12 Nov 2026; everything needed
 to continue is here or regenerates from here.
 Start with `docs/IMAGE-OPT-RESULTS.md` (what was tested, kept, rejected, pending) and

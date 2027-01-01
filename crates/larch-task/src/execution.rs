@@ -158,6 +158,12 @@ pub trait Driver: Send + Sync {
     ) -> Option<DecisionRequest> {
         None
     }
+    /// Whether `effect`, one an earlier start left without a receipt, only read: nothing came of
+    /// it, so the host settles it as absent and its run can be retried. False (the default) keeps
+    /// it for the user, who alone can say whether a write went through.
+    fn read_only_effect(&self, _effect: &crate::types::Effect) -> bool {
+        false
+    }
     fn enforces_budget(&self) -> bool {
         false
     }
@@ -743,7 +749,9 @@ impl Executor {
                 None => Command::CompleteRun {
                     result: state.result.clone().unwrap_or_default(),
                 },
-                Some(criterion) => match self.driver.accept(&state, criterion) {
+                Some(criterion) => match caught(|| self.driver.accept(&state, criterion))
+                    .unwrap_or_else(|panic| Some(Err(panic)))
+                {
                     None => return Ok(false),
                     Some(Ok(receipt)) if !receipt.trim().is_empty() => Command::RecordAcceptance {
                         criterion: criterion.clone(),
@@ -921,7 +929,7 @@ impl Executor {
         }
         *claim = Some((attempt_id.clone(), epoch, budgeted));
         let started_at = chrono::Utc::now();
-        let outcome = self.driver.execute(request.clone());
+        let outcome = caught(|| self.driver.execute(request.clone())).and_then(|outcome| outcome);
         // Saved before the result, in the same store, so a step never finishes without its line.
         self.actor.record_step(
             run_id.to_owned(),
@@ -1254,6 +1262,18 @@ impl Executor {
         }
         Ok(true)
     }
+}
+/// What `work` returns, or its panic's message: a bug in one step (a reader that trips on a page,
+/// say) fails that step, never the one worker thread every task and schedule runs on.
+pub fn caught<T>(work: impl FnOnce() -> T) -> Result<T, String> {
+    // Nothing of this crate's is behind the call: the store is the actor thread's, and a driver's
+    // own locks report their poison.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).map_err(|panic| {
+        let message = (panic.downcast_ref::<&str>().copied())
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("no message");
+        format!("Larch hit a bug in this step: {message}")
+    })
 }
 /// Whether `state` is Running the attempt `attempt_id` at `epoch`.
 fn holds(state: &crate::types::RunState, attempt_id: &str, epoch: u64) -> bool {

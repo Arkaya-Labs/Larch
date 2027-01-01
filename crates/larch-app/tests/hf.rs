@@ -15,7 +15,8 @@ use std::{
 };
 
 use larch_app::{App, Event, contract::*};
-use larch_kernels::CPU;
+use larch_engine::Machine;
+use larch_kernels::{Backend, CPU, Device, DeviceProps};
 use larch_model::{
     Arch,
     gguf::{Gguf, Value, write},
@@ -27,9 +28,11 @@ use sha2::{Digest, Sha256};
 const DEADLINE: Duration = Duration::from_secs(30);
 const AUTH: &str = "This model needs a Hugging Face account: accept its license on huggingface.co and add your token in Settings › Advanced.";
 static NEXT: AtomicU64 = AtomicU64::new(0);
-/// A projector beside a model turns its images on, except on macOS, where the app reads none
-/// (`mmproj_beside`).
-const READS_IMAGES: bool = !cfg!(target_os = "macos");
+/// The vision projector of [`tiny::inkling_gguf`]: the one kind the app runs on every platform and
+/// so downloads on each (`runs`).
+fn projector() -> Vec<u8> {
+    tiny::Projector::inkling(tiny::ink::D as u32, 9).gguf()
+}
 
 struct Temp(PathBuf);
 impl Temp {
@@ -61,6 +64,8 @@ struct Route {
     cut: Option<usize>,
     /// Sends 64 KiB every 20 ms.
     slow: bool,
+    /// Sends this many bytes, then nothing for as long as the client stays connected.
+    stall: Option<usize>,
     /// Answers this many requests with 503 first.
     busy: Arc<AtomicUsize>,
 }
@@ -230,6 +235,12 @@ fn serve(mut stream: TcpStream, routes: &Mutex<HashMap<String, Route>>, log: &Lo
     if let Some(cut) = route.cut.filter(|_| start == 0) {
         body = &body[..cut];
     }
+    if let Some(stall) = route.stall {
+        let _ = stream.write_all(&body[..stall.min(body.len())]);
+        // Ends when the client hangs up.
+        let _ = reader.read_line(&mut String::new());
+        return;
+    }
     // The client may hang up (a header read, a cancel); that is not an error here.
     // A slow route sends 64 KB each 20 ms, kept to a clock: where macOS throttles the process (a
     // background job, as hosted CI runs tests), a sleep wakes late, and the next chunks make it up.
@@ -298,7 +309,7 @@ fn files_are_paged_grouped_and_sorted() {
     let hub = Hub::start();
     let (app, _rx, dir) = app(&hub);
     let (a, b, c, d) = (bytes(300, 1), bytes(100, 2), bytes(120, 3), bytes(50, 4));
-    let pj = tiny::Projector::new(64, 9).gguf();
+    let pj = projector();
     let p = pj.len() as u64;
     hub.tree(
         "org/model",
@@ -424,6 +435,8 @@ fn inspect_reads_the_header_with_ranges() {
             context_length: Some(tiny::CTX.into()),
             expert_bytes: 0,
             unloadable: vec![],
+            // No GPU to plan on.
+            fit: Fit::Unknown,
         }
     );
     assert!(!m.quant.is_empty() && m.weights_bytes > 0);
@@ -438,6 +451,127 @@ fn inspect_reads_the_header_with_ranges() {
     );
     assert_eq!(app.hf_inspect("org/model", "model-Q4_K_M.gguf").unwrap(), m);
     assert_eq!(hub.ranges(path).len(), 2);
+}
+
+/// Whether a model fits is known before it is downloaded, from the header alone, and is what the
+/// list says once it is there; asked again, it goes by the memory free then, and by no new request.
+#[test]
+fn a_remote_models_fit_is_its_downloaded_files() {
+    let hub = Hub::start();
+    let (app, _rx, dir) = app(&hub);
+    let model = tiny::gguf(Arch::Qwen3Moe, 3);
+    // Also in two parts, whose experts are not all in the first.
+    let parts = tiny::split(&model, 2);
+    let names = [1, 2].map(|i| format!("two-0000{i}-of-00002.gguf"));
+    let files = [
+        ("one.gguf", &model),
+        (&names[0], &parts[0]),
+        (&names[1], &parts[1]),
+    ];
+    hub.tree(
+        "org/moe",
+        files
+            .iter()
+            .map(|(n, b)| entry(n, b, Some(sha(b))))
+            .collect(),
+        json!([]),
+    );
+    for (name, bytes) in files {
+        let path = format!("/org/moe/resolve/main/{name}");
+        hub.route(&path, file(bytes.clone()));
+        fs::write(dir.0.join("models").join(name), bytes).unwrap();
+    }
+    let gb = 1u64 << 30;
+    let cpu = Device::open(CPU).unwrap();
+    let card = |free| Machine {
+        props: DeviceProps {
+            backend: Backend::Cuda,
+            flags: 0,
+            vram_total: 8 * gb,
+            vram_free: free,
+            ..cpu.props().unwrap()
+        },
+        others: 0,
+        ram: Some(16 * gb),
+    };
+    let seen = |name: &str| {
+        let fit = app.hf_inspect("org/moe", name).unwrap().fit;
+        let list = app.list_models().unwrap();
+        let local = list.iter().find(|m| m.path.ends_with(name)).unwrap();
+        assert_eq!(local.fit, fit, "{name}");
+        fit
+    };
+    for name in ["one.gguf", &names[0]] {
+        // No GPU to plan on.
+        app.set_machine(Machine {
+            props: cpu.props().unwrap(),
+            ..card(0)
+        });
+        assert_eq!(seen(name), Fit::Unknown);
+        let path = format!("/org/moe/resolve/main/{name}");
+        let read = hub.ranges(&path).len();
+        app.set_machine(card(7 * gb));
+        assert!(
+            matches!(
+                seen(name),
+                Fit::Fits {
+                    max_seqs: 16,
+                    cpu_layers: 0,
+                    ..
+                }
+            ),
+            "{name}"
+        );
+        // Another program has the card, which is big enough.
+        app.set_machine(card(gb / 4));
+        let Fit::TooBig {
+            need_bytes,
+            have_bytes,
+            short,
+        } = seen(name)
+        else {
+            panic!("{name} fits");
+        };
+        assert!(need_bytes > have_bytes && need_bytes < gb);
+        assert_eq!((have_bytes, short), (gb / 4, Short::GpuNow));
+        // With just that much free the CPU runs experts, for which the computer needs memory.
+        app.set_machine(card(need_bytes));
+        let fit = seen(name);
+        assert!(
+            matches!(
+                fit,
+                Fit::Fits {
+                    cpu_layers: 1..,
+                    max_seqs: 1..,
+                    ..
+                }
+            ),
+            "{fit:?}"
+        );
+        app.set_machine(Machine {
+            ram: Some(1),
+            ..card(need_bytes)
+        });
+        assert!(matches!(
+            seen(name),
+            Fit::TooBig {
+                have_bytes: 1,
+                short: Short::Memory,
+                ..
+            }
+        ));
+        let mut small = card(gb / 4);
+        small.props.vram_total = gb / 4;
+        app.set_machine(small);
+        assert!(matches!(
+            seen(name),
+            Fit::TooBig {
+                short: Short::Gpu,
+                ..
+            }
+        ));
+        assert_eq!(hub.ranges(&path).len(), read, "{name}");
+    }
 }
 
 /// Inkling 2's experts count toward what the device must hold (the engine cannot leave them in host
@@ -585,8 +719,8 @@ fn a_big_download_fetches_pieces_in_parallel_from_the_cdn() {
 fn a_vision_model_downloads_with_its_projector() {
     let hub = Hub::start();
     let (app, rx, dir) = app(&hub);
-    let model = tiny::gguf(Arch::Llama, 3);
-    let projector = tiny::Projector::new(tiny::D as u32, 9).gguf();
+    let model = tiny::inkling_gguf(3);
+    let projector = projector();
     // ggml-org's naming: a projector whose name does not start as the model's; a bf16 one the loader
     // would refuse is passed over.
     hub.tree(
@@ -619,7 +753,7 @@ fn a_vision_model_downloads_with_its_projector() {
     assert!(app.hf_files("org/vl").unwrap()[0].downloaded);
     let models = app.list_models().unwrap();
     assert_eq!(models.len(), 1, "a projector is not a model");
-    assert_eq!(models[0].vision, READS_IMAGES);
+    assert!(models[0].vision);
 }
 
 /// A repo's projector of a kind the app does not load (its header is no InternVL projector's) is
@@ -645,6 +779,35 @@ fn a_projector_the_app_does_not_load_is_not_offered() {
     let files = app.hf_files("org/other").unwrap();
     assert_eq!(files[0].mmproj, None);
     assert_eq!(files[0].size_bytes, model.len() as u64);
+}
+
+/// InternVL's projector does not run on a Mac yet, so a Mac does not download it: the model came
+/// with a file of up to a gigabyte that nothing read.
+#[test]
+fn a_projector_that_does_not_run_on_a_mac_is_not_offered_there() {
+    let hub = Hub::start();
+    let (app, _rx, _dir) = app(&hub);
+    let model = tiny::gguf(Arch::Llama, 3);
+    let internvl = tiny::Projector::new(tiny::D as u32, 9).gguf();
+    hub.tree(
+        "org/vl",
+        json!([
+            entry("model-Q4_K_M.gguf", &model, Some(sha(&model))),
+            entry("mmproj-model-f16.gguf", &internvl, Some(sha(&internvl))),
+        ]),
+        json!([]),
+    );
+    hub.route(
+        "/org/vl/resolve/main/mmproj-model-f16.gguf",
+        file(internvl.clone()),
+    );
+    let files = app.hf_files("org/vl").unwrap();
+    let (mmproj, bytes) = match cfg!(target_os = "macos") {
+        true => (None, model.len()),
+        false => (Some("mmproj-model-f16.gguf"), model.len() + internvl.len()),
+    };
+    assert_eq!(files[0].mmproj.as_deref(), mmproj);
+    assert_eq!(files[0].size_bytes, bytes as u64);
 }
 
 #[test]
@@ -1220,8 +1383,8 @@ fn a_download_the_cache_cannot_take_goes_to_the_library() {
 fn a_vision_model_in_the_cache_finds_its_projector() {
     let hub = Hub::start();
     let (app, rx, _dir, repo) = cache_app(&hub);
-    let model = tiny::gguf(Arch::Llama, 3);
-    let projector = tiny::Projector::new(tiny::D as u32, 9).gguf();
+    let model = tiny::inkling_gguf(3);
+    let projector = projector();
     hub.tree(
         "org/model",
         json!([
@@ -1251,7 +1414,7 @@ fn a_vision_model_in_the_cache_finds_its_projector() {
     );
     let models = app.list_models().unwrap();
     assert_eq!(models.len(), 1, "a projector is not a model");
-    assert_eq!(models[0].vision, READS_IMAGES);
+    assert!(models[0].vision);
     // Deleting the model takes its projector, links and blobs.
     app.delete_model(&models[0].path).unwrap();
     assert_eq!(fs::read_dir(repo.join("blobs")).unwrap().count(), 0);
@@ -1264,8 +1427,8 @@ fn a_vision_model_in_the_cache_finds_its_projector() {
 fn a_split_vision_model_in_a_snapshot_folder_finds_the_root_projector() {
     let hub = Hub::start();
     let (app, rx, _dir, repo) = cache_app(&hub);
-    let (one, two) = (tiny::gguf(Arch::Llama, 3), bytes(1000, 4));
-    let projector = tiny::Projector::new(tiny::D as u32, 9).gguf();
+    let (one, two) = (tiny::inkling_gguf(3), bytes(1000, 4));
+    let projector = projector();
     let first = "Q4_K_M/gemma-3-4b-it-Q4_K_M-00001-of-00002.gguf";
     let second = "Q4_K_M/gemma-3-4b-it-Q4_K_M-00002-of-00002.gguf";
     hub.tree(
@@ -1288,7 +1451,7 @@ fn a_split_vision_model_in_a_snapshot_folder_finds_the_root_projector() {
     done(&rx, &id);
     let models = app.list_models().unwrap();
     assert_eq!(models.len(), 1, "{models:?}");
-    assert_eq!(models[0].vision, READS_IMAGES);
+    assert!(models[0].vision);
     app.delete_model(&models[0].path).unwrap();
     assert_eq!(fs::read_dir(repo.join("blobs")).unwrap().count(), 0);
 }
@@ -1572,4 +1735,204 @@ fn no_copy_of_the_token_is_left_behind() {
     fs::write(&temp, TOKEN).unwrap();
     app.set_hf_token(None).unwrap();
     assert!(!temp.exists() && !saved.exists());
+}
+
+/// A library that holds another model under the file's name keeps it: the download is refused, not
+/// written over it. A file Larch fetched from the same repo (an older revision) is still replaced.
+#[test]
+fn a_download_never_replaces_another_model_of_its_name() {
+    let hub = Hub::start();
+    let (app, rx, dir) = app(&hub);
+    let (old, new) = (bytes(1000, 1), bytes(2000, 2));
+    let name = "model-Q8_0.gguf";
+    let list = |repo: &str, body: &[u8]| {
+        hub.tree(repo, json!([entry(name, body, Some(sha(body)))]), json!([]));
+        hub.route(&format!("/{repo}/resolve/main/{name}"), file(body.to_vec()));
+    };
+    list("org/model", &old);
+    let at = dir.0.join("models").join(name);
+    let mine = b"a model of the user's own".to_vec();
+    fs::write(&at, &mine).unwrap();
+    let id = app.download_model("org/model", name, None).unwrap();
+    let Event::DownloadFailed(f) = end(&rx, &id) else {
+        panic!("the user's file was replaced")
+    };
+    assert!(!f.cancelled && f.message.contains(name), "{}", f.message);
+    assert_eq!(fs::read(&at).unwrap(), mine);
+
+    fs::remove_file(&at).unwrap();
+    let id = app.download_model("org/model", name, None).unwrap();
+    done(&rx, &id);
+    // Another repo's file of the name is another model.
+    list("other/model", &new);
+    let id = app.download_model("other/model", name, None).unwrap();
+    assert!(matches!(end(&rx, &id), Event::DownloadFailed(_)));
+    assert_eq!(fs::read(&at).unwrap(), old);
+    // So is a file of the user's own, put where one from this repo was.
+    list("org/model", &new);
+    app.hf_files("org/model").unwrap();
+    fs::write(&at, &mine).unwrap();
+    let id = app.download_model("org/model", name, None).unwrap();
+    assert!(matches!(end(&rx, &id), Event::DownloadFailed(_)));
+    assert_eq!(fs::read(&at).unwrap(), mine);
+    // The same repo's newer revision replaces the older one.
+    fs::write(&at, &old).unwrap();
+    let id = app.download_model("org/model", name, None).unwrap();
+    done(&rx, &id);
+    assert_eq!(fs::read(&at).unwrap(), new);
+}
+
+/// Cancel is told within seconds on a network that went silent, where a read waits a minute, and
+/// the file downloads again once the network is back.
+#[test]
+fn cancel_is_heard_on_a_silent_network() {
+    let hub = Hub::start();
+    let (app, rx, dir) = app(&hub);
+    let a = bytes(3 << 20, 6);
+    let name = "model-Q8_0.gguf";
+    hub.tree(
+        "org/model",
+        json!([entry(name, &a, Some(sha(&a)))]),
+        json!([]),
+    );
+    let mut silent = file(a.clone());
+    silent.stall = Some(1 << 20);
+    hub.route("/org/model/resolve/main/model-Q8_0.gguf", silent);
+    let id = app.download_model("org/model", name, None).unwrap();
+    // Once what came down is written, the next read waits.
+    let part = dir.0.join("models/model-Q8_0.gguf.part");
+    let deadline = Instant::now() + DEADLINE;
+    while fs::metadata(&part).map_or(0, |m| m.len()) < 1 << 20 {
+        assert!(Instant::now() < deadline, "nothing came down");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let asked = Instant::now();
+    app.cancel_download(&id).unwrap();
+    let Event::DownloadFailed(f) = end(&rx, &id) else {
+        panic!("not failed")
+    };
+    assert!(f.cancelled);
+    assert!(
+        asked.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(app.list_downloads().unwrap()[0].state, "cancelled");
+}
+
+/// A listing the Hub has moved on from is dropped when a download finds out (the file's size is
+/// another), so the next try lists the repo again.
+#[test]
+fn a_file_of_another_size_is_listed_again() {
+    let hub = Hub::start();
+    let (app, rx, dir) = app(&hub);
+    let (old, new) = (bytes(1000, 1), bytes(2000, 2));
+    let name = "model-Q8_0.gguf";
+    let list = |body: &[u8]| {
+        hub.tree(
+            "org/model",
+            json!([entry(name, body, Some(sha(body)))]),
+            json!([]),
+        );
+        hub.route(
+            "/org/model/resolve/main/model-Q8_0.gguf",
+            file(body.to_vec()),
+        );
+    };
+    list(&old);
+    app.hf_files("org/model").unwrap();
+    list(&new);
+    let id = app.download_model("org/model", name, None).unwrap();
+    assert!(matches!(end(&rx, &id), Event::DownloadFailed(_)));
+    let id = app.download_model("org/model", name, None).unwrap();
+    done(&rx, &id);
+    assert_eq!(fs::read(dir.0.join("models").join(name)).unwrap(), new);
+}
+
+/// A split model counts as downloaded only when one snapshot of the cache holds all of it: parts
+/// spread over two are listed as no model.
+#[test]
+fn a_split_model_over_two_snapshots_is_not_downloaded() {
+    let hub = Hub::start();
+    let (app, rx, _dir, repo) = cache_app(&hub);
+    let (a, b) = (tiny::gguf(Arch::Llama, 3), bytes(500, 2));
+    let names = [
+        "model-Q8_0-00001-of-00002.gguf",
+        "model-Q8_0-00002-of-00002.gguf",
+    ];
+    hub.tree(
+        "org/model",
+        json!([
+            entry(names[0], &a, Some(sha(&a))),
+            entry(names[1], &b, Some(sha(&b))),
+        ]),
+        json!([]),
+    );
+    hub.serve("org/model", names[0], file(a.clone()));
+    hub.serve("org/model", names[1], file(b.clone()));
+    for (commit, name, body) in [("aaaa", names[0], &a), ("bbbb", names[1], &b)] {
+        let at = repo.join("snapshots").join(commit);
+        fs::create_dir_all(&at).unwrap();
+        fs::write(at.join(name), body).unwrap();
+    }
+    assert!(!app.hf_files("org/model").unwrap()[0].downloaded);
+    let id = app.download_model("org/model", names[0], None).unwrap();
+    done(&rx, &id);
+    assert!(app.hf_files("org/model").unwrap()[0].downloaded);
+}
+
+/// A deleted model leaves Larch's record of downloads too: uninstalling removes the files it names,
+/// and a file of that name put there later is the user's own.
+#[test]
+fn a_deleted_model_leaves_the_record_of_downloads() {
+    let hub = Hub::start();
+    let (app, rx, dir) = app(&hub);
+    let model = tiny::gguf(Arch::Llama, 3);
+    let name = "model-Q8_0.gguf";
+    hub.tree(
+        "org/model",
+        json!([entry(name, &model, Some(sha(&model)))]),
+        json!([]),
+    );
+    hub.route("/org/model/resolve/main/model-Q8_0.gguf", file(model));
+    let id = app.download_model("org/model", name, None).unwrap();
+    let path = done(&rx, &id).path;
+    assert_eq!(larch_fetch::index_read(&dir.0).unwrap().len(), 1);
+    app.delete_model(&path).unwrap();
+    assert_eq!(larch_fetch::index_read(&dir.0).unwrap(), []);
+}
+
+/// A file's name goes in a URL as a name: a `#`, `?`, `%` or space in it is not the URL's own.
+#[test]
+fn a_file_name_is_percent_encoded_in_its_url() {
+    let hub = Hub::start();
+    let (app, rx, dir) = app(&hub);
+    let a = bytes(1000, 1);
+    let name = "my model #2 100%-Q8_0.gguf";
+    hub.tree(
+        "org/model",
+        json!([entry(name, &a, Some(sha(&a)))]),
+        json!([]),
+    );
+    hub.route(
+        "/org/model/resolve/main/my%20model%20%232%20100%25-Q8_0.gguf",
+        file(a.clone()),
+    );
+    let id = app.download_model("org/model", name, None).unwrap();
+    done(&rx, &id);
+    assert_eq!(fs::read(dir.0.join("models").join(name)).unwrap(), a);
+}
+
+/// Folders added at the same time are all kept.
+#[test]
+fn libraries_added_at_once_are_all_kept() {
+    let hub = Hub::start();
+    let (app, _rx, dir) = app(&hub);
+    std::thread::scope(|s| {
+        for i in 0..8 {
+            let (app, at) = (&app, dir.0.join(format!("lib-{i}")));
+            s.spawn(move || app.add_library(at.to_str().unwrap()).unwrap());
+        }
+    });
+    assert_eq!(app.libraries().len(), 9);
 }

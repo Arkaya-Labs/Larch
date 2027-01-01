@@ -115,6 +115,27 @@ pub fn run(command: &mut Command, timeout: Duration) -> Result<Output> {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+/// Stops a program with everything it started. On Windows larch-setup hands a change over to a copy
+/// of itself and waits for it: ending only the program that waits leaves the copy at work. Elsewhere
+/// it becomes the copy, so there is one program to end.
+pub fn stop(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let ended = Command::new("taskkill.exe")
+            .args(["/t", "/f", "/pid", &child.id().to_string()])
+            .creation_flags(NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if ended.is_ok_and(|s| s.success()) {
+            return;
+        }
+    }
+    // Best effort: a program that has already exited has nothing to stop.
+    let _ = child.kill();
+}
 /// Returns successful output, treating unavailable or timed-out optional tools as absent.
 pub fn text(program: &str, args: &[&str]) -> Result<Option<String>> {
     match run(Command::new(program).args(args), Duration::from_secs(10))? {
@@ -147,6 +168,29 @@ pub fn after_exit(script: &str, vars: &[(&str, &std::ffi::OsStr)]) -> io::Result
 }
 #[cfg(all(test, windows))]
 mod tests {
+    /// The program a stopped one started is gone too: it holds the output pipe open while it runs.
+    #[test]
+    fn stop_ends_what_the_program_started() {
+        use std::{io::Read, process::*, time::*};
+        let mut child = Command::new("cmd.exe")
+            .args(["/d", "/c", "echo ready & ping -n 60 127.0.0.1"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = child.stdout.take().unwrap();
+        // Past "ready" and into ping's own first line, so ping is running.
+        let mut seen = Vec::new();
+        while seen.iter().filter(|b| **b == b'\n').count() < 2 {
+            let mut byte = [0];
+            out.read_exact(&mut byte).unwrap();
+            seen.push(byte[0]);
+        }
+        super::stop(&mut child);
+        let start = Instant::now();
+        out.read_to_end(&mut seen).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(30), "ping went on");
+        child.wait().unwrap();
+    }
     /// The scheduled script runs and reaches a quoted path with a space in it.
     #[test]
     fn after_exit_removes_a_quoted_path() {

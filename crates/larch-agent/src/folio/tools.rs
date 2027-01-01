@@ -48,6 +48,9 @@ pub struct Found {
     pub pages: usize,
     /// (document, page) of each page that has no text, which no search can match.
     pub empty: Vec<(usize, usize)>,
+    /// The words were never found together, so the hits are the lines that hold the most of
+    /// them (`loose`), each line once.
+    pub loose: bool,
 }
 
 /// `words` as `find` matches them: every run of whitespace one space, ASCII lower case.
@@ -59,7 +62,9 @@ pub(crate) fn phrase(words: &str) -> String {
 
 /// Exact search, ASCII case folded, for `words` in `docs`: the matching lines from match
 /// `from`, as many as fit `room` bytes. A run of whitespace in the words or the text matches
-/// any other, as PDF text breaks lines anywhere; a hit holds every match on its line.
+/// any other, as PDF text breaks lines anywhere; a hit holds every match on its line. With no
+/// exact match, the lines that hold the most of its words (`loose`, P4): a small model does not
+/// search again with other words, and "not found" ended answers the document holds.
 pub fn find(docs: &[Doc], words: &str, from: usize, room: usize) -> Found {
     let needle = phrase(words);
     // (position in `docs`, start, end) of each match in the original text.
@@ -74,6 +79,10 @@ pub fn find(docs: &[Doc], words: &str, from: usize, room: usize) -> Found {
                 (i, at[s], end)
             }));
         }
+    }
+    let loose = matches.is_empty();
+    if loose {
+        matches = most_words(docs, words);
     }
     let (mut hits, mut used, mut next) = (Vec::new(), 0, from.min(matches.len()));
     while let Some(&(i, s, e)) = matches.get(next) {
@@ -116,7 +125,52 @@ pub fn find(docs: &[Doc], words: &str, from: usize, room: usize) -> Found {
         next: (next < matches.len()).then_some(next),
         pages: docs.iter().map(|d| d.pages.len()).sum(),
         empty: empty.collect(),
+        loose: loose && !matches.is_empty(),
     }
+}
+
+/// The lines of `docs` that hold at least two of `words`' own words (`ask_docs::rank_words`) and
+/// at least half of them, the most first, then in the documents' order: each as (position in
+/// `docs`, start, end) of the span from the first word it holds to the last, as `find`'s matches,
+/// so `line` cuts a long line around them. A word of 4 letters or more matches by its start
+/// without its last 2 letters ("limits" finds "limit", at least 4 kept), as the ranking's stems; a
+/// shorter one or one with a digit only as written. ASCII case folded.
+fn most_words(docs: &[Doc], words: &str) -> Vec<(usize, usize, usize)> {
+    let mut parts: Vec<String> = Vec::new();
+    for w in crate::skills::ask_docs::rank_words(words) {
+        let w = w.to_ascii_lowercase();
+        let n = w.chars().count();
+        let part: String = match n < 4 || w.contains(|c: char| c.is_ascii_digit()) {
+            true => w,
+            false => w.chars().take((n - 2).max(4)).collect(),
+        };
+        if !parts.contains(&part) {
+            parts.push(part);
+        }
+    }
+    let need = parts.len().div_ceil(2).max(2);
+    if parts.len() < need {
+        return Vec::new();
+    }
+    let mut lines: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (i, d) in docs.iter().enumerate() {
+        let mut at = 0;
+        for l in d.text.split_inclusive(['\n', '\x0c']) {
+            let text = l.trim_end_matches(['\n', '\x0c']);
+            let lower = text.to_ascii_lowercase();
+            let found: Vec<(usize, usize)> = (parts.iter())
+                .filter_map(|p| lower.find(p.as_str()).map(|s| (s, s + p.len())))
+                .collect();
+            if found.len() >= need {
+                let s = found.iter().map(|f| f.0).min().unwrap_or(0);
+                let e = found.iter().map(|f| f.1).max().unwrap_or(0);
+                lines.push((found.len(), i, at + s, at + e));
+            }
+            at += l.len();
+        }
+    }
+    lines.sort_by_key(|&(held, i, s, _)| (std::cmp::Reverse(held), i, s));
+    lines.into_iter().map(|(_, i, s, e)| (i, s, e)).collect()
 }
 
 /// The whole lines of `text` that hold `s..e`, or, when they run over `LINE_BYTES`, about that
@@ -359,6 +413,17 @@ impl Found {
             (0, _) => "no literal matches in the extracted text; this does not mean the idea is \
                        absent, only that these exact words are not in the text.\n"
                 .to_string(),
+            (n, false) if self.loose => {
+                let end = self.next.unwrap_or(n);
+                let more = (self.next)
+                    .map(|n| format!("; more: find({words:?}, from={n})"))
+                    .unwrap_or_default();
+                format!(
+                    "no literal matches; {n} lines hold most of these words apart, the most \
+                     first; showing {}-{end}{more}\n",
+                    self.from + 1
+                )
+            }
             (_, true) if self.from >= self.total => {
                 format!("{matches}; from={} is past the last one.\n", self.from)
             }
@@ -592,9 +657,10 @@ pub(crate) mod tests {
     #[test]
     fn find_with_no_match_says_so_and_names_its_places_by_document() {
         let (a, b) = (thermal(), paged(1, &["one", "the thermal limit"]));
-        let none = find(from_ref(&a), "thermal limits exceeded", 0, 1000);
-        assert_eq!((none.total, none.next), (0, None));
-        let text = none.render(from_ref(&a), "thermal limits exceeded", 5);
+        // No line holds two of its words either.
+        let none = find(from_ref(&a), "coolant pressure exceeded", 0, 1000);
+        assert_eq!((none.total, none.next, none.loose), (0, None, false));
+        let text = none.render(from_ref(&a), "coolant pressure exceeded", 5);
         assert!(text.starts_with(
             "no literal matches in the extracted text; this does not mean the idea is absent"
         ));
@@ -603,6 +669,42 @@ pub(crate) mod tests {
         let text = both.render(&[a, b], "thermal limit", 5);
         assert!(text.contains("\n[B, p. 2] the thermal limit\n"), "{text}");
         assert!(text.contains("searched all 6 pages of A and B; A page 3 has no text.\n"));
+    }
+
+    /// P4: words never written together find the lines that hold most of them, the most first,
+    /// a word by its start ("limits" finds "limit"), and the result says the words are apart.
+    #[test]
+    fn find_with_no_exact_match_gives_the_lines_with_most_of_its_words() {
+        let d = paged(
+            0,
+            &[
+                "The thermal limit is 85 C.\nThe pump stops past the thermal limit when exceeded.\n",
+                "Only the limit.\n",
+            ],
+        );
+        let f = find(from_ref(&d), "thermal limits exceeded", 0, 10_000);
+        assert!(f.loose);
+        assert_eq!(f.total, 2);
+        let text = f.render(from_ref(&d), "thermal limits exceeded", 5);
+        assert!(
+            text.starts_with("no literal matches; 2 lines hold most of these words apart"),
+            "{text}"
+        );
+        let first = text.lines().nth(1).unwrap();
+        assert_eq!(
+            first,
+            "[p. 1] The pump stops past the thermal limit when exceeded."
+        );
+        assert!(
+            text.contains("\n[p. 1] The thermal limit is 85 C.\n"),
+            "{text}"
+        );
+        // One word of three is no hit; a one-word search stays exact.
+        assert_eq!(
+            find(from_ref(&d), "pump pressure valve", 0, 10_000).total,
+            0
+        );
+        assert_eq!(find(from_ref(&d), "limits", 0, 10_000).total, 0);
     }
 
     #[test]

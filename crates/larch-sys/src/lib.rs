@@ -57,6 +57,56 @@ pub fn ignore_interrupts() -> std::io::Result<()> {
     Ok(())
 }
 
+/// The machine's physical memory in bytes, or `None` where the OS does not say.
+pub fn total_memory() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let line = text.lines().find_map(|l| l.strip_prefix("MemTotal:"))?;
+        let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+        kib.checked_mul(1024)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, c_int, c_void};
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const c_char,
+                old: *mut c_void,
+                old_len: *mut usize,
+                new: *mut c_void,
+                new_len: usize,
+            ) -> c_int;
+        }
+        let (mut bytes, mut len) = (0u64, size_of::<u64>());
+        let old = (&raw mut bytes).cast();
+        // SAFETY: the name is NUL-terminated, `old` is a u64 and `len` its size, which bounds what
+        // the call writes; a null `new` of no bytes sets nothing.
+        let status = unsafe {
+            sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                old,
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (status == 0 && len == size_of::<u64>() && bytes > 0).then_some(bytes)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `status` is a live MEMORYSTATUSEX whose dwLength is set, as the call asks.
+        (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.ullTotalPhys)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    None
+}
+
 /// Ends the process now with `code`, skipping the user-mode teardown `std::process::exit` runs and a
 /// sticky device fault or a TDR can hang (architecture 9.11, #73): the C exit handlers on Unix, every
 /// module's process-detach callback (DLL detach: cuBLAS, the driver's user-mode part) on Windows.
@@ -109,4 +159,13 @@ pub fn no_page_cache(file: &std::fs::File) -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_machines_memory_is_read() {
+        let bytes = super::total_memory().expect("the OS says");
+        assert!((1 << 28..1 << 50).contains(&bytes), "{bytes}");
+    }
 }

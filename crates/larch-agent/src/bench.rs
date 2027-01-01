@@ -47,6 +47,7 @@ use crate::{
 };
 
 pub mod dashboard;
+pub mod doc_checks;
 pub mod folio;
 mod memory_chats;
 pub mod workflows;
@@ -3255,6 +3256,7 @@ fn before(
             engine: Some((larch.clone(), skill, workers)),
             stop,
             read: Default::default(),
+            docs: Vec::new(),
         }),
         name => {
             let found = (builtin.get(name)).filter(|t| t.spec().permission == Permission::Read);
@@ -4923,8 +4925,9 @@ pub fn repeated(runs: impl IntoIterator<Item = (String, bool)>) -> Repeated {
     }
 }
 
-/// The everyday set's categories, as a row's `category` and its ID name them.
-pub const CATEGORIES: [&str; 13] = [
+/// The everyday set's categories, as a row's `category` and its ID name them; cars, sports and
+/// news are `webfacts.jsonl`'s.
+pub const CATEGORIES: [&str; 16] = [
     "homework",
     "papers",
     "life",
@@ -4938,6 +4941,9 @@ pub const CATEGORIES: [&str; 13] = [
     "smalltalk",
     "followup",
     "myfiles",
+    "cars",
+    "sports",
+    "news",
 ];
 
 /// The tools that read or write the user's files, read_papers too (a chat with nothing attached
