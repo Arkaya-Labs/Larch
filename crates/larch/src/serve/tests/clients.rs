@@ -80,6 +80,16 @@ fn a_picture_in_a_tool_result_is_shown_to_a_model_that_sees() {
         text.starts_with(&format!("{IMAGE_MARK}\n[an image was left out: ")),
         "{text}"
     );
+    // One cut short reads as far as its header.
+    let bytes = BASE64.decode(PNG.rsplit(',').next().unwrap()).unwrap();
+    let cut = BASE64.encode(&bytes[..bytes.len() * 2 / 3]);
+    let cut = json!({"type": "image_url",
+        "image_url": {"url": format!("data:image/png;base64,{cut}")}});
+    let Ok(text) = result_of(&json!([cut]), &against, &mut images) else {
+        panic!("refused")
+    };
+    assert!(text.starts_with("[an image was left out: "), "{text}");
+    assert_eq!(images.len(), 1);
 }
 
 /// Claude Code's tool search: a deferred tool is not in the prompt until a result refers to it,

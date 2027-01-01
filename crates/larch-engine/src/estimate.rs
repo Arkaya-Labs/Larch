@@ -199,6 +199,10 @@ impl<'a> Plan<'a> {
         }
         let c = ModelConfig::from_gguf(header)?;
         let inkling = c.arch == Arch::Inkling2Loop;
+        // The load refuses it there: no backend but Metal has its ops yet ([`Inkling::load`]).
+        if inkling && before.backend != Backend::Metal {
+            return Err(LoadError::UnsupportedArch);
+        }
         let moe = MoeCfg::from_gguf(header, c.arch)?;
         // Inkling 2's sizes check every tensor ([`Inkling::load_bytes`]).
         if !inkling && !coherent(header, &c, moe, len) {
@@ -668,6 +672,9 @@ mod tests {
     use crate::EngineOptions;
 
     /// A GPU of `backend` with `total` bytes, `free` of them free.
+    // ponytail: no decode graphs on the CUDA card, though real ones capture them: the load runs on the
+    // CPU, which captures none and so reserves nothing for them, and the two could not agree. The
+    // reserve itself is `fit`'s, with its own tests. Compare on a real card if a label is off there.
     fn card(backend: Backend, total: u64, free: u64) -> DeviceProps {
         DeviceProps {
             backend,
@@ -890,8 +897,18 @@ mod tests {
     /// Inkling 2's own loader too, whole on the device with the state slots that fit.
     #[test]
     fn an_inklings_estimate_agrees_with_its_load() {
-        for backend in [Backend::Cuda, Backend::Metal] {
-            assert_eq!(agrees(Arch::Inkling2Loop, backend, PLAIN), 0);
+        assert_eq!(agrees(Arch::Inkling2Loop, Backend::Metal, PLAIN), 0);
+    }
+
+    /// A card without its ops loads it at no size, so no label may say it fits.
+    #[test]
+    fn an_inkling_fits_no_card_without_its_ops() {
+        let (g, len) = big_inkling();
+        let opts = options(std::path::Path::new("m16.gguf"), PLAIN);
+        for backend in [Backend::Cuda, Backend::Hip] {
+            let m = machine(card(backend, 64 << 30, 64 << 30));
+            let e = fit_estimate(&g, len, true, &opts, &m);
+            assert_eq!(e, Err(LoadError::UnsupportedArch), "{backend:?}");
         }
     }
 
@@ -1227,7 +1244,6 @@ mod tests {
             Err(_) => {}
         };
         assert!(Machine::read(&Device::open(CPU).unwrap()).is_none());
-        let gpu = || card(Backend::Cuda, 16 << 30, 15 << 30);
         unknown(big_fit(
             Arch::Qwen35Moe,
             card(Backend::Cpu, 2 << 30, 2 << 30),
@@ -1241,7 +1257,13 @@ mod tests {
             Arch::Inkling2Loop,
         ] {
             let file = tiny_file(arch);
-            let fit = |g: &Gguf| fit_estimate(g, file.len() as u64, true, &opts, &machine(gpu()));
+            // The one backend that runs Inkling 2.
+            let backend = match arch {
+                Arch::Inkling2Loop => Backend::Metal,
+                _ => Backend::Cuda,
+            };
+            let gpu = machine(card(backend, 16 << 30, 15 << 30));
+            let fit = |g: &Gguf| fit_estimate(g, file.len() as u64, true, &opts, &gpu);
             assert!(fit(&Gguf::parse(&file).unwrap()).is_ok(), "{arch:?}");
             let mut crafted = 0;
             let keys = Gguf::parse(&file).unwrap().kv;

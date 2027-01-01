@@ -833,8 +833,7 @@ pub const RECENT_EVENTS: usize = 6;
 impl Model {
     /// What to tell the user, as a title and the run's goal, when `records` replaces this view: a
     /// run that newly needs them, and one that newly failed. The first load after a start tells
-    /// in one notice of the runs already waiting: one cut off by the last quit waits from then on
-    /// and holds back its schedule.
+    /// in one notice of the runs already waiting: one cut off by the last quit waits from then on.
     pub fn alerts(&self, records: &[Record]) -> Vec<(&'static str, String)> {
         let needs = |r: &Record| r.category == Category::NeedsYou;
         if !self.loaded {
@@ -1117,10 +1116,14 @@ impl Model {
     }
 
     /// The schedule's oldest run that goes on only once the user acts: until it has ended, the
-    /// schedule starts no other (unless its runs may go side by side).
+    /// schedule starts no other (unless its runs may go side by side). One that a failed or
+    /// cut-off step stopped is not one: the service starts the next run all the same.
     pub fn held_by(&self, schedule_id: &str) -> Option<&Record> {
-        (self.runs_of(schedule_id).into_iter().rev())
-            .find(|r| matches!(r.status.as_str(), "waiting" | "paused"))
+        let holds = |r: &Record| match r.status.as_str() {
+            "waiting" => r.attempt_failure.is_none() && r.recovery.is_none(),
+            s => s == "paused",
+        };
+        (self.runs_of(schedule_id).into_iter().rev()).find(|r| holds(r))
     }
 
     /// Apply a committed event page atomically; an incomplete page never advances the cursor.

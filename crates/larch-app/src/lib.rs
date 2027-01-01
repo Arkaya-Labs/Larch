@@ -5955,7 +5955,9 @@ mod tests {
         // Past what the loaded context holds as plain text beside a turn: it is pinned.
         let lease = dir.join("lease.md");
         let line = "Rent is $1,200 a month. The lease ends 3 March 2027.\n";
-        fs::write(&lease, line.repeat(45)).unwrap();
+        // Not much past it: the CPU reads it here, and at 45 lines one answer took longer than the
+        // 300 s below on a slow Windows runner (dev's run after #115).
+        fs::write(&lease, line.repeat(20)).unwrap();
         app.attach(&id, lease.to_str().unwrap()).unwrap();
         let pinned = || {
             let st = app.inner.lock();

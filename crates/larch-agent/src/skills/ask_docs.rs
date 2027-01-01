@@ -2613,7 +2613,9 @@ impl AskDocs {
             );
             // The answer stays as it was unless the retry mends it: one that fails (its prompt is
             // longer), is empty or cut, or has as many problems is no better, and the check may be
-            // the one that is wrong.
+            // the one that is wrong. Nor is one that cites nothing where the answer did: "the
+            // documents do not show it" has no quote or number to be wrong.
+            let founded = |a: &Answer| !cite_pages(a.text.trim(), question, pages).1.is_empty();
             let before = a.text.trim().to_owned();
             match self.write(
                 larch,
@@ -2627,7 +2629,8 @@ impl AskDocs {
                 Ok(again)
                     if again.finish != Finish::Length
                         && !again.text.trim().is_empty()
-                        && problems_of(&again).len() < problems.len() =>
+                        && problems_of(&again).len() < problems.len()
+                        && (founded(&again) || !founded(&a)) =>
                 {
                     a = again;
                 }

@@ -265,10 +265,13 @@ fn typed(
                     Some(Value::Bool(false)) => format!(r"\{{{WS}\}}"),
                     // The usual schema of a tool without arguments.
                     None if listed => format!(r"\{{{WS}\}}"),
-                    Some(v) if !matches!(v, Value::Bool(true)) => {
-                        object(&value(v, &[], root, refs)?)
-                    }
-                    _ => object(&any(ANY_DEPTH - 1)),
+                    // `{}` types nothing, as `true` does: a level deeper, its pattern is four times
+                    // as large, and seven tools with such a map were past the limit. A schema this
+                    // cannot write leaves the values free too.
+                    v => match v.map(|v| value(v, &[], root, refs)) {
+                        Some(Ok(v)) if v != any(ANY_DEPTH) => object(&v),
+                        _ => object(&any(ANY_DEPTH - 1)),
+                    },
                 });
             }
             let items = (props.iter())
@@ -969,11 +972,28 @@ mod tests {
                 &[empty, text],
                 &[one],
             ),
+            // Values of a schema this cannot write are free, not a reason to refuse the tool.
+            (
+                json!({"additionalProperties": {"allOf": [{"type": "string"}]}}),
+                &[empty, text],
+                &[],
+            ),
+            (
+                json!({"additionalProperties": {"$ref": "#"}}),
+                &[empty, r#"{"a":{}}"#],
+                &[],
+            ),
         ] {
             let mut schema = schema;
             schema["type"] = json!("object");
             schema_ok(schema, texts, refused);
         }
+        // `{}` says what `true` does, at the same size: the limit is on the whole tool list's.
+        let map = |v: Value| json!({"type": "object", "additionalProperties": v});
+        assert_eq!(
+            json_schema_regex(&map(json!({}))),
+            json_schema_regex(&map(json!(true)))
+        );
     }
 
     #[test]

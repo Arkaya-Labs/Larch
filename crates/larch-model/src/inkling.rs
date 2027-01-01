@@ -836,7 +836,7 @@ impl Inkling {
     /// Loads an `inkling2_loop` GGUF onto `dev` with scratch for `max_rows` rows a step, checking
     /// every hyperparameter, tensor name, shape, type and byte count against llama.cpp's loader.
     /// A `.scale` this port does not read is `BadGguf(TENSOR)`. A type larch has no dtype for is
-    /// `UnsupportedQuant`; a device without this model's ops is `Backend(Unsupported)` before any upload,
+    /// `UnsupportedQuant`; a device without this model's ops is `UnsupportedArch` before any upload,
     /// not at the first request.
     pub fn load(
         path: &Path,
@@ -853,7 +853,10 @@ impl Inkling {
         // A GPU backend has this model's ops or none of them (CUDA and HIP so far): one stands for all.
         let probe = Buffer::alloc(dev, 4).map_err(backend)?;
         let one = t32(&probe, &[1, 1]).map_err(backend)?;
-        ops::softcap(s, &one, 1.0, &one).map_err(backend)?;
+        ops::softcap(s, &one, 1.0, &one).map_err(|e| match e {
+            KError::Unsupported => LoadError::UnsupportedArch,
+            e => backend(e),
+        })?;
         // Metal wraps the file's pages as the weights, as the transformer does: clean pages the OS can
         // drop and read again, and no copy at load. Past the buffer limit, two wraps meet at a tensor.
         // Where there is no wrap (the CPU devices, a split model, whose parts are not one map, or a map

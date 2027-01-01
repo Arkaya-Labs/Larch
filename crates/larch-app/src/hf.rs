@@ -1437,22 +1437,27 @@ impl Inner {
 
     /// Refuses a download that would write over another model: a file in the library under one of
     /// `remote`'s names, of another size, that Larch's index does not say came from `repo` (an
-    /// older revision, which it replaces). A projector gives way to one of its name from any repo,
-    /// since the name pairs both with the same model.
+    /// older revision, which it replaces) with the size it has now: the user may have put a file of
+    /// their own in its place since. A projector gives way to one of its name from any repo, since
+    /// the name pairs both with the same model.
     fn keeps_others(&self, repo: &str, remote: &Remote, to: &Target) -> Result<(), Stop> {
         let taken: Vec<_> = (remote.files())
-            .map(|p| (p, to.paths(p).0))
-            .filter(|(p, dest)| fs::metadata(dest).is_ok_and(|m| m.len() != p.size))
+            .filter_map(|p| {
+                let dest = to.paths(p).0;
+                let has = fs::metadata(&dest).ok()?.len();
+                (has != p.size).then_some((p, dest, has))
+            })
             .collect();
         if taken.is_empty() {
             return Ok(());
         }
         let index = larch_fetch::index_read(&self.data)
             .map_err(|e| Stop::Failed(format!("cannot read the record of downloads: {e}")))?;
-        for (p, dest) in taken {
+        for (p, dest, has) in taken {
             let projector = remote.projector.as_ref().is_some_and(|q| q.path == p.path);
-            let ours =
-                (index.iter()).any(|e| Path::new(&e.file) == dest && (projector || e.repo == repo));
+            let ours = (index.iter()).any(|e| {
+                Path::new(&e.file) == dest && e.size == has && (projector || e.repo == repo)
+            });
             if !ours {
                 return Err(Stop::Failed(format!(
                     "{} already has another model named {}. Move or delete that file, or pick \

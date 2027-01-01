@@ -58,8 +58,9 @@ The installer then:
    before it installs anything.
 2. Asks whether to install the desktop app, the command line tools (`larch`, `larch-agent`), or both.
 3. Detects your GPU and picks the matching build: CUDA, Metal, HIP (AMD on Linux) or CPU.
-4. Lists models from the catalog, with each model's licence. It goes by your computer's memory, not your graphics card's, so
-   compare the size with [what fits your GPU](hardware.md#what-fits). You can skip this and add a model later.
+4. Lists the models from the catalog that your computer's memory can hold, with each model's licence. The first one it offers
+   also fits your graphics card's memory; compare the size of any other with [what fits your GPU](hardware.md#what-fits).
+   You can skip this and add a model later.
 5. Shows the full plan and waits for you to confirm before it changes anything.
 
 Everything installs for your user only. No administrator rights are needed.

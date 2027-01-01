@@ -369,6 +369,42 @@ fn unrecognized(roots: &Roots, receipt: Option<&Receipt>) -> Result<Vec<PathBuf>
     unknown(&data, &known, &mut out)?;
     Ok(out)
 }
+/// The files a purge that was agreed to deletes by name, in setup's folder from before the
+/// uninstall changes anything until the purge is done: a run stopped between them is finished by
+/// the next command (`begin`), which has neither the old receipt nor the user's answer.
+pub(super) const PURGE: &str = "purge.json";
+/// Records the purge of `named` and the models of `receipt`.
+pub(super) fn record_purge(
+    t: &Transaction,
+    roots: &Roots,
+    receipt: Option<&Receipt>,
+    named: &[PathBuf],
+) -> Result<()> {
+    let data = roots.data_dir();
+    let mut files = recorded(roots, receipt)?;
+    files.retain(|p| purges(&data, p));
+    files.extend(named.iter().cloned());
+    let path = t.root().join(PURGE);
+    t.check_path(&path)?;
+    txn::atomic_write(&path, &serde_json::to_vec(&files)?)
+}
+/// The files of a purge that was stopped; None where there is none to finish.
+pub(super) fn purge_left(t: &Transaction) -> Result<Option<Vec<PathBuf>>> {
+    let path = t.root().join(PURGE);
+    t.check_path(&path)?;
+    match fs::read(&path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+/// Drops the record of a purge whose uninstall was undone.
+pub(super) fn forget_purge(t: &Transaction) -> Result<()> {
+    match fs::remove_file(t.root().join(PURGE)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
 /// Purges recorded model files and the data trees, and of the unrecognized files only those in
 /// `named`, the ones the plan named and the user agreed to; any other is left and reported. A file
 /// that cannot be deleted does not stop the rest: they are all named in the error.

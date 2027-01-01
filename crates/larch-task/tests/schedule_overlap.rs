@@ -679,6 +679,33 @@ fn a_parked_run_lets_the_queue_go_on_and_is_retried_only_in_between() {
     }
 }
 
+/// The default policy starts the next run too once one is parked, and the retry waits for it to end;
+/// runs that may go side by side do.
+#[test]
+fn a_parked_run_is_retried_beside_a_later_one_only_in_parallel() {
+    for overlap in [Overlap::Skip, Overlap::Parallel { max_active: 2 }] {
+        let (mut s, file) = store(overlap);
+        assert_eq!(pumped(&mut s, hour(0)), vec![hour(0)]);
+        stop(&mut s, hour(0), failed(hour(0)));
+        assert_eq!(pumped(&mut s, hour(1)), vec![hour(1)]);
+        start(&mut s, hour(1)).unwrap();
+        let retry = CommandEnvelope {
+            id: "retry".into(),
+            expected_revision: 2,
+            command: Command::Resume,
+        };
+        let got = s.execute(&run(hour(0)), &retry);
+        assert_eq!(got.is_err(), overlap == Overlap::Skip, "{got:?}");
+        if let Err(e) = got {
+            assert!(e.contains("retry this one when"), "{e}");
+            finish(&mut s, hour(1));
+            s.execute(&run(hour(0)), &retry).unwrap();
+        }
+        drop(s);
+        let _ = std::fs::remove_file(file);
+    }
+}
+
 /// The clock ran ahead and a run started; the correct time then makes an earlier occurrence due.
 /// The one under way goes on, and neither blocks the other for good.
 #[test]

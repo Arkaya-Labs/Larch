@@ -26,9 +26,10 @@ Then name the file in your question, for example `Summarise the method in switch
 
 ## Check the quotes
 
-Larch asks the model to quote the document and name the page, so you can look each quote up. After the model answers, Larch
-compares each quote with the page it cites. In this release the result goes only to the agent's log (`agent/log` in your data
-directory); the chat does not show it. Check any quote you rely on against the page.
+Larch asks the model to quote the document and name the page, so you can look each quote up. While the model answers, Larch
+compares each quote and number with the documents. When one does not match, the chat says "Fixing a part that did not match
+the documents." and the model writes that part once more. If it still does not match, a line under the answer says what Larch
+could not find on the page. The checks miss some mistakes: look up any quote or number you rely on.
 
 For a set too long to read whole, Larch answers from the pages it picked. It removes a citation of a page it did not read and
 says so under the answer.

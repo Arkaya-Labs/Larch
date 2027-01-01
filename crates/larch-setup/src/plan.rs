@@ -584,6 +584,8 @@ pub fn plan(
                 ..
             }
         );
+        // The release the user pinned is one they asked for too: a rollback leaves setup newer.
+        let explicit = explicit || old.pinned.as_ref() == Some(&release.version);
         for c in old.components.values() {
             manifest::accept_version(Some(&c.version), &release.version, explicit)?;
         }

@@ -1775,9 +1775,12 @@ fn an_answer_on_a_chats_documents_that_fails_their_check_is_written_once_more() 
     let shown = "The rent is $1,540 a month [p. 1].";
     assert!(run.markdown.starts_with(shown), "{}", run.markdown);
     assert!(!events.iter().any(|e| e.step.as_deref() == Some("check")));
-    // An empty one leaves the first.
-    let (run, ..) = ran(&[ANSWER, " "]);
-    assert!(run.markdown.contains("$1,450"), "{}", run.markdown);
+    // An empty one leaves the first, and so does one that gives up: it cites nothing, so the check
+    // has nothing to find in it.
+    for no_better in [" ", "The documents do not show it."] {
+        let (run, ..) = ran(&[ANSWER, no_better]);
+        assert!(run.markdown.contains("$1,450"), "{}", run.markdown);
+    }
     // On the files alone, nothing is checked against pages, and the model answers once.
     let tmp = tempfile::tempdir().unwrap();
     let files = self::folder(tmp.path(), &[("lease.md", LEASE)]);

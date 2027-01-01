@@ -140,8 +140,14 @@ fn launch_looks_for_the_agent_before_it_starts_a_server() {
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
     let port = port.unwrap().port().to_string();
     let args = ["launch", "codex", "-m", "nothing:1b", "--port", &port];
+    // PATH without the folders that hold a codex. The rest stays: a CUDA build of larch.exe loads
+    // its runtime DLLs from it, and without them it ends before it says anything.
+    let paths = std::env::var_os("PATH").unwrap_or_default();
+    let names = ["codex", "codex.exe", "codex.cmd"];
+    let rest = std::env::split_paths(&paths)
+        .filter(|dir| !names.iter().any(|name| dir.join(name).is_file()));
     let out = larch_command(&home, &args, None)
-        .env("PATH", &home)
+        .env("PATH", std::env::join_paths(rest).unwrap())
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -226,11 +232,26 @@ fn launch_runs_claude_against_a_running_server() {
     let home = scratch("claude");
     let bin = fake_claude(
         &home,
-        "echo \"url=$ANTHROPIC_BASE_URL sonnet=$ANTHROPIC_DEFAULT_SONNET_MODEL context=$CLAUDE_CODE_MAX_CONTEXT_TOKENS output=$CLAUDE_CODE_MAX_OUTPUT_TOKENS\"\n[ \"$1\" = --settings ] && cat \"$2\" && shift 2\necho\necho \"args=$*\"\nexit 7\n",
+        "echo \"url=$ANTHROPIC_BASE_URL sonnet=$ANTHROPIC_DEFAULT_SONNET_MODEL context=$CLAUDE_CODE_MAX_CONTEXT_TOKENS output=$CLAUDE_CODE_MAX_OUTPUT_TOKENS\"\nargs=\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = --settings ]; then cat \"$2\"; shift; args=\"$args SETTINGS\"; else args=\"$args $1\"; fi\n  shift\ndone\necho\necho \"args=$args\"\nexit 7\n",
     );
     for (context, output) in [(65_536, 16_384), (262_144, 32_000)] {
         let port = models_once(context).to_string();
-        let args = ["launch", "claude", "--port", &port, "--", "-p", "hi"];
+        // The user's own `--settings`, which would be the only one Claude Code reads, joins larch's,
+        // in its place: there it ends the list of tools before the prompt.
+        let own = r#"{"env": {"FOO": "1"}, "includeCoAuthoredBy": false}"#;
+        let args = [
+            "launch",
+            "claude",
+            "--port",
+            &port,
+            "--",
+            "-p",
+            "--allowedTools",
+            "Read",
+            "--settings",
+            own,
+            "hi",
+        ];
         let out = larch(&home, &args, Some(&bin));
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert_eq!(out.status.code(), Some(7), "{out:?}");
@@ -245,7 +266,9 @@ fn launch_runs_claude_against_a_running_server() {
             settings["env"]["ANTHROPIC_BASE_URL"],
             format!("http://127.0.0.1:{port}")
         );
-        assert_eq!(lines[2..], ["args=-p hi"]);
+        assert_eq!(settings["env"]["FOO"], "1");
+        assert_eq!(settings["includeCoAuthoredBy"], false);
+        assert_eq!(lines[2..], ["args= -p --allowedTools Read SETTINGS hi"]);
     }
     // The settings file, which may hold the server's key, goes with the launch.
     let left = fs::read_dir(home.join("data/larch/launch")).map_or(0, Iterator::count);

@@ -317,6 +317,36 @@ fn pin_downgrade_and_a_cut_download_are_safe_and_resumable() {
     ]);
     assert_eq!(f.receipt().components["cli"].version, "1.2.3");
 }
+/// A rollback leaves setup at the newer release, which a repair of the pinned copy then put back
+/// over the program that was rolled back.
+#[test]
+fn a_repair_keeps_the_release_rolled_back_to_and_pinned() {
+    for app_too in [false, true] {
+        let f = Fixture::new();
+        f.initial();
+        let mut install = vec!["install", "--cli", "--flavour", FLAVOUR, "--yes"];
+        if app_too {
+            install.push("--app");
+        }
+        f.good(&install);
+        f.publish(
+            "1.2.4",
+            &f.artifact("app", "1.2.4"),
+            &f.artifact("setup", "1.2.4"),
+        );
+        f.good(&["update", "--yes"]);
+        f.good(&["rollback", "cli", "--yes"]);
+        assert_eq!(f.receipt().components["setup"].version, "1.2.4");
+        f.good(&["pin", "1.2.3", "--yes"]);
+        f.good(&["repair", "--yes"]);
+        let r = f.receipt();
+        assert_eq!(r.pinned.as_deref(), Some("1.2.3"));
+        for name in ["cli", "app"] {
+            let got = r.components.get(name).map(|c| c.version.as_str());
+            assert!(got.is_none_or(|v| v == "1.2.3"), "{name} {got:?}");
+        }
+    }
+}
 /// A candidate's manifest has a name of its own, so that is the one a pinned candidate is read from.
 #[test]
 fn a_pinned_candidate_is_repaired_from_its_own_release() {
@@ -631,6 +661,52 @@ fn a_record_with_no_components_is_not_installed() {
     f.good(&["recover", "--json"]);
     assert!(!f.root.join("receipt.json").exists());
     assert!(!f.root.join(".trash").exists());
+}
+/// A purge that was stopped is finished by the next command: before the data was reached, and part
+/// way through it, when no program is left and the record of the installation is empty or gone.
+#[test]
+fn a_stopped_purge_is_finished_by_the_next_command() {
+    for state in ["journal", "empty receipt", "no receipt"] {
+        let f = Fixture::new();
+        let (data, model, unknown) = purge_fixture(&f);
+        if state == "journal" {
+            let out = f
+                .command(&["uninstall", "--purge", "--yes"])
+                .env("LARCH_SETUP_CRASH_AT", "1")
+                .output()
+                .unwrap();
+            assert!(!out.status.success() && model.exists());
+        } else {
+            let mut receipt = f.receipt();
+            f.good(&["uninstall", "--yes"]);
+            fs::create_dir_all(&f.root).unwrap();
+            let write = |name: &str, bytes| fs::write(f.root.join(name), bytes).unwrap();
+            write("purge.json", serde_json::to_vec(&[&model]).unwrap());
+            if state == "empty receipt" {
+                receipt.components.clear();
+                write("receipt.json", serde_json::to_vec(&receipt).unwrap());
+            }
+        }
+        f.good(&["recover", "--json"]);
+        // `recover` keeps the lock, and on Windows the copy of itself that ran, which the next
+        // command deletes.
+        let mut left = files_under(&f.root);
+        left.retain(|p| !(cfg!(windows) && p.starts_with(".run")));
+        assert_eq!(left, [".lock"], "{state}");
+        fs::remove_dir_all(&f.root).unwrap();
+        assert_purged(&f, &data, &model);
+        assert!(unknown.iter().all(|p| p.exists()), "{state}");
+    }
+}
+/// The record of a purge whose uninstall was undone deletes nothing: the copy is still installed.
+#[test]
+fn an_undone_purge_deletes_nothing() {
+    let f = Fixture::new();
+    let (_, model, _) = purge_fixture(&f);
+    let record = f.root.join("purge.json");
+    fs::write(&record, serde_json::to_vec(&[&model]).unwrap()).unwrap();
+    f.good(&["repair", "--yes"]);
+    assert!(model.exists() && !record.exists());
 }
 /// The data can still be deleted after an uninstall that kept it.
 #[test]
