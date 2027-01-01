@@ -63,21 +63,32 @@ pub fn mark(page: usize, index: usize) -> String {
     format!("\u{1}table p{page}.t{index}\u{1}")
 }
 
-/// The docling program to run: the one `LARCH_DOCLING` names, else the one
-/// `scripts/install-table-readers.sh` put in `<data_dir>/docling/venv`; none when that is not a
-/// file.
+/// The docling program to run: the one `LARCH_DOCLING` names, else docling.rs (the Rust port,
+/// MIT, <https://github.com/docling-project/docling.rs>) in `<data_dir>/docling-rs/`, else the
+/// Python Docling `scripts/install-table-readers.sh` put in `<data_dir>/docling/venv`; none when
+/// that is not a file. docling.rs runs the same layout and TableFormer models without Python.
 pub fn program(data_dir: &Path) -> Option<PathBuf> {
-    let path = match env::var_os("LARCH_DOCLING") {
-        Some(p) => PathBuf::from(p),
-        None => {
-            let venv = data_dir.join("docling/venv");
-            match cfg!(windows) {
-                true => venv.join("Scripts/docling.exe"),
-                false => venv.join("bin/docling"),
-            }
-        }
+    if let Some(p) = env::var_os("LARCH_DOCLING") {
+        let path = PathBuf::from(p);
+        return path.is_file().then_some(path);
+    }
+    let exe = |dir: PathBuf, name: &str| match cfg!(windows) {
+        true => dir.join(format!("{name}.exe")),
+        false => dir.join(name),
     };
-    path.is_file().then_some(path)
+    let rust = exe(data_dir.join("docling-rs"), "docling-rs");
+    let venv = data_dir.join("docling/venv");
+    let python = exe(
+        venv.join(if cfg!(windows) { "Scripts" } else { "bin" }),
+        "docling",
+    );
+    [rust, python].into_iter().find(|p| p.is_file())
+}
+
+/// Whether `program` is docling.rs rather than Python Docling: its file is named `docling-rs`.
+/// The two take different arguments.
+fn is_rust(program: &Path) -> bool {
+    program.file_stem().is_some_and(|s| s == "docling-rs")
 }
 
 /// The tables Docling finds in `pdf`, whose bytes hash to `sha256`, in reading order (`read`).
@@ -116,22 +127,34 @@ pub fn read(
         .tempfile_in(&dir)
         .map_err(|e| format!("a file for Docling's output in {}: {e}", dir.display()))?;
     let mut cmd = Command::new(program);
-    no_window(&mut cmd)
-        .env("HF_HUB_OFFLINE", "1")
-        .args(["convert", "--from", "pdf", "--to", "json", "--no-ocr"])
-        .args([
-            "--table-mode",
-            "accurate",
-            "--image-export-mode",
-            "placeholder",
-        ])
-        .args(["--quiet", "--output-file"])
-        .arg(out.path());
-    let models = data_dir.join("docling/models");
-    if models.is_dir() {
-        cmd.arg("--artifacts-path").arg(&models);
+    no_window(&mut cmd);
+    if is_rust(program) {
+        // The same pipeline as the Python call below: layout + accurate TableFormer, no OCR.
+        // Its models sit in `models` beside the program unless `DOCLING_RS_MODELS_DIR` is set.
+        let models = program.with_file_name("models");
+        if env::var_os("DOCLING_RS_MODELS_DIR").is_none() && models.is_dir() {
+            cmd.env("DOCLING_RS_MODELS_DIR", &models);
+        }
+        cmd.args(["--no-ocr", "--to", "json", "--output-file"])
+            .arg(out.path())
+            .arg(pdf);
+    } else {
+        cmd.env("HF_HUB_OFFLINE", "1")
+            .args(["convert", "--from", "pdf", "--to", "json", "--no-ocr"])
+            .args([
+                "--table-mode",
+                "accurate",
+                "--image-export-mode",
+                "placeholder",
+            ])
+            .args(["--quiet", "--output-file"])
+            .arg(out.path());
+        let models = data_dir.join("docling/models");
+        if models.is_dir() {
+            cmd.arg("--artifacts-path").arg(&models);
+        }
+        cmd.arg(pdf);
     }
-    cmd.arg(pdf);
     output_until(cmd, LIMIT, stop).map_err(|e| format!("Docling: {e}"))?;
     let doc: Value = (fs::read(out.path()).map_err(|e| e.to_string()))
         .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
@@ -204,7 +227,11 @@ pub(super) fn version_once(
 }
 
 /// What `program convert --version` prints for Docling and its models, as "2.159.2+4.0.6".
+/// For docling.rs, what `docling-rs --version` prints, as "rs2.132.1".
 fn version(program: &Path, stop: &AtomicBool) -> Result<String, String> {
+    if is_rust(program) {
+        return version_once(program, &["--version"], "docling.rs", rust_version, stop);
+    }
     version_once(
         program,
         &["convert", "--version"],
@@ -212,6 +239,17 @@ fn version(program: &Path, stop: &AtomicBool) -> Result<String, String> {
         versions,
         stop,
     )
+}
+
+/// "rs2.132.1" from the "docling-rs 2.132.1 (chunking, ...); ONNX Runtime 1.31" line
+/// `docling-rs --version` prints.
+fn rust_version(said: &str) -> Option<String> {
+    let v = said
+        .trim()
+        .strip_prefix("docling-rs ")?
+        .split_whitespace()
+        .next()?;
+    Some(format!("rs{v}"))
 }
 
 /// "2.159.2+4.0.6" from the "Docling version: 2.159.2" and "Docling IBM Models version: 4.0.6"
@@ -624,6 +662,42 @@ mod tests {
         assert_eq!(versions(said).as_deref(), Some("2.159.2+4.0.6"));
         assert_eq!(versions("Docling version: 2.1\n").as_deref(), Some("2.1"));
         assert_eq!(versions("Python: cpython-313\n"), None);
+    }
+
+    #[test]
+    fn docling_rs_is_told_by_its_name_and_says_its_own_version() {
+        let said = "docling-rs 2.132.1 (chunking, mcp, heif); ONNX Runtime 1.31\n";
+        assert_eq!(rust_version(said).as_deref(), Some("rs2.132.1"));
+        assert_eq!(rust_version("Docling version: 2.159.2\n"), None);
+        assert!(is_rust(Path::new("/d/docling-rs/docling-rs")));
+        assert!(is_rust(Path::new("C:/d/docling-rs/docling-rs.exe")));
+        assert!(!is_rust(Path::new("/d/docling/venv/bin/docling")));
+    }
+
+    #[test]
+    fn the_rust_reader_is_found_before_the_python_one() {
+        if env::var_os("LARCH_DOCLING").is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(program(dir.path()), None);
+        let exe = |p: &str| match cfg!(windows) {
+            true => format!("{p}.exe"),
+            false => p.to_owned(),
+        };
+        let bin = if cfg!(windows) { "Scripts" } else { "bin" };
+        let python = dir
+            .path()
+            .join("docling/venv")
+            .join(bin)
+            .join(exe("docling"));
+        fs::create_dir_all(python.parent().unwrap()).unwrap();
+        fs::write(&python, "").unwrap();
+        assert_eq!(program(dir.path()), Some(python));
+        let rust = dir.path().join("docling-rs").join(exe("docling-rs"));
+        fs::create_dir_all(rust.parent().unwrap()).unwrap();
+        fs::write(&rust, "").unwrap();
+        assert_eq!(program(dir.path()), Some(rust));
     }
 
     #[test]
