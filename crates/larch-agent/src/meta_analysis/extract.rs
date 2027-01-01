@@ -876,6 +876,14 @@ pub enum Problem {
         /// The chart mark, as "p3.c0.0.m1".
         mark: String,
     },
+    /// Soft: the value is quoted from text OCR read from a picture of its page
+    /// (`run::from_picture`), not from the PDF's text, so a person should look at the page.
+    FromPicture {
+        /// The field.
+        field: &'static str,
+        /// The page, from 1.
+        page: u32,
+    },
     /// Soft: the row's spreads are confidence intervals, but the page of its spread does not
     /// name a confidence interval, so they may be an IQR or a range printed the same way.
     CiUnnamed {
@@ -941,6 +949,7 @@ impl Problem {
                 | Problem::OneReading
                 | Problem::FoundLate { .. }
                 | Problem::FromChart { .. }
+                | Problem::FromPicture { .. }
                 | Problem::CiUnnamed { .. }
                 | Problem::CiLevel { .. }
                 | Problem::OtherMeasure { .. }
@@ -1212,6 +1221,7 @@ fn line(problem: &Problem) -> Option<String> {
         | Problem::OneReading
         | Problem::FoundLate { .. }
         | Problem::FromChart { .. }
+        | Problem::FromPicture { .. }
         | Problem::CiUnnamed { .. }
         | Problem::CiLevel { .. }
         | Problem::OtherMeasure { .. }
@@ -1447,6 +1457,7 @@ fn key(problem: &Problem) -> (&'static str, Option<&'static str>) {
         Problem::OneReading => ("one_reading", None),
         Problem::FoundLate { field } => ("found_late", *field),
         Problem::FromChart { field, .. } => ("from_chart", Some(*field)),
+        Problem::FromPicture { field, .. } => ("from_picture", Some(*field)),
         Problem::CiUnnamed { .. } => ("ci_unnamed", None),
         Problem::CiLevel { .. } => ("ci_level", None),
         Problem::OtherMeasure { field, .. } => ("other_measure", Some(*field)),
@@ -1540,6 +1551,10 @@ pub fn soft_note(problem: &Problem) -> Option<String> {
         Problem::FromChart { field, mark } => Some(format!(
             "{field}: read from a chart ({mark}), not printed: check it against the chart."
         )),
+        Problem::FromPicture { field, page } => Some(format!(
+            "{field}: read by OCR from a picture of page {page}, not from the PDF's text: check it \
+             against the page."
+        )),
         Problem::CiUnnamed { page } => Some(format!(
             "The spreads are read as confidence intervals, but page {page} does not name one: \
              check they are not an IQR or a range."
@@ -1613,6 +1628,7 @@ pub fn flag(problem: &Problem) -> String {
         | Problem::OneReading
         | Problem::FoundLate { .. }
         | Problem::FromChart { .. }
+        | Problem::FromPicture { .. }
         | Problem::CiUnnamed { .. }
         | Problem::CiLevel { .. }
         | Problem::OtherMeasure { .. }
