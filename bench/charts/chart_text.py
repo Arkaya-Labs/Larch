@@ -8,8 +8,11 @@ Pictures: each embedded image of a page (bigger than 4% of the page) is read at 
 Drawings: a page with many drawn paths is rendered at --dpi and read whole, with the pictures read
 above painted white so they are not read twice (a page may hold a photo and a drawn chart). A
 turned page with pictures is not rendered, since their boxes would need turning too.
-Every value is marked as read from a chart, with its range; values the reader left out are listed
-as left out with the reason, so the model never fills them in from the picture by guessing.
+Every value is marked as read from a chart, with how closely it was read; values the reader left
+out are listed as left out with the reason, so the model never fills them in from the picture by
+guessing. How closely a value was read is written in words, never as "±": written "319.8 ± 1.9", the
+model once took it for the paper's SE on all 7 rows of a practice paper (pb05, Mac, 1 Jan 2027),
+and a bare ± also reads as an SD under the review's rules.
 """
 import json, os, sys, tempfile
 import numpy as np
@@ -100,15 +103,17 @@ def lines(charts):
         ax = c["axis"]
         lab = ax["labels"]
         out.append(f"[{tag} chart] Values below were READ FROM A CHART ({how} on page {c['page']}), not printed. "
-                   f"Each is the bar top or point centre, with its range; the y axis runs {min(lab):g} to {max(lab):g}.")
+                   f"Each is the bar top or point centre, then how closely it was read, which is not a spread; "
+                   f"the y axis runs {min(lab):g} to {max(lab):g}.")
         for i, m in enumerate(c["marks"]):
             who = " | ".join(x for x in (m.get("group"), m.get("series")) if x) or f"mark {i + 1} from the left"
             if m["status"] == "left_out":
                 out.append(f"[{tag}.m{i}] {who}: left out ({'; '.join(m['notes'])})")
                 continue
-            v = f"{fmt(m['value'], m['value_unc'])} ± {fmt(m['value_unc'], m['value_unc'])}"
+            v = f"{fmt(m['value'], m['value_unc'])} (read to within {fmt(m['value_unc'], m['value_unc'])})"
             if m.get("err_up") is not None:
-                e = f"; error bar half-length {fmt(m['err_up'], m['err_unc'])} ± {fmt(m['err_unc'], m['err_unc'])}"
+                e = (f"; error bar half-length {fmt(m['err_up'], m['err_unc'])} "
+                     f"(read to within {fmt(m['err_unc'], m['err_unc'])})")
             else:
                 e = "; no error bar read"
             extra = f" (check: {'; '.join(m['notes'])})" if m["status"] == "check" else ""
