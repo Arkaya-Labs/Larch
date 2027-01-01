@@ -5,7 +5,9 @@ Usage: python -I chart_text.py <paper.pdf> [--json out.json] [--dpi 300] [--page
 With --pages-json, stdout is one JSON object {"pages": {"3": [line, ...]}} (for Larch).
 
 Pictures: each embedded image of a page (bigger than 4% of the page) is read at its own resolution.
-Drawings: a page with many drawn paths and no big picture is rendered at --dpi and read whole.
+Drawings: a page with many drawn paths is rendered at --dpi and read whole, with the pictures read
+above painted white so they are not read twice (a page may hold a photo and a drawn chart). A
+turned page with pictures is not rendered, since their boxes would need turning too.
 Every value is marked as read from a chart, with its range; values the reader left out are listed
 as left out with the reason, so the model never fills them in from the picture by guessing.
 """
@@ -28,8 +30,9 @@ def fmt(v, unc):
 
 
 def page_pictures(page, min_share=0.04):
+    """The page's pictures bigger than min_share of it, and their boxes (left, bottom, right, top)."""
     W, H = page.get_size()
-    out = []
+    out, boxes = [], []
     for obj in page.get_objects(filter=[pdfium_c.FPDF_PAGEOBJ_IMAGE], max_depth=3):
         l, b, r, t = obj.get_bounds()
         if (r - l) * (t - b) < min_share * W * H:
@@ -46,7 +49,8 @@ def page_pictures(page, min_share=0.04):
         if "BGR" in str(mode).upper():
             arr = arr[:, :, ::-1]
         out.append(np.ascontiguousarray(arr))
-    return out
+        boxes.append((l, b, r, t))
+    return out, boxes
 
 
 def drawn_paths(page):
@@ -61,11 +65,17 @@ def read_paper(pdf_path, dpi=300):
     charts = []
     for pno in range(len(pdf)):
         page = pdf[pno]
-        pics = page_pictures(page)
+        pics, boxes = page_pictures(page)
         sources = [("picture", p) for p in pics]
-        if not pics and drawn_paths(page) >= 20:
-            img = page.render(scale=dpi / 72).to_numpy()[:, :, :3]
-            sources.append(("drawing", np.ascontiguousarray(img)))
+        if drawn_paths(page) >= 20 and (not pics or page.get_rotation() == 0):
+            img = np.ascontiguousarray(page.render(scale=dpi / 72).to_numpy()[:, :, :3])
+            # The render shows the crop box, from its top-left corner.
+            x0, _, _, y1 = page.get_cropbox()
+            k = dpi / 72
+            for l, b, r, t in boxes:
+                top, left = max(0, int((y1 - t) * k)), max(0, int((l - x0) * k))
+                img[top:int((y1 - b) * k) + 1, left:int((r - x0) * k) + 1] = 255
+            sources.append(("drawing", img))
         for k, (kind, arr) in enumerate(sources):
             with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
                 tmp = f.name
