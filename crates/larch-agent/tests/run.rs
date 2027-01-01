@@ -4833,11 +4833,10 @@ fn a_replies_several_web_searches_all_run() {
     let mut agent = Agent::new(&fake.larch, qwen3).unwrap();
     let asked = Arc::default();
     agent.replace_tool(Box::new(SearchEmpty(Arc::clone(&asked))));
-    let questions = [
-        "Apple iPhone 2026 prices",
-        "Google Pixel 2026 prices",
-        "Samsung Galaxy 2026 prices",
-    ];
+    // The year it is, which the code adds to a question without it.
+    let year = &today()[..4];
+    let questions =
+        ["Apple iPhone", "Google Pixel", "Samsung Galaxy"].map(|q| format!("{q} {year} prices"));
     let web: Vec<(&str, Value)> = (questions.iter())
         .map(|q| ("web_answer", json!({ "question": q })))
         .collect();
