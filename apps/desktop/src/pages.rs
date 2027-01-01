@@ -1,7 +1,7 @@
 //! Models (Library, Discover, This computer), Tools (MCP, Connect apps) and Settings (with Memory).
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    AnyElement, App, Bounds, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
     MouseMoveEvent, ParentElement, PathBuilder, PathPromptOptions, Pixels, Rgba, SharedString,
     Stateful, StatefulInteractiveElement, Styled, Window, canvas, div, fill, linear_color_stop,
     linear_gradient, point, prelude::FluentBuilder, px, size,
@@ -41,6 +41,28 @@ pub(crate) fn click(
         cx.notify()
     })
 }
+
+/// Whether click `e` confirms what `key` stands for; the first click only arms it. The second click
+/// of a double-click does neither: the armed button takes the same place, so it would confirm a
+/// question nobody has read.
+pub fn confirmed(s: &mut Ecl, key: &str, e: &ClickEvent) -> bool {
+    if s.armed.as_deref() != Some(key) {
+        s.armed = Some(key.to_owned());
+        return false;
+    }
+    if e.click_count() > 1 {
+        return false;
+    }
+    s.armed = None;
+    true
+}
+
+/// What Settings › Privacy says of the network: each case docs/privacy.md lists.
+const ONLINE: &str = "Chats, memory and models are kept on this computer. Larch goes online to \
+                      check for updates, to find and download models, to search the web and read \
+                      pages for a reply or a task, and to list and use the outside tools and apps \
+                      you add. A web search sends its words to the search provider; an outside tool \
+                      gets what the model sends it, which can include text from your chat.";
 
 /// A page's side margin, in `u`.
 const PAGE_X: f32 = 40.;
@@ -529,34 +551,21 @@ fn model_card(s: &Ecl, th: &Theme, m: &ModelEntry, cx: &mut Context<Ecl>) -> Div
         s.st.model.as_ref() == Some(&m.path) || (copy.is_some() && s.st.model.as_ref() == copy);
     let loading = running && s.st.health == Health::Loading;
     let have = s.gpu_bytes();
+    let (fit, words) = logic::fit_words(&m.fit);
     let (fit, fit_c, right, frac) = match &m.fit {
-        Fit::Fits { max_seqs, .. } => (
-            "Fits",
+        Fit::Fits { need_bytes, .. } => (
+            fit,
             th.keep,
-            format!(
-                "room for {max_seqs} chat{} at once",
-                if *max_seqs == 1 { "" } else { "s" }
-            ),
-            have.map(|h| m.size_bytes as f32 / h as f32),
+            words,
+            have.map(|h| *need_bytes as f32 / h as f32),
         ),
-        Fit::TooBig {
-            need_bytes,
-            have_bytes,
-        } => (
-            "Too big",
-            th.lose,
-            format!(
-                "needs {} of {}",
-                logic::gb(*need_bytes),
-                logic::gb(*have_bytes)
-            ),
-            Some(1.),
-        ),
+        Fit::TooBig { .. } => (fit, th.lose, words, Some(1.)),
         Fit::Unknown if !m.supported => {
             ("Not supported yet", th.lose, home_short(&m.library), None)
         }
-        Fit::Unknown => ("Not checked", th.ink3, String::new(), None),
+        Fit::Unknown => (fit, th.ink3, words, None),
     };
+    let too_big = matches!(m.fit, Fit::TooBig { .. });
     let tok = (s.prefs.tok_s.get(match copy.filter(|_| running) {
         Some(c) if s.st.model.as_ref() == Some(c) => c,
         _ => &m.path,
@@ -626,7 +635,7 @@ fn model_card(s: &Ecl, th: &Theme, m: &ModelEntry, cx: &mut Context<Ecl>) -> Div
             &frac.map_or(Vec::new(), |f| {
                 vec![(
                     f,
-                    if fit == "Too big" {
+                    if too_big {
                         th.lose.into()
                     } else {
                         th.accent.into()
@@ -690,12 +699,11 @@ fn model_card(s: &Ecl, th: &Theme, m: &ModelEntry, cx: &mut Context<Ecl>) -> Div
                                     (false, _) => "Delete",
                                 },
                                 if armed { Btn::Danger } else { Btn::Ghost },
-                                click(cx, move |s, cx| {
-                                    if s.armed.as_deref() != Some(del.as_str()) {
-                                        s.armed = Some(del.clone());
+                                cx.listener(move |s, e, _, cx| {
+                                    cx.notify();
+                                    if !confirmed(s, &del, e) {
                                         return;
                                     }
-                                    s.armed = None;
                                     let p = del.clone();
                                     let name = logic::base_name(&del).to_owned();
                                     s.call(
@@ -720,9 +728,14 @@ fn model_card(s: &Ecl, th: &Theme, m: &ModelEntry, cx: &mut Context<Ecl>) -> Div
                                 format!("load-{}", m.path),
                                 "Load",
                                 Btn::Outline,
-                                click(cx, move |s, cx| match has_copy {
-                                    true => s.use_faster(path.clone(), true, cx),
-                                    false => s.load_model(path.clone(), cx),
+                                cx.listener(move |s, e: &ClickEvent, _, cx| {
+                                    cx.notify();
+                                    match has_copy {
+                                        // A double-click on the trash icon, whose place this took.
+                                        _ if armed && e.click_count() > 1 => {}
+                                        true => s.use_faster(path.clone(), true, cx),
+                                        false => s.load_model(path.clone(), cx),
+                                    }
                                 }),
                             ))
                         })
@@ -742,6 +755,9 @@ fn model_card(s: &Ecl, th: &Theme, m: &ModelEntry, cx: &mut Context<Ecl>) -> Div
                 ),
         )
 }
+
+/// A download with more than this fetched asks before Cancel, which deletes it all.
+const MUCH: u64 = 1_000_000_000;
 
 /// The running downloads, one line each, on both Models tabs; None when nothing downloads.
 fn downloads_el(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Option<Div> {
@@ -771,6 +787,9 @@ fn downloads_el(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Option<Div> {
             .trim_end_matches(['-', '_', '.'])
             .replace(['-', '_'], " ");
         let id = id.clone();
+        let key = format!("cancel-{id}");
+        let much = d.got > MUCH;
+        let armed = much && s.armed.as_deref() == Some(key.as_str());
         div()
             .flex()
             .items_center()
@@ -819,10 +838,18 @@ fn downloads_el(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Option<Div> {
             )
             .child(button(
                 th,
-                format!("cancel-{id}"),
-                "Cancel",
-                Btn::Ghost,
-                click(cx, move |s, cx| {
+                key.clone(),
+                if armed {
+                    format!("Delete the {} fetched?", logic::gb(d.got))
+                } else {
+                    "Cancel".into()
+                },
+                if armed { Btn::Danger } else { Btn::Ghost },
+                cx.listener(move |s, e, _, cx| {
+                    cx.notify();
+                    if much && !confirmed(s, &key, e) {
+                        return;
+                    }
                     let id = id.clone();
                     s.call(cx, move |c| c.cancel_download(&id), |_, _, _| {})
                 }),
@@ -869,10 +896,14 @@ fn uses(repo: &str, ctx: Option<u64>, vision: bool) -> Vec<&'static str> {
     u
 }
 
-/// Whether a Hub repo reads images in larch: the Hub files it as image-text-to-text (the search
-/// asks for those too), or the file offered ships a projector larch loads (InternVL's, Qwen 3.5's).
+/// Whether a Hub repo reads images in larch: the file offered ships a projector larch loads here
+/// (InternVL's and Qwen 3.5's, not on a Mac), or, until its files are listed, the Hub files it as
+/// image-text-to-text (the search asks for those too).
 fn reads_images(m: &HfModel, file: Option<&HfFile>) -> bool {
-    m.tags.iter().any(|t| t == "image-text-to-text") || file.is_some_and(|f| f.mmproj.is_some())
+    file.map_or_else(
+        || m.tags.iter().any(|t| t == "image-text-to-text"),
+        |f| f.mmproj.is_some(),
+    )
 }
 
 /// A projector's own repo, and vision models whose projectors larch does not load ("-VL-" or
@@ -907,11 +938,6 @@ struct Row<'a> {
 
 fn rows(s: &Ecl) -> Vec<Row<'_>> {
     let have = s.gpu_room();
-    let ctx = s
-        .knobs
-        .iter()
-        .find(|k| k.name == "max_context")
-        .map_or(8192., |k| k.value);
     s.hf.results
         .iter()
         .filter(|m| !hidden_repo(&m.repo))
@@ -957,7 +983,8 @@ fn rows(s: &Ecl) -> Vec<Row<'_>> {
                 }
             };
             let fits = match (r.info, r.file) {
-                (Some(i), _) => i.supported && have.is_none_or(|h| floor_bytes(i, ctx) <= h),
+                // One the engine cannot tell stays, marked "Not checked".
+                (Some(i), _) => i.supported && !matches!(i.fit, Fit::TooBig { .. }),
                 // The rule the row's file was picked by; an MoE waits for its header, since its
                 // experts can stay in host memory.
                 (None, Some(f)) => {
@@ -989,11 +1016,6 @@ fn discover(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
         s.st.device.clone()
     };
     let have = s.gpu_room();
-    let ctx = s
-        .knobs
-        .iter()
-        .find(|k| k.name == "max_context")
-        .map_or(8192., |k| k.value);
     let rs = rows(s);
     let filter_pill =
         |id: &str, label: String, on: bool, f: Box<dyn Fn(&mut Ecl)>, cx: &mut Context<Ecl>| {
@@ -1125,6 +1147,10 @@ fn discover(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                                 "No GGUF files".into()
                             }
                             (None, _) => "Listing its files…".into(),
+                            // Its size does not say: experts can stay off the GPU.
+                            (Some(f), _) if larch_app::is_moe(&r.m.repo, &r.m.arch) => {
+                                format!("{} · checking", logic::gb(f.size_bytes))
+                            }
                             (Some(f), Some(h)) if f.size_bytes + logic::GIB as u64 > h => {
                                 format!("Too big, about {} · checking", logic::gb(f.size_bytes))
                             }
@@ -1139,70 +1165,55 @@ fn discover(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Div {
                     .text_color(th2.lose)
                     .child(cannot_run(i)),
                 (Some(i), _) => {
-                    let need = need_bytes(i, ctx);
-                    match have {
-                        Some(h) => {
-                            // An MoE too big whole still fits with experts in host memory.
-                            let split = need > h && floor_bytes(i, ctx) <= h;
-                            let need = if split { floor_bytes(i, ctx) } else { need };
-                            let ok = need <= h;
-                            let room = i.kv_bytes_per_token.filter(|k| *k > 0).map(|k| {
-                                let free = h
-                                    .saturating_sub(i.weights_bytes + (logic::GIB / 2.) as u64)
-                                    / k;
-                                i.context_length.map_or(free, |c| free.min(c))
-                            });
+                    let (word, words) = logic::fit_words(&i.fit);
+                    let (color, words, share) = match &i.fit {
+                        Fit::Fits {
+                            need_bytes,
+                            kv_tokens,
+                            cpu_layers,
+                            ssd_bytes,
+                            ..
+                        } => {
+                            let room = i.context_length.map_or(*kv_tokens, |c| c.min(*kv_tokens));
+                            let words = match (ssd_bytes, cpu_layers) {
+                                (0, 0) if room < 16384 => format!("tight, {}", logic::fmt_k(room)),
+                                (0, 0) => format!("room for {}", logic::fmt_k(room)),
+                                (0, _) => "some experts on the CPU".to_owned(),
+                                _ => "some experts on the SSD".to_owned(),
+                            };
+                            let share = have.map(|h| *need_bytes as f32 / h as f32);
+                            (th2.keep, words, share)
+                        }
+                        Fit::TooBig { .. } => (th2.lose, words, Some(1.)),
+                        Fit::Unknown => {
+                            let size = format!("{} of weights", logic::gb(i.weights_bytes));
+                            (th2.ink3, size, None)
+                        }
+                    };
+                    let line = match i.fit {
+                        Fit::TooBig { .. } => th2.lose,
+                        _ => th2.accent,
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(u(6.))
+                        .children(share.map(|f| bar(&th2, &[(f, line.into())], 6.)))
+                        .child(
                             div()
                                 .flex()
-                                .flex_col()
-                                .gap(u(6.))
-                                .child(bar(
-                                    &th2,
-                                    &[(
-                                        need as f32 / h as f32,
-                                        if ok {
-                                            th2.accent.into()
-                                        } else {
-                                            th2.lose.into()
-                                        },
-                                    )],
-                                    6.,
-                                ))
+                                .flex_wrap()
+                                .gap_x(u(4.))
+                                .text_size(u(13.))
                                 .child(
                                     div()
-                                        .flex()
-                                        .gap(u(4.))
-                                        .text_size(u(13.))
-                                        .child(
-                                            div()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(if ok { th2.keep } else { th2.lose })
-                                                .child(if ok { "Fits" } else { "Too big" }),
-                                        )
-                                        .child(div().text_color(th2.ink2).child(
-                                            match (ok, room) {
-                                                (true, _) if split => {
-                                                    "· some experts on the CPU".to_owned()
-                                                }
-                                                (true, Some(r)) if r < 16384 => {
-                                                    format!("· tight, {}", logic::fmt_k(r))
-                                                }
-                                                (true, Some(r)) => {
-                                                    format!("· room for {}", logic::fmt_k(r))
-                                                }
-                                                (true, None) => String::new(),
-                                                (false, _) => {
-                                                    format!("· needs {}", logic::gb(need))
-                                                }
-                                            },
-                                        )),
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(color)
+                                        .child(word),
                                 )
-                        }
-                        None => div()
-                            .text_size(u(13.))
-                            .text_color(th2.ink2)
-                            .child(format!("Needs {}", logic::gb(need))),
-                    }
+                                .child(div().text_color(th2.ink2).child("·"))
+                                .child(div().min_w_0().text_color(th2.ink2).child(words)),
+                        )
                 }
             };
             let action: AnyElement = match r.file {
@@ -1818,7 +1829,7 @@ fn mcp_server_row(s: &Ecl, th: &Theme, srv: &McpServerStatus, cx: &mut Context<E
         McpTransport::Stdio { env, .. } => env.keys().cloned().collect(),
         McpTransport::Http { headers, .. } => headers.keys().cloned().collect(),
     };
-    let what = crate::mcp::describe(&srv.transport, &secrets);
+    let what = crate::mcp::describe(&srv.source, &srv.transport, &secrets);
     // A program's start may wait minutes (npx and uvx install it first): said, so "Connecting…"
     // does not read as stuck.
     let installs = (busy || srv.status == "connecting")
@@ -1896,13 +1907,11 @@ fn mcp_server_row(s: &Ecl, th: &Theme, srv: &McpServerStatus, cx: &mut Context<E
             "Remove"
         },
         Btn::Danger,
-        click(cx, move |s, cx| {
-            if s.armed.as_deref() != Some(key.as_str()) {
-                s.armed = Some(key.clone());
-                return;
+        cx.listener(move |s, e, _, cx| {
+            if confirmed(s, &key, e) {
+                s.mcp_remove(i.clone(), cx)
             }
-            s.armed = None;
-            s.mcp_remove(i.clone(), cx)
+            cx.notify();
         }),
     ));
     // Built where it shows, after the lines above it: a page's text registers in reading order.
@@ -2253,7 +2262,7 @@ fn mcp_result(s: &Ecl, th: &Theme, i: usize, c: &crate::mcp::Card, cx: &mut Cont
             .map(|x| x.name.clone())
             .collect();
         let what = match crate::mcp::plan(c, o, &answers, &[]) {
-            Ok(server) => crate::mcp::describe(&server.transport, &secrets),
+            Ok(server) => crate::mcp::describe(&server.source, &server.transport, &secrets),
             Err(e) => e.join(" "),
         };
         for (inp, (_, f)) in o.inputs.iter().zip(&s.mcp.answers) {
@@ -2331,7 +2340,7 @@ fn files_el(s: &Ecl, th: &Theme, repo: &str, cx: &mut Context<Ecl>) -> Div {
                 .text_color(th.ink3)
                 .child("Pick a quant: smaller files need less memory; bigger ones stay closer to the original model."),
         )
-        .children(list.iter().map(|f| {
+        .children(quants(list).map(|f| {
             let (rp, file) = (repo.to_owned(), f.file.clone());
             div()
                 .flex()
@@ -2727,13 +2736,12 @@ pub fn engine(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
                         ),
                     )
                 }))
-                .children(sm.map(|x| {
+                // Only a limit is known: no cap also stands for a GPU whose power is not measured.
+                .children(sm.and_then(|x| x.power_cap).map(|p| {
                     kv(
                         &th2,
                         "Power",
-                        x.power_cap.map_or("Full".into(), |p| {
-                            format!("{:.0} W, held below {:.0} W", p.limit_w, p.full_w)
-                        }),
+                        format!("{:.0} W, held below {:.0} W", p.limit_w, p.full_w),
                     )
                 }))
                 .children(sm.map(|x| kv(&th2, "Queue wait", format!("{:.0} ms", x.queue_wait_ms))))
@@ -3629,7 +3637,7 @@ pub fn settings(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
                     })),
                 ).child(div().text_size(u(13.5)).text_color(th.ink2).child("A document's read is saved on this computer, so its answers stay fast after a restart.")),
             ))
-            .child(setrow(th, "Where your data is", div().flex_1().flex().flex_col().gap(u(4.)).child(div().text_size(u(14.)).text_color(th.ink2).child("Chats, memory and models stay on this computer. Larch only goes online to search and download models, and to fetch pages the assistant cites.")).child(mono(s.st.data_dir.clone()).text_size(u(12.5)).text_color(th.ink3)))),
+            .child(setrow(th, "Where your data is", div().flex_1().flex().flex_col().gap(u(4.)).child(div().text_size(u(14.)).text_color(th.ink2).child(ONLINE)).child(mono(s.st.data_dir.clone()).text_size(u(12.5)).text_color(th.ink3)))),
         STab::Shortcuts => {
             let m = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
             div().flex().flex_col().children(SHORTCUTS.iter().map(|(k, what)| setrow(&th2, what, div().flex().gap(u(6.)).children(k.split(" … ").map(|k| tag(&th2, logic::keys(k, m)))))))
@@ -3650,6 +3658,40 @@ pub fn settings(s: &Ecl, th: &Theme, cx: &mut Context<Ecl>) -> Stateful<Div> {
 }
 
 #[cfg(test)]
+mod confirm_tests {
+    use super::*;
+
+    /// A double-click arms Delete and stops there; a click after it deletes. Another button's
+    /// click arms that one instead.
+    #[gpui::test]
+    fn a_double_click_does_not_confirm(cx: &mut gpui::TestAppContext) {
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        let click = |n: usize| {
+            ClickEvent::Mouse(gpui::MouseClickEvent {
+                down: Default::default(),
+                up: gpui::MouseUpEvent {
+                    click_count: n,
+                    ..Default::default()
+                },
+            })
+        };
+        app.update_in(cx, |s, _, _| {
+            assert!(!confirmed(s, "a", &click(1)));
+            assert!(!confirmed(s, "a", &click(2)));
+            assert_eq!(s.armed.as_deref(), Some("a"));
+            assert!(!confirmed(s, "b", &click(1)));
+            assert!(confirmed(s, "b", &click(1)));
+            assert_eq!(s.armed, None);
+            // The keyboard's click has no double.
+            let enter = ClickEvent::Keyboard(Default::default());
+            assert!(!confirmed(s, "a", &enter));
+            assert!(confirmed(s, "a", &enter));
+        });
+    }
+}
+
+#[cfg(test)]
 mod home_tests {
     /// The home folder is `~` by whole folders: a folder whose name starts like it is not under it.
     #[test]
@@ -3662,6 +3704,37 @@ mod home_tests {
         let beside = format!("{sep}u{sep}alex2{sep}x");
         assert_eq!(super::under_home(&beside, &home), beside);
         assert_eq!(super::under_home(&under, ""), under);
+    }
+}
+
+#[cfg(test)]
+mod discover_tests {
+    use super::*;
+
+    /// The Hub's tag says a repo reads images only until its files say whether larch can: on a Mac
+    /// a Qwen's projector does not run, and its row went on offering images.
+    #[test]
+    fn a_row_reads_images_by_its_file_once_that_is_listed() {
+        let m = HfModel {
+            repo: "o/r".into(),
+            downloads: 0,
+            tags: vec!["image-text-to-text".into()],
+            arch: String::new(),
+            params: None,
+            context_length: None,
+            arch_runs: true,
+        };
+        let file = |mmproj: Option<&str>| HfFile {
+            file: "m-Q4_K_M.gguf".into(),
+            parts: vec!["m-Q4_K_M.gguf".into()],
+            size_bytes: 1,
+            quant: "Q4_K_M".into(),
+            downloaded: false,
+            mmproj: mmproj.map(Into::into),
+        };
+        assert!(reads_images(&m, None));
+        assert!(reads_images(&m, Some(&file(Some("mmproj-F16.gguf")))));
+        assert!(!reads_images(&m, Some(&file(None))));
     }
 }
 

@@ -63,12 +63,14 @@ pub trait Declaration {
 pub enum DispatchError {
     Rejected(String),
     Journal(String),
-    Uncertain,
+    /// Whether the call went through is unknown; why.
+    Uncertain(String),
     Conflict,
 }
 
 /// Prepare, authorize and durably reserve before executing. The prepared value passed to the
 /// tool is exactly the one whose digest was journaled. A failed receipt commit is uncertain.
+/// A read under way gives up once `stop` is set, where its tool can.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch(
     journal: &mut dyn EffectJournal,
@@ -79,6 +81,7 @@ pub fn dispatch(
     args: &Value,
     ctx: &ToolCtx,
     effect_id: &str,
+    stop: &std::sync::atomic::AtomicBool,
 ) -> Result<Receipt, DispatchError> {
     let spec = tool.spec();
     within_argument_limit(&spec, declaration, args).map_err(DispatchError::Rejected)?;
@@ -102,6 +105,7 @@ pub fn dispatch(
         &prepared,
         ctx,
         effect_id,
+        stop,
     )
 }
 
@@ -117,6 +121,7 @@ pub fn dispatch_prepared(
     prepared: &Value,
     ctx: &ToolCtx,
     effect_id: &str,
+    stop: &std::sync::atomic::AtomicBool,
 ) -> Result<Receipt, DispatchError> {
     if effect_id.is_empty() {
         return Err(DispatchError::Rejected("empty effect identity".into()));
@@ -160,18 +165,26 @@ pub fn dispatch_prepared(
     };
     match journal.reserve(&intent).map_err(DispatchError::Journal)? {
         Reservation::Completed(receipt) => return Ok(receipt),
-        Reservation::Uncertain => return Err(DispatchError::Uncertain),
+        Reservation::Uncertain => {
+            let why = "an earlier call has no answer on record";
+            return Err(DispatchError::Uncertain(why.into()));
+        }
         Reservation::Conflict => return Err(DispatchError::Conflict),
         Reservation::New => {}
     }
     // An opaque tool's error may follow an external effect, so its intent stays unresolved; a
-    // pure one changed nothing, so its error is the receipt and a retry can run it again.
-    let result = match tool.call(prepared, ctx) {
+    // pure one changed nothing, so its error is the receipt and a retry can run it again. Only a
+    // pure one is given up on `stop`: a write's answer is the one record of whether it happened.
+    let called = match replay {
+        ReplayClass::Pure => tool.call_or_stop(prepared, ctx, stop),
+        _ => tool.call(prepared, ctx),
+    };
+    let result = match called {
         // A long result is cut, the cut stated, as a chat's is: a write's has already happened,
         // so failing it would lose the receipt and invite a second send.
         Ok(value) => Ok(tool::truncate(value, (max_result / 4) as u32)),
         Err(error) if replay == ReplayClass::Pure => Err(error.to_string()),
-        Err(_) => return Err(DispatchError::Uncertain),
+        Err(error) => return Err(DispatchError::Uncertain(error.to_string())),
     };
     let receipt = Receipt {
         result,
@@ -179,7 +192,7 @@ pub fn dispatch_prepared(
     };
     journal
         .receipt(effect_id, &receipt)
-        .map_err(|_| DispatchError::Uncertain)?;
+        .map_err(DispatchError::Uncertain)?;
     Ok(receipt)
 }
 
@@ -209,7 +222,23 @@ struct StoredIntent {
     epoch: u64,
     intent: Intent,
 }
-fn stored_intent(intent: &Intent, attempt_id: &str, epoch: u64) -> Result<String, String> {
+/// The intent `effect` was journaled with, if it is one of a dispatched call.
+fn journaled(effect: &larch_task::types::Effect) -> Option<StoredIntent> {
+    serde_json::from_str(&effect.operation_digest).ok()
+}
+/// Whether `effect` is a call that only read (`ReplayClass::Pure`).
+pub(super) fn only_read(effect: &larch_task::types::Effect) -> bool {
+    journaled(effect).is_some_and(|stored| stored.intent.replay == ReplayClass::Pure)
+}
+/// The epoch of the attempt that made `effect`'s call.
+pub(super) fn epoch(effect: &larch_task::types::Effect) -> Option<u64> {
+    journaled(effect).map(|stored| stored.epoch)
+}
+pub(super) fn stored_intent(
+    intent: &Intent,
+    attempt_id: &str,
+    epoch: u64,
+) -> Result<String, String> {
     serde_json::to_string(&StoredIntent {
         attempt_id: attempt_id.into(),
         epoch,
@@ -468,4 +497,41 @@ pub fn web_search_tool() -> std::sync::Arc<dyn Tool> {
 /// Existing page reader, available only when explicitly registered by the host.
 pub fn fetch_page_tool() -> std::sync::Arc<dyn Tool> {
     std::sync::Arc::new(crate::web::fetch::FetchPage)
+}
+
+/// web_answer as a task step's tool (W2): the chat's web skill (`WebAnswer::configured`) on
+/// `larch`, with the settings of `data_dir`'s config.toml, searching and fetching with the
+/// built-in web_search and fetch_page. A step reads a short answer whose quotes and numbers Rust
+/// checked against the pages, with their addresses, rather than 300-byte snippets and a page's
+/// first 16 KB; the driver still holds its result to a quarter of the context. Its fetches open
+/// only its own search's results, as a chat's do. A step holds no model seat between its turns,
+/// so the answer's own reads take seats as a chat's do.
+pub fn web_answer_tool(
+    larch: &larch::Larch,
+    data_dir: &std::path::Path,
+) -> std::sync::Arc<dyn Tool> {
+    use crate::skills::{ask_docs::AskDocs, web_answer};
+    // A config.toml that does not read gives the defaults: the step runs as a new chat would.
+    let config = crate::config::load(data_dir).unwrap_or_default();
+    let deployment = larch.deployment();
+    let family = crate::parse::family_for(deployment.arch.as_str(), config.tool_format.as_deref());
+    let docs = AskDocs::configured(family, &config);
+    let skill = web_answer::WebAnswer::configured(docs, &config, deployment.params_b);
+    let workers = crate::workers::Workers {
+        max_workers: config.max_workers,
+        prefix_cache: larch
+            .prefix_cache_stats()
+            .is_some_and(|s| s.capacity_blocks > 0),
+    };
+    std::sync::Arc::new(web_answer::WebTool {
+        engine: Some((
+            larch.clone(),
+            skill,
+            workers,
+            std::sync::Arc::new(tool::Registry::builtin()),
+        )),
+        seen: Default::default(),
+        stop: Default::default(),
+        progress: None,
+    })
 }

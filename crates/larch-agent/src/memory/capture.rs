@@ -457,9 +457,15 @@ fn ssn(text: &str) -> bool {
 /// The checks one item must pass, on its own: why it is dropped (a reason, never the user's
 /// words: it goes to the audit log), or the user's sentence it comes from. The fact is one line;
 /// the quote is the user's (`find_quote`); `replaces` is one of `shown`; every number of the fact
-/// is in the user's sentence and every number of the quote in the fact; nothing is shaped like a
-/// secret.
-pub fn check(item: &Item, messages: &[String], shown: &[String]) -> Result<String, String> {
+/// is in the user's sentence or in `old`, the sentence of the fact it replaces (empty for none),
+/// whose other details `SYSTEM` has it keep; every number of the quote is in the fact; nothing is
+/// shaped like a secret.
+pub fn check(
+    item: &Item,
+    messages: &[String],
+    shown: &[String],
+    old: &str,
+) -> Result<String, String> {
     if super::slug(&item.text).is_empty() {
         return Err("the fact has no words".into());
     }
@@ -486,8 +492,8 @@ pub fn check(item: &Item, messages: &[String], shown: &[String]) -> Result<Strin
     if !grounded(&item.text, &own, item.replaces.is_some()) {
         return Err("the fact's words are mostly not in the user's sentence".into());
     }
-    let user = numbers(&own);
-    if numbers(&item.text).iter().any(|n| !user.contains(n)) {
+    let given = [numbers(&own), numbers(old)].concat();
+    if numbers(&item.text).iter().any(|n| !given.contains(n)) {
         return Err("the fact has a number the user did not say".into());
     }
     let text = numbers(&item.text);
@@ -769,7 +775,12 @@ pub fn save_as(
         if !replace {
             item.replaces = None;
         }
-        let said = match check(&item, messages, shown) {
+        // One not shown is refused in `check`, and names no file to read before that.
+        let old = (item.replaces.as_ref().filter(|s| shown.contains(s)))
+            .and_then(|s| super::read_lossy(&super::fact_path(data_dir, s)).ok())
+            .map(|file| super::body(&file))
+            .unwrap_or_default();
+        let said = match check(&item, messages, shown, sentence_of(&old)) {
             Ok(said) => said,
             Err(why) => {
                 out.dropped.push(format!("item {n}: {why}"));

@@ -275,6 +275,87 @@ fn html_text_keeps_what_a_reader_sees() {
 }
 
 #[test]
+fn raised_cents_are_cents() {
+    for (html, text) in [
+        ("<span>$49</span><sup>99</sup>", "$49.99"),
+        ("$49 <sup><b>99</b></sup>/mo", "$49.99/mo"),
+        ("<sup>$</sup>1,299<sup>99</sup>", "$1,299.99"),
+        ("1.299<sup>99</sup> EUR", "1.299,99 EUR"),
+        ("49,<sup>99</sup> €", "49,99 €"),
+        // A note's number, a power and a day are none.
+        ("$49.99<sup>12</sup>", "$49.99 12"),
+        ("$49<sup>1</sup>", "$49 1"),
+        ("5 m<sup>2</sup>", "5 m2"),
+        ("Oct 5, 2026<sup>12</sup> total", "Oct 5, 2026 12 total"),
+        // Numbers that a page's styles set apart stay apart; one it only lets break does not.
+        ("<b>$49</b><i>99</i>", "$49 99"),
+        ("<td>2</td><td>$5</td>", "2 $5"),
+        ("Ref 4<wbr>471<!-- -->2", "Ref 44712"),
+    ] {
+        assert_eq!(html_text(html), text, "{html}");
+    }
+}
+
+#[test]
+fn a_plain_part_that_shows_nothing_does_not_hide_the_html() {
+    let dir = TempDir::new().unwrap();
+    let read = |plain: &str, html: &str| {
+        let message = format!(
+            "From: r@grocer.invalid\nMessage-ID: <a@b.invalid>\nSubject: Receipt\n\
+             Content-Type: multipart/alternative; boundary=b\n\n\
+             --b\nContent-Type: text/plain\n\n{plain}\n\
+             --b\nContent-Type: text/html\n\n{html}\n--b--\n"
+        );
+        body(&one(&write(&dir, "m.eml", message))).trim().to_owned()
+    };
+    let html = "<p>Order total: $64.20</p>";
+    for plain in [
+        "",
+        " \n\n",
+        "Please view this email in an HTML capable client, at https://grocer.invalid/m/4471.",
+    ] {
+        assert_eq!(read(plain, html), "Order total: $64.20", "{plain:?}");
+    }
+    // The plain part that shows a sum, or beside an HTML part that shows none, is the one read.
+    assert_eq!(read("Total: $64.20", html), "Total: $64.20");
+    assert_eq!(
+        read("Your parcel is here.", "<p>Your parcel</p>"),
+        "Your parcel is here."
+    );
+}
+
+#[test]
+fn a_header_does_not_close_the_head() {
+    assert_eq!(
+        html_text(
+            "<html><head><meta charset=utf-8><body><p>Total: $45.00</p><header>Shop</header>"
+        ),
+        "Total: $45.00\nShop"
+    );
+}
+
+#[test]
+fn a_mailbox_exported_as_a_folder_is_read() {
+    let dir = TempDir::new().unwrap();
+    let package = dir.path().join("Receipts.mbox");
+    std::fs::create_dir(&package).unwrap();
+    // The folder alone is no mailbox.
+    assert!(matches!(messages(&package, None), Err(MailError::NotMail)));
+    std::fs::write(
+        package.join("mbox"),
+        "From r@grocer.invalid Tue Nov  3 09:15:00 2026\nFrom: r@grocer.invalid\n\
+         Message-ID: <a@grocer.invalid>\n\nOrder total: $45.00\n\n",
+    )
+    .unwrap();
+    for path in [package.join("mbox"), package] {
+        let mail = one(&path);
+        assert_eq!(body(&mail).trim(), "Order total: $45.00");
+        // Each message is of the file the user added.
+        assert!(matches!(&mail.origin, Origin::Mail { file, .. } if *file == path));
+    }
+}
+
+#[test]
 fn encoded_header_words_decode() {
     let dir = TempDir::new().unwrap();
     let path = write(

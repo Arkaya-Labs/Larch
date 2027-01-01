@@ -598,6 +598,20 @@ fn next_mark(mark: usize, from: usize) -> usize {
     from.checked_div(mark).map_or(0, |q| (q + 1) * mark)
 }
 
+/// What a waiting request's start would reuse ([`Scheduler::matched`]).
+struct Match {
+    /// From the shared cache's `chain`, else from its session's parked sequence.
+    global: bool,
+    /// The tokens it starts after.
+    reuse: usize,
+    /// What the parked sequence alone would give.
+    session_reuse: usize,
+    /// The cached blocks, up to the last checkpoint for a hybrid.
+    chain: Vec<u32>,
+    /// The tokens of the whole cached chain, checkpointed or not (S03's `available`).
+    indexed: usize,
+}
+
 /// What [`Scheduler::start`] would commit for a queued request: the reuse it found and its chunk.
 struct Fit {
     global: bool,
@@ -1011,10 +1025,11 @@ pub(crate) struct Req {
     /// [`Self::keyed`] request draws by: its seed's (else its id's), on a stream apart from `rng`'s
     /// draws.
     pub(crate) noise_key: u64,
-    /// Draws its sampled tokens by keyed noise, not `rng`: set when it is queued, from whether
-    /// checks may be trees then ([`Scheduler::trees`]), and kept, so a later fallback to chain
-    /// checks changes how its guesses are checked but never how it samples. Trees check only such
-    /// requests.
+    /// Draws its sampled tokens by keyed noise, not `rng`: set when it is queued, for a request
+    /// with a seed (`rng`'s draws depend on what was guessed, which step times and other requests
+    /// decide, so the seed would not repeat its text) and for every one while checks may be trees
+    /// ([`Scheduler::trees`]), and kept, so a later fallback to chain checks changes how its guesses
+    /// are checked but never how it samples. Trees check only such requests.
     pub(crate) keyed: bool,
     pub(crate) grammar: Option<Live>,
     cancel: Arc<AtomicBool>,
@@ -2072,12 +2087,20 @@ impl Scheduler {
         (p.restart, p.dirty) = (true, true);
     }
 
-    /// The pages of a sequence of `blocks` and `n_kv` positions that may go to the SSD now,
-    /// oldest first: past its first pages and before its newest computed ones, in the pool and
-    /// its own. A block a restore this plan queued fills ([`Self::kv_in`]) stays until the next
-    /// plan: the engine copies the pages that leave before the restores write their blocks, so
-    /// its bytes are not there yet.
-    fn pageable<'a>(&'a self, blocks: &'a [u32], n_kv: usize) -> impl Iterator<Item = usize> + 'a {
+    /// The pages of request `r`'s sequence of `blocks` and `n_kv` positions that may go to the SSD
+    /// now, oldest first: past its first pages and before its newest computed ones, in the pool and
+    /// its own. The block a hybrid's history end is inside stays: its park cuts back into it, which
+    /// a page on the SSD refuses (its KV would end before its state). A block a restore this plan
+    /// queued fills ([`Self::kv_in`]) stays until the next plan: the engine copies the pages that
+    /// leave before the restores write their blocks, so its bytes are not there yet.
+    fn pageable<'a>(
+        &'a self,
+        r: &Req,
+        blocks: &'a [u32],
+        n_kv: usize,
+    ) -> impl Iterator<Item = usize> + 'a {
+        let cut =
+            (!r.history_end.is_multiple_of(BLOCK_TOKENS)).then_some(r.history_end / BLOCK_TOKENS);
         let spec = self.pages.as_ref().map(|p| p.spec);
         let (first, end) = spec.map_or((0, 0), |p| {
             let end = (n_kv / BLOCK_TOKENS).saturating_sub(p.last_pages as usize);
@@ -2094,7 +2117,7 @@ impl Scheduler {
                 2 => self.prefix.detachable(b),
                 _ => false,
             };
-            !self.blocks.is_ghost(b) && own && !loading.contains(&b)
+            !self.blocks.is_ghost(b) && own && Some(i) != cut && !loading.contains(&b)
         })
     }
 
@@ -2106,14 +2129,14 @@ impl Scheduler {
             + (plane as usize).saturating_sub(p.plane.len())
     }
 
-    /// Blocks paging out `seq`'s pages would free at most, its store's growth taken: what
-    /// [`Self::page_out`] gives at least, where `seq` holds the pages.
-    fn page_room(&self, blocks: &[u32], n_kv: usize) -> usize {
+    /// Blocks paging out the pages of `r`'s sequence of `blocks` would free at most, its store's
+    /// growth taken: what [`Self::page_out`] gives at least, where `r` holds the pages.
+    fn page_room(&self, r: &Req, blocks: &[u32], n_kv: usize) -> usize {
         let Some(p) = &self.pages else {
             return 0;
         };
         let n = self
-            .pageable(blocks, n_kv)
+            .pageable(r, blocks, n_kv)
             .count()
             .min(self.blocks.ghosts.len());
         // The ghosts it takes may lie past every live one: the most store they may ask.
@@ -2131,7 +2154,7 @@ impl Scheduler {
             return (self.reqs.values()).find(|r| ghost(&r.seq)).map(|r| r.id);
         }
         (self.reqs.values())
-            .map(|r| (self.pageable(&r.seq.blocks, r.seq.n_kv).count(), r.id))
+            .map(|r| (self.pageable(r, &r.seq.blocks, r.seq.n_kv).count(), r.id))
             .filter(|&(n, _)| n > 0)
             .max()
             .map(|(_, id)| id)
@@ -2148,17 +2171,17 @@ impl Scheduler {
         let ghost = |b: &[u32]| b.iter().any(|&x| self.blocks.is_ghost(x));
         let mine = match global {
             true => 0,
-            false => self.page_room(retained, reuse),
+            false => self.page_room(r, retained, reuse),
         };
         let running = (self.reqs.values()).filter(|q| q.id != r.id);
         if !self.pages_live() {
             let most = running
-                .map(|q| self.page_room(&q.seq.blocks, q.seq.n_kv))
+                .map(|q| self.page_room(q, &q.seq.blocks, q.seq.n_kv))
                 .max();
             return most.unwrap_or(0).max(mine);
         }
         if let Some(q) = running.clone().find(|q| ghost(&q.seq.blocks)) {
-            return self.page_room(&q.seq.blocks, q.seq.n_kv);
+            return self.page_room(q, &q.seq.blocks, q.seq.n_kv);
         }
         match self.parked.get(&r.session) {
             Some(p) if !global && ghost(&p.blocks) => mine,
@@ -2192,12 +2215,13 @@ impl Scheduler {
         let Some(id) = self.page_holder() else {
             return false;
         };
-        let seq = &self.reqs[&id].seq;
-        if self.blocks.free.len() + self.page_room(&seq.blocks, seq.n_kv) < free {
+        let r = &self.reqs[&id];
+        let seq = &r.seq;
+        if self.blocks.free.len() + self.page_room(r, &seq.blocks, seq.n_kv) < free {
             return false;
         }
         let mut at = self
-            .pageable(&seq.blocks, seq.n_kv)
+            .pageable(r, &seq.blocks, seq.n_kv)
             .collect::<Vec<_>>()
             .into_iter();
         let pool = self.blocks.total() as u32;
@@ -2380,7 +2404,7 @@ impl Scheduler {
         if let (Some(state), Some(&last)) = (checkpoint, blocks.last())
             && blocks.len() == n
         {
-            self.prefix.keep_checkpoint(last, state);
+            self.prefix.place_checkpoint(last, state);
         }
         if self.state_slots > 0
             && !blocks
@@ -2585,7 +2609,11 @@ impl Scheduler {
                 return None;
             }
             let r = self.reqs.get(&id)?;
-            let at = r.seq.n_kv;
+            // A waiting request reads on from what its start reuses, which may end inside an image.
+            let at = match r.images.is_empty() || self.running.contains(&id) {
+                true => r.seq.n_kv,
+                false => self.matched(id).reuse,
+            };
             let k = (r.images.iter()).position(|sp| (sp.at + sp.rows) as usize > at)?;
             let sp = &r.images[k];
             let unit = (at.saturating_sub(sp.at as usize) / sp.tile_rows.max(1) as usize) as u32;
@@ -2760,6 +2788,34 @@ impl Scheduler {
         out
     }
 
+    /// Holds every request to `window`, the loaded context, as `submit` held it to the one it was
+    /// told: a reload the engine makes by itself may leave a smaller one under them. One whose
+    /// tokens no longer fit ends with PromptTooLong, or with Length where it has answered; the
+    /// others answer to the window and no further. True where any ended.
+    pub(crate) fn hold_to_window(&mut self, window: usize, now: u64) -> bool {
+        let mut over = Vec::new();
+        for r in self.reqs.values_mut() {
+            let tokens = match r.observe {
+                true => r.prompt_len + r.forced.len(),
+                false => r.seq.tokens.len() + usize::from(r.max_tokens > r.generated),
+            };
+            if tokens > window {
+                over.push((r.id, tokens as u32, !r.observe && r.generated > 0));
+            } else if !r.observe {
+                r.max_tokens = r.max_tokens.min((window - r.prompt_len) as u32);
+            }
+        }
+        for &(id, tokens, answered) in &over {
+            let limit = window as u32;
+            let end = match answered {
+                true => Ok(Finish::Length),
+                false => Err(EngineError::PromptTooLong { tokens, limit }),
+            };
+            self.finish(id, end, now);
+        }
+        !over.is_empty()
+    }
+
     /// Gives request `id` a pin read's marks, which keep it from going across a reload (tests).
     #[cfg(test)]
     pub(crate) fn set_pin_mark(&mut self, id: u64, mark: usize) {
@@ -2850,8 +2906,9 @@ impl Scheduler {
     /// Queues a request. It holds no KV until it first runs (see [`Self::start`]).
     pub(crate) fn admit(&mut self, mut r: Req) {
         if self.state_slots == 0 || r.session == 0 || !r.keep_kv || r.history_end > r.prompt_len {
-            // One that parks nothing still saves its prompt's checkpoint by its history end.
-            if r.parks_as() == 0 && r.history_end <= r.prompt_len {
+            // One that parks nothing still saves its prompt's checkpoint by its history end. One
+            // queued again ([`Self::take_unstarted`]) has it moved already.
+            if r.parks_as() == 0 && (1..=r.prompt_len).contains(&r.history_end) {
                 r.save_end = r.history_end;
             }
             r.history_end = 0;
@@ -2862,7 +2919,7 @@ impl Scheduler {
             r.class == Class::Background && self.prefix.is_pin(r.namespace, &r.seq.tokens);
         r.completion.lock().unwrap_or_else(|e| e.into_inner()).arm = self.arm;
         r.hits = Hits::from_prior(self.accept.acceptance());
-        r.keyed = self.trees;
+        r.keyed = self.trees || r.sampling.seed.is_some();
         self.waiting.push_back(r.id);
         self.reqs.insert(r.id, r);
     }
@@ -3518,7 +3575,8 @@ impl Scheduler {
     }
 
     /// [`Self::reclaimable`], counting the pinned chains too when `pins`: what the pool could give
-    /// once every pin went cold.
+    /// once every pin went cold. Without `pins` a parked sequence's blocks on a pinned chain stay
+    /// out: letting the sequence go frees none of them.
     fn reclaimable_with(&self, excluded: &HashSet<u32>, pins: bool) -> usize {
         let mut live: HashSet<_> = self
             .reqs
@@ -3532,6 +3590,7 @@ impl Scheduler {
             .flat_map(|s| s.blocks.iter().copied())
             .chain(self.prefix.unpinned())
             .chain(self.prefix.blocks().filter(|_| pins))
+            .filter(|&b| pins || !self.prefix.is_pinned(b))
             .filter(|&b| !self.blocks.is_ghost(b))
             .filter(|b| !live.contains(b) && !excluded.contains(b))
             .collect::<HashSet<_>>()
@@ -4677,8 +4736,9 @@ impl Scheduler {
         let r = &self.reqs[&id];
         let ns = r.seq.namespace;
         let started = std::time::Instant::now();
-        // A seeded sampled request replays by seed: guesses decide how the RNG is drawn, so
-        // they must not come from other requests' outputs.
+        // A seeded sampled request replays by seed. Its draws do not depend on its guesses
+        // ([`Req::keyed`]), but a check's rows may round otherwise than a plain step's, so it takes
+        // none from other requests' outputs.
         // ponytail: it loses its own-text drafts too; split the drafter's own and global
         // lookups if seeded sampling with guesses shows up in a bench.
         let replayable = r.sampling.seed.is_some() && r.sampling.temperature > 0.0;
@@ -5456,11 +5516,9 @@ impl Scheduler {
         Ok((reuse, len))
     }
 
-    /// The match [`Self::start`] would commit for request `id`, and the chunk of at most `budget`
-    /// tokens it would get, or `Err` when that chunk does not fit (see `start`): None when an
-    /// image waits for its tile, else short of blocks, true when pins going cold would make the
-    /// room. Changes nothing.
-    fn fit(&self, id: u64, budget: usize, lim: &Limits) -> Result<Fit, Option<bool>> {
+    /// Where waiting request `id` would start, and what it reuses to: its session's parked sequence,
+    /// or the shared cache's blocks when those reach further. Changes nothing.
+    fn matched(&self, id: u64) -> Match {
         let r = &self.reqs[&id];
         let prompt = &r.seq.tokens;
         let parked = self.parked.get(&r.session);
@@ -5508,6 +5566,30 @@ impl Scheduler {
         } else {
             session_reuse
         };
+        Match {
+            global,
+            reuse,
+            session_reuse,
+            chain,
+            indexed,
+        }
+    }
+
+    /// The match [`Self::start`] would commit for request `id`, and the chunk of at most `budget`
+    /// tokens it would get, or `Err` when that chunk does not fit (see `start`): None when an
+    /// image waits for its tile, else short of blocks, true when pins going cold would make the
+    /// room. Changes nothing.
+    fn fit(&self, id: u64, budget: usize, lim: &Limits) -> Result<Fit, Option<bool>> {
+        let r = &self.reqs[&id];
+        let prompt = &r.seq.tokens;
+        let parked = self.parked.get(&r.session);
+        let Match {
+            global,
+            reuse,
+            session_reuse,
+            chain,
+            indexed,
+        } = self.matched(id);
         let retained: Vec<_> = if global {
             chain
         } else {
@@ -6043,8 +6125,10 @@ impl Scheduler {
             && !self.released.contains(&r.session);
         if park {
             // A recurrent state parks with its sequence: the snapshot, the sequence cut back to it,
-            // else the state at the turn's end.
-            if let Some(slot) = r.snap.take() {
+            // else the state at the turn's end. A state ahead of its KV would read the tokens between
+            // them twice next turn, with no error: no snapshot parks where the cut falls short.
+            let whole = private_reuse(&self.blocks, &r.seq, r.history_end) == r.history_end;
+            if let Some(slot) = r.snap.take_if(|_| whole) {
                 truncate(&mut self.blocks, &mut r.seq, r.history_end);
                 r.seq.state = Some(slot);
             } else {
@@ -6487,6 +6571,74 @@ mod tests {
         assert_eq!(plan.prefill, [(3, 0, 40)]);
     }
 
+    /// A question about two images another chat already read starts inside the second (the shared
+    /// blocks end before its last rows). It asks the encoder for the image it will read, not the
+    /// first: else, with another chat waiting too, neither ever started.
+    #[test]
+    fn a_start_past_an_image_asks_for_the_one_it_reads() {
+        let mut s = Scheduler::new(64);
+        s.configure_prefix_cache(16);
+        let limits = lim(Policy::DecodeFirst, 8, 512, 0.95);
+        let second = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../larch-model/tests/data/vision/rgba.png"
+        ))
+        .unwrap();
+        let second = Arc::new(larch_model::vision::Image::new(second.into()).unwrap());
+        // One unit each, at 2..12 and 14..50; the question after them differs.
+        let ask = |id: u64| {
+            let (mut r, rx, cancel) = image_req(id);
+            let span = |at, rows, image: &Arc<larch_model::vision::Image>| crate::ImageSpan {
+                at,
+                rows,
+                tile_rows: rows,
+                image: image.clone(),
+                pixels: None,
+            };
+            r.images = vec![span(2, 10, &r.images[0].image), span(14, 36, &second)];
+            r.seq.tokens = (100..150).chain([id as u32; 10]).collect();
+            r.prompt_len = 60;
+            (r, (rx, cancel))
+        };
+        let (r, _first) = ask(1);
+        let mut t = 0;
+        s.admit(r);
+        run_all(&mut s, &limits, &[90], &mut t);
+        // Two more questions, once other images took the encoder's cache.
+        s.slice_images = true;
+        let (r, _a) = ask(2);
+        s.admit(r);
+        let (r, _b) = ask(3);
+        s.admit(r);
+        let mut encoded = 0;
+        while !s.is_idle() {
+            let plan = s.schedule(&limits, t);
+            if !plan.is_empty() {
+                let mut rows = Vec::new();
+                s.logits(&plan, &mut rows);
+                let token = || SampledToken {
+                    id: 90,
+                    logprob: 0.0,
+                    top: Vec::new(),
+                };
+                let sampled: Vec<_> = (rows.iter().filter(|l| l.sample))
+                    .map(|l| (l.id, token()))
+                    .collect();
+                s.complete(&plan, sampled, t);
+            }
+            // As the engine does each step: the unit wanted is encoded, then held.
+            let Some((id, k, unit)) = s.wanted_unit() else {
+                assert!(!plan.is_empty(), "both wait for an image nobody encodes");
+                continue;
+            };
+            let image = *s.reqs[&id].images[k].image.digest();
+            assert_eq!(image, *second.digest(), "only the image it reads");
+            assert!(s.units_ready.insert((image, unit)));
+            encoded += 1;
+        }
+        assert_eq!(encoded, 1);
+    }
+
     fn lim(policy: Policy, max_batch_seqs: usize, chunk: usize, watermark: f64) -> Limits {
         Limits {
             max_batch_seqs,
@@ -6717,6 +6869,25 @@ mod tests {
             );
             s.check();
         }
+    }
+
+    /// A seat or drafter switch queues the requests that wait again: one keeps the history end that
+    /// its checkpoint goes by.
+    #[test]
+    fn a_request_queued_again_keeps_its_history_end() {
+        let mut s = Scheduler::new(128);
+        s.set_state_slots(4);
+        let (tx, _rx) = channel();
+        let r = Request {
+            history_end: 62,
+            ..Request::new((0..65).collect(), 1)
+        };
+        s.admit(Req::new(1, r, tx, Arc::new(AtomicBool::new(false)), 1));
+        assert_eq!(s.reqs[&1].save_end, 62);
+        for r in s.take_unstarted() {
+            s.admit(r);
+        }
+        assert_eq!(s.reqs[&1].save_end, 62);
     }
 
     /// A kept hybrid turn short of a free slot for its snapshot cuts its chunk at the last block
@@ -8297,6 +8468,35 @@ mod tests {
         s
     }
 
+    /// A hybrid's turn that ends with its oldest pages on the SSD parks its KV and its state at the
+    /// same token, the history end, wherever in a block that is: a state ahead of its KV would read
+    /// the tokens between them twice.
+    #[test]
+    fn a_history_end_among_pages_on_the_ssd_parks_with_its_state() {
+        let lim = lim(Policy::DecodeFirst, 1, 256, 0.95);
+        for end in [592, 590, 577] {
+            let mut s = paged(0);
+            s.set_state_slots(2);
+            let mut t = 0;
+            let (mut r, rx, _c) = req(1, (0..600).map(|i| i % 23 + 1).collect(), 1500, 9);
+            r.history_end = end;
+            s.admit(r);
+            let mut paged = false;
+            while !s.is_idle() {
+                step(&mut s, &lim, &[30], &mut t);
+                paged |= s.pages_live();
+            }
+            assert!(matches!(
+                rx.try_iter().last(),
+                Some(EngineEvent::Done { .. })
+            ));
+            let p = &s.parked[&9];
+            let state = s.shadow[&p.state.unwrap()].len();
+            assert!(paged);
+            assert_eq!((p.n_kv, state), (end, end));
+        }
+    }
+
     /// A chat past the pool moves its oldest pages to the SSD instead of stopping, its first and
     /// newest pages kept; its next turn reuses all of it, pages on the SSD included; another chat
     /// then takes the pool back from it parked; with the prefix cache on, the cache lets go of the
@@ -8935,6 +9135,84 @@ mod tests {
         ));
         assert_eq!((s.take_cold(), s.prefix.pinned()), (vec![1], 0));
         s.check();
+    }
+
+    /// The blocks of a pinned document that a parked chat read are not room the chat would give: a
+    /// start that counted them found the pool short once it took them.
+    #[test]
+    fn a_start_beside_a_chat_parked_on_a_pinned_document_takes_the_pin() {
+        let lim = lim(Policy::DecodeFirst, 4, 512, 0.95);
+        let mut s = Scheduler::new(64);
+        s.configure_prefix_cache(usize::MAX);
+        s.prefix.turn_blocks = 16;
+        let mut t = 0;
+        let mut run = |s: &mut Scheduler, r| {
+            s.admit(r);
+            run_all(s, &lim, &[90], &mut t);
+        };
+        // A 40-block document, and a chat that asked about it and parked.
+        let doc: Vec<u32> = (0..640).map(|i| i % 190 + 1).collect();
+        s.prefix.pin(1, 0, doc.clone());
+        run(&mut s, req(1, doc.clone(), 1, 0).0);
+        let (r, rx, _) = req(2, [&doc[..], &[5; 20]].concat(), 1, 7);
+        run(&mut s, r);
+        assert_eq!((s.prefix.pinned(), cached(&rx)), (40, 640));
+        // One chat answers on 20 of the 24 blocks left, and another needs 7.
+        s.admit(req(3, (0..310).map(|i| 300 + i % 90).collect(), 60, 0).0);
+        step(&mut s, &lim, &[90], &mut 0);
+        let (r, rx, _) = req(4, (0..100).map(|i| 500 + i).collect(), 1, 0);
+        run(&mut s, r);
+        assert!(matches!(
+            rx.try_iter().last(),
+            Some(EngineEvent::Done { .. })
+        ));
+        assert_eq!(s.prefix.pinned(), 0, "the pin went cold");
+    }
+
+    /// Chats' checkpoints keep the budget full, each evicting only what it needs; a saved document's
+    /// import evicts them too, or it would be read from its start each time.
+    #[test]
+    fn a_hybrid_import_makes_room_for_its_checkpoint() {
+        let lim = lim(Policy::DecodeFirst, 4, 512, 0.95);
+        let mut s = Scheduler::new(256);
+        s.set_state_slots(4);
+        s.configure_prefix_cache(usize::MAX);
+        s.prefix.turn_blocks = 16;
+        // A fake state is 4 bytes a token, so two of these chats' 256-byte checkpoints fit.
+        s.prefix.state_budget = 700;
+        for id in 1..=3u32 {
+            s.admit(req(id.into(), (0..65).map(|i| id * 100 + i).collect(), 1, 0).0);
+            run_all(&mut s, &lim, &[90], &mut 0);
+        }
+        let held = |b: &u32| s.prefix.has_checkpoint(*b);
+        assert_eq!(s.prefix.blocks().filter(held).count(), 2, "full");
+        let doc: Vec<u32> = (0..64).collect();
+        s.prefix.pin(10, 0, doc.clone());
+        let blocks = s.alloc_pin(4).unwrap();
+        let state: Vec<u8> = doc.iter().flat_map(|t| t.to_le_bytes()).collect();
+        assert_eq!(
+            s.publish_pin(10, 0, &doc, blocks, Some(state.into())).len(),
+            4
+        );
+    }
+
+    /// A chat that read a pinned document in again published it; closing that chat is not the pin's
+    /// end.
+    #[test]
+    fn a_session_release_leaves_a_pinned_chain() {
+        let lim = lim(Policy::DecodeFirst, 4, 512, 0.95);
+        let mut s = Scheduler::new(128);
+        s.configure_prefix_cache(usize::MAX);
+        s.prefix.turn_blocks = 8;
+        let doc: Vec<u32> = (0..320).map(|i| i % 200 + 1).collect();
+        s.prefix.pin(1, 0, doc.clone());
+        let turn = [&doc[..], &[9; 21]].concat();
+        s.admit(req(2, turn.clone(), 1, 7).0);
+        run_all(&mut s, &lim, &[90], &mut 0);
+        assert_eq!((s.prefix.pinned(), s.prefix.len()), (20, 21));
+        s.release_session(7);
+        assert_eq!(s.prefix.pinned(), 20, "the document");
+        assert_eq!(s.prefix.len(), 20, "and nothing of the chat's own");
     }
 
     /// A pin goes cold only when that makes the room: a request short of blocks that a live
