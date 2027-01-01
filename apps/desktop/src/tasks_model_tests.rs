@@ -2,8 +2,8 @@
 #[path = "tasks_model.rs"]
 mod tasks_model;
 use tasks_model::{
-    Attempt, BlockState, CapabilitySet, Category, Control, Draft, Host, InFlight, Model, Record,
-    Start, StepNode, StepState, Tab,
+    Attempt, BlockState, CapabilitySet, Category, ChildRecovery, Control, Draft, Host, InFlight,
+    Model, Record, Start, StepNode, StepState, Tab,
 };
 
 fn record(id: &str, revision: u64, status: &str) -> Record {
@@ -1293,6 +1293,23 @@ fn a_schedule_names_the_run_that_holds_it_back() {
         record("other", 1, "waiting"),
     ]);
     assert_eq!(held(&model).as_deref(), Some("tue"));
+    // A failed or cut-off step parks its run, and the schedule goes on without it.
+    let failed = Record {
+        attempt_failure: Some("The step was cut off.".into()),
+        ..run("tue", 200, "waiting")
+    };
+    let helper = Record {
+        recovery: Some(ChildRecovery {
+            child_id: "child-7".into(),
+            kind: "failed".into(),
+            reason: None,
+        }),
+        ..run("wed", 300, "waiting")
+    };
+    model.replace(vec![failed.clone(), helper.clone()]);
+    assert_eq!(held(&model), None);
+    model.replace(vec![failed, helper, run("thu", 400, "waiting")]);
+    assert_eq!(held(&model).as_deref(), Some("thu"));
     model.replace(vec![run("mon", 100, "running"), run("tue", 200, "paused")]);
     assert_eq!(held(&model).as_deref(), Some("tue"));
     model.replace(vec![run("mon", 100, "running")]);

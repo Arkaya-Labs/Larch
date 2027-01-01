@@ -127,7 +127,7 @@ and tells the agent the window that actually loaded.
 
 | Agent | What it gets |
 |---|---|
-| `claude` (Claude Code) | `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN`; `ANTHROPIC_MODEL` and the four `ANTHROPIC_DEFAULT_*_MODEL` variables, set to the served model; `CLAUDE_CODE_DISABLE_1M_CONTEXT`, `CLAUDE_CODE_MAX_CONTEXT_TOKENS` set to the server's context, and `CLAUDE_CODE_MAX_OUTPUT_TOKENS` set to a quarter of it, from 8,192 to 32,000, unless you set it. The same settings also go in a temporary `--settings` file, which wins over `~/.claude/settings.json` |
+| `claude` (Claude Code) | `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN`; `ANTHROPIC_MODEL` and the four `ANTHROPIC_DEFAULT_*_MODEL` variables, set to the served model; `CLAUDE_CODE_DISABLE_1M_CONTEXT`, `CLAUDE_CODE_MAX_CONTEXT_TOKENS` set to the server's context, and `CLAUDE_CODE_MAX_OUTPUT_TOKENS` set to a quarter of it, from 8,192 to 32,000, unless you set it. The same settings also go in a temporary `--settings` file, which wins over `~/.claude/settings.json`; a `--settings` of your own is read into that file, and what it sets wins |
 | `codex` (Codex CLI) | A `larch` model provider through `-c` overrides, on `/v1/responses` (`wire_api = "responses"`), with `model_context_window` set to the server's context and `model_auto_compact_token_limit` to four fifths of it |
 | `opencode` | A `larch` provider through `OPENCODE_CONFIG_CONTENT`, with the model's `limit` set to the server's context and a quarter of it for output, and the `build` and `plan` agents and the session titles set to that model |
 

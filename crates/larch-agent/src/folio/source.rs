@@ -132,7 +132,14 @@ fn cached_at(data_dir: &Path, file: &Path, stamp: Stamp) -> PathBuf {
 /// The cached text of `file` with `stamp`, as its extractor gave it (a form feed after each PDF
 /// page); empty for a PDF that every reader failed on, which ask_docs caches so it is tried once.
 pub fn cached(data_dir: &Path, file: &Path, stamp: Stamp) -> Option<String> {
-    fs::read_to_string(cached_at(data_dir, file, stamp)).ok()
+    let text = fs::read_to_string(cached_at(data_dir, file, stamp)).ok()?;
+    // Larch 0.1.5 kept a Word or UTF-16 file's bytes as its text: such a file is read again. A new
+    // `EXTRACTOR` would also drop the text of each PDF whose file is gone since.
+    let bytes = text.starts_with("PK\x03\x04")
+        || text.starts_with("\u{fffd}\u{fffd}")
+        || text.chars().take(8000).any(|c| c == '\0');
+    let pdf = (file.extension()).is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    (pdf || !bytes).then_some(text)
 }
 
 /// Where the extract cache keeps `file`'s text with the text read from its pictures (`text`), beside
@@ -149,11 +156,11 @@ pub fn scanned(data_dir: &Path, file: &Path, stamp: Stamp) -> Option<String> {
 
 /// Keeps `text`, the text of `file` with `stamp`, in the extract cache, whole or not at all.
 pub fn save(data_dir: &Path, file: &Path, stamp: Stamp, text: &str) -> io::Result<()> {
-    write(&cached_at(data_dir, file, stamp), text)
+    store(&cached_at(data_dir, file, stamp), text)
 }
 
 /// Writes `text` to `path` in the extract cache.
-fn write(path: &Path, text: &str) -> io::Result<()> {
+fn store(path: &Path, text: &str) -> io::Result<()> {
     fs::create_dir_all(path.parent().expect("a file in agent/extract"))?;
     crate::write_atomic(path, text, true)
 }
@@ -215,7 +222,7 @@ pub fn text(
             let read = with_pictures(data_dir, Some(file), &sha, between(&text), stop, progress)?;
             if read.1 {
                 // One that cannot be written leaves ask_docs the text layer, as before the read.
-                let _ = write(
+                let _ = store(
                     &scanned_at(data_dir, file, stamp),
                     &format!("{}\u{c}", read.0),
                 );
@@ -409,11 +416,31 @@ pub fn add(data_dir: &Path, chat_id: &str, mut entry: Entry) -> io::Result<usize
         Some(old) => *old = entry,
         None => docs.push(entry),
     }
+    write(data_dir, chat_id, &docs)?;
+    Ok(index)
+}
+
+/// Gives the entry of chat `chat_id`'s source record with the source `source` the name `name`: a
+/// file is shown under its folder once another of its name is attached. The rest of the entry stays
+/// as the record has it now.
+pub fn rename(data_dir: &Path, chat_id: &str, source: &str, name: &str) -> io::Result<()> {
+    let _held = RECORD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut docs = load(data_dir, chat_id)?;
+    if let Some(entry) = docs.iter_mut().find(|d| d.source == source) {
+        entry.name = name.into();
+        write(data_dir, chat_id, &docs)?;
+    }
+    Ok(())
+}
+
+/// Writes chat `chat_id`'s source record, for a caller that holds `RECORD`.
+fn write(data_dir: &Path, chat_id: &str, docs: &[Entry]) -> io::Result<()> {
     let path = record_at(data_dir, chat_id);
     fs::create_dir_all(path.parent().expect("a file in agent/docs"))?;
-    let json = serde_json::to_string_pretty(&docs).map_err(io::Error::other)?;
-    crate::write_atomic(&path, &json, true)?;
-    Ok(index)
+    let json = serde_json::to_string_pretty(docs).map_err(io::Error::other)?;
+    crate::write_atomic(&path, &json, true)
 }
 
 /// Every entry of every chat's source record.
@@ -978,6 +1005,30 @@ pub(crate) mod tests {
         assert_eq!(labels[1].label.as_deref(), Some("12"));
         // Nothing but failures is the file's failure, not a page of notes.
         assert!(read(&"b2".repeat(32), "\u{c}").is_err());
+    }
+
+    /// Larch 0.1.5 kept the bytes of a Word or UTF-16 file as its text, under the key it has now.
+    #[test]
+    fn a_file_whose_bytes_were_kept_as_its_text_is_read_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        for said in ["Rent is $1,200.\n", "家賃は月額十二万円です。\n"] {
+            let file = tmp.path().join("lease.txt");
+            let units: Vec<u16> = std::iter::once(0xfeff).chain(said.encode_utf16()).collect();
+            let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+            fs::write(&file, &bytes).unwrap();
+            let stamp = Stamp::of(&fs::metadata(&file).unwrap()).unwrap();
+            save(&data, &file, stamp, &String::from_utf8_lossy(&bytes)).unwrap();
+            assert_eq!(text(&data, &file, &no_stop(), None).unwrap().text, said);
+            assert_eq!(cached(&data, &file, stamp).as_deref(), Some(said));
+        }
+        // A Word file that does not read says so.
+        let file = tmp.path().join("lease.docx");
+        let zipped = "PK\x03\x04 word/document.xml";
+        fs::write(&file, zipped).unwrap();
+        let stamp = Stamp::of(&fs::metadata(&file).unwrap()).unwrap();
+        save(&data, &file, stamp, zipped).unwrap();
+        assert!(text(&data, &file, &no_stop(), None).is_err());
     }
 
     #[test]

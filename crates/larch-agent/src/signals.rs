@@ -314,13 +314,18 @@ fn web_ask(before: &[&str]) -> WebAsk {
         [.., "never" | "without"] => true,
         // "Why not google it?"; "if not look it up".
         [.., "why" | "if", "not"] => false,
-        // "Why don't you look it up?" asks, as do "shouldn't you google it?" and "you didn't
-        // search the web" with nothing before them.
+        // "I'd rather you didn't search the web".
+        [.., "rather" | "prefer" | "if" | "wish", "you", "didn", "t"]
+        | [.., "rather" | "prefer" | "if" | "wish", "you", "did", "not"] => true,
+        // "Why don't you look it up?" asks, as do "shouldn't you google it?" and what the model
+        // did not do: "but you didn't search the web", "did you not google it?".
         [.., "why", "don" | "didn", "t"]
         | [.., "why", "dont"]
-        | [.., "why", "do" | "did", "you", "not"]
-        | ["you", "didn", "t"]
-        | ["you", "did", "not"] => false,
+        | [.., "why", "do", "you", "not"]
+        | [.., "did", "you", "not"]
+        | [.., "you", "didn", "t"]
+        | [.., "you", "still", "didn", "t"]
+        | [.., "you", "did", "not"] => false,
         ["didn" | "shouldn", "t"] if fill.first() == Some(&"you") => false,
         [.., "not"] => true,
         [.., "no"] => matches!(fill.first(), Some(&("need" | "reason" | "point"))),
@@ -840,10 +845,30 @@ euros|people|residents|employees|subscribers|users|copies|votes|seats|floors|sto
 /// beside an event.
 static FIGURE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"(?i)\b\d[\d,]*(?:\.\d+)?(?:\s?%|\s?-?(?:{UNITS})\b)|[$€£¥]\s?\d|\b(?:won|beat|defeated|lost|edged|routed|final score)\b[^.!?\n]{{0,40}}?\b\d{{1,3}}\s?[-–]\s?\d{{1,3}}\b|\b(?:released|launched|founded|opened|introduced|debuted|built|completed|born|died|elected|won|signed)\b[^.!?\n]{{0,40}}?\b(?:1[89]|20)\d\d\b|\b(?:1[89]|20)\d\d\b[^.!?\n]{{0,40}}?\b(?:released|launched|founded|opened|introduced|debuted|built|completed|won)\b"
+        r"(?i)\b\d[\d,]*(?:\.\d+)?(?:\s?%|\s?-?(?:{UNITS})\b)|[$€£¥]\s?\d[\d,]*(?:\.\d+)?|\b(?:won|beat|defeated|lost|edged|routed|final score)\b[^.!?\n]{{0,40}}?\b\d{{1,3}}\s?[-–]\s?\d{{1,3}}\b|\b(?:released|launched|founded|opened|introduced|debuted|built|completed|born|died|elected|won|signed)\b[^.!?\n]{{0,40}}?\b(?:1[89]|20)\d\d\b|\b(?:1[89]|20)\d\d\b[^.!?\n]{{0,40}}?\b(?:released|launched|founded|opened|introduced|debuted|built|completed|won)\b"
     ))
     .expect("a valid pattern")
 });
+
+/// A number as text writes it: "1,500", "5.8".
+static NUMBER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\d[\d,]*(?:\.\d+)?").expect("a valid pattern"));
+
+/// A request for words of the model's own ("can you write a speech for Maria?", "tell me a story
+/// about Tom") or for the user's in other ones: its figures are not looked up.
+static MAKES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:^|[.!?:;,\n]\s*|\b(?:(?:can|could|would|will) you|you to|help me|please|just)\s+)(?:(?:please|just|also|help me)\s+)*(?:re-?)?(?:(?:write|compose|translate|imagine|pretend|paraphrase|proofread)\b|draft (?:a|an|me|us|my|the|this|some)\b)|\b(?:tell|give|make|sing) (?:me|us) (?:a|an|another|some)\s+(?:[\w-]+\s+){0,3}?(?:story|stories|tale|joke|poem|song|riddle|toast|speech)\b",
+    )
+    .expect("a valid pattern")
+});
+
+/// Words that work on one number the user gives as another number would: "John runs at twice the
+/// speed of Mary, who runs 4 mph".
+const FACTORS: [&str; 17] = [
+    "twice", "double", "triple", "thrice", "half", "third", "quarter", "dozen", "two", "three",
+    "four", "five", "six", "seven", "eight", "nine", "ten",
+];
 
 /// A sentence's end: a stop, "!" or "?" before a space or the end, or a line break, so "5.8
 /// seconds" stays one sentence.
@@ -861,16 +886,19 @@ const ASKS: [&str; 22] = [
 /// capitalized word past a sentence's start, a word of capitals, a model number such as "XM5" or
 /// "F-150", or a year), or one the reply names in capitals and the user wrote in lower case ("the
 /// honda civic"); and a sentence of the reply that names it gives a figure (`FIGURE`). A figure
-/// the user gave is theirs to repeat, and a message with two or more numbers asks for a sum,
-/// which needs no search. Small models answer such questions from memory and are often wrong
+/// the user gave is theirs to repeat, a message with two or more numbers asks for a sum, and one
+/// that asks for a text (`MAKES`) for no fact: none needs a search. Small models answer such questions from memory and are often wrong
 /// (SimpleQA Verified: 10-34% right with no search, frontier models included), so the turn looks
 /// it up instead.
 pub(crate) fn states_figure(reply: &str, user: &str) -> bool {
     let asked =
         user.contains('?') || (ASKS.iter()).any(|a| spoken(user).starts_with(&format!(" {a} ")));
-    let user_numbers: Vec<&str> = (user.split(|c: char| !c.is_ascii_digit()))
-        .filter(|n| !n.is_empty())
-        .collect();
+    let numbers = |text: &str| -> Vec<String> {
+        (NUMBER.find_iter(text))
+            .map(|n| n.as_str().replace(',', ""))
+            .collect()
+    };
+    let user_numbers = numbers(user);
     // Numbers the user writes as numbers, not a model's digits ("WH-1000XM5") or a year.
     let operands = (user.split_whitespace())
         .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
@@ -879,21 +907,17 @@ pub(crate) fn states_figure(reply: &str, user: &str) -> bool {
             !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && named(w).is_empty()
         })
         .count();
-    if !asked || operands >= 2 {
+    let words = spoken(user);
+    let factor = (FACTORS.iter()).any(|f| words.contains(&format!(" {f} ")));
+    if !asked || operands >= 2 || (operands == 1 && factor) || MAKES.is_match(user) {
         return false;
     }
     let named_by_user = named(user);
     let lower = user.to_lowercase();
     SENTENCE_END.split(reply).any(|sentence| {
         let figures: Vec<&str> = FIGURE.find_iter(sentence).map(|m| m.as_str()).collect();
-        // A figure is the user's when its digits are a number the user gave.
-        let theirs = |f: &&str| {
-            let digits: String = (f.chars())
-                .filter(|c| c.is_ascii_digit() || *c == ',')
-                .collect();
-            let digits = digits.replace(',', "");
-            !digits.is_empty() && user_numbers.contains(&digits.as_str())
-        };
+        // A figure is the user's when the user gave its numbers.
+        let theirs = |f: &&str| numbers(f).iter().all(|n| user_numbers.contains(n));
         let new = figures.iter().any(|f| !theirs(f));
         let named_here = named(sentence)
             .iter()
@@ -1497,6 +1521,9 @@ mod tests {
             ("Why don't you look it up?", "Why don't you ?"),
             ("Shouldn't you google it?", "Shouldn't you ?"),
             ("You didn't search the web", "You didn't"),
+            ("But you didn't search the web", "But you didn't"),
+            ("You still didn't look it up", "You still didn't"),
+            ("Did you not search the web?", "Did you not ?"),
             (
                 "Help me search the web for a cheap flight",
                 "Help me for a cheap flight",
@@ -1747,6 +1774,48 @@ mod tests {
                 "Write a story about Tom.",
                 "Tom ran 5 miles every morning.",
                 false,
+            ),
+            (
+                "Can you write a short story about Tom?",
+                "Tom ran 5 miles every morning.",
+                false,
+            ),
+            (
+                "Can you write a wedding speech for Maria?",
+                "Maria once drove 300 miles from home.",
+                false,
+            ),
+            (
+                "Could you please translate this for Anna? Der Turm ist hoch.",
+                "Anna, the tower is 30 meters tall.",
+                false,
+            ),
+            (
+                "Can you tell me a bedtime story about Tom?",
+                "Tom ran 5 miles every morning.",
+                false,
+            ),
+            (
+                "John runs at twice the speed of Mary, who runs 4 mph. How fast does John run?",
+                "John runs at 8 mph.",
+                false,
+            ),
+            (
+                "Is 1,500 miles a year low for a Honda Civic?",
+                "Yes, 1,500 miles a year is low for a Honda Civic.",
+                false,
+            ),
+            // A price by its whole number, not a digit of the model's name.
+            (
+                "What does a Sony WH-1000XM5 cost?",
+                "It costs about $599.",
+                true,
+            ),
+            // Not a request to write.
+            (
+                "When did Stephen King write The Stand?",
+                "King's The Stand was released in 1978.",
+                true,
             ),
             (
                 "What should I pack for Japan?",

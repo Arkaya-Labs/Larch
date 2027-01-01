@@ -8,6 +8,9 @@
 //!   with its page cited; then one thing in it is changed (a number, a year, a name, a "not", or
 //!   only its form), and the document answer checks (`folio::cite::check` and `numbers`) run on
 //!   it. A good check flags every change of meaning and passes the unchanged and cosmetic ones.
+//!   Its unchanged answers are the page's own words, found as the checks find them, so its false
+//!   alarms are not all of them: right answers in words of their own are the tests of
+//!   `folio::cite`, and a passage that is not found is listed as skipped.
 //!
 //! Rows use docfollow's schema (`bench/agent/docfollow`): a `docs.json` naming each document's
 //! file and a `questions.jsonl` with each question's documents and gold passages, plus an optional
@@ -622,6 +625,14 @@ pub fn run(
             Ok(p) => pieces_out.push(p),
             Err(e) => skipped.push(format!("{e:#}")),
         }
+        for gold in row.gold.iter().flatten() {
+            if let (Some(doc), Some(text)) = (docs.get(&gold.doc), &gold.text)
+                && locate(&doc.text, text).is_none()
+            {
+                let (id, doc) = (&row.id, &gold.doc);
+                skipped.push(format!("{id}: not found in {doc}, so not changed: {text}"));
+            }
+        }
         mutations_out.extend(mutations(row, &docs));
     }
     Ok(Report {
@@ -833,5 +844,32 @@ mod tests {
         r.gold.as_mut().expect("gold")[0].text = Some("not in the manual".into());
         let p = pieces(&r, &files, dir.path(), 1).expect("checked");
         assert_eq!(p.unfound, ["not in the manual"]);
+    }
+
+    /// A passage that the check itself does not find was dropped without a word, and the report
+    /// then showed no false alarm for it.
+    #[test]
+    fn a_passage_that_is_not_changed_is_listed() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let at = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            fs::write(&path, text).expect("written");
+            path
+        };
+        at("a.txt", "Revenue was $4,210 million in 2024.\n");
+        let docs = at("docs.json", r#"{"docs": [{"id": "d", "file": "a.txt"}]}"#);
+        let row = |id: &str, gold: &str| {
+            let gold = serde_json::json!([{"doc": "d", "text": gold}]);
+            serde_json::json!({"id": id, "docs": ["d"], "question": "Revenue?", "gold": gold})
+        };
+        let (found, lost) = (row("found", "$4,210 million"), row("lost", "$9 million"));
+        let questions = at("q.jsonl", &format!("{found}\n{lost}\n"));
+        let r = run(&docs, &questions, dir.path(), 1).expect("checked");
+        assert!(r.mutations.iter().all(|m| m.id == "found"));
+        assert_eq!(
+            r.skipped,
+            ["lost: not found in d, so not changed: $9 million"]
+        );
+        assert!(table(&r).contains("skipped: lost: not found in d"));
     }
 }

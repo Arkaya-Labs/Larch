@@ -16,20 +16,25 @@ Fixes for 0.1.5, and:
   tables keep their numbers and rows.
 - A message sent while a model loads waits for it. Quitting names what it would stop, and asks first.
 - A download never replaces another model that has the same file name.
+- A message that could not be sent goes back to its own chat, with its pictures.
 - Text fields have undo and redo, and the usual keys to move and select.
 - A second copy of the app says that Larch is already open, and ends.
 
 ### Agent
 - Answers from documents and web pages check their quotes, numbers and page numbers before they
-  show, and are written once more when a check fails.
+  show, and are written once more when a check fails. When that fails too, a line under an answer from
+  documents says what Larch could not find in them.
 - A question about documents too long to read whole is answered from the whole pages that match it
   best, read in one go. Several readers used to pull facts out of short parts first, and often missed
   an answer that was there.
-- A scanned PDF too long to read whole is answered from the text read from its pages. It used to be
-  "no text". A chat in the terminal reads scans too.
 - Stop ends a turn at once while a linked page still loads. It waited up to 10 seconds for a site that did not answer.
 - It reads Word files (`.docx`), attached or in a folder.
+- Where `pdftotext` is not installed, some PDFs read with spaces inside words and numbers, "1 14%" for "114%". They read
+  right now; one that Larch read before does once its file changes.
+- Two attached files of the same name show with their folders, so an answer says which one it used.
 - "I start a new job on 5 January", told in December, is remembered for next January, not the one that is long past.
+- A scanned PDF too long to read whole is answered from the text read from its pages. It used to be
+  "no text". A chat in the terminal reads scans too.
 - Asking not to search holds: "you don't have to look it up" no longer searches.
 - The Dashboard reads its sources once more after this update, as its rules for dates, signs and
   currencies changed. Entries stay until they are read again.
@@ -43,8 +48,8 @@ Fixes for 0.1.5, and:
 - Codex: the tools of MCP servers reach the model, and your own `-c` settings after `exec` no longer send an older
   Codex to OpenAI in place of Larch.
 - `larch launch claude` keeps its session on this machine: it sets aside another gateway, cloud provider or
-  key in Claude Code's settings for that session. `larch launch opencode` offers only Larch's model. `larch launch`
-  connects only to `larch serve`.
+  key in Claude Code's settings for that session, also when you pass a `--settings` of your own. `larch launch opencode`
+  offers only Larch's model. `larch launch` connects only to `larch serve`.
 - A tool call's arguments can come in any order, and a file that holds call markup is written whole.
 - `larch bench` carries its prompts, so it runs from an installed copy.
 
@@ -53,12 +58,14 @@ Fixes for 0.1.5, and:
   not at the first message. Split models load for Inkling 2 and repack.
 - Mac: a model loads right after another Larch closed. It was sometimes refused as too big, or ran slowly until
   the next restart, as the closed one's memory still counted.
-- The same `seed` gives a different text than in 0.1.5.
+- The same `seed` gives a different text than in 0.1.5: it no longer depends on what a drafter guessed, so a seed
+  repeats its text beside a drafter too.
 - Split models read their saved documents once more.
 
 ### Install
-- Setup finishes an uninstall that was stopped, deletes what a stopped install left, and reopens the app when an
-  update cannot start.
+- Setup finishes an uninstall that was stopped, with the deletion of your data if you asked for it, deletes what a
+  stopped install left, and reopens the app when an update cannot start.
+- `larch-setup repair` keeps the version you rolled back to and pinned.
 - The first model it offers fits the graphics card's memory.
 
 ## 0.1.5 (20 Dec 2026)

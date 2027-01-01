@@ -1031,8 +1031,9 @@ impl WebAnswer {
         let cards = [noted(&cards), snippet_cards].concat();
         // A quote not on the page it cites, or a number on no page, is the reader's to fix once,
         // thinking off and told each, before the answer shows (C2); what it still gets wrong is
-        // noted under it. The first answer, after its count of problems, waits in `first`.
-        let mut first = None;
+        // noted under it. The first answer, after its count of problems and whether it cites a page,
+        // waits in `first`.
+        let mut first: Option<(usize, bool, _)> = None;
         let (sources, text, mut notes, quoted, error) = loop {
             let max_tokens =
                 ask_docs::answer_params(self.docs.family, thinking, namespace).max_tokens;
@@ -1157,12 +1158,16 @@ impl WebAnswer {
             } else {
                 None
             };
-            let empty = text.is_empty();
+            let (empty, founded) = (text.is_empty(), !sources.is_empty());
             let read = (sources, text, notes, quoted, error);
             // A retry no better than the first answer (as many problems, cut or empty) leaves it
-            // as it was: the check may be the one that is wrong.
-            if let Some((was, kept)) = first {
-                let mended = problems.len() < was && !empty && a.finish != Finish::Length;
+            // as it was: the check may be the one that is wrong. So does one that cites no page
+            // where the first did: a refusal has no quote or number to be wrong.
+            if let Some((was, was_founded, kept)) = first {
+                let mended = problems.len() < was
+                    && !empty
+                    && a.finish != Finish::Length
+                    && (founded || !was_founded);
                 break if mended { read } else { kept };
             }
             if problems.is_empty() || a.finish == Finish::Length {
@@ -1184,7 +1189,7 @@ impl WebAnswer {
             );
             match send(thinking, Some((a.text.trim(), &fix)), log) {
                 Ok(Some(again)) => {
-                    first = Some((problems.len(), read));
+                    first = Some((problems.len(), founded, read));
                     a = again;
                 }
                 Err(e @ SkillError::Engine(EngineError::Cancelled)) => return Err(e),
@@ -2642,7 +2647,8 @@ pub(crate) fn quoted(answer: &str, min: usize) -> Vec<(&str, &str)> {
         .split(|c: char| {
             let mark = match c {
                 '"' => open || !prev.is_ascii_digit(),
-                '\u{201c}' | '\u{201d}' => true,
+                // The low one opens a quote that a high one closes ("„so“").
+                '\u{201c}' | '\u{201d}' | '\u{201e}' => true,
                 _ => false,
             };
             (prev, open) = (c, open != mark);
