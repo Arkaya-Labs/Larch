@@ -29,8 +29,10 @@ Do these once, before the first release. They are repository settings, so a PR c
    with the workflow's own token. The signing steps below read a token from `RELEASES_WRITE`: a
    fine-grained token with contents read and write on this repository only, kept on the signing
    machine and never stored in the repository.
-4. **`release` environment.** Settings > Environments > New environment `release`, with a required
-   reviewer. The first job of `release.yml` uses it, so every release run waits for that approval.
+4. **`release` environment.** The first job of `release.yml` uses the environment `release`, so a
+   required reviewer on it holds every release run until someone approves. It has no reviewer today: a
+   pushed tag or a manual run starts building at once. To add one: Settings > Environments > `release` >
+   Required reviewers, name the people, save the protection rules.
 5. **Runners.** Every release job runs on a GitHub-hosted runner, none of which has a GPU. The
    GPU tests, model parity and the Metal device check are the gates in step 4, run by hand on
    GPU machines.
@@ -44,18 +46,28 @@ Do these once, before the first release. They are repository settings, so a PR c
 
 ## Release steps
 
-Use `X.Y.Z` for the version. Run the local steps from a checkout of the tagged commit.
+Use `X.Y.Z` for the version. Run the local steps from a checkout of the tagged commit that has the tag
+itself (`git fetch --tags`, with `--force` if the tag was moved): `release-sign` ships the tag's install
+scripts, and refuses a tag that is not the one on GitHub.
 
-1. **Tag.** On the commit to ship (usually the tip of `dev`):
+1. **Tag.** On a commit of `dev` (usually its tip). `release.yml` refuses a tag that is not on `dev`, or
+   whose push to `dev` did not pass `ci`, `macos` and `backend-builds` (for a commit that changed only
+   docs, the last commit before it that changed more). Its first job refuses a run that has already
+   failed or was cancelled. You can tag right after a merge: the last job waits up to 3 hours for the
+   runs still going. Merge nothing else into `dev` until all three have started: a later push cancels a
+   run that still waits for its turn, and the release then needs that run again.
 
    ```sh
    git tag -a vX.Y.Z -m vX.Y.Z && git push origin vX.Y.Z
    ```
 
-2. **Approve and wait for the draft.** The tag starts `release.yml`. Approve it in the `release`
-   environment. It builds every flavour, audits the archives and leaves a draft release on the release
-   repository with an unsigned `manifest.json`. If a stage fails after a fix on `dev`, re-run from that
-   stage with the workflow's `from` input instead of re-tagging.
+2. **Wait for the draft.** The tag starts `release.yml` (approve the run first if the `release`
+   environment has a required reviewer, setup step 4). It builds every declared flavour, audits the
+   archives and leaves a draft release on the release repository with an unsigned `manifest.json`. If a
+   stage fails after a fix on `dev`, re-run from that stage with the workflow's `from` input instead of
+   re-tagging. If a job refuses because of `dev`'s CI, its error names the run, and the command that
+   resumes the release once that run is green. If it failed because of the commit, fix `dev` and tag a
+   new commit.
 3. **Sign the candidate.**
 
    ```sh
@@ -107,9 +119,9 @@ Use `X.Y.Z` for the version. Run the local steps from a checkout of the tagged c
    `crates/larch-setup/release/rules.json` lists each target and its flavours. `release.yml` builds
    only those, the manifest declares only those, and `release-sign` requires only their clean-machine
    gates. A target left out has no setup in the channel pointer, so its install script says that
-   platform is coming soon. 0.1.2 lists `aarch64-apple-darwin` (CPU and Metal)
-   and `x86_64-pc-windows-msvc` (CPU and CUDA). Releases after it also list
-   `x86_64-unknown-linux-gnu` (CPU, CUDA and HIP), and HIP ships only if `hip-gfx1100-plus` passes.
+   platform is coming soon. It lists `aarch64-apple-darwin` (CPU and Metal),
+   `x86_64-pc-windows-msvc` (CPU and CUDA) and `x86_64-unknown-linux-gnu` (CPU, CUDA and HIP), and HIP ships only if
+   `hip-gfx1100-plus` passes.
 5. **Record the gates.**
 
    ```sh
@@ -124,21 +136,34 @@ Use `X.Y.Z` for the version. Run the local steps from a checkout of the tagged c
    ```
 
    This signs the manifest and `SHA256SUMS` for `stable`, uploads them with their signatures, the gate
-   record and the install scripts, commits the channel pointer and the gate record to the `channels` branch, then makes the
-   release public with install and verify notes.
+   record and the install scripts, makes the release public with install and verify notes, then commits
+   the channel pointer and the gate record to the `channels` branch.
+
+   The pointer moves last in `candidate` too, so a channel never names files that cannot be downloaded.
+   If either command stops part way (a lost connection, a GitHub error), run the same command again: it
+   checks and signs everything anew, and a published release is accepted until its channel names it.
+   After that, `publish` only says that the version is published already.
+   `candidate` and `publish` refuse two things that are usually a mistake:
+
+   - A version its channel already serves, with a different manifest (the tag was moved and built
+     again). An update check compares versions only, so a computer that has the first build is never
+     offered the second: raise the version instead. For another candidate of the same version, add
+     `--replace` and tell the testers to uninstall first.
+   - A version older than the one the channel serves. `--allow-older` moves the channel back; new
+     installs then get the older version, and existing ones keep what they have.
 7. **Check the public install.** On a clean machine, run the install command from the release notes.
    `raw.githubusercontent.com` can serve the old channel pointer for about five minutes after
    publishing; wait and retry before treating that as a failure.
 
 ## What a release contains
 
-- One archive per component and flavour, the `larch-setup` bootstrap for each target, and the CUDA
-  and HIP runtimes.
+- One archive per component and flavour, the `larch-setup` bootstrap and the installer window
+  (`larch-installer`, a disk image on macOS) for each target, and the CUDA and HIP runtimes.
 - `manifest.json` and `manifest.json.minisig`: the signed list of every file, hash and size. Setup
   checks this signature with the compiled-in key before it installs anything.
 - `SHA256SUMS` and `SHA256SUMS.minisig`: the sums of the manifest, the install scripts, the setup
-  bootstraps and every archive, signed with the same offline key.
-- `install.sh` and `install.ps1`, so each release has a fixed install URL.
+  bootstraps, the installer windows and every archive, signed with the same offline key.
+- `install.sh` and `install.ps1` as the tag has them, so each release has a fixed install URL.
 - The gate record, also kept at `gates/X.Y.Z.md` on the `channels` branch.
 
 Users can check a download by hand with

@@ -12,8 +12,8 @@ use larch_engine::{
 use larch_kernels::CPU;
 use larch_model::projector::{ImagePixels, ProjectorConfig};
 use larch_model::vision::{IMAGE_TOKEN, Image, image_tokens};
-use larch_model::{Arch, tiny};
-use larch_records::{EngineError, HealthState};
+use larch_model::{Arch, gguf, tiny};
+use larch_records::{EngineError, HealthState, LoadError};
 
 fn paths() -> (PathBuf, PathBuf) {
     static PATHS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
@@ -344,4 +344,28 @@ fn guesses_over_an_image_prompt_complete() {
         "{end:?}"
     );
     e.shutdown();
+}
+
+/// A projector of another model family is refused at load, though its rows have the model's width: the
+/// model would read them at the wrong positions, with no error.
+#[test]
+fn another_familys_projector_is_refused() {
+    let dir = std::env::temp_dir().join(format!("larch-family-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (model, mmproj) = (dir.join("m.gguf"), dir.join("mmproj.gguf"));
+    let d = tiny::D as u32;
+    let load = |arch, projector: tiny::Projector| {
+        std::fs::write(&model, tiny::gguf(arch, 5)).unwrap();
+        std::fs::write(&mmproj, projector.gguf()).unwrap();
+        let mut o = EngineOptions::new(model.clone(), CPU);
+        (o.mmproj, o.max_context) = (Some(mmproj.clone()), 512);
+        start(o).map(|e| e.shutdown())
+    };
+    assert_eq!(load(Arch::Qwen3, tiny::Projector::new(d, 5)), Ok(()));
+    assert_eq!(load(Arch::Qwen35, tiny::Projector::qwen(d, 5)), Ok(()));
+    let refused = Err(LoadError::BadGguf(gguf::code::MISMATCH, 0));
+    assert_eq!(load(Arch::Qwen35, tiny::Projector::new(d, 5)), refused);
+    assert_eq!(load(Arch::Qwen3, tiny::Projector::qwen(d, 5)), refused);
+    assert_eq!(load(Arch::Qwen3, tiny::Projector::inkling(d, 5)), refused);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

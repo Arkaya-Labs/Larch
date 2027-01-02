@@ -1,7 +1,7 @@
 # m13: the expert spill by default, 27 Nov 2026 (evening)
 
 Test machine: RTX 5070 Ti 16 GB, Ryzen 7 9800X3D, Windows 11 + WSL2 (8 logical CPUs in WSL). Model m13
-(`bench/models.toml`). Raw results: [`35b-spill-default-2026-11-27/`](35b-spill-default-2026-11-27/). Follows
+(`bench/models.toml`). The raw result files are not in this repository. Follows
 [`35b-expert-spill-2026-11-27.md`](35b-expert-spill-2026-11-27.md) (#21), whose head this branch starts from.
 
 ## Summary

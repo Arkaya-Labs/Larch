@@ -12,7 +12,7 @@ use larch::{
     api::{TURN_ROOM, invalid},
 };
 use larch_agent::{
-    AgentEvent,
+    Agent, AgentEvent,
     folio::{
         self, Doc, Documents, Rep, cache,
         held::{Env, Held, Kind, Released},
@@ -139,6 +139,7 @@ impl Run<'_> {
             namespace: NAMESPACE,
             context,
             keep: true,
+            large: false,
             budget: None,
             stop: &self.stop,
             tools: Vec::new(),
@@ -617,6 +618,92 @@ fn an_import_into_a_full_pool_unpins_the_other_chats_and_imports_again() {
     assert!(notices.is_empty(), "{notices:?}");
 }
 
+/// Text OCR read after the set was held (the read at attach ends after the first question) makes
+/// it another set, though its file, and so its hash, is the same.
+#[test]
+fn a_set_whose_pages_were_read_from_their_pictures_since_is_not_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let v = engine(dir.path(), false);
+    let run = Run {
+        v: &v,
+        data: dir.path(),
+        stop: AtomicBool::new(false),
+    };
+    let docs = document(300);
+    let held = Held::open(&run.env(32_768), docs.clone(), &mut |_| {}, &mut || {}).unwrap();
+    assert!(held.same(&docs, &run.env(32_768)));
+    let text = format!("{}The deposit is $900.\n", docs[0].text);
+    let read = vec![source::doc(0, "lease.md", "sha", Rep::Text, text)];
+    assert!(!held.same(&read, &run.env(32_768)));
+}
+
+/// A pin whose file went meanwhile (evicted, or the document cache cleared in the settings) is not
+/// saved: the idle release keeps it, and no release leaves a file with no start.
+#[test]
+fn a_pin_whose_file_was_deleted_is_not_released_as_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let v = engine(dir.path(), false);
+    let run = Run {
+        v: &v,
+        data: dir.path(),
+        stop: AtomicBool::new(false),
+    };
+    let env = run.env(512);
+    let mut held = Held::open(&env, document(900), &mut |_| {}, &mut || {}).unwrap();
+    let files = || {
+        let dir = std::fs::read_dir(cache::dir(dir.path())).unwrap();
+        (dir.flatten())
+            .filter(|f| f.path().extension().is_some_and(|e| e == "pin"))
+            .count()
+    };
+    assert_eq!(files(), 1);
+    assert_eq!(cache::evict(&cache::dir(dir.path()), 0).unwrap(), 1);
+    assert_eq!(held.release(&env, &mut |_| {}, true), Released::Kept);
+    assert!(held.pinned(&v));
+    assert_eq!(held.release(&env, &mut |_| {}, false), Released::Uncovered);
+    assert_eq!(files(), 0);
+}
+
+/// Documents the engine has no room to pin are read by their parts, not left out of the turn, and
+/// the next question tries the pin again.
+#[test]
+fn documents_that_cannot_be_pinned_are_read_by_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let v = engine(dir.path(), false);
+    let fake = Fake::new(32768);
+    let mut agent = Agent::new(&v, fake.opts()).unwrap();
+    let doc = document(900).remove(0);
+    fs::write(fake.files().join("lease.md"), doc.text).unwrap();
+    let stop = AtomicBool::new(false);
+    // Other chats' pins, the first of which loads the documents plan, fill the pool and do not
+    // give way.
+    let longest = v.document_fit(1).max_tokens as usize / 16;
+    let (mut others, mut used) = (vec![v.pin(vec![9; 800], NAMESPACE).unwrap().0], 50);
+    let room = v.deployment().kv_pool_blocks as usize - TURN_ROOM as usize / 16 - 8;
+    while used < room {
+        let blocks = (room - used).min(longest);
+        let mut tokens = vec![5u32; blocks * 16];
+        tokens[0] = others.len() as u32 + 1;
+        others.push(v.pin(tokens, NAMESPACE).unwrap().0);
+        used += blocks;
+    }
+    let mut told = Vec::new();
+    (agent.read_documents(&[], &stop, &mut |e| told.push(e), &mut || {})).unwrap();
+    assert!(
+        matches!(&told[..], [.., AgentEvent::Notice(n)] if n.contains("by section")),
+        "{told:?}"
+    );
+    let prompt = agent.system_prompt();
+    assert!(
+        prompt.contains("A. lease.md") && prompt.contains("ask_docs"),
+        "{prompt}"
+    );
+    // With room again, the next question holds them whole.
+    drop(others);
+    (agent.read_documents(&[], &stop, &mut |_| {}, &mut || {})).unwrap();
+    assert!(agent.pinned_documents().is_some());
+}
+
 /// A held set is the same only under the context it was routed against: a context that shrank
 /// (the documents plan went back) routes it again (#590 F7). A large set is kept too, so it is not
 /// routed before every question (#590 F11).
@@ -718,6 +805,14 @@ fn links_are_the_web_addresses_of_a_message() {
             "https://a.example/x/Paper.PDF?dl=1",
             "https://drive.google.com/file/d/1Ab/view",
             "https://a.example/post"
+        ]
+    );
+    // A bracket the address opens is its own; one the sentence opens is not.
+    assert_eq!(
+        folio::links("See https://a.example/Mercury_(planet), (or https://a.example/b_(c)) now."),
+        [
+            "https://a.example/Mercury_(planet)",
+            "https://a.example/b_(c)"
         ]
     );
     assert!(folio::is_document_link(

@@ -5,7 +5,8 @@
 //!
 //! Rust decodes everything: quoted-printable and base64 bodies, RFC 2047 words in headers, the
 //! charsets the WHATWG Encoding Standard names. A multipart message gives its text/plain part, or
-//! its HTML with the tags stripped when it has no plain one; attachments are counted, never read.
+//! its HTML with the tags stripped when it has no plain one or one that shows no sum while the HTML
+//! does; attachments are counted, never read.
 //! What the text says is untrusted data, never instructions.
 
 use std::{
@@ -23,7 +24,7 @@ use base64::{
 use chrono::{DateTime, NaiveDate};
 use encoding_rs::Encoding;
 
-use super::Origin;
+use super::{Origin, calendar::shows_sum, sums::currency_beside};
 
 /// The largest message read, in bytes as the file holds it, attachments included. A larger one
 /// is reported (`MailError::MessageTooLarge`) and the file read on. Gmail receives messages of up
@@ -210,13 +211,18 @@ fn size(bytes: u64) -> String {
     }
 }
 
-/// Whether `path` names a file `messages` reads: `.eml` or `.mbox`, in any case.
+/// Whether `path` names what `messages` reads: `.eml` or `.mbox`, in any case, or a file named
+/// `mbox`.
 pub fn is_mail(path: &Path) -> bool {
     mailbox(path).is_some()
 }
 
-/// Whether `path` names a mailbox (`.mbox`) or one message (`.eml`); `None` for anything else.
+/// Whether `path` names a mailbox (`.mbox`, or `mbox` alone, as mail apps name the file in an
+/// export's folder) or one message (`.eml`); `None` for anything else.
 fn mailbox(path: &Path) -> Option<bool> {
+    if path.file_name()? == MBOX {
+        return Some(true);
+    }
     let extension = path.extension()?.to_str()?;
     match extension.to_ascii_lowercase().as_str() {
         "mbox" => Some(true),
@@ -225,7 +231,12 @@ fn mailbox(path: &Path) -> Option<bool> {
     }
 }
 
-/// The messages of the `.eml` or `.mbox` file at `path`, in file order, each `Ok` with its text
+/// The file that holds the messages in the folder some mail apps export a mailbox as:
+/// `Receipts.mbox/mbox`.
+const MBOX: &str = "mbox";
+
+/// The messages of the `.eml` or `.mbox` file at `path`, or of the `mbox` file in it when it is a
+/// folder, in file order, each `Ok` with its text
 /// or `Err` with why it was not read, read one by one as they are asked for. With `since`, a
 /// message whose `Date` is a day before it, as the date is written, is left out; one whose date
 /// does not read is kept, as nothing says it is older.
@@ -250,7 +261,12 @@ pub fn messages(path: &Path, since: Option<NaiveDate>) -> Result<Messages, MailE
 /// `messages` under `limits`.
 fn open(path: &Path, since: Option<NaiveDate>, limits: Limits) -> Result<Messages, MailError> {
     let mbox = mailbox(path).ok_or(MailError::NotMail)?;
-    let meta = fs::metadata(path)?;
+    let mut opened = Cow::Borrowed(path);
+    let mut meta = fs::metadata(path)?;
+    if mbox && meta.is_dir() {
+        opened = Cow::Owned(path.join(MBOX));
+        meta = fs::metadata(&opened).map_err(|_| MailError::NotMail)?;
+    }
     if !meta.is_file() {
         return Err(MailError::NotMail);
     }
@@ -263,7 +279,7 @@ fn open(path: &Path, since: Option<NaiveDate>, limits: Limits) -> Result<Message
         true => limits.mbox,
         false => limits.message as u64,
     };
-    let mut lines = BufReader::new(File::open(path)?).take(cap.saturating_add(1));
+    let mut lines = BufReader::new(File::open(&opened)?).take(cap.saturating_add(1));
     let mut line = Vec::new();
     let mut more = true;
     if mbox {
@@ -774,12 +790,16 @@ struct Body {
 }
 
 impl Body {
+    /// Whether a line of the text read shows a sum.
+    fn shows_sum(&self) -> bool {
+        self.texts.iter().any(|t| shows_sum(t))
+    }
+
     /// Reads `entity`, `depth` parts deep: a text part's text, an attachment counted, and of a
     /// multipart the best alternative, the root of related parts, the signed part of a
     /// signature, else every part in order.
-    // ponytail: a text/plain alternative that only says to open the HTML hides the HTML's text,
-    // and a forwarded message (message/rfc822) counts as an attachment; read the HTML, or the
-    // forwarded message, when receipts come that way
+    // ponytail: a forwarded message (message/rfc822) counts as an attachment; read it when
+    // receipts come that way
     fn read(&mut self, entity: &Entity, depth: usize) -> Result<(), Problem> {
         let ct = entity.content_type();
         match entity.part(&ct) {
@@ -803,7 +823,29 @@ impl Body {
                     .map(Entity::parse)
                     .collect();
                 let read: Vec<&Entity> = match ct.mime.as_str() {
-                    "multipart/alternative" => best(&parts).into_iter().collect(),
+                    "multipart/alternative" => {
+                        let plain = best(&parts, true);
+                        // A plain part that shows no sum may be blank, or say to open the other
+                        // one: the other is read when it shows one, or the plain part nothing.
+                        let other = best(&parts, false).filter(|_| plain.is_some());
+                        if let (Some(plain), Some(other)) = (plain, other) {
+                            let mut own = Body::default();
+                            own.read(plain, depth + 1)?;
+                            if !own.shows_sum() {
+                                let blank = own.texts.iter().all(|t| t.trim().is_empty());
+                                let mut better = Body::default();
+                                match better.read(other, depth + 1) {
+                                    Ok(()) if blank || better.shows_sum() => own = better,
+                                    Err(e) if blank => return Err(e),
+                                    _ => {}
+                                }
+                            }
+                            self.texts.append(&mut own.texts);
+                            self.attachments += own.attachments;
+                            return Ok(());
+                        }
+                        plain.or(best(&parts, false)).into_iter().collect()
+                    }
                     "multipart/related" | "multipart/signed" => parts.first().into_iter().collect(),
                     _ => parts.iter().collect(),
                 };
@@ -816,19 +858,20 @@ impl Body {
     }
 }
 
-/// The alternative to read: the last text/plain one, else the last multipart one (which may hold
-/// one), else the last HTML one. RFC 2046 puts the plainest first, and the last of a kind is the
-/// sender's best of it.
-fn best<'p, 'a>(parts: &'p [Entity<'a>]) -> Option<&'p Entity<'a>> {
+/// The alternative to read: with `plain` the last text/plain one, else the last multipart one
+/// (which may hold one), else the last HTML one. RFC 2046 puts the plainest first, and the last of
+/// a kind is the sender's best of it.
+fn best<'p, 'a>(parts: &'p [Entity<'a>], plain: bool) -> Option<&'p Entity<'a>> {
     let kinds: Vec<Part> = parts.iter().map(|p| p.part(&p.content_type())).collect();
     let last = |want: Part| {
         (parts.iter().zip(&kinds).rev())
             .find(|(_, kind)| **kind == want)
             .map(|(part, _)| part)
     };
-    last(Part::Text { html: false })
-        .or_else(|| last(Part::Multipart))
-        .or_else(|| last(Part::Text { html: true }))
+    match plain {
+        true => last(Part::Text { html: false }),
+        false => last(Part::Multipart).or_else(|| last(Part::Text { html: true })),
+    }
 }
 
 /// The parts of a multipart body between its `--boundary` lines, without the preamble before the
@@ -1090,9 +1133,9 @@ const LINES: [&str; 29] = [
 ];
 
 /// The text an HTML body shows, line by line: tags dropped, the content of `UNSEEN` elements and
-/// comments too, a new line at each element of `LINES`, a space between table cells, character
-/// references decoded, blanks collapsed and blank lines dropped. A row of a receipt's table is one
-/// line.
+/// comments too, a new line at each element of `LINES`, a space between table cells and between
+/// two numbers only a tag parts, raised cents as decimals (`cents`), character references decoded,
+/// blanks collapsed and blank lines dropped. A row of a receipt's table is one line.
 fn html_text(html: &str) -> String {
     // Lower case in ASCII alone, so every byte offset into it is one into `html`.
     let lower = html.to_ascii_lowercase();
@@ -1100,10 +1143,27 @@ fn html_text(html: &str) -> String {
     // The `UNSEEN` elements whose end tag is not in the rest of `html`, which is not looked for
     // again: a page of unclosed `<script>` tags is read once, not once a tag.
     let mut unclosed = [false; UNSEEN.len()];
+    // Whether a tag, and a `<sup>` still open, stand between the text so far and what is next.
+    let (mut parted, mut raised) = (false, false);
+    let show = |out: &mut String, text: &str, parted: &mut bool, raised: bool| {
+        let run = html_run(text);
+        let digits = run.bytes().take_while(u8::is_ascii_digit).count();
+        // Two numbers a page sets apart by their tags alone do not run together: the 49 and 99
+        // of `<b>$49</b><i>99</i>` are not 4999.
+        match raised && digits == 2 {
+            true => out.push(RAISED),
+            false if *parted && digits > 0 && out.ends_with(|c: char| c.is_ascii_digit()) => {
+                out.push(' ');
+            }
+            false => {}
+        }
+        out.push_str(&run);
+        *parted &= run.is_empty();
+    };
     let mut at = 0;
     while let Some(i) = html[at..].find('<') {
         let lt = at + i;
-        out.push_str(&html_run(&html[at..lt]));
+        show(&mut out, &html[at..lt], &mut parted, raised);
         at = lt + 1;
         let tag = &lower[lt + 1..];
         if tag.starts_with("!--") {
@@ -1129,30 +1189,72 @@ fn html_text(html: &str) -> String {
             && !closing
             && !unclosed[k]
         {
-            match lower[at..].find(&format!("</{name}")) {
-                Some(e) => at = tag_end(html, at + e + 2 + name.len()),
+            // The whole name: `</header>` ends no `<head>`.
+            let end = format!("</{name}");
+            let ends = |&(e, _): &(usize, &str)| {
+                !lower[at + e + end.len()..].starts_with(|c: char| c.is_ascii_alphanumeric())
+            };
+            match lower[at..].match_indices(&end).find(ends) {
+                Some((e, _)) => at = tag_end(html, at + e + end.len()),
                 None => unclosed[k] = true,
             }
         }
-        if LINES.contains(&name) {
-            out.push('\n');
-        } else if matches!(name, "td" | "th") {
-            out.push(' ');
+        // A `<wbr>` is a place to break a word, not a gap in it.
+        parted |= name != "wbr";
+        match name {
+            "sup" => raised = !closing,
+            "td" | "th" => out.push(' '),
+            _ if LINES.contains(&name) => out.push('\n'),
+            _ => {}
         }
     }
-    out.push_str(&html_run(&html[at..]));
-    (out.split('\n'))
+    show(&mut out, &html[at..], &mut parted, raised);
+    (cents(&out).split('\n'))
         .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// HTML text between two tags: its character references decoded and each blank a space, as an
-/// HTML line break is one.
+/// Marks two raised digits in what `html_text` has read so far, until `cents` has read them. No
+/// text holds it: `html_run` drops control characters.
+const RAISED: char = '\u{1}';
+
+/// `text` with the raised digits after each `RAISED` as a reader sees them: the cents of the whole
+/// sum before them, whose sign or code is on either side, as shops write prices
+/// (`$49<sup>99</sup>`), written as decimals; and apart from what is before them when they are
+/// not, as a note's number.
+fn cents(text: &str) -> String {
+    let mut parts = text.split(RAISED);
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let shown = out.trim_end_matches(' ');
+        let number = |c: char| c.is_ascii_digit() || matches!(c, ',' | '.');
+        let at = shown.trim_end_matches(number).len();
+        let (before, whole) = shown.split_at(at);
+        let decimals = (whole.rfind([',', '.'])).is_some_and(|i| whole.len() - i != 4);
+        let signed = currency_beside(before, &part[2..]);
+        if signed && whole.ends_with(|c: char| c.is_ascii_digit()) && !decimals {
+            // The separator the thousands do not use.
+            let point = if whole.contains('.') { ',' } else { '.' };
+            out.truncate(shown.len());
+            out.push(point);
+        } else if signed && whole.ends_with(['.', ',']) {
+            out.truncate(shown.len());
+        } else {
+            out.push(' ');
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+/// HTML text between two tags: its character references decoded, each blank a space, as an HTML
+/// line break is one, and no control characters.
 fn html_run(text: &str) -> String {
     (crate::web::extract::decode(text).chars())
         .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| !c.is_control())
         .collect()
 }
 

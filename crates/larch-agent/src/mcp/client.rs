@@ -3,18 +3,19 @@
 //! (`AgentOptions::outside`), named `<server>__<tool>`.
 //!
 //! One request runs at a time per connection; a call waits for the one before it. A call given a
-//! stop (`call_or_stop`) that is set while it waits is never sent; over stdio it also stops waiting
-//! for its reply, which the server is told of (`notifications/cancelled`). Over HTTP a request
-//! sent waits for its reply or its timeout: ureq's blocking request cannot be cut short.
+//! stop (`call_or_stop`) that is set while it waits is never sent; one already sent stops waiting
+//! for its reply. A stdio server is told so (`notifications/cancelled`); over HTTP ureq's blocking
+//! request cannot be cut short, so a [`Server`] leaves it to its timeout on a thread of its own and
+//! takes a new connection for the next call.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,13 @@ const CALL: Duration = Duration::from_secs(120);
 /// Tools taken from one server: more would crowd the chat's tool list (phase 0: each extra tool
 /// makes wrong picks more likely and the first token later).
 pub const MAX_TOOLS: usize = 64;
+/// Pages read of one tool list: a server may name a next page forever.
+const MAX_PAGES: usize = 100;
+/// The longest message a program may print; a longer line is dropped as no reply. The same as an
+/// HTTP reply's.
+const MAX_LINE: u64 = 16 << 20;
+/// The lines a program's reader holds for a request, and the messages a writer holds for a program.
+const QUEUE: usize = 256;
 
 /// How to reach a server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,8 +158,12 @@ enum Conn {
 
 struct StdioConn {
     child: Child,
-    stdin: ChildStdin,
+    /// Messages for the thread that writes them to the program (`write_to`): a program that does
+    /// not read would hold a write forever.
+    out: SyncSender<String>,
     lines: Receiver<String>,
+    /// Whether a request waits for a line: what a program prints with none waiting is dropped.
+    waiting: Arc<AtomicBool>,
     next: u64,
     /// The Job Object the program runs in: closed with this process, it ends the program and
     /// what it started however the app ends; `Drop`'s taskkill runs only on an orderly close.
@@ -182,6 +194,17 @@ impl Client {
         transport: &Transport,
         stderr_log: Option<PathBuf>,
         auth: Option<Arc<Auth>>,
+    ) -> Result<Client, McpError> {
+        Client::connect_or_stop(transport, stderr_log, auth, &|| false)
+    }
+
+    /// [`Client::connect_with`], given up once `stop` says so: a program's first start may install
+    /// it, which takes minutes.
+    fn connect_or_stop(
+        transport: &Transport,
+        stderr_log: Option<PathBuf>,
+        auth: Option<Arc<Auth>>,
+        stop: Stop,
     ) -> Result<Client, McpError> {
         let conn = match transport {
             Transport::Stdio {
@@ -214,7 +237,7 @@ impl Client {
             Transport::Stdio { .. } => START,
             Transport::Http { .. } => QUICK,
         };
-        let result = request(&conn, "initialize", init, wait, &NEVER)?;
+        let result = request(&conn, "initialize", init, wait, stop)?;
         let protocol = result["protocolVersion"]
             .as_str()
             .unwrap_or_default()
@@ -243,12 +266,12 @@ impl Client {
     pub fn tools(&self) -> Result<Vec<RemoteTool>, McpError> {
         let mut tools = Vec::new();
         let mut cursor: Option<String> = None;
-        loop {
+        for _ in 0..MAX_PAGES {
             let params = match &cursor {
                 Some(c) => json!({"cursor": c}),
                 None => json!({}),
             };
-            let page = request(&self.conn, "tools/list", params, QUICK, &NEVER)?;
+            let page = request(&self.conn, "tools/list", params, QUICK, &|| false)?;
             let Some(list) = page["tools"].as_array() else {
                 return Err(McpError::Protocol("tools/list has no tools array".into()));
             };
@@ -268,10 +291,12 @@ impl Client {
                         && t["annotations"]["openWorldHint"] == json!(false),
                 });
             }
-            cursor = page["nextCursor"].as_str().map(str::to_owned);
-            if cursor.is_none() || tools.len() >= MAX_TOOLS {
+            let next = page["nextCursor"].as_str().map(str::to_owned);
+            // The same cursor again is the same page again.
+            if next.is_none() || next == cursor || tools.len() >= MAX_TOOLS {
                 break;
             }
+            cursor = next;
         }
         tools.truncate(MAX_TOOLS);
         Ok(tools)
@@ -295,7 +320,7 @@ impl Client {
             "tools/call",
             json!({"name": name, "arguments": args}),
             CALL,
-            stop,
+            &|| stop.load(Ordering::Relaxed),
         )?;
         let text = content_text(&result);
         Ok(match result["isError"] == json!(true) {
@@ -366,10 +391,13 @@ fn lock(conn: &Mutex<Conn>) -> std::sync::MutexGuard<'_, Conn> {
     conn.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A stop never set: a request nothing stops.
+/// Whether the caller of a request gave it up.
+type Stop<'a> = &'a dyn Fn() -> bool;
+
+/// A stop never set: a call nothing stops.
 static NEVER: AtomicBool = AtomicBool::new(false);
 
-/// How often a stdio request that waits for its reply looks at its stop.
+/// How often a request that waits for its reply looks at its stop.
 const TICK: Duration = Duration::from_millis(50);
 
 fn request(
@@ -377,18 +405,19 @@ fn request(
     method: &str,
     params: Value,
     wait: Duration,
-    stop: &AtomicBool,
+    stop: Stop,
 ) -> Result<Value, McpError> {
     let mut c = lock(conn);
     // A call stopped while it waited for the connection is not sent.
-    if stop.load(Ordering::Relaxed) {
+    if stop() {
         return Err(McpError::Cancelled);
     }
     let reply = match &mut *c {
         Conn::Stdio(s) => s.request(method, params, wait, stop)?,
         Conn::Http(h) => h.request(method, params, wait)?,
     };
-    if let Some(e) = reply.get("error") {
+    // Some servers write `"error": null` beside a result.
+    if let Some(e) = reply.get("error").filter(|e| !e.is_null()) {
         return Err(McpError::Server {
             code: e["code"].as_i64().unwrap_or(0),
             message: e["message"].as_str().unwrap_or("no message").to_owned(),
@@ -413,7 +442,9 @@ impl StdioConn {
         stderr_log: Option<PathBuf>,
     ) -> Result<StdioConn, McpError> {
         let mut cmd = shell(command, args);
-        cmd.envs(env)
+        // The key of `larch serve` is no other program's, unless the user gives it one.
+        cmd.env_remove("LARCH_API_KEY")
+            .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(
@@ -446,22 +477,17 @@ impl StdioConn {
             .stdout
             .take()
             .ok_or(McpError::Spawn("no stdout".into()))?;
-        let (tx, lines) = mpsc::channel();
-        std::thread::spawn(move || {
-            // Bytes, not `lines()`: one log line in the console's code page (a path with é under
-            // cp1252) would end the reader, and with it every later request.
-            for line in BufReader::new(stdout).split(b'\n') {
-                let Ok(line) = line else { break };
-                let line = String::from_utf8_lossy(&line);
-                if tx.send(line.trim_end_matches('\r').to_owned()).is_err() {
-                    break;
-                }
-            }
-        });
+        let (tx, lines) = mpsc::sync_channel(QUEUE);
+        let waiting = Arc::new(AtomicBool::new(false));
+        let wanted = Arc::clone(&waiting);
+        std::thread::spawn(move || read_from(stdout, &tx, &wanted));
+        let (out, messages) = mpsc::sync_channel(QUEUE);
+        std::thread::spawn(move || write_to(stdin, &messages));
         Ok(StdioConn {
             child,
-            stdin,
+            out,
             lines,
+            waiting,
             next: 0,
             #[cfg(windows)]
             _job: job,
@@ -469,11 +495,12 @@ impl StdioConn {
     }
 
     fn send(&mut self, message: &Value) -> Result<(), McpError> {
-        let mut line = message.to_string();
-        line.push('\n');
-        (self.stdin.write_all(line.as_bytes()))
-            .and_then(|()| self.stdin.flush())
-            .map_err(|e| McpError::Io(e.to_string()))
+        (self.out.try_send(format!("{message}\n"))).map_err(|e| {
+            McpError::Io(match e {
+                TrySendError::Full(_) => "the program does not read its input".into(),
+                TrySendError::Disconnected(_) => "the program closed its input".into(),
+            })
+        })
     }
 
     fn request(
@@ -481,28 +508,45 @@ impl StdioConn {
         method: &str,
         params: Value,
         wait: Duration,
-        stop: &AtomicBool,
+        stop: Stop,
+    ) -> Result<Value, McpError> {
+        // What came after the last request's reply is no reply to this one.
+        while self.lines.try_recv().is_ok() {}
+        self.waiting.store(true, Ordering::Relaxed);
+        let reply = self.reply_to(method, params, wait, stop);
+        self.waiting.store(false, Ordering::Relaxed);
+        reply
+    }
+
+    /// Sends the request and reads lines until its reply, `wait` or `stop`, which are looked at
+    /// after every line too: a server may log without a pause.
+    fn reply_to(
+        &mut self,
+        method: &str,
+        params: Value,
+        wait: Duration,
+        stop: Stop,
     ) -> Result<Value, McpError> {
         self.next += 1;
         let id = self.next;
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
         let deadline = Instant::now() + wait;
         loop {
+            // A reply that comes later carries an id no later request waits for, and is skipped as
+            // one.
+            if stop() {
+                let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                    "params": {"requestId": id, "reason": "the caller stopped"}});
+                let _ = self.send(&cancel);
+                return Err(McpError::Cancelled);
+            }
             let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(McpError::Timeout(static_name(method)));
+            }
             let line = match self.lines.recv_timeout(left.min(TICK)) {
                 Ok(line) => line,
-                // A reply that comes later carries an id no later request waits for, and is
-                // skipped as one.
-                Err(RecvTimeoutError::Timeout) if stop.load(Ordering::Relaxed) => {
-                    let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
-                        "params": {"requestId": id, "reason": "the caller stopped"}});
-                    let _ = self.send(&cancel);
-                    return Err(McpError::Cancelled);
-                }
-                Err(RecvTimeoutError::Timeout) if left > TICK => continue,
-                Err(RecvTimeoutError::Timeout) => {
-                    return Err(McpError::Timeout(static_name(method)));
-                }
+                Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
                     let status = self.child.try_wait().ok().flatten();
                     return Err(McpError::Io(match status {
@@ -528,6 +572,66 @@ impl StdioConn {
                 self.send(&reply)?;
             }
         }
+    }
+}
+
+/// Hands each line a program prints to the request that waits for one (`wanted`), until the program
+/// closes its output or the connection goes; with none waiting, a line is no reply and is dropped,
+/// so a server that logs for hours takes no memory.
+fn read_from(stdout: ChildStdout, to: &SyncSender<String>, wanted: &AtomicBool) {
+    let mut from = BufReader::new(stdout);
+    let mut skip = false;
+    loop {
+        // Bytes, not `lines()`: one log line in the console's code page (a path with é under
+        // cp1252) would end the reader, and with it every later request.
+        let mut line = Vec::new();
+        match (&mut from).take(MAX_LINE).read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        // A line past MAX_LINE comes in pieces, none of them a message.
+        let ended = line.ends_with(b"\n");
+        let part = std::mem::replace(&mut skip, !ended && line.len() as u64 == MAX_LINE);
+        if part || skip {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&line);
+        let mut text = text.trim_end_matches(['\r', '\n']).to_owned();
+        while wanted.load(Ordering::Relaxed) {
+            match to.try_send(text) {
+                Ok(()) => break,
+                Err(TrySendError::Full(t)) => text = t,
+                Err(TrySendError::Disconnected(_)) => return,
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// Writes each of `messages` to the program until the connection or the program goes.
+fn write_to(mut stdin: ChildStdin, messages: &Receiver<String>) {
+    for message in messages {
+        let sent = (stdin.write_all(message.as_bytes())).and_then(|()| stdin.flush());
+        // A program that is gone closes its output too, which the request then says.
+        if sent.is_err() {
+            return;
+        }
+    }
+}
+
+/// Why an HTTP request failed, without its URL or a header's value: either can hold a key, and the
+/// error goes to the chat, the audit log and the server's card.
+fn why(e: &ureq::Error) -> String {
+    match e {
+        ureq::Error::Status(code, _) => format!("HTTP {code}"),
+        ureq::Error::Transport(t) => match (t.kind(), std::error::Error::source(t)) {
+            (ureq::ErrorKind::BadHeader, _) => {
+                "a header's name or value has a character HTTP does not take, such as a line break"
+                    .into()
+            }
+            (kind, Some(source)) => format!("{kind}: {source}"),
+            (kind, None) => kind.to_string(),
+        },
     }
 }
 
@@ -624,10 +728,12 @@ impl HttpConn {
                     body.chars().take(200).collect::<String>()
                 )));
             }
-            Err(e) => return Err(McpError::Io(e.to_string())),
+            Err(e) => return Err(McpError::Io(why(&e))),
         };
         if (300..400).contains(&resp.status()) {
+            // Without its query, which can hold the key the server's own address does.
             let to = resp.header("Location").unwrap_or("another address");
+            let to = to.split('?').next().unwrap_or_default();
             return Err(McpError::Io(format!(
                 "HTTP {}: the server sends this address on to {to}; use that one",
                 resp.status()
@@ -753,6 +859,9 @@ pub struct Server {
     log: Option<PathBuf>,
     on: AtomicBool,
     client: Mutex<Option<Arc<Client>>>,
+    /// Held while a connection starts, which can take minutes; `client` never is, so the server can
+    /// be turned off meanwhile.
+    starting: Mutex<()>,
     tools: Mutex<Vec<RemoteTool>>,
     auth: Option<Arc<Auth>>,
     /// Told when a call ends needing a sign-in (the app shows it on the server's card).
@@ -779,6 +888,7 @@ impl Server {
             log,
             on: AtomicBool::new(true),
             client: Mutex::default(),
+            starting: Mutex::default(),
             tools: Mutex::default(),
             auth,
             on_needs_auth: Mutex::default(),
@@ -808,12 +918,12 @@ impl Server {
     /// Connects if it is not connected, and lists the tools again.
     pub fn connect(&self) -> Result<Vec<RemoteTool>, McpError> {
         self.on.store(true, Ordering::Relaxed);
-        let mut client = self.client()?;
+        let mut client = self.client(&|| false)?;
         let mut listed = client.tools();
         // A session the server forgot (Streamable HTTP's 404): one new session lists them.
         if matches!(listed, Err(McpError::Expired)) {
             self.reconnect();
-            client = self.client()?;
+            client = self.client(&|| false)?;
             listed = client.tools();
         }
         let tools = match listed {
@@ -835,7 +945,8 @@ impl Server {
             .clone()
     }
 
-    /// Turns it off: the connection closes (its program stops) and calls fail until a connect.
+    /// Turns it off: the connection closes (its program stops), a start under way is given up, and
+    /// calls fail until a connect.
     pub fn close(&self) {
         self.on.store(false, Ordering::Relaxed);
         self.client
@@ -844,18 +955,87 @@ impl Server {
             .take();
     }
 
-    fn client(&self) -> Result<Arc<Client>, McpError> {
-        let mut slot = self.client.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(c) = &*slot {
+    /// The connection, started if there is none. `stop` ends the wait for a start, this call's own
+    /// or another's, and so does `close`.
+    fn client(&self, stop: Stop) -> Result<Arc<Client>, McpError> {
+        let slot = || self.client.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(c) = &*slot() {
             return Ok(c.clone());
         }
-        let c = Arc::new(Client::connect_with(
+        let off = || !self.on.load(Ordering::Relaxed);
+        let stopped = || match off() {
+            true => self.is_off(),
+            false => McpError::Cancelled,
+        };
+        let _one = loop {
+            match self.starting.try_lock() {
+                Ok(one) => break one,
+                Err(TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(TryLockError::WouldBlock) if stop() || off() => return Err(stopped()),
+                Err(TryLockError::WouldBlock) => std::thread::sleep(TICK),
+            }
+        };
+        if let Some(c) = &*slot() {
+            return Ok(c.clone());
+        }
+        let started = Client::connect_or_stop(
             &self.transport,
             self.log.clone(),
             self.auth.clone(),
-        )?);
+            &|| stop() || off(),
+        );
+        let c = match started {
+            Err(McpError::Cancelled) => return Err(stopped()),
+            started => Arc::new(started?),
+        };
+        let mut slot = slot();
+        // Turned off as it started: `close` found no connection to drop.
+        if off() {
+            return Err(self.is_off());
+        }
         *slot = Some(c.clone());
         Ok(c)
+    }
+
+    fn is_off(&self) -> McpError {
+        McpError::Io(format!("the server '{}' is turned off", self.id))
+    }
+
+    /// `name` run on a connection. Over HTTP the request runs on a thread of its own, which a stop
+    /// leaves to its timeout with its connection; the next call makes a new one.
+    fn run(
+        &self,
+        name: &str,
+        args: &Value,
+        stop: &AtomicBool,
+    ) -> Result<Result<String, String>, McpError> {
+        let client = self.client(&|| stop.load(Ordering::Relaxed))?;
+        if matches!(self.transport, Transport::Stdio { .. }) {
+            return client.call_or_stop(name, args, stop);
+        }
+        let (name, args) = (name.to_owned(), args.clone());
+        // Set with the stop, so a call still waiting for the connection is never sent.
+        let left = Arc::new(AtomicBool::new(false));
+        let given_up = Arc::clone(&left);
+        let (tx, answer) = mpsc::channel();
+        std::thread::spawn(move || {
+            // A caller that stopped waiting takes no answer.
+            let _ = tx.send(client.call_or_stop(&name, &args, &given_up));
+        });
+        loop {
+            match answer.recv_timeout(TICK) {
+                Ok(answer) => return answer,
+                Err(RecvTimeoutError::Timeout) if stop.load(Ordering::Relaxed) => {
+                    left.store(true, Ordering::Relaxed);
+                    self.reconnect();
+                    return Err(McpError::Cancelled);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(McpError::Io("the request ended without an answer".into()));
+                }
+            }
+        }
     }
 
     /// Runs one tool. A broken connection is dropped, so the next call starts it again.
@@ -863,8 +1043,8 @@ impl Server {
         self.call_or_stop(name, args, &NEVER)
     }
 
-    /// `call`, given up once `stop` is set (`Client::call_or_stop`); a stopped call leaves the
-    /// connection as it is.
+    /// `call`, given up once `stop` is set: a stopped call of a program leaves the connection as it
+    /// is.
     pub fn call_or_stop(
         &self,
         name: &str,
@@ -872,20 +1052,13 @@ impl Server {
         stop: &AtomicBool,
     ) -> Result<Result<String, String>, McpError> {
         if !self.on.load(Ordering::Relaxed) {
-            return Err(McpError::Io(format!(
-                "the server '{}' is turned off",
-                self.id
-            )));
+            return Err(self.is_off());
         }
-        let mut out = self
-            .client()
-            .and_then(|client| client.call_or_stop(name, args, stop));
+        let mut out = self.run(name, args, stop);
         // The server forgot the session and ran nothing: the call goes once more on a new one.
         if matches!(out, Err(McpError::Expired)) {
             self.reconnect();
-            out = self
-                .client()
-                .and_then(|client| client.call_or_stop(name, args, stop));
+            out = self.run(name, args, stop);
         }
         if matches!(
             out,
