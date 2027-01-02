@@ -400,6 +400,15 @@ impl Review {
                     crate::folio::bitmaps::VERSION
                 ),
             ),
+            (
+                "scans",
+                // The scan reader changes the pages OCR read, so a run with it installed or
+                // taken away reads the papers again.
+                match run::scans_paddle(data_dir) {
+                    true => crate::folio::paddle::CACHE.to_owned(),
+                    false => "ocr".to_owned(),
+                },
+            ),
         ];
         fingerprint(&parts, &switches())
     }
@@ -481,13 +490,30 @@ impl Review {
             &ctx.data_dir,
         );
         let namespace = crate::namespace(&ctx.data_dir);
-        let (mut done, mut skipped, mut resumed, mut stopped) = (Vec::new(), Vec::new(), 0, false);
+        let (mut done, mut skipped, mut resumed) = (Vec::new(), Vec::new(), 0);
+        // Every paper is read before any model turn, so the readers that run beside the model
+        // (PaddleOCR-VL for scanned pages, `run::paddle_text`) run in one stretch at the start and
+        // never between two readings.
+        let mut read = Vec::with_capacity(files.len());
         for (i, file) in files.iter().enumerate() {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            progress(&format!(
+                "Reading the pages of paper {} of {}",
+                i + 1,
+                files.len()
+            ));
+            read.push(Paper::read(&ctx.data_dir, file, i, question, false, stop));
+        }
+        // A stop while reading leaves papers unread: the run is stopped, not finished.
+        let mut stopped = read.len() < files.len();
+        for ((i, file), paper) in files.iter().enumerate().zip(read) {
             if stop.load(Ordering::Relaxed) {
                 stopped = true;
                 break;
             }
-            let paper = match Paper::read(&ctx.data_dir, file, i, question, false, stop) {
+            let paper = match paper {
                 Ok(mut p) => {
                     p.rules = rules.cloned();
                     p
