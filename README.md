@@ -65,7 +65,7 @@ and a local API in about ten minutes.
 |---|---|
 | NVIDIA RTX 30, 40 and 50 series, Windows and Linux | Supported. Most of the testing happens here |
 | Apple silicon, macOS 26 or later | Supported |
-| AMD Radeon, Windows and Linux | Preview. Runs Llama, Mistral, Qwen 2.5 and Qwen 3 only. On Linux the installer offers it for [some cards](docs/hardware.md#gpus); on Windows you build it from source |
+| AMD Radeon, Windows and Linux | Preview. Runs Llama, Mistral, Qwen 2.5, Qwen 3, Qwen 3.5 and Qwen 4, but not every [file format](docs/hardware.md#amd-radeon). On Linux the installer offers it for [some cards](docs/hardware.md#gpus); on Windows you build it from source |
 | Any 64-bit CPU | Works, slowly. Used as the reference for correctness tests |
 
 Models: Llama 3.x, Mistral, Qwen 2.5, Qwen 3, Qwen 3.5 and Qwen 4, dense and mixture-of-experts, as GGUF
@@ -171,7 +171,7 @@ two Qwen 3.5 35B-A3B rows: IQ4_XS has only the report, and Q3_K_M has raw files 
 
 ## What isn't there yet
 
-- AMD GPUs are a preview: Qwen 3.5 and Qwen 4 don't run on them, and on Windows the installer has no AMD build.
+- AMD GPUs are a preview: Qwen 3.5 and Qwen 4 are new there and little tested, and on Windows the installer has no AMD build.
 - Prefill (reading a long prompt) is slower than llama.cpp's when many requests arrive at once.
 - With a single chat, the first token comes later than llama.cpp's.
 - The Windows and macOS builds are not code-signed yet, so the system may warn you when you open a download.

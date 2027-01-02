@@ -667,8 +667,8 @@ static void fold_is_its_tree_calls(int64_t KH, int64_t VH, int64_t HD) {
     }
 }
 
-// The reference, then with LARCH_TEST_GDN_GPU=1 (ctest's gdn_gpu) the same on GPU 0 where it is CUDA, or the tree
-// entries where it is Metal (whose gdn takes head_dim from 32 only); any other GPU 0, or none: 77.
+// The reference, then with LARCH_TEST_GDN_GPU=1 (ctest's gdn_gpu) the same on GPU 0 where it is CUDA or HIP, or the
+// tree entries where it is Metal (whose gdn takes head_dim from 32 only); any other GPU 0, or none: 77.
 int main() {
   OK(larch_device_open(-1, &dev));
   OK(larch_stream_create(dev, &st));
@@ -684,7 +684,8 @@ int main() {
   larch_stream* ref_st = st;
   int rc = 0;
   if (const char* e = std::getenv("LARCH_TEST_GDN_GPU"); e && e[0] == '1') {
-    // Only a machine without GPUs, or whose GPU 0 is not CUDA, skips: a call that fails on the way is a failure.
+    // Only a machine without GPUs, or whose GPU 0 is neither CUDA nor HIP, skips: a call that fails on
+    // the way is a failure.
     int32_t gpus = 0;
     larch_device_props props{};
     larch_status err = larch_device_count(&gpus);
@@ -703,7 +704,7 @@ int main() {
         big::negative_snaps_are_no_snaps(2, 4, 64);
         std::printf("gdn: GPU 0 (%s), tree and fold entries, negative snapshot slots\n", props.name);
       }
-    } else if (!err && gpu && props.backend == LARCH_BACKEND_CUDA) {
+    } else if (!err && gpu && (props.backend == LARCH_BACKEND_CUDA || props.backend == LARCH_BACKEND_HIP)) {
       dev = gpu;
       err = larch_stream_create(dev, &st);  // st stays the CPU stream if this fails, so nothing below may run
       if (!err) {
@@ -718,7 +719,7 @@ int main() {
         std::printf("gdn: GPU 0 (%s)\n", props.name);
       }
     } else if (!err) {
-      std::printf("gdn: GPU 0 absent or neither CUDA nor Metal: NOT RUN\n");
+      std::printf("gdn: GPU 0 absent, or a backend this half does not cover: NOT RUN\n");
       rc = 77;
     }
     if (err) {

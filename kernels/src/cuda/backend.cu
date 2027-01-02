@@ -690,11 +690,10 @@ static const vv_ops table = {
     .sigmoid_mul = cuda::sigmoid_mul,
     .attn = cuda::attn,
     .moe_route = cuda::moe_route,
-// ponytail: gdn.cu's warps are 32 lanes; HIP answers UNSUPPORTED until an RDNA run checks them (wave32).
-// Likewise the training entries: hipBLAS's sgemm and these kernels are unbuilt and unchecked on an RDNA card.
-#if !defined(__HIP_PLATFORM_AMD__)
     .gdn_conv = cuda::gdn_conv,
-    .gdn = cuda::gdn,
+    .gdn = cuda::gdn,  // UNSUPPORTED on a wave64 device: its warps are 32 lanes
+// ponytail: HIP has no training entries: hipBLAS's sgemm and these kernels are unbuilt and unchecked on an RDNA card.
+#if !defined(__HIP_PLATFORM_AMD__)
     .gemm_ex = cuda::gemm_ex,
     .rmsnorm_f32 = cuda::rmsnorm_f32,
     .rmsnorm_backward = cuda::rmsnorm_backward,

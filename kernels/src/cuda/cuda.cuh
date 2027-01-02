@@ -31,7 +31,7 @@ struct buffer : larch_buffer {
   int ordinal;
   uint8_t* ptr;
   uint64_t bytes;
-  bool wrapped = false;  // buffer_wrap_host's: the host buffer owns the memory, so free never cudaFrees it
+  bool wrapped = false;  // buffer_wrap_host's: the host buffer owns the memory, so buffer_free leaves it
 };
 /// A cudaStream_t with its own cuBLAS handle and workspace, and the upload staging (backend.cu).
 struct stream : larch_stream {

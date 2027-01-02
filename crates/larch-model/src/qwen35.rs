@@ -156,7 +156,7 @@ impl Hybrid {
         self.recurrent.iter().filter(|&&r| r).count() as u32
     }
 
-    /// A load on a device without the Gated DeltaNet ops (HIP so far) is refused here with
+    /// A load on a device without the Gated DeltaNet ops (an AMD one in wave64) is refused here with
     /// `UnsupportedArch`, not at its first step, whose error ends the engine: one row of zeros through
     /// `larch_gdn_conv` and `larch_gdn`, at the layers' own widths, in buffers freed after.
     pub(super) fn refuse_unsupported(

@@ -376,6 +376,7 @@ larch_status gdn(larch_stream* vs, const larch_tensor* qkv, const larch_tensor* 
     const cpu::gdn_checked c = cpu::check_gdn(sizer(s), qkv, alpha, beta, dt_bias, a_log, eps, state, slots_i32,
                                               q_lens_i32, snap_slots_or_null, out);
     const gdn_args a = gdn_arguments(c, state, eps);
+    if (s.warp != GDN_LANES) throw failure{LARCH_ERR_UNSUPPORTED, "gdn_k's warps are 32 lanes (an AMD device in wave64)"};
     if (a.hd > GDN_MAX_HD) throw failure{LARCH_ERR_UNSUPPORTED, "head_dim over 256"};
     if (c.slots.rows > 65535 || state->v_heads > 65535)
       throw failure{LARCH_ERR_UNSUPPORTED, "more than 65535 sequences or v heads"};
