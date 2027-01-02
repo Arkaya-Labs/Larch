@@ -81,7 +81,8 @@
 //! in process it needs the model's image projector (`--mmproj`); over `--serve` the pictures go
 //! to the server, or to `--vision <url>` (llama-server with `--mmproj`) when given, before any
 //! prompt is written, so `--prompts-only --vision <url>` shows the named lines without a reading.
-//! The named chart lines of each paper are written to `<out>/chart-lines/`. With
+//! The named chart lines of each paper are written to `<out>/chart-lines/`; `--prompts-only
+//! --mmproj` names them in process before writing the prompts. With
 //! `--chart-lines <dir>`, a paper whose file `<dir>/<paper>.txt` is there takes those lines
 //! instead (`LARCH_CHART_LABELS=<dir>` does the same), with no vision turn: the marks can be named on one server (llama-server with the
 //! projector) and the papers read on another (`larch serve`), with one model in memory at a time.
@@ -1004,6 +1005,21 @@ fn main() -> anyhow::Result<()> {
         label_charts(
             &mut papers,
             &mut chart_labels::over_server(url),
+            &out,
+            &stop,
+        )?;
+    }
+    // `--prompts-only --mmproj` names the marks with Larch's own projector, then drops the model, so
+    // its names can be set beside llama-server's (`--vision`) for the same charts.
+    if prompts_only && let Some(mmproj) = &mmproj {
+        let device = if gpu { 0 } else { larch_kernels::CPU };
+        let mut opts = larch::LoadOptions::new(model.clone(), device);
+        opts.max_context = max_context;
+        opts.mmproj = Some(mmproj.clone());
+        let (larch, _) = larch_agent::load_fitting(opts, larch::Larch::load)?;
+        label_charts(
+            &mut papers,
+            &mut chart_labels::in_process(&larch, &stop),
             &out,
             &stop,
         )?;
