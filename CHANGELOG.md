@@ -109,6 +109,16 @@ Fixes for 0.1.5, and:
 - `--fit-context` lets `larch serve` start with a smaller context than `--set max_context` asked for, instead of stopping.
 - A refused start exits with code 78, and `larch supervise` no longer restarts it in a loop.
 
+### Install
+- On a Mac with Apple silicon, setup offers the PDF table readers, Docling and the tiny models of
+  Indra OCR (which Larch does not use yet), as an optional download (about 1 GB, 2.5 GB on disk):
+  a box in the installer, a question in `larch-setup`, or `larch-setup tables get`. They come from
+  the signed release with their own Python, so a Mac with only the app needs nothing else, and
+  setup checks the free space before it downloads and each file against the release. Readers it
+  did not install stay, under another name. The release builds them from hash-pinned packages and
+  models, stops on a license it does not allow, and attaches the source of the LGPL and GPL
+  libraries some of those packages bundle.
+
 ### Engine
 - Faster answers on Apple silicon with several chats at once. See [Performance](docs/performance.md).
 - On a Mac, when other apps hold more of the GPU than a desktop does (about 1 GB), a load keeps

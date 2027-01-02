@@ -4,8 +4,8 @@
 //! 63 to 76% of table cells in the right row and column (28 Dec 2026), against 38 to 39% for
 //! `table::table` (2 Jan 2027).
 //!
-//! Larch never installs or downloads it: `scripts/install-table-readers.sh` puts it and its models in
-//! `<data dir>/docling/`. It runs offline (`HF_HUB_OFFLINE=1`), so a missing model is an error,
+//! Larch never installs or downloads it: setup (`larch-setup tables get`) or
+//! `scripts/install-table-readers.sh` puts it and its models in `<data dir>/docling/`. It runs offline (`HF_HUB_OFFLINE=1`), so a missing model is an error,
 //! not a download.
 
 use std::{
@@ -86,8 +86,8 @@ pub fn mark(page: usize, index: usize) -> String {
     format!("\u{1}table p{page}.t{index}\u{1}")
 }
 
-/// The docling program to run: the one `LARCH_DOCLING` names, else the one
-/// `scripts/install-table-readers.sh` put in `<data_dir>/docling/venv`; none when that is not
+/// The docling program to run: the one `LARCH_DOCLING` names, else the one setup
+/// or `scripts/install-table-readers.sh` put in `<data_dir>/docling/venv`; none when that is not
 /// installed, and an error when `LARCH_DOCLING` names no file.
 pub fn program(data_dir: &Path) -> Result<Option<PathBuf>, String> {
     let venv = data_dir.join("docling/venv");

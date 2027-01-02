@@ -55,6 +55,53 @@ pub struct Plan {
     /// The file of the model to offer first; None when none of them suits these graphics.
     #[serde(default)]
     first_model: Option<String>,
+    /// The PDF table readers, when the release offers them for this computer.
+    #[serde(default)]
+    tables: Option<Tables>,
+}
+
+/// The release's PDF table readers, in bytes: their download, what they take once installed, and
+/// the free space their install needs at most; and whether they are in place.
+#[derive(Clone, Copy, Debug, Deserialize)]
+struct Tables {
+    download: u64,
+    unpacked: u64,
+    required: u64,
+    installed: bool,
+}
+
+/// What the review screen sums for `plan`, a first model of `extra` bytes and the table readers
+/// `tables`: the download, the free space needed while installing, and the installed size.
+fn totals(plan: &Plan, extra: u64, tables: Option<Tables>) -> (u64, u64, u64) {
+    let download = plan.download + extra + tables.map_or(0, |t| t.download);
+    // The readers install after the rest, and their download and unpacked archive go once they
+    // are in place, so what their install needs at most counts on top.
+    let need = plan.required + extra + tables.map_or(0, |t| t.required);
+    // Archives are compressed; while installing, the download and what it unpacks to both sit on
+    // disk.
+    let installed = plan.components.values().map(|s| s.unpack).sum::<u64>()
+        + extra
+        + tables.map_or(0, |t| t.unpacked);
+    (download, need, installed)
+}
+
+/// A step that failed after Larch itself installed or was removed, with its cause.
+#[derive(Clone, Debug)]
+enum Missed {
+    /// The first model's download.
+    Model(String),
+    /// The PDF table readers' download.
+    Tables(String),
+    /// Data that removing Larch could not delete: the cause names the files.
+    Left(String),
+}
+
+impl Missed {
+    fn cause(&self) -> &str {
+        match self {
+            Missed::Model(c) | Missed::Tables(c) | Missed::Left(c) => c,
+        }
+    }
 }
 
 /// One component's compressed download and unpacked size, in bytes.
@@ -228,7 +275,7 @@ enum Screen {
         uninstall: bool,
         fresh: bool,
         cli_tip: bool,
-        note: Option<String>,
+        missed: Vec<Missed>,
     },
     Failed {
         failure: Failure,
@@ -255,6 +302,8 @@ pub struct Setup {
     /// The first model's file; None is Skip.
     model: Option<String>,
     model_picked: bool,
+    /// A fresh install also downloads the PDF table readers.
+    tables: bool,
     purge: bool,
     run: Run,
     /// A dry run is in flight: the button that started it says Checking.
@@ -320,6 +369,7 @@ impl Setup {
             cli: true,
             model: None,
             model_picked: false,
+            tables: false,
             purge: false,
             run: Run::default(),
             checking: false,
@@ -440,7 +490,7 @@ impl Setup {
                 // the installed window, whose own program went with the rest and starts nothing more.
                 Ok(None) if s.uninstalling || !engine::present() => {
                     s.uninstalling = false;
-                    s.finish(vec!["uninstall".into()], false, None, cx);
+                    s.finish(vec!["uninstall".into()], false, Vec::new(), cx);
                 }
                 Ok(None) => s.first_plan(cx),
                 Err(e) => s.failed(e, Some(Retry::Boot)),
@@ -561,6 +611,16 @@ impl Setup {
         let fresh = self.receipt.is_none();
         let uninstall = args[0] == "uninstall";
         self.run = Run::new(&args, plan, model.as_ref());
+        // The table readers download last, after the model, as optional() fetches them.
+        let tables = self.readers(plan);
+        if let Some(t) = tables {
+            self.run.tasks.push(Task {
+                id: "tables".into(),
+                label: "Download the PDF table readers".into(),
+                total: t.download as f64,
+                done: 0.,
+            });
+        }
         let title = match args[0].as_str() {
             "install" => "Installing Larch",
             "uninstall" => "Removing Larch",
@@ -574,7 +634,7 @@ impl Setup {
         self.call(args.clone(), cx, move |s, r, cx| {
             if let Err(e) = r {
                 if e.removed {
-                    s.finish(args, fresh, Some(e.message), cx);
+                    s.finish(args, fresh, vec![Missed::Left(e.message)], cx);
                 } else if s.run.gpu_failed {
                     let cpu = s.cpu_install(&again);
                     s.screen = Screen::Failed {
@@ -589,25 +649,51 @@ impl Setup {
                 return;
             }
             s.run.step("apply", 1., 1.);
-            match model {
-                Some(m) if !uninstall => {
-                    let file = m.file.clone();
-                    let total = m.size as f64;
-                    s.call(
-                        vec!["model".into(), "get".into(), file],
-                        cx,
-                        move |s, r, cx| {
-                            let note = r.err().map(|e| download_cause(&e.message));
-                            if note.is_none() {
-                                s.run.step("model", total, total);
-                            }
-                            s.finish(args, fresh, note, cx);
-                        },
-                    );
-                }
-                _ => s.finish(args, fresh, None, cx),
-            }
+            let model = model.filter(|_| !uninstall);
+            s.optional(model, tables.is_some(), args, fresh, Vec::new(), cx);
         });
+    }
+
+    /// The table readers a fresh install of `plan` downloads: offered, not in place, and picked.
+    fn readers(&self, plan: Option<&Plan>) -> Option<Tables> {
+        (plan?.tables).filter(|t| self.receipt.is_none() && self.tables && !t.installed)
+    }
+
+    /// After the components commit, the first model and then the table readers, each on its own:
+    /// one that fails is a note on the last screen, and the next still runs.
+    fn optional(
+        &mut self,
+        model: Option<CatalogModel>,
+        tables: bool,
+        args: Vec<String>,
+        fresh: bool,
+        mut missed: Vec<Missed>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(m) = model {
+            let total = m.size as f64;
+            self.call(
+                vec!["model".into(), "get".into(), m.file],
+                cx,
+                move |s, r, cx| {
+                    match r {
+                        Ok(_) => s.run.step("model", total, total),
+                        Err(e) => missed.push(Missed::Model(download_cause(&e.message))),
+                    }
+                    s.optional(None, tables, args, fresh, missed, cx);
+                },
+            );
+        } else if tables {
+            self.call(vec!["tables".into(), "get".into()], cx, move |s, r, cx| {
+                match r {
+                    Ok(_) => s.run.step("tables", f64::INFINITY, 0.),
+                    Err(e) => missed.push(Missed::Tables(download_cause(&e.message))),
+                }
+                s.optional(None, false, args, fresh, missed, cx);
+            });
+        } else {
+            self.finish(args, fresh, missed, cx);
+        }
     }
 
     /// The processor build as a new install of the parts `args` was installing, as larch-setup's
@@ -638,7 +724,7 @@ impl Setup {
         &mut self,
         args: Vec<String>,
         fresh: bool,
-        note: Option<String>,
+        missed: Vec<Missed>,
         cx: &mut Context<Self>,
     ) {
         let uninstall = args[0] == "uninstall";
@@ -649,7 +735,7 @@ impl Setup {
                 uninstall,
                 fresh,
                 cli_tip: false,
-                note,
+                missed,
             };
             return;
         }
@@ -665,7 +751,7 @@ impl Setup {
                 uninstall,
                 fresh,
                 cli_tip: cli_tip && cli,
-                note,
+                missed,
             };
         });
     }
@@ -747,8 +833,8 @@ impl Render for Setup {
                 uninstall,
                 fresh,
                 cli_tip,
-                note,
-            } => self.done(&th, uninstall, fresh, cli_tip, note, cx),
+                missed,
+            } => self.done(&th, uninstall, fresh, cli_tip, missed, cx),
             Screen::Failed {
                 failure,
                 gpu,
@@ -915,6 +1001,23 @@ impl Setup {
                 &p.why,
             ));
         }
+        if let Some(tables) = plan
+            .and_then(|p| p.tables)
+            .filter(|t| !modify && !t.installed)
+        {
+            parts = parts.child(option(
+                th,
+                "part-tables".into(),
+                false,
+                self.tables,
+                "PDF table readers",
+                "Docling, which reads the tables in PDFs cell by cell, with Indra OCR, a second \
+                 reader Larch does not use yet. Optional: Larch reads tables less well without \
+                 them.",
+                size(tables.download),
+                on(cx, |s, _| s.tables = !s.tables),
+            ));
+        }
         d = d.child(eyebrow(th, "What to install")).child(parts);
         if let Some(p) = plan.filter(|_| !modify) {
             d = d.child(
@@ -1075,18 +1178,18 @@ impl Setup {
         if let Some(m) = &model {
             rows.push((m.display.clone(), size(m.size)));
         }
+        let tables = self.readers(Some(&plan));
+        if let Some(t) = tables {
+            rows.push(("PDF table readers".into(), size(t.download)));
+        }
         if let Some(at) = args.iter().position(|a| a == "--remove") {
             for k in &args[at + 1..] {
                 rows.push((cap(&part_name(k)), "Remove".into()));
             }
         }
         let extra = model.as_ref().map_or(0, |m| m.size);
-        let download = plan.download + extra;
-        let need = plan.required + extra;
+        let (download, need, installed) = totals(&plan, extra, tables);
         let room = need <= plan.free;
-        // Archives are compressed; while installing, the download and what it unpacks to both
-        // sit on disk.
-        let installed = plan.components.values().map(|s| s.unpack).sum::<u64>() + extra;
         let mut sum = card(th).gap(u(0.)).py(u(8.));
         for (i, (t, s)) in rows.iter().enumerate() {
             sum = sum.child(line(th, i > 0, t, s.clone(), false));
@@ -1240,14 +1343,18 @@ impl Setup {
         uninstall: bool,
         fresh: bool,
         cli_tip: bool,
-        note: Option<String>,
+        missed: Vec<Missed>,
         cx: &mut Context<Self>,
     ) -> Page {
         if uninstall {
-            let text = removed_text(self.purge, note.is_some());
+            let text = removed_text(self.purge, !missed.is_empty());
             let mut d = screen(th, "Larch was removed", text);
-            if let Some(left) = note {
-                d = d.child(notes(th, th.lose, vec![left]));
+            if !missed.is_empty() {
+                d = d.child(notes(
+                    th,
+                    th.lose,
+                    missed.iter().map(|m| m.cause().into()).collect(),
+                ));
             }
             if !self.run.warnings.is_empty() {
                 d = d.child(notes(th, th.sun, self.run.warnings.clone()));
@@ -1269,15 +1376,21 @@ impl Setup {
         if app {
             text += &format!("Find Larch in {place} any time.");
         }
-        // The only note a finished install carries is a failed model download: said in the title
-        // and a marked box, not a grey line under "ready" that reads as success. So are setup's
-        // warnings, such as a graphics check that did not finish.
+        // The only notes a finished install carries are failed optional downloads: said in the
+        // title and a marked box, not a grey line under "ready" that reads as success. So are
+        // setup's warnings, such as a graphics check that did not finish.
         let warnings = self.run.warnings.clone();
-        let title = match (fresh, note.is_some(), warnings.is_empty()) {
-            (_, true, _) => "Larch is installed, but the model didn't download",
-            (_, false, false) => "Larch is installed, with a warning",
-            (true, false, true) => "Larch is ready",
-            (false, false, true) => "All done",
+        let model = missed.iter().any(|m| matches!(m, Missed::Model(_)));
+        let tables = missed.iter().any(|m| matches!(m, Missed::Tables(_)));
+        let title = match (model, tables, warnings.is_empty(), fresh) {
+            (true, true, ..) => {
+                "Larch is installed, but the model and the PDF table readers didn't download"
+            }
+            (true, false, ..) => "Larch is installed, but the model didn't download",
+            (false, true, ..) => "Larch is installed, but the PDF table readers didn't download",
+            (false, false, false, _) => "Larch is installed, with a warning",
+            (false, false, true, true) => "Larch is ready",
+            (false, false, true, false) => "All done",
         };
         let mut d = screen(th, title, &text);
         if cli_tip {
@@ -1294,18 +1407,34 @@ impl Setup {
         if !warnings.is_empty() {
             d = d.child(notes(th, th.sun, warnings));
         }
-        // The note is the failed download's cause; the box lists it, then what still works and what to do.
-        if let Some(cause) = note {
-            d = d.child(notes(
-                th,
-                th.lose,
-                vec![
-                    format!("What went wrong: {cause}."),
-                    "Larch itself is installed and works.".into(),
+        // Each failed step's cause; the box lists them, then what still works and what to do.
+        if !missed.is_empty() {
+            let mut items: Vec<String> = (missed.iter())
+                .map(|m| {
+                    let lead = match m {
+                        _ if missed.len() == 1 => "What went wrong: ",
+                        Missed::Model(_) => "For the model: ",
+                        Missed::Tables(_) => "For the table readers: ",
+                        Missed::Left(_) => "What went wrong: ",
+                    };
+                    format!("{lead}{}.", m.cause())
+                })
+                .collect();
+            items.push("Larch itself is installed and works.".into());
+            items.extend(missed.iter().filter_map(|m| match m {
+                Missed::Model(_) => Some(
                     "To get a model, open Larch, go to Models, then Discover, and download one there."
                         .into(),
-                ],
-            ));
+                ),
+                // Larch reads tables without them, less well (docs/documents.md#tables).
+                Missed::Tables(_) => Some(
+                    "To get the PDF table readers, run larch-setup tables get in a new terminal. \
+                     Until then Larch reads tables itself."
+                        .into(),
+                ),
+                Missed::Left(_) => None,
+            }));
+            d = d.child(notes(th, th.lose, items));
         }
         let mut actions = vec![close(th, if app { Btn::Ghost } else { Btn::Primary }, cx)];
         if app {
@@ -2259,5 +2388,27 @@ mod tests {
         assert_eq!(plan.first_model.as_deref(), Some("m.gguf"));
         assert_eq!(plan.models[0].display, "M");
         assert_eq!(plan.components["app"].unpack, 2);
+        // A release without the table readers says null; one with them, their sizes.
+        assert!(plan.tables.is_none());
+        assert_eq!(totals(&plan, 4, None), (5, 7, 6));
+        let plan: Plan = serde_json::from_value(serde_json::json!({
+            "version": "0.1.0", "flavour": "metal", "gpu": null, "download": 1, "required": 3,
+            "free": 9, "root": "/r", "data": "/d", "data_size": 0,
+            "components": {"app": {"download": 1, "unpack": 2}},
+            "tables": {"download": 5, "unpacked": 12, "required": 20, "installed": false}
+        }))
+        .unwrap();
+        let tables = plan.tables.unwrap();
+        assert_eq!(
+            (
+                tables.download,
+                tables.unpacked,
+                tables.required,
+                tables.installed
+            ),
+            (5, 12, 20, false)
+        );
+        // The readers count in every sum: the window must not call 9 bytes free enough for them.
+        assert_eq!(totals(&plan, 4, Some(tables)), (10, 27, 18));
     }
 }

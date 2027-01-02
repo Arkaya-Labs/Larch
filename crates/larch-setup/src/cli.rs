@@ -2,6 +2,7 @@
 pub(crate) mod files;
 mod models;
 mod running;
+mod tables;
 mod window;
 use crate::{
     detect::{self, Os},
@@ -101,11 +102,21 @@ enum Command {
         #[command(subcommand)]
         command: ModelCommand,
     },
+    /// The PDF table readers, Docling and Indra OCR's tiny models: an optional download.
+    Tables {
+        #[command(subcommand)]
+        command: TablesCommand,
+    },
 }
 #[derive(Subcommand)]
 enum ModelCommand {
     List,
     Get { file: String },
+}
+#[derive(Subcommand)]
+enum TablesCommand {
+    /// Install the saved release's table readers in the data directory, or check the ones there.
+    Get,
 }
 /// One line for the installer window under --json, whose stdout carries nothing else.
 fn emit(json: bool, value: serde_json::Value) {
@@ -504,8 +515,8 @@ fn uninstall_rest(
     }
     leave(t, None, roots, purge.then_some(files.as_slice()), args.json)
 }
-/// The review screen's line under --dry-run --json: the plan's sizes, the hardware choice and the
-/// models that fit.
+/// The review screen's line under --dry-run --json: the plan's sizes, the hardware choice, the
+/// models that fit and the table readers on offer.
 fn review(
     plan: &plan::Plan,
     choice: &detect::Choice,
@@ -547,6 +558,17 @@ fn review(
         "data_size": models::data_size(roots)?,
         "models": fitting,
         "first_model": first.map(|m| &m.file),
+        // The readers' download, the bytes they take once installed, and the free space their
+        // install needs at most (tables::required).
+        "tables": match tables::offered(manifest, &machine.target) {
+            Some((a, unpacked)) => serde_json::json!({
+                "download": a.size,
+                "unpacked": unpacked,
+                "required": tables::required(a, unpacked)?,
+                "installed": tables::installed(roots, a)?,
+            }),
+            None => serde_json::Value::Null,
+        },
     }))
 }
 fn mutate(
@@ -818,6 +840,17 @@ fn change(
     } else {
         None
     };
+    let readers = interactive
+        && match tables::offered(&manifest, &machine.target) {
+            Some((a, unpacked)) if !tables::installed(roots, a)? => ask(&format!(
+                "Also download the PDF table readers, a {:.1} GB download that takes {:.1} GB of disk? \
+                 Docling reads the tables in PDFs; Indra OCR comes with it, a second reader Larch \
+                 does not use yet.",
+                a.size as f64 / 1e9,
+                unpacked as f64 / 1e9
+            ))?,
+            _ => false,
+        };
     reuse(&t, &paths, &plan, roots)?;
     if plan.required_space()? > free_space(t.root(), &paths, &plan)? {
         return Err(Error::Refused(
@@ -905,11 +938,24 @@ fn change(
             args.json,
         )?;
     } else {
+        // Each optional download gets its try, whatever the one before did, and its own line.
+        let mut failed = Vec::new();
         if let Some(model) = model
             && let Err(e) = models::get(&t, roots, &model, true, args.json)
         {
+            failed.push(format!("model download failed: {e}; retry model get"));
+        }
+        if readers
+            && let Err(e) = tables::get(&mut client, roots, &manifest, &machine.target, args.json)
+        {
+            failed.push(format!(
+                "table reader download failed: {e}; retry tables get"
+            ));
+        }
+        if !failed.is_empty() {
             return Err(Error::Refused(format!(
-                "components committed; model download failed: {e}; retry model get"
+                "components committed; {}",
+                failed.join("; ")
             )));
         }
         if args.json {
@@ -986,6 +1032,9 @@ pub fn run() -> Result<()> {
             Ok(())
         }
         Command::Model { command } => models::command(command, &roots, &root, &args),
+        Command::Tables {
+            command: TablesCommand::Get,
+        } => tables::command(&roots, &root, &args),
         Command::Window { channel } => window::open(&args, channel, &roots),
         Command::Install { flavour, .. } => mutate(
             &args,
