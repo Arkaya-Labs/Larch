@@ -27,6 +27,7 @@ use crate::runtime::inference::SeatAdmission;
 use crate::{
     audit::AuditEvent,
     config::Thinking,
+    folio::cite,
     memory::{
         self,
         dates::{self, Range},
@@ -898,7 +899,11 @@ impl WebAnswer {
         let (text, sources) = number(&a.answer, &cited, &unverified);
         let listed = (1..)
             .zip(&sources)
-            .map(|(n, c)| format!("[{n}] {}, \"{}\"", named(page(pages, c)), c.quote))
+            .map(|(n, c)| match c.quote.is_empty() {
+                // No line of the page says a word of the answer, as in another language.
+                true => format!("[{n}] {}", named(page(pages, c))),
+                false => format!("[{n}] {}, \"{}\"", named(page(pages, c)), c.quote),
+            })
             .collect();
         let mut notes = [not_verified(&cited, &unverified), a.notes].concat();
         notes.extend(not_in_pages(&off_pages(&text, &seen)));
@@ -1196,11 +1201,14 @@ impl WebAnswer {
             } else {
                 None
             };
-            let (empty, founded) = (text.is_empty(), !sources.is_empty());
+            let (empty, founded) = (text.is_empty(), {
+                citations(&cite::answers(&text), |_| None).1 > 0
+            });
             let read = (sources, text, notes, quoted, error);
             // A retry no better than the first answer (as many problems, cut or empty) leaves it
             // as it was: the check may be the one that is wrong. So does one that cites no page
-            // where the first did: a refusal has no quote or number to be wrong.
+            // where the first did, or only for "the pages do not show it": a refusal has no quote
+            // or number to be wrong.
             if let Some((was, was_founded, kept)) = first {
                 let mended = problems.len() < was
                     && !empty
@@ -3161,9 +3169,10 @@ fn on_page(page: &str, quote: &str) -> Option<String> {
 }
 
 /// Whether the reader's `answer` is its refusal, in `NOT_FOUND`'s words or around them: it cites
-/// no page, and squashed and case folded it holds `REFUSAL`.
-fn refuses(answer: &str) -> bool {
-    citations(answer, |_| None).1 == 0 && squash(answer).0.to_ascii_lowercase().contains(REFUSAL)
+/// no page for anything else (`cite::answers`), and squashed and case folded it holds `REFUSAL`.
+pub(crate) fn refuses(answer: &str) -> bool {
+    citations(&cite::answers(answer), |_| None).1 == 0
+        && squash(answer).0.to_ascii_lowercase().contains(REFUSAL)
 }
 
 /// The numbers in `text`, each once, as its digits: "$1,850.00" is "1850", "12.50%" "12.5", "07"

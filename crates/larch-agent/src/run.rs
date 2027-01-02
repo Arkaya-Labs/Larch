@@ -1345,7 +1345,7 @@ impl<'a> Turn<'a> {
                 .max(step.text.len() - step.text.trim_start().len());
         }
         let whole = folio::cite::settled(&step.text[..end]);
-        if a.run.fix.is_some() && !folio::cite::cites(&step.text[..whole]) {
+        if a.run.fix.is_some() && !founded(&step.text[..whole]) {
             return Ok(step.shown);
         }
         if whole > step.checked {
@@ -1715,8 +1715,7 @@ impl<'a> Turn<'a> {
                 // did, leaves that sentence: the check may be wrong, "the documents do not show
                 // it" took the place of right answers, and an answer that stops short says nothing.
                 if let Some((start, failed)) = &mended
-                    && (retry.trim().is_empty()
-                        || folio::cite::cites(failed) && !folio::cite::cites(&retry))
+                    && (retry.trim().is_empty() || founded(failed) && !founded(&retry))
                 {
                     step.text = format!("{start}{failed}");
                     step.shown = start.len();
@@ -2409,6 +2408,7 @@ impl<'a> Turn<'a> {
                 progress: Some(tell),
             }),
             _ => Box::new(ask_docs::DocsTool {
+                progress: Some(tell),
                 engine: Some((a.larch.clone(), skill)),
                 stop: Arc::clone(&stop),
                 read: Arc::clone(&a.run.docs_read),
@@ -4659,6 +4659,12 @@ if the question is general knowledge, answer it from your own knowledge and say 
 fn question(args: &Value) -> Option<String> {
     let q = args["question"].as_str()?.split_whitespace();
     Some(q.collect::<Vec<_>>().join(" ").to_lowercase())
+}
+
+/// Whether `text` of a documents answer cites a place for something it says: a sentence that only
+/// says the documents do not show it does not (`folio::cite::answers`).
+fn founded(text: &str) -> bool {
+    folio::cite::cites(&folio::cite::answers(text))
 }
 
 /// Whether a skill's `result` is its refusal: a first paragraph that is a writer's "not found"

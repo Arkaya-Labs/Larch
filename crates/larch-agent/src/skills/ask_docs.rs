@@ -41,7 +41,7 @@ use crate::{
     parse::Family,
     run::{self, Kind},
     skill::{Skill, SkillError, SkillInput, SkillRun, SkillSpec},
-    skills::{read_papers, research::spaceless},
+    skills::{read_papers, research::spaceless, web_answer},
     tool::{Registry, ToolCtx, ToolError},
     web::cards,
     workers::{Answer, Workers, answer},
@@ -105,6 +105,10 @@ const PAGE_BYTES: usize = 6 * 1024;
 // ponytail: from one model on an M5, where these take about 7 s to answer from; size it by the
 // machine when a slower one's answers take too long
 const PAGES_TOKENS: usize = 7200;
+
+/// Tokens kept for the prompt around the pages: the system prompt, the question and the sources'
+/// names.
+const AROUND_TOKENS: usize = 1024;
 
 /// The answer when no fact passed the line check, and the one the orchestrator is told to give
 /// when the facts do not answer the question.
@@ -276,9 +280,8 @@ pub(crate) struct Asked<'a> {
     pub about: &'a BTreeMap<PathBuf, String>,
     /// What stands between the pages and the question.
     pub close: &'a str,
-    /// The pages are the web's. They are anyone's text, so a line of theirs that looks like a
-    /// source's header is marked (`cards::defused`); and a page spells a name its own way ("Texas"
-    /// for "UT"), so the cited ones need not hold the question's names.
+    /// The pages are the web's. A page spells a name its own way ("Texas" for "UT"), so the cited
+    /// ones need not hold the question's names.
     pub web: bool,
     /// The next best pages are not read when the best do not answer.
     pub once: bool,
@@ -305,10 +308,8 @@ fn pages_request(question: &str, pages: &[Excerpt], asked: &Asked) -> AnswerRequ
         }
         prompt.push('\n');
         for line in page.lines.iter().filter(|l| !l.trim().is_empty()) {
-            match asked.web {
-                true => prompt.push_str(&cards::defused(line)),
-                false => prompt.push_str(line),
-            }
+            // A paper's own "[2] B. Author" is no source's number.
+            prompt.push_str(&cards::defused(line));
             prompt.push('\n');
         }
         prompt.push('\n');
@@ -1732,6 +1733,13 @@ impl Cited {
     }
 }
 
+/// What the chat shows while `pages` are read: "Reading lease.md, home.md", five names at most.
+fn reading_files(pages: &[Excerpt]) -> String {
+    let mut files: Vec<String> = pages.iter().map(|p| slashed(&p.file)).collect();
+    files.dedup();
+    format!("Reading {}", named(&files))
+}
+
 /// `file` with `/` between its parts.
 pub(crate) fn slashed(file: &Path) -> String {
     let parts: Vec<_> = file.iter().map(|p| p.to_string_lossy()).collect();
@@ -2296,7 +2304,16 @@ impl AskDocs {
         docs: &[folio::Doc],
     ) -> Result<SkillRun, SkillError> {
         let never = AtomicBool::default();
-        self.run_until(larch, ctx, input, false, docs, &mut Vec::new(), &never)
+        self.run_until(
+            larch,
+            ctx,
+            input,
+            false,
+            docs,
+            &mut Vec::new(),
+            None,
+            &never,
+        )
     }
 
     /// The skill with config.toml's settings, on a model whose tool calls are `family`'s: what a
@@ -2315,6 +2332,7 @@ impl AskDocs {
     /// its next token.
     /// `docs`, the chat's documents when it reads them by parts, give the answer the chat's page
     /// citations and their checks (`cite::lettered`, `cite::to_fix`); none, the files' own.
+    /// `progress` hears the files it reads ("Reading lease.md").
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_until(
         &self,
@@ -2324,9 +2342,11 @@ impl AskDocs {
         all: bool,
         docs: &[folio::Doc],
         read: &mut Vec<(PathBuf, u32)>,
+        progress: Option<mpsc::Sender<String>>,
         stop: &AtomicBool,
     ) -> Result<SkillRun, SkillError> {
         let mut log = Log::new(ctx, NAME);
+        log.progress = progress;
         let mut gathered = log.step(
             "gather",
             || gather_in(ctx, (!all).then_some(input.folder.as_str()), stop),
@@ -2441,9 +2461,9 @@ impl AskDocs {
 
     /// The answer to `question` from the documents `gathered` holds: one turn reads the pages the
     /// chunks that match `ranked_by` best are on, whole, and writes it. When it says that they do
-    /// not answer the question, the next best are read once but with `asked.once`: a long file's answer often ranks just
-    /// past the parts read (a tax guide's, 21st of 319, 24 Nov), and a model told "not found" does
-    /// not always ask again with better words.
+    /// not answer the question, the next best are read once but with `asked.once`: a long file's
+    /// answer often ranks just past the parts read (a tax guide's, 21st of 319, 24 Nov), and a model
+    /// told "not found" does not always ask again with better words.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn answer_pages(
         &self,
@@ -2457,27 +2477,49 @@ impl AskDocs {
         log: &mut Log,
         stop: &AtomicBool,
     ) -> Result<Answered, SkillError> {
-        let mut read: Vec<(usize, Option<f64>)> = Vec::new();
-        loop {
-            let first = read.is_empty();
-            let (pages, chosen) = self.pick_pages(larch, gathered, ranked_by, &read, log)?;
-            read.extend(chosen);
-            let mut answered = match pages.is_empty() {
-                true => Answered {
-                    answer: asked.not_found.into(),
-                    ..Answered::default()
-                },
-                false => self.write_pages(
+        let (pages, mut read) = self.pick_pages(larch, gathered, ranked_by, &[], log)?;
+        if pages.is_empty() {
+            return Ok(Answered {
+                answer: asked.not_found.into(),
+                chosen: read,
+                ..Answered::default()
+            });
+        }
+        // The web's own line says how many pages it reads.
+        if !asked.web {
+            log.progress(&reading_files(&pages));
+        }
+        let mut answered = self.write_pages(
+            larch, ctx, gathered, question, &pages, asked, check, log, stop,
+        )?;
+        if answered.answer == asked.not_found && !asked.once && read.len() < gathered.chunks.len() {
+            let (pages, next) = self.pick_pages(larch, gathered, ranked_by, &read, log)?;
+            if !pages.is_empty() {
+                if !asked.web {
+                    log.progress(&reading_files(&pages));
+                }
+                match self.write_pages(
                     larch, ctx, gathered, question, &pages, asked, check, log, stop,
-                )?,
-            };
-            let again =
-                first && !asked.once && !pages.is_empty() && read.len() < gathered.chunks.len();
-            if answered.answer != asked.not_found || !again {
-                answered.chosen = read;
-                return Ok(answered);
+                ) {
+                    Ok(mut second) => {
+                        // Neither answers: that the first was withheld is still said, so that the
+                        // chat does not hand the question back to a model that makes it up.
+                        if second.answer == asked.not_found {
+                            (answered.notes)
+                                .retain(|n| n.contains(WITHHELD) && !second.notes.contains(n));
+                            second.notes.splice(0..0, answered.notes);
+                        }
+                        read.extend(next);
+                        answered = second;
+                    }
+                    // The pages already read did not answer, which the log's error does not change.
+                    Err(SkillError::Engine(e)) if e != EngineError::Cancelled => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
+        answered.chosen = read;
+        Ok(answered)
     }
 
     /// The pages the best `docs_workers` chunks past those in `read` are on, in the order of their
@@ -2493,8 +2535,9 @@ impl AskDocs {
         log: &mut Log,
     ) -> Result<(Vec<Excerpt>, Vec<(usize, Option<f64>)>), SkillError> {
         let (chunks, top) = (&gathered.chunks, self.docs_workers);
-        let budget = (crate::max_context(larch) as usize)
-            .saturating_sub(REPLY_TOKENS as usize * 2) // the reply, the prompt around the pages
+        let reply = answer_params(self.family, self.plain(), 0).max_tokens;
+        let budget = (crate::max_context(larch).saturating_sub(reply) as usize)
+            .saturating_sub(AROUND_TOKENS)
             .min(PAGES_TOKENS);
         let pick = || -> rusqlite::Result<_> {
             let ranked = match read.is_empty() {
@@ -2505,18 +2548,24 @@ impl AskDocs {
             let mut left = budget;
             for (i, score) in ranked {
                 let c = &chunks[i];
-                let on =
-                    |&(f, a, b): &(&Path, usize, usize)| f == c.file && (a..b).contains(&c.start);
                 if chosen.len() == top || read.iter().any(|r| r.0 == i) {
                     continue;
                 }
-                if !spans.iter().any(on) {
-                    let (a, b) = page_span(gathered, c);
-                    let text = gathered.texts.get(&c.file).and_then(|t| t.get(a..b));
-                    let tokens = larch.token_ids(text.unwrap_or(&c.text)).len();
-                    // The best page is read whatever it takes.
+                if !whole_in(&spans, c) {
+                    let (mut a, mut b) = page_span(gathered, c);
+                    let text = gathered.texts.get(&c.file).map_or("", String::as_str);
+                    let count = |a, b| larch.token_ids(text.get(a..b).unwrap_or(&c.text)).len();
+                    let mut tokens = count(a, b);
                     if tokens > left && !spans.is_empty() {
                         continue;
+                    }
+                    // Of the best page, what fits is read: the lines around its part, and the part
+                    // whatever it takes.
+                    let part = (c.start, c.start + c.text.len());
+                    while tokens > left && (a, b) != part {
+                        let near = lines_around(text, part, (b - a) * left / tokens);
+                        (a, b) = (near.0.max(a), near.1.min(b));
+                        tokens = count(a, b);
                     }
                     left = left.saturating_sub(tokens);
                     spans.push((&c.file, a, b));
@@ -2525,8 +2574,7 @@ impl AskDocs {
             }
             // The rest of the pages' chunks are read too.
             for (i, c) in chunks.iter().enumerate() {
-                let on = |s: &(&Path, usize, usize)| s.0 == c.file && (s.1..s.2).contains(&c.start);
-                if spans.iter().any(on) && !chosen.iter().chain(read).any(|r| r.0 == i) {
+                if whole_in(&spans, c) && !chosen.iter().chain(read).any(|r| r.0 == i) {
                     chosen.push((i, None));
                 }
             }
@@ -2559,6 +2607,15 @@ impl AskDocs {
         })
     }
 
+    /// How the writer of an answer from pages thinks: not at all. With the app's think block the same
+    /// pages gave one answer fewer of 20, and took a third longer (m18 on an M5, 28 Dec 2026).
+    fn plain(&self) -> Thinking {
+        Thinking {
+            budget: 0,
+            ..self.thinking
+        }
+    }
+
     /// The answer to `question` written from `pages`, its citations as sources, and the checks on it.
     #[allow(clippy::too_many_arguments)]
     fn write_pages(
@@ -2575,19 +2632,15 @@ impl AskDocs {
     ) -> Result<Answered, SkillError> {
         let start = Instant::now();
         let request = pages_request(question, pages, asked);
-        // With the app's think block the same pages gave one answer fewer of 20, and took a third
-        // longer (m18 on an M5, 28 Dec 2026).
-        let thinking = Thinking {
-            budget: 0,
-            ..self.thinking
-        };
+        let thinking = self.plain();
         let mut a = self.write(larch, ctx, &request, thinking, None, log, stop)?;
+        let by_line = |file: &Path| !asked.web && !gathered.pages.contains_key(file);
         // A quote or number of the answer that its cited page does not back (C2): the writer,
         // told each, writes it once more before it shows. What it still gets wrong goes to the
         // audit log.
         let problems_of = |a: &Answer| match check {
             Some(check) if a.finish != Finish::Length => {
-                let (text, cited, _) = cite_pages(a.text.trim(), question, pages);
+                let (text, cited, _) = cite_pages(a.text.trim(), question, pages, &by_line);
                 let facts = Facts {
                     cited,
                     ..Facts::default()
@@ -2597,6 +2650,12 @@ impl AskDocs {
             _ => Vec::new(),
         };
         let problems = problems_of(&a);
+        let cites_page = |text: &str| {
+            let page = |n: usize| (1..=pages.len()).contains(&n).then(|| n.to_string());
+            let mut any = false;
+            citations(text, |n| page(n).inspect(|_| any = true));
+            any
+        };
         // The retry's turn when its answer is not the one shown, for the log.
         let mut dropped = None;
         if !problems.is_empty() {
@@ -2613,9 +2672,10 @@ impl AskDocs {
             );
             // The answer stays as it was unless the retry mends it: one that fails (its prompt is
             // longer), is empty or cut, or has as many problems is no better, and the check may be
-            // the one that is wrong. Nor is one that cites nothing where the answer did: "the
-            // documents do not show it" has no quote or number to be wrong.
-            let founded = |a: &Answer| !cite_pages(a.text.trim(), question, pages).1.is_empty();
+            // the one that is wrong. Nor is one that cites nothing where the answer did, or only for
+            // "the documents do not show it" (`cite::answers`), which has no quote or number to be
+            // wrong.
+            let founded = |a: &Answer| cites_page(&cite::answers(&a.text));
             let before = a.text.trim().to_owned();
             match self.write(
                 larch,
@@ -2639,7 +2699,7 @@ impl AskDocs {
                 Err(e) => return Err(e),
             }
         }
-        let (text, cited, unknown) = cite_pages(a.text.trim(), question, pages);
+        let (text, cited, unknown) = cite_pages(a.text.trim(), question, pages, &by_line);
         let mut notes = Vec::new();
         let error = self.ended(ctx, &a, &text, thinking, &mut notes);
         if unknown > 0 {
@@ -2667,7 +2727,10 @@ impl AskDocs {
             ..turn("answer", dropped.as_ref().unwrap_or(&a), error)
         })?;
         let mut answer = text.trim().to_string();
-        if !missing.is_empty() {
+        if web_answer::refuses(&a.text) {
+            // In other words it is the refusal too: "The sources do not answer this question."
+            answer = asked.not_found.into();
+        } else if !missing.is_empty() {
             // "Do not answer" is the cited pages', not the documents': say when the files do name
             // them, so the person knows to ask after that part.
             let in_files: Vec<&str> = (missing.iter())
@@ -2690,8 +2753,6 @@ impl AskDocs {
                     ),
                 }
             ));
-            answer = asked.not_found.into();
-        } else if cited.is_empty() && answer.starts_with(asked.not_found.trim_end_matches('.')) {
             answer = asked.not_found.into();
         }
         let facts = Facts {
@@ -2941,32 +3002,51 @@ impl AskDocs {
     }
 }
 
-/// The bytes of `chunk`'s file read around it: its page, or `PAGE_BYTES` of whole lines around it in
-/// a file with no pages or on a page over that.
+/// The bytes of `chunk`'s file read around it: the page most of it is on, or `PAGE_BYTES` of whole
+/// lines around it in a file with no pages or on a page over twice that. All of `chunk` is in them.
 pub(crate) fn page_span(g: &Gathered, chunk: &Chunk) -> (usize, usize) {
     let end = chunk.start + chunk.text.len();
     let Some(text) = g.texts.get(&chunk.file) else {
         return (chunk.start, end);
     };
-    if let (Some(starts), Some(page)) = (g.pages.get(&chunk.file), g.page(&chunk.file, chunk.line))
-    {
-        let at = |line: Option<&u32>| match line {
+    if let Some(starts) = g.pages.get(&chunk.file) {
+        let at = |page: usize| match starts.get(page - 1) {
             Some(&l) => (text.split_inclusive('\n').take(l as usize - 1))
                 .map(str::len)
                 .sum(),
             None => text.len(),
         };
-        let (a, b): (usize, usize) = (at(starts.get(page - 1)), at(starts.get(page)));
-        // A part that runs on over the page's end is read whole.
-        let b = b.max(end);
+        let first = page_of(starts, chunk.line);
+        let last = page_of(starts, chunk.line.saturating_add(lines(&chunk.text)));
+        // A part over a page's end is mostly the next page's when it starts with the last lines of
+        // this one: that page is the one that matched.
+        let page = (first..=last)
+            .map(|p| (at(p), at(p + 1)))
+            .rev()
+            .max_by_key(|&(a, b)| b.min(end).saturating_sub(a.max(chunk.start)));
+        let (a, b): (usize, usize) = page.unwrap_or((chunk.start, end));
+        let (a, b) = (a.min(chunk.start), b.max(end));
         if b - a <= 2 * PAGE_BYTES {
             return (a, b);
         }
     }
-    let side = PAGE_BYTES.saturating_sub(chunk.text.len()) / 2;
-    let back = fits(text[..chunk.start].split_inclusive('\n').rev(), side);
-    let on = fits(text[end..].split_inclusive('\n'), side);
-    (chunk.start - back, end + on)
+    lines_around(text, (chunk.start, end), PAGE_BYTES)
+}
+
+/// The bytes `part` of `text` and whole lines on each side of them, up to `bytes` in all.
+fn lines_around(text: &str, (from, to): (usize, usize), bytes: usize) -> (usize, usize) {
+    let side = bytes.saturating_sub(to - from) / 2;
+    let back = fits(text[..from].split_inclusive('\n').rev(), side);
+    let on = fits(text[to..].split_inclusive('\n'), side);
+    (from - back, to + on)
+}
+
+/// Whether the pages `spans`, each a file and its bytes, hold all of `chunk`: it may run on from one
+/// into the next.
+pub(crate) fn whole_in(spans: &[(&Path, usize, usize)], chunk: &Chunk) -> bool {
+    let last = chunk.start + chunk.text.len().saturating_sub(1);
+    let on = |at| (spans.iter()).any(|&(f, a, b)| f == chunk.file && (a..b).contains(&at));
+    on(chunk.start) && on(last)
 }
 
 /// The bytes `from..to` of `file` in `g`, whole lines, headed by the file and the page they start on
@@ -2975,8 +3055,10 @@ fn page(g: &Gathered, file: &Path, from: usize, to: usize) -> Excerpt {
     let text = g.texts.get(file).map_or("", String::as_str);
     let first = lines(&text[..from]).saturating_add(1);
     let mut header = format!("# {}", slashed(file));
-    match g.page(file, first) {
-        Some(page) => header.push_str(&format!(", page {page}")),
+    let last = first.saturating_add(lines(text[from..to].trim_end()));
+    match g.page(file, first).zip(g.page(file, last)) {
+        Some((a, b)) if a < b => header.push_str(&format!(", pages {a}-{b}")),
+        Some((page, _)) => header.push_str(&format!(", page {page}")),
         None => (section(text, first).iter()).for_each(|h| header.push_str(&format!(" > {h}"))),
     }
     Excerpt {
@@ -2990,9 +3072,17 @@ fn page(g: &Gathered, file: &Path, from: usize, to: usize) -> Excerpt {
 }
 
 /// `answer` with each number of each citation, `[n]` being `pages[n - 1]`, written as the sources of
-/// that page's lines which show what stands before the citation (`shown_by`); the lines so cited,
-/// each once, with what they are cited for; and how many numbers named no page.
-fn cite_pages(answer: &str, question: &str, pages: &[Excerpt]) -> (String, Vec<Cited>, usize) {
+/// that page's lines which show what stands before the citation (`shown_by`), or as all its lines
+/// (`a.md:1-40`) where no line says a word of it, as in another language; the lines so cited, each
+/// once, with what they are cited for; and how many numbers named no page. A line of a file that is
+/// not `by_line` is shown as its page (`with_pages`, `web_answer::number`), so there the line in the
+/// middle stands for the page.
+fn cite_pages(
+    answer: &str,
+    question: &str,
+    pages: &[Excerpt],
+    by_line: &dyn Fn(&Path) -> bool,
+) -> (String, Vec<Cited>, usize) {
     let asked = said(question);
     let (mut cited, mut claim, mut last) = (Vec::<Cited>::new(), String::new(), String::new());
     let (text, unknown) = bracketed_after(answer, |before, inner| {
@@ -3008,16 +3098,27 @@ fn cite_pages(answer: &str, question: &str, pages: &[Excerpt]) -> (String, Vec<C
                 unknown += 1;
                 continue;
             };
-            for i in shown_by(&claim, &asked, &p.lines) {
+            // A line the page shows is a line of a file that `u32` counts.
+            let line = |i: usize| p.first.saturating_add(u32::try_from(i).unwrap_or(u32::MAX));
+            let shown = shown_by(&claim, &asked, &p.lines);
+            let (none, last) = (shown.is_empty(), p.lines.len().saturating_sub(1));
+            let whole = by_line(&p.file);
+            let at = if whole { 0 } else { last / 2 };
+            for i in shown.into_iter().chain(none.then_some(at)) {
                 let c = Cited {
                     claim: claim.clone(),
-                    quote: squash(&p.lines[i]).0,
+                    quote: match none {
+                        true => String::new(),
+                        false => squash(&p.lines[i]).0,
+                    },
                     file: p.file.clone(),
-                    // A line the page shows is a line of a file that `u32` counts.
-                    line: p.first.saturating_add(u32::try_from(i).unwrap_or(u32::MAX)),
+                    line: line(i),
                 };
-                let source = c.source();
-                if !cited.iter().any(|d| d.source() == source) {
+                let mut source = c.source();
+                if none && whole && last > 0 {
+                    source.push_str(&format!("-{}", line(last)));
+                }
+                if !cited.iter().any(|d| d.source() == c.source()) {
                     cited.push(c);
                 }
                 if !sources.contains(&source) {
@@ -3039,7 +3140,7 @@ fn cite_pages(answer: &str, question: &str, pages: &[Excerpt]) -> (String, Vec<C
 /// The lines of `lines` that show `claim`, at most 3, the best first: the one that says most of it,
 /// its figures before its words, and what the question (`asked`, its `said`) does not say before
 /// what a title or an address repeats of it; then the one that says most of the rest, while one
-/// says two words of it or a figure.
+/// says two words of it or a figure. None where no line says a word of it.
 fn shown_by(claim: &str, asked: &BTreeSet<String>, lines: &[String]) -> Vec<usize> {
     let figure = |w: &str| w.contains(|c: char| c.is_ascii_digit());
     // A word in another form is the same: "preferred" and "prefer".
@@ -3075,7 +3176,11 @@ fn shown_by(claim: &str, asked: &BTreeSet<String>, lines: &[String]) -> Vec<usiz
         let Some(((new, old), i, line)) = best else {
             break;
         };
-        if !shown.is_empty() && (new == 0 || new + old < 2) {
+        let enough = match shown.is_empty() {
+            true => new + old > 0,
+            false => new > 0 && new + old > 1,
+        };
+        if !enough {
             break;
         }
         shown.push(i);
@@ -3397,6 +3502,8 @@ pub(crate) struct DocsTool {
     /// The chat's documents when they are read by parts (`folio::Route::Large`), whose page
     /// citations and checks the answer gets; empty otherwise.
     pub(crate) docs: Vec<folio::Doc>,
+    /// Hears the files it reads, which a chat shows while it runs (`AgentEvent::Progress`).
+    pub(crate) progress: Option<mpsc::Sender<String>>,
 }
 
 impl crate::tool::Tool for DocsTool {
@@ -3455,7 +3562,10 @@ impl crate::tool::Tool for DocsTool {
         };
         let mut read = (self.read.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
         let docs = &self.docs;
-        match skill.run_until(larch, ctx, &input, all, docs, &mut read, &self.stop) {
+        let progress = self.progress.clone();
+        match skill.run_until(
+            larch, ctx, &input, all, docs, &mut read, progress, &self.stop,
+        ) {
             // The folder too, so "which folder did you read?" has an answer (a user's chat named
             // another one).
             Ok(run) => {
@@ -3553,11 +3663,13 @@ mod tests {
         ];
         let answer =
             "They made 27,540 annotations [1]. The late fee is $75 [2], the rent $1,850 [2][2][1].";
-        let (text, cited, unknown) = cite_pages(answer, "What was made?", &pages);
+        let by_line = |file: &Path| file != Path::new("a.pdf");
+        let cite = |answer: &str, asked: &str| cite_pages(answer, asked, &pages, &by_line);
+        let (text, cited, unknown) = cite(answer, "What was made?");
         assert_eq!(
             text,
             "They made 27,540 annotations [a.pdf:43]. The late fee is $75 [b.md:4], the rent \
-             $1,850 [b.md:3][a.pdf:40]."
+             $1,850 [b.md:3][a.pdf:41]."
         );
         assert_eq!(unknown, 0);
         // Each line once, with what it is cited for.
@@ -3576,10 +3688,18 @@ mod tests {
             ]
         );
         assert_eq!(said.len(), 4);
-        let (text, cited, unknown) = cite_pages("It is so [22, 0].", "Is it?", &pages);
+        let (text, cited, unknown) = cite("It is so [22, 0].", "Is it?");
         assert_eq!((text.as_str(), cited.len(), unknown), ("It is so.", 0, 2));
-        let (text, _, _) = cite_pages("火曜日は休みです [3]。", "いつ?", &pages);
+        let (text, _, _) = cite("火曜日は休みです [3]。", "いつ?");
         assert_eq!(text, "火曜日は休みです [c.txt:2]。");
+        // No line says a word of it, as in another language: the lines read, with none as its quote;
+        // in a file with pages, a line of the page, which is how it is shown.
+        let (text, cited, _) = cite("Closed on Tuesdays [3]. The same [1].", "When?");
+        assert_eq!(text, "Closed on Tuesdays [c.txt:1-2]. The same [a.pdf:41].");
+        let said: Vec<_> = (cited.iter())
+            .map(|c| (c.source(), c.quote.as_str()))
+            .collect();
+        assert_eq!(said, [("c.txt:1".into(), ""), ("a.pdf:41".into(), "")]);
     }
 
     /// The lines cited show the facts, not a title or an address that repeats the question: answers
@@ -3675,8 +3795,8 @@ mod tests {
                 "The abstract also mentions a score of 73.9%",
                 &[7],
             ),
-            // No line says a word of it: the first with text.
-            ("docs/gym-membership.txt", aime, "Nothing alike", &[1]),
+            // No line says a word of it.
+            ("docs/gym-membership.txt", aime, "Nothing alike", &[]),
         ];
         for (file, question, claim, want) in cases {
             let got: Vec<usize> = (shown_by(claim, &said(question), &lines(file)).into_iter())
@@ -3727,6 +3847,27 @@ mod tests {
         assert_eq!(got.header, "# a.pdf, page 2");
         assert_eq!((got.first, got.lines.len()), (21, 20));
         assert_eq!(got.lines[0], row(21).trim_end());
+        // A part over a page's end: the page that most of it is on, and all of the part.
+        let over = |from: usize, to: usize| {
+            let (a, b) = (text.find(&row(from)).unwrap(), text.find(&row(to)).unwrap());
+            let mut g = Gathered::default();
+            g.texts.insert("a.pdf".into(), text.clone());
+            g.pages.insert("a.pdf".into(), vec![1, 21, 41]);
+            let chunk = Chunk {
+                file: "a.pdf".into(),
+                line: from as u32,
+                heading: Arc::from([]),
+                start: a,
+                text: text[a..b].into(),
+            };
+            let (a, b) = page_span(&g, &chunk);
+            let first: &[_] = &[(Path::new("a.pdf"), text.find(&row(1)).unwrap(), a)];
+            assert!(!whole_in(first, &chunk) && whole_in(&[(Path::new("a.pdf"), a, b)], &chunk));
+            let got = page(&g, Path::new("a.pdf"), a, b);
+            (got.header, got.first, got.lines.len())
+        };
+        assert_eq!(over(20, 26), ("# a.pdf, pages 1-2".into(), 20, 21));
+        assert_eq!(over(16, 22), ("# a.pdf, pages 1-2".into(), 1, 21));
         // No pages: whole lines each side, up to PAGE_BYTES in all, under the headings open there.
         let text = format!("# Rates\n{}", rows(1..1001));
         let got = read(&text, None, "Row 500 ");

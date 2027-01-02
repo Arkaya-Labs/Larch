@@ -26,7 +26,7 @@ Fixes for 0.1.5, and:
   documents says what Larch could not find in them.
 - A question about documents too long to read whole is answered from the whole pages that match it
   best, read in one go. Several readers used to pull facts out of short parts first, and often missed
-  an answer that was there.
+  an answer that was there. The line under an answer that said two files give different values is gone.
 - Stop ends a turn at once while a linked page still loads. It waited up to 10 seconds for a site that did not answer.
 - A web answer that is not in the first part of its pages is looked for in the rest of them before Larch says
   that the pages do not answer.
@@ -41,7 +41,7 @@ Fixes for 0.1.5, and:
 - Asking not to search holds: "you don't have to look it up" no longer searches.
 - The Dashboard reads its sources once more after this update, as its rules for dates, signs and
   currencies changed. Entries stay until they are read again.
-- The Dashboard counts a payment that its reader gave a due date no line shows. It used to leave the payment out.
+- The Dashboard counts money that came in when its reader gave it a due date that no line shows. It used to leave it out.
 - Edits keep a file's Windows line ends and byte order mark.
 - A file or a first answer of more than about 800 words is written whole. A long file failed with "tool call has a
   malformed tag", and a long answer stopped with "say continue".

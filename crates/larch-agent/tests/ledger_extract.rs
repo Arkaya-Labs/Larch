@@ -1081,6 +1081,23 @@ fn a_payment_with_a_due_date_no_line_gives_is_kept_without_it() {
     assert_eq!(dropped(&paid("billDue").coverage), [(Some(4), why)]);
 }
 
+/// A bill taken for a payment, its due date worked out from "within 14 days", is not money spent.
+#[test]
+fn a_bill_taken_for_a_payment_is_not_counted_as_spent() {
+    let bill = "Brightwave Power\n\
+                Invoice date: November 2, 2026\n\
+                Amount due: $80.00\n\
+                Please pay within 14 days.\n";
+    for kind in ["charge", "subscription"] {
+        let entry = entry(3, kind, "Brightwave Power", "$80.00", "2026-11-02");
+        let script = Script::new(vec![vec![listing(&[due(entry, "2026-11-16")])]]);
+        let out = extract::entries(&script, &[Document::new(file("bill.txt"), bill)]);
+        let why = "the due date 2026-11-16 is not on line 3 or on the due line nearest it";
+        assert_eq!(dropped(&out.coverage), [(Some(3), why)], "{kind}");
+        assert_eq!(out.entries, [], "{kind}");
+    }
+}
+
 #[test]
 fn income_and_a_payee_need_the_words_that_say_so() {
     let text = "Orchardine card statement, November 2026\n\

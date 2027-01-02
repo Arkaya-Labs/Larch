@@ -876,7 +876,7 @@ fn the_best_parts_are_read_in_one_turn_with_their_pages_title_and_day() {
 #[test]
 fn a_number_no_page_shows_is_written_again_once_and_noted_when_it_stays() {
     // A small model gave silver a price none of the pages has, from their best parts (28 Dec 2026).
-    let (_tower, found) = site(&[(TOWER, MD, TOWER_PAGE)]);
+    let (tower, found) = site(&[(TOWER, MD, TOWER_PAGE)]);
     let fake = Fake::uncached(32768);
     let ask = |answers: &[&str]| {
         let tmp = tempfile::tempdir().unwrap();
@@ -900,6 +900,11 @@ fn a_number_no_page_shows_is_written_again_once_and_noted_when_it_stays() {
     let right = "The Harbor Tower is 212 metres tall [1].";
     let wrong = "The Harbor Tower is 215 metres tall [1].";
     let note = "_215 is not in the pages it cites._";
+    // An answer in another language shares no word with its page, which is cited with no line of it.
+    let other = ask(&["Elle est vraiment haute [1]."]);
+    assert!(other.starts_with("Elle est vraiment haute [1]."), "{other}");
+    let source = format!("[1] {}", tower.url(TOWER));
+    assert!(other.ends_with(&source), "{other}");
     let mended = ask(&[wrong, right]);
     assert!(mended.starts_with(right), "{mended}");
     assert!(!mended.contains(note), "{mended}");
@@ -1527,17 +1532,21 @@ fn a_retry_that_is_worse_or_fails_leaves_the_first_answer() {
     let (_tower, found) = site(&[(TOWER, MD, TOWER_PAGE)]);
     let fake = Fake::new(32768);
     let first = "The tower is \"212 metres tall\" [1] and \"painted a bright shade of green\" [1].";
-    fake.say(first);
-    fake.say(
+    // The last has no quote to be wrong, and cites the page only for what it does not show.
+    for worse in [
         "It is \"painted a very bright green\" [1] and \"the tallest tower in all the land\" [1].",
-    );
-    let run = read(&fake, tmp.path(), &found, TOWER_QUESTION);
-    assert_eq!(run.answer, first);
-    assert_eq!(
-        notes(&run.markdown),
-        ["_A quote could not be found on page [1]._"]
-    );
-    assert_eq!(fake.unsaid(), 0);
+        "The pages do not show it [1].",
+    ] {
+        fake.say(first);
+        fake.say(worse);
+        let run = read(&fake, tmp.path(), &found, TOWER_QUESTION);
+        assert_eq!(run.answer, first);
+        assert_eq!(
+            notes(&run.markdown),
+            ["_A quote could not be found on page [1]._"]
+        );
+        assert_eq!(fake.unsaid(), 0);
+    }
     let tmp = tempfile::tempdir().unwrap();
     let fake = Fake::with_template(
         32768,
