@@ -632,6 +632,13 @@ pub fn markdown(question: &str, papers: &[Extracted]) -> String {
         if let Some(e) = &x.error {
             let _ = writeln!(out, "Note: {e}\n");
         }
+        if x.cut {
+            // The pages the model read were cut to fit its context (PR 118 review, finding 7).
+            out.push_str(
+                "Note: the paper is too long for the model's context, so some of its pages were \
+                 left out of the reading. Rows on those pages may be missing.\n\n",
+            );
+        }
         if x.rows.is_empty() {
             out.push_str("No rows.\n\n");
             missing(&mut out, x);
@@ -971,6 +978,17 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// A paper whose pages were cut to fit the context says so under its name (PR 118 review,
+    /// finding 7): its rows on the pages left out may be missing.
+    #[test]
+    fn a_paper_cut_to_fit_says_so() {
+        let mut x = paper(vec![row("5.42", "4.87")], vec![vec![]]);
+        let note = "some of its pages were left out of the reading";
+        assert!(!markdown("q", std::slice::from_ref(&x)).contains(note));
+        x.cut = true;
+        assert!(markdown("q", &[x]).contains(note));
     }
 
     #[test]

@@ -411,6 +411,7 @@ pub enum Receipt {
     /// The value is not a number as printed.
     NotANumber,
     /// The page's text cannot show the value: its fonts may print ± or a minus sign as a digit.
+    /// It passes, flagged soft (`check_row`), so a person checks it.
     CannotCheck,
     /// The quote is on the page and prints the number, but after the other sign: "<0.05" quoted
     /// from "p > 0.05". For a threshold the sign is the result.
@@ -972,6 +973,10 @@ impl Problem {
         !matches!(
             self,
             Problem::SdRatio
+                | Problem::Receipt {
+                    receipt: Receipt::CannotCheck,
+                    ..
+                }
                 | Problem::PMismatch { .. }
                 | Problem::QuoteLoose { .. }
                 | Problem::ReadersDiffer { .. }
@@ -1033,7 +1038,15 @@ pub fn check_row(row: &Row, doc: &Doc, cannot_check: &[bool]) -> Vec<Problem> {
             _ => receipt(c, doc, cannot_check),
         };
         match r {
-            Receipt::Holds | Receipt::CannotCheck => {}
+            Receipt::Holds => {}
+            // Soft: code could not check the value, and a person must (PR 118 review, finding 7:
+            // invented values on such a page passed with no flag and were pooled).
+            Receipt::CannotCheck => loose.push(Problem::Receipt {
+                field,
+                value: c.value.clone(),
+                page: c.page,
+                receipt: r,
+            }),
             Receipt::OnPage => loose.push(Problem::QuoteLoose {
                 field,
                 along: (c.page as usize)
@@ -1661,7 +1674,10 @@ pub fn flag(problem: &Problem) -> String {
                 Receipt::NoSuchPage => "cites a page the paper does not have".to_owned(),
                 Receipt::NotANumber => "is not a number".to_owned(),
                 Receipt::OtherSign => "has the other sign than its quote".to_owned(),
-                Receipt::Holds | Receipt::OnPage | Receipt::CannotCheck => "passed".to_owned(),
+                Receipt::CannotCheck => "could not be checked: the page's text may print ± or a \
+                                         minus sign as a digit, so check it in the paper"
+                    .to_owned(),
+                Receipt::Holds | Receipt::OnPage => "passed".to_owned(),
             };
             format!("{field} {value} (page {page}) {what}")
         }
@@ -2187,10 +2203,19 @@ mod tests {
         let plain = "Values are means of four replicates.\n";
         assert!(failed(p("ns", "means of four", plain)));
         assert!(failed(p("*", "Values are means", plain)));
-        // The PDF's text lost its stars to U+FFFD: a mark not found there cannot be checked.
+        // The PDF's text lost its stars to U+FFFD: a mark not found there cannot be checked, and
+        // is flagged soft for a person to check; it passed with no flag (PR 118 review, finding 7).
         let lost = "Yield -.893\u{fffd}\u{fffd}\n";
-        assert_eq!(p("**", "Yield -.893", lost), vec![]);
-        assert_eq!(p("**", "something else", lost), vec![]);
+        let unchecked = vec![Problem::Receipt {
+            field: "p_value",
+            value: "**".into(),
+            page: 1,
+            receipt: Receipt::CannotCheck,
+        }];
+        assert!(!unchecked[0].sure());
+        assert!(flag(&unchecked[0]).contains("could not be checked"));
+        assert_eq!(p("**", "Yield -.893", lost), unchecked);
+        assert_eq!(p("**", "something else", lost), unchecked);
     }
 
     #[test]

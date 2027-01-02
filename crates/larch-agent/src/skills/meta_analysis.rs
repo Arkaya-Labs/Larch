@@ -154,6 +154,10 @@ struct Reading {
     /// Tokens each turn could think; 0 read the paper with thinking off (`run::thinking_tokens`).
     #[serde(default)]
     thinking: u32,
+    /// Whether its pages were cut to fit the prompt (`Extracted::cut`), so a kept reading still
+    /// says so. False in lines written before it existed.
+    #[serde(default)]
+    cut: bool,
     /// The whole reading as the run judged it (first answer, feedback, checks), for a person;
     /// not read back.
     #[serde(default, skip_deserializing)]
@@ -284,7 +288,8 @@ fn worth_saving(readings: &[Extracted]) -> bool {
 }
 
 /// The newest of `before` for the paper named `name` with contents `sha256` that was read
-/// `readings` times with `fingerprint`; a line without a fingerprint never matches.
+/// `readings` times with `fingerprint`; a line without a fingerprint never matches, and nor does
+/// one with a reading that failed (`failed`).
 fn kept_line<'a>(
     before: &'a [Line],
     (name, sha256): (&str, &str),
@@ -297,7 +302,16 @@ fn kept_line<'a>(
             && l.readings.len() == usize::from(readings)
             && !l.fingerprint.is_empty()
             && l.fingerprint == fingerprint
+            && !l.readings.iter().any(failed)
     })
+}
+
+/// Whether a kept reading failed, so its paper is read again: it has an error other than the
+/// note that a list the token limit cut may lack rows (`run::ROWS_MAY_BE_MISSING`), which the
+/// same reading gives again. A reading lost to an answer that could not be parsed was kept for
+/// good, so a fix of the parser never reached a paper already read (PR 118 review, finding 6).
+fn failed(r: &Reading) -> bool {
+    (r.error.as_deref()).is_some_and(|e| !e.contains(run::ROWS_MAY_BE_MISSING))
 }
 
 impl Review {
@@ -614,6 +628,7 @@ fn reading(x: &Extracted) -> Reading {
         prompt_tokens: x.prompt_tokens,
         generated_tokens: x.generated_tokens,
         thinking: x.thinking,
+        cut: x.cut,
         extracted: serde_json::to_value(x).ok(),
     }
 }
@@ -632,7 +647,7 @@ fn reading_of(paper: &Paper, r: &Reading) -> Extracted {
     let problems = r.rows.iter().map(|row| run::checks(paper, row)).collect();
     Extracted {
         paper: paper.doc.name.clone(),
-        cut: false,
+        cut: r.cut,
         first: Ok(r.rows.clone()),
         first_problems: Vec::new(),
         feedback: None,
@@ -1119,6 +1134,7 @@ mod tests {
                     prompt_tokens: 1,
                     generated_tokens: 2,
                     thinking: 0,
+                    cut: false,
                     extracted: Some(json!({"anything": true})),
                 }],
                 seconds: 3.0,
@@ -1136,6 +1152,13 @@ mod tests {
         let kept = earlier(&audit, "yield");
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].readings[0].error.as_deref(), Some("no rows"));
+        // A kept reading says whether its pages were cut; a line from before that says not.
+        assert!(!kept[0].readings[0].cut);
+        let cut: Reading = serde_json::from_value(json!({
+            "rows": [], "error": null, "prompt_tokens": 1, "generated_tokens": 2, "cut": true
+        }))
+        .unwrap();
+        assert!(cut.cut);
         assert!(earlier(&dir.path().join("none.jsonl"), "yield").is_empty());
     }
 
@@ -1171,6 +1194,7 @@ mod tests {
                 prompt_tokens: 1,
                 generated_tokens: 2,
                 thinking: 0,
+                cut: false,
                 extracted: None,
             }],
             seconds: 3.0,
@@ -1214,6 +1238,16 @@ mod tests {
             fingerprint(&[("a", "xb=".into()), ("c", String::new())], &[]),
             fingerprint(&[("a", "x".into()), ("b=c", String::new())], &[])
         );
+        // A reading that failed is read again; one whose list may lack rows is kept.
+        let mut broken = line(&fp);
+        broken.readings[0].error = Some("the answer could not be read: expected a list".into());
+        assert!(kept_line(&[broken], paper, 1, &fp).is_none());
+        let mut short = line(&fp);
+        short.readings[0].error = Some(format!(
+            "{}: the list was cut off at the token limit",
+            run::ROWS_MAY_BE_MISSING
+        ));
+        assert!(kept_line(&[short], paper, 1, &fp).is_some());
         // Another file, another count of readings, or a line from before fingerprints: read again.
         assert!(kept_line(&before, ("a.pdf", "abd"), 1, &fp).is_none());
         assert!(kept_line(&before, paper, 2, &fp).is_none());

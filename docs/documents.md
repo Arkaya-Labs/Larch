@@ -107,7 +107,8 @@ runs). Values printed only in a bar or point chart are read from the chart, flag
 reader is installed in Larch's data folder as `charts/` (`LARCH_CHARTS=0` turns it off).
 
 For each comparison of a treatment with its control, the model gives the means, spreads and counts,
-each with its page and a quote. Code then checks every value against the page, the spread's name
+each with its page and a quote. Code then checks every value against the page (a value on a page
+whose text cannot show it, as when its fonts print ± as a digit, is flagged for you to check), the spread's name
 against the paper's words, the counts, and the p value that the numbers give against the printed
 one. A value that is not on its page or not in its quote goes back to the model once, with what
 failed. Larch reads each paper two times, first with thinking off and then with thinking on, and
@@ -135,7 +136,9 @@ The run writes its files to `meta-analysis/<folder>-<id>/` in your data director
 
 A run takes minutes per paper, and on a 16 GB Mac it can take hours. Each paper is saved when it is
 done. If you stop the run, ask the same question again in a chat with the same folder, and the run
-continues from the next paper. The model never starts a meta-analysis by itself: only the
+continues from the next paper. A paper whose reading failed, or that another model, build or set of
+rules read, is read again. When a paper is too long for the model's context, the report says that
+pages were left out. The model never starts a meta-analysis by itself: only the
 `/meta-analysis` command starts one. The run reads the page text, not the table reader above.
 
 ### How accurate it is
