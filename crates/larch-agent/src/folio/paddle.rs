@@ -112,7 +112,8 @@ pub fn pages(
         .env("HF_HUB_OFFLINE", "1")
         .env("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True");
     if let Some(script) = &program.1 {
-        cmd.arg(script);
+        // Isolated from the user's Python settings, and writing nothing into the installed folder.
+        cmd.args(["-I", "-B"]).arg(script);
     }
     cmd.arg(pdf).arg(out.path());
     cmd.args(missing.iter().map(|p| p.to_string()));

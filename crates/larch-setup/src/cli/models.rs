@@ -273,7 +273,7 @@ fn unknown(dir: &Path, known: &BTreeSet<PathBuf>, out: &mut Vec<PathBuf>) -> Res
 /// named in the plan and deleted only on a yes, so they are unrecognized here. Nor `unsaved`: the
 /// user's own edits, which are nowhere else. The full text of the statements the dashboard read is a
 /// cache, as `agent`'s is.
-const TREES: [&str; 25] = [
+const TREES: [&str; 29] = [
     // The Hugging Face sign-in token.
     "hf-token.json",
     "chat",
@@ -304,6 +304,11 @@ const TREES: [&str; 25] = [
     tables::STAGING,
     "docling.before-setup",
     "indra.before-setup",
+    // The scan reader setup installs (scans.rs), what it is put together in, and one it kept.
+    scans::READER,
+    scans::STAGING,
+    scans::KEPT,
+    scans::INPUTS,
 ];
 /// Every recorded model file: the index's and the receipt's.
 fn recorded(roots: &Roots, receipt: Option<&Receipt>) -> Result<BTreeSet<PathBuf>> {

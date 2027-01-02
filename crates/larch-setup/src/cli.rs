@@ -2,6 +2,7 @@
 pub(crate) mod files;
 mod models;
 mod running;
+mod scans;
 mod tables;
 mod window;
 use crate::{
@@ -107,6 +108,12 @@ enum Command {
         #[command(subcommand)]
         command: TablesCommand,
     },
+    /// PaddleOCR-VL, the reader of scanned pages for /meta-analysis: an optional download on
+    /// Apple silicon Macs.
+    Scans {
+        #[command(subcommand)]
+        command: ScansCommand,
+    },
 }
 #[derive(Subcommand)]
 enum ModelCommand {
@@ -116,6 +123,11 @@ enum ModelCommand {
 #[derive(Subcommand)]
 enum TablesCommand {
     /// Install the saved release's table readers in the data directory, or check the ones there.
+    Get,
+}
+#[derive(Subcommand)]
+enum ScansCommand {
+    /// Download PaddleOCR-VL into the data directory, each file checked against its pin.
     Get,
 }
 /// One line for the installer window under --json, whose stdout carries nothing else.
@@ -1035,6 +1047,9 @@ pub fn run() -> Result<()> {
         Command::Tables {
             command: TablesCommand::Get,
         } => tables::command(&roots, &root, &args),
+        Command::Scans {
+            command: ScansCommand::Get,
+        } => scans::command(&roots, &root, &args),
         Command::Window { channel } => window::open(&args, channel, &roots),
         Command::Install { flavour, .. } => mutate(
             &args,

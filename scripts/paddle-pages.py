@@ -88,7 +88,12 @@ def start_server():
     import socket, subprocess, time, urllib.request
 
     here = os.path.dirname(os.path.abspath(__file__))
-    binary = os.path.join(here, "llama-server")
+    # scripts/install-scan-reader.sh puts llama.cpp's build in llama/; by hand it may sit here.
+    binary = next(
+        (b for b in (os.path.join(here, "llama", "llama-server"), os.path.join(here, "llama-server"))
+         if os.path.isfile(b)),
+        os.path.join(here, "llama-server"),
+    )
     model = os.path.join(here, "gguf", "PaddleOCR-VL-1.8-GGUF.gguf")
     mmproj = os.path.join(here, "gguf", "PaddleOCR-VL-1.8-GGUF-mmproj.gguf")
     if not all(os.path.isfile(f) for f in (binary, model, mmproj)):
@@ -118,6 +123,11 @@ def start_server():
 
 def main():
     pdf, out, pages = sys.argv[1], sys.argv[2], [int(p) for p in sys.argv[3:]]
+    # The layout model scripts/install-scan-reader.sh installed beside this script, in place of
+    # PaddleX's own folder in the home directory.
+    models = os.path.join(os.path.dirname(os.path.abspath(__file__)), "paddlex")
+    if os.path.isdir(models):
+        os.environ.setdefault("PADDLE_PDX_CACHE_HOME", models)
     import paddleocr, pypdfium2
     from paddleocr import PaddleOCRVL
 
