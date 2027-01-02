@@ -54,6 +54,24 @@ pub fn program(data_dir: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
     (python.is_file() && script.is_file()).then_some((python, Some(script)))
 }
 
+thread_local! {
+    /// Whether `pages` on this thread reads only the cache (`later`).
+    static LATER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What `pages` answers inside `later` for pages it has not read yet, in place of a run.
+pub const NOT_YET: &str = "PaddleOCR-VL had not read them yet";
+
+/// `f`, with `pages` on this thread reading only the cache: pages not read before are the error
+/// `NOT_YET`, so a caller finds the papers the reader must run on, and runs it once the model has
+/// let go of its memory (`larch::Larch::set_aside`).
+pub fn later<T>(f: impl FnOnce() -> T) -> T {
+    let before = LATER.replace(true);
+    let out = f();
+    LATER.set(before);
+    out
+}
+
 /// Pages `pages` (from 0) of `pdf`, whose bytes hash to `sha256`, as PaddleOCR-VL reads them: each
 /// from `<data_dir>/agent/extract/` when it was read before, the rest in one run, then kept there.
 /// `stop` ends the run. A page the reader gives nothing for is not in the map.
@@ -78,6 +96,9 @@ pub fn pages(
     }
     if missing.is_empty() {
         return Ok(found);
+    }
+    if LATER.get() {
+        return Err(NOT_YET.into());
     }
     let (dir, _) = docling::cache_file(data_dir, sha256, CACHE, "")?;
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -157,5 +178,25 @@ mod tests {
             &AtomicBool::new(false),
         );
         assert!(got.is_err());
+    }
+
+    /// Inside `later` a page not read yet is `NOT_YET`, never a run: the program here would fail
+    /// if it ran. Outside, the same call runs it.
+    #[test]
+    fn later_reads_only_the_cache() {
+        let data = tempfile::tempdir().unwrap();
+        let program = (PathBuf::from("/nonexistent/paddle"), None);
+        let ask = || {
+            pages(
+                &program,
+                Path::new("x.pdf"),
+                &"ef".repeat(32),
+                &[0],
+                data.path(),
+                &AtomicBool::new(false),
+            )
+        };
+        assert_eq!(later(ask).unwrap_err(), NOT_YET);
+        assert_ne!(ask().unwrap_err(), NOT_YET);
     }
 }
