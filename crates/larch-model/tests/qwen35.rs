@@ -1429,23 +1429,23 @@ fn qwen4_refuses_a_budget_of_part_blocks() {
     }
 }
 
-/// Qwen 4 on GPU 0, with none, one and all of its layers' experts on the CPU, gives the CPU
-/// reference's logits within f16 rounding, over a prompt in two chunks and the steps after it.
+/// The Gated DeltaNet models on GPU 0, an MoE with none, one and all of its layers' experts on the
+/// CPU, give the CPU reference's logits within 2e-3 of the largest, and its top token wherever that
+/// leads by more than twice the difference, over a prompt in two chunks and the steps after it.
 /// Without a GPU it checks nothing and says so.
 #[test]
-fn qwen4_on_a_gpu_matches_the_cpu() {
+fn hybrids_on_a_gpu_match_the_cpu() {
     let Ok(gpu) = Device::open(0) else {
-        return println!("no GPU: Qwen 4 on one NOT RUN");
+        return println!("no GPU: the hybrids on one NOT RUN");
     };
-    let path = std::env::temp_dir().join(format!("larch-q4-gpu-{}.gguf", std::process::id()));
-    std::fs::write(&path, tiny::qwen4(7, 8)).unwrap();
+    let cpu = Device::open(CPU).unwrap();
     let toks = tokens(24, 3);
-    let run = |dev: &Device, cpu_expert_layers: u32| {
+    let run = |path: &Path, dev: &Device, cpu_expert_layers: u32| {
         let place = Placement {
             cpu_expert_layers,
             stream_rows: 0,
         };
-        let mut run = Run::placed(&path, dev, 1, place);
+        let mut run = Run::placed(path, dev, 1, place);
         let mut out = run.step(&[Part::prefill(0, 0, &toks[..10])]);
         out.extend(run.step(&[Part::prefill(0, 10, &toks[10..16])]));
         for (i, &tok) in toks.iter().enumerate().skip(16) {
@@ -1453,29 +1453,36 @@ fn qwen4_on_a_gpu_matches_the_cpu() {
         }
         out
     };
-    let want = run(&Device::open(CPU).unwrap(), 0);
-    let top = want.iter().flatten().fold(0f32, |m, x| m.max(x.abs()));
-    assert!(top > 0.0);
-    for layers in [0, 1, tiny::LAYERS] {
-        let got = run(&gpu, layers);
-        assert_eq!(got.len(), want.len());
-        let off = (got.iter().flatten().zip(want.iter().flatten())).fold(0f32, |m, (a, b)| {
-            if a.is_nan() {
-                f32::INFINITY
-            } else {
-                m.max((a - b).abs())
+    let best = |row: &[f32]| (0..row.len()).fold(0, |b, i| if row[i] > row[b] { i } else { b });
+    for (arch, splits) in [
+        (Arch::Qwen35, &[0][..]),
+        (Arch::Qwen35Moe, &[0, 1, tiny::LAYERS]),
+        (Arch::Qwen4, &[0, 1, tiny::LAYERS]),
+    ] {
+        let path = model_file(arch, &format!("gpu-{arch:?}"));
+        let want = run(&path, &cpu, 0);
+        let top = want.iter().flatten().fold(0f32, |m, x| m.max(x.abs()));
+        assert!(top > 0.0);
+        for &layers in splits {
+            let got = run(&path, &gpu, layers);
+            let what = format!("{arch:?}, {layers} host layers");
+            assert_eq!(got.len(), want.len(), "{what}");
+            assert!(got.iter().flatten().all(|x| x.is_finite()), "{what}");
+            let off = (got.iter().flatten().zip(want.iter().flatten()))
+                .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            println!("{what}: off by {:e} of the largest logit", off / top);
+            assert!(off <= 2e-3 * top, "{what}: {off} against {top}");
+            for (row, (w, g)) in want.iter().zip(&got).enumerate() {
+                let b = best(w);
+                let second = (w.iter().enumerate().filter(|&(i, _)| i != b))
+                    .fold(f32::MIN, |m, (_, &x)| m.max(x));
+                if w[b] - second > 2.0 * off {
+                    assert_eq!(best(g), b, "{what}: row {row}'s top token");
+                }
             }
-        });
-        println!(
-            "{layers} host layers: off by {:e} of the largest logit",
-            off / top
-        );
-        assert!(
-            off <= 5e-3 * top,
-            "{layers} host layers: {off} against {top}"
-        );
+        }
+        std::fs::remove_file(&path).unwrap();
     }
-    std::fs::remove_file(&path).unwrap();
 }
 
 /// Qwen 4's history pages on the SSD give the logits the same steps give with every page in the

@@ -34,7 +34,7 @@ larch-setup model get Qwen_Qwen3.5-9B-Q4_K_M.gguf
 ```
 
 With less memory, get `Qwen_Qwen3.5-2B-Q4_K_M.gguf` (1.4 GB) instead and use its name in the steps below. On an AMD GPU, get
-`Qwen_Qwen3-1.7B-Q4_K_M.gguf` (1.3 GB), because Qwen 3.5 doesn't run there yet.
+`Qwen_Qwen3-1.7B-Q4_K_M.gguf` (1.3 GB), because Qwen 3.5 is little tested there.
 
 Larch checks the file's hash after the download and saves it in the `models` folder of your data
 directory, here `~/.local/share/larch/models/`. [Models](models.md#where-to-get-models) shows how to use a file you already

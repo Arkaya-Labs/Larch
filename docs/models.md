@@ -16,7 +16,7 @@ covers which ones load, where to get them and their licences.
 | `qwen4exp` | Qwen 4, for example Qwen4 35B-A3B |
 | `inkling2_loop` | Inkling 2 Mini, on a Mac (Metal) or the CPU; not on NVIDIA or AMD GPUs yet |
 
-On AMD GPUs only the first four rows run.
+On AMD GPUs every row but the last runs; `qwen35`, `qwen35moe` and `qwen4exp` are new there and little tested.
 
 Any other architecture is refused when the file loads, with a message naming it. Gemma, Phi,
 DeepSeek and gpt-oss are not supported yet. If you'd like one added,
