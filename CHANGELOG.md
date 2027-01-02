@@ -12,7 +12,9 @@ Fixes for 0.1.5, and:
   `/meta-analysis <question>` reads each paper two times, with thinking off and on, and writes a
   report with the pooled effect, a CSV and an audit. Every value has its page and a quote, code
   checks it against the paper, and values that fail a check or differ between the two readings are
-  flagged.
+  flagged. Each outcome is pooled on its own, rows with a sure problem are left out of the pool, and
+  a control shared by several rows has its count split among them. The report and the chat's
+  answer say that the result is a draft to check; the docs give the measured miss and error rates.
   See [Ask about your documents](docs/documents.md#data-for-a-meta-analysis).
 - PDF symbol fonts (on by default; `LARCH_PDF_SYMBOLS=0` turns it off): a paper set in the symbol fonts many journals
   used until about 2019 reads "±", "−", "<" and "×" where every reader gave "6", "2", "," and "|",

@@ -507,8 +507,24 @@ fn outcome_pool<'a>(
     }
 }
 
-/// The report for `question` over `papers`, in Markdown.
-pub fn markdown(question: &str, papers: &[Extracted]) -> String {
+/// What the report and the chat's answer say first, after the counts: what the output is and
+/// how far to trust it. On papers it had not seen, Larch missed about a fifth of the values, and
+/// in medical trials 15 of the 81 values it gave with no flag were wrong (docs/documents.md, "How
+/// accurate it is"). The output is a checked draft, and the reader must be told so (PR 118
+/// review, finding 4).
+pub const DRAFT: &str = "This is a draft for a person to check, not a finished analysis. Values \
+    can be missing, and a value with no flag can still be wrong: check every value against its \
+    paper before you use it.";
+
+/// `question` on one line, as the report's title and the chat's answer give it: a question of
+/// several lines made the title several lines, and the chat's answer lost its counts.
+fn one_line(question: &str) -> String {
+    question.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The papers and rows of `papers`, and how many rows have a sure problem or a value worth a
+/// look.
+fn counts(papers: &[Extracted]) -> String {
     let rows: usize = papers.iter().map(|x| x.rows.len()).sum();
     let flagged: usize = (papers.iter())
         .flat_map(|x| &x.problems)
@@ -518,19 +534,70 @@ pub fn markdown(question: &str, papers: &[Extracted]) -> String {
         .flat_map(|x| &x.problems)
         .filter(|p| p.iter().any(Problem::sure))
         .count();
-    let maybe = flagged - must;
-    let mut out = format!("# Meta-analysis: {}\n\n", question.trim());
-    let _ = writeln!(
-        out,
+    format!(
         "{}, {rows} rows: {must} with a sure problem to fix before use (Check \"must\"), \
-         {maybe} more with a value worth a look (Check \"maybe\"), and {ready} with none. The \
-         model copied each value from its paper with a page and a quote; code did every \
-         conversion and the pooling.\n",
-        match papers.len() {
-            1 => "1 paper".to_owned(),
-            n => format!("{n} papers"),
-        },
+         {maybe} more with a value worth a look (Check \"maybe\"), and {ready} with none.",
+        papers_text(papers.len()),
+        maybe = flagged - must,
         ready = rows - flagged,
+    )
+}
+
+/// The chat's answer to a run over `papers` for `question`, from its values: the title on one
+/// line, the counts, [`DRAFT`], and each outcome's pooled ratio with its intervals.
+pub fn summary(question: &str, papers: &[Extracted]) -> String {
+    let mut out = format!(
+        "Meta-analysis: {}\n\n{}\n\n{DRAFT}",
+        one_line(question),
+        counts(papers)
+    );
+    let outcomes = by_outcome(papers);
+    if outcomes.is_empty() {
+        out.push_str("\n\nNot pooled: no row gives an effect code can pool.");
+    }
+    for (name, rows) in &outcomes {
+        let what = match outcomes.len() {
+            1 => "Pooled ratio".to_owned(),
+            _ => format!("{name}: pooled ratio"),
+        };
+        let left = rows.iter().filter(|p| p.sure).count();
+        match pool(&checked(rows)) {
+            Ok(p) => {
+                let ratio = |v: f64| v.exp();
+                out.push_str(&format!(
+                    "\n\n{what} {:.3} (95% CI {:.3} to {:.3}), from {} rows of {}",
+                    ratio(p.fit.estimate),
+                    ratio(p.fit.ci_lower),
+                    ratio(p.fit.ci_upper),
+                    p.fit.k,
+                    papers_text(p.papers)
+                ));
+                match p.by_paper {
+                    Some(c) => out.push_str(&format!(
+                        "; clustered by paper {:.3} to {:.3}",
+                        ratio(c.ci_lower),
+                        ratio(c.ci_upper)
+                    )),
+                    None => out.push_str("; one paper, so no interval clustered by paper"),
+                }
+                if left > 0 {
+                    out.push_str(&format!("; {left} more with a sure problem left out"));
+                }
+                out.push('.');
+            }
+            Err(why) => out.push_str(&format!("\n\n{what}: not pooled: {why}.")),
+        }
+    }
+    out
+}
+
+/// The report for `question` over `papers`, in Markdown.
+pub fn markdown(question: &str, papers: &[Extracted]) -> String {
+    let mut out = format!(
+        "# Meta-analysis: {}\n\n{} The model copied each value from its paper with a page \
+         and a quote; code did every conversion and the pooling.\n\n{DRAFT}\n\n",
+        one_line(question),
+        counts(papers)
     );
     let outcomes = by_outcome(papers);
     // Each row's cell: why it is not pooled, or how many comparisons share its control.
@@ -706,8 +773,9 @@ mod tests {
             "{}",
             p.estimate.exp()
         );
-        let md = markdown("Biostimulant vs untreated: yield", &[x]);
-        assert!(md.starts_with("# Meta-analysis: Biostimulant vs untreated: yield"));
+        let md = markdown("Biostimulant vs untreated:\n yield", &[x]);
+        assert!(md.starts_with("# Meta-analysis: Biostimulant vs untreated: yield\n\n"));
+        assert!(md.contains(DRAFT), "{md}");
         assert!(
             md.contains("3 rows: 0 with a sure problem to fix before use (Check \"must\"), 1 more with a value worth a look (Check \"maybe\"), and 2 with none."),
             "{md}"

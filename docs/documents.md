@@ -88,9 +88,10 @@ Larch runs both offline and never downloads their models.
 
 ## Data for a meta-analysis
 
-Larch can pull the numbers for a meta-analysis out of a folder of trial papers. Attach the folder of
-papers (`.pdf`, `.txt` or `.md` files) to a chat, then write `/meta-analysis` and the review's
-question, for example:
+Larch can pull the numbers for a meta-analysis out of a folder of trial papers. The result is a
+draft for you to check, not a finished analysis: see [How accurate it is](#how-accurate-it-is).
+Attach the folder of papers (`.pdf`, `.txt` or `.md` files) to a chat, or attach the papers one by
+one, then write `/meta-analysis` and the review's question, for example:
 
 ```text
 /meta-analysis biostimulant vs untreated control: harvested yield
@@ -112,10 +113,22 @@ one. A value that is not on its page or not in its quote goes back to the model 
 failed. Larch reads each paper two times, first with thinking off and then with thinking on, and
 it flags each value where the two readings differ. What still fails is flagged, never changed.
 
+Larch reads the papers in the folder itself. It does not read the files in its subfolders.
+
+Code pools the rows as follows:
+
+- Each outcome is pooled on its own, as a log response ratio with random effects. A response ratio
+  suits outcomes measured on a ratio scale with positive means, such as yields and masses.
+- A row with a sure problem (Check "must") is left out of the pool. A second line gives the pool
+  with those rows in.
+- When several rows of one paper compare treatments with one control, the control's count is split
+  among them (Cochrane Handbook 23.3.4), so the control is not counted once for each row.
+- Rows of one paper are not independent, so the report also gives an interval clustered by paper.
+
 The run writes its files to `meta-analysis/<folder>-<id>/` in your data directory:
 
-- `report.md`: the pooled effect (log response ratio, random effects), each paper's rows with their
-  pages, and the values to check with their quotes.
+- `report.md`: the pooled effect of each outcome, each paper's rows with their pages, and the values
+  to check with their quotes.
 - `rows.csv`: one row per comparison, with its flags and receipts.
 - `audit.jsonl`: each paper's two readings, the checks, its seconds and tokens, and the time it was done.
 - `runs.jsonl`: the model, quantization, context and device of each run.
@@ -124,6 +137,21 @@ A run takes minutes per paper, and on a 16 GB Mac it can take hours. Each paper 
 done. If you stop the run, ask the same question again in a chat with the same folder, and the run
 continues from the next paper. The model never starts a meta-analysis by itself: only the
 `/meta-analysis` command starts one. The run reads the page text, not the table reader above.
+
+### How accurate it is
+
+Check every value against its paper before you use it. Larch misses values, and some values that
+have no flag are wrong. In our own tests on papers that Larch had not seen before (31 Dec 2026,
+Qwen 4 35B on a Mac, two readings), the results were:
+
+- 17 crop papers, 399 values: 296 were right (74%) and 74 were missed. Of the 184 values with no
+  flag, 1 was wrong.
+- 12 medical trials, 326 values: 172 were right (53%) and 80 were missed. Of the 81 values with no
+  flag, 15 were wrong (19%).
+
+These are small tests that we scored ourselves, so use them only as a rough guide. A value that
+Larch did not find is a blank in `rows.csv`, and the report lists the places in each paper where
+values may be missing.
 
 ## Limits
 

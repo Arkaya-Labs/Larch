@@ -177,6 +177,8 @@ pub struct Outcome {
     pub short: Vec<String>,
     /// The report, as report.md has it.
     pub markdown: String,
+    /// The chat's answer's first lines, from the run's values (`report::summary`).
+    pub head: String,
 }
 
 /// The review's rules file the chat writes into the papers folder (`ask`), which a scientist may
@@ -599,6 +601,7 @@ impl Review {
             stopped,
             short,
             markdown,
+            head: report::summary(question, &done),
         })
     }
 }
@@ -783,14 +786,10 @@ fn short(done: &[Extracted]) -> Vec<String> {
 
 /// The chat's result for a run: its head lines and the files it wrote.
 fn summary(o: &Outcome) -> String {
-    // The report's first lines say the papers, rows, the pooled effect and its interval clustered
-    // by paper (report::markdown).
-    let head: Vec<&str> = (o.markdown.lines())
-        .filter(|l| !l.trim().is_empty())
-        .take_while(|l| !l.starts_with("## "))
-        .take(4)
-        .collect();
-    let mut out = head.join("\n\n");
+    // The papers, rows, that it is a draft, and each outcome's pooled effect with its interval
+    // clustered by paper, from the run's values: the report's first lines lost them when the
+    // question had several lines (PR 118 review, finding 13).
+    let mut out = o.head.clone();
     if o.resumed > 0 {
         out.push_str(&format!(
             "\n\n{} of the {} papers were read by an earlier run for this question.",
@@ -1301,11 +1300,12 @@ mod tests {
             skipped: vec![("bad.pdf".into(), "no text".into())],
             stopped: true,
             short: vec!["long.pdf".into()],
-            markdown: "# Meta-analysis: q\n\n3 papers, 9 rows.\n\nPooled log response ratio ...\n\n## a.pdf\n".into(),
+            markdown: "# Meta-analysis: q\n\n## a.pdf\n".into(),
+            head: "Meta-analysis: q\n\n3 papers, 9 rows.".into(),
         };
         let s = summary(&o);
         assert!(
-            s.starts_with("# Meta-analysis: q\n\n3 papers, 9 rows.\n\nPooled"),
+            s.starts_with("Meta-analysis: q\n\n3 papers, 9 rows."),
             "{s}"
         );
         assert!(!s.contains("## a.pdf"), "{s}");
@@ -1351,13 +1351,26 @@ mod tests {
             missing: Vec::new(),
             engine_failed: false,
         };
+        // A question of three lines is one line, and the counts, the draft line and the pooled
+        // ratio still come (PR 118 review, finding 13: the answer was the question and the files).
+        let question = "biostimulant vs untreated control:\nharvested yield\nat the last harvest";
         let real = summary(&Outcome {
-            markdown: report::markdown("q", std::slice::from_ref(&x)),
+            head: report::summary(question, std::slice::from_ref(&x)),
             ..o
         });
-        assert!(real.contains("1 paper, 2 rows"), "{real}");
-        assert!(real.contains("Pooled log response ratio"), "{real}");
-        assert!(real.contains("no interval clustered by paper"), "{real}");
+        assert!(
+            real.starts_with(
+                "Meta-analysis: biostimulant vs untreated control: harvested yield at the last \
+                 harvest\n\n1 paper, 2 rows"
+            ),
+            "{real}"
+        );
+        assert!(real.contains(report::DRAFT), "{real}");
+        assert!(real.contains("Pooled ratio 1.1"), "{real}");
+        assert!(
+            real.contains("one paper, so no interval clustered by paper"),
+            "{real}"
+        );
         assert!(!real.contains("## a.pdf"), "{real}");
         // A paper whose list the token limit cut, as the run judges it: its report section has the
         // note, and the chat's answer names it; a paper with no such note is not named.
@@ -1382,6 +1395,7 @@ mod tests {
             skipped: Vec::new(),
             stopped: false,
             short: short(&done),
+            head: report::summary("q", &done),
             markdown,
         });
         assert!(
