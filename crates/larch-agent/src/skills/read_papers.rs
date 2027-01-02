@@ -760,7 +760,9 @@ pub fn unmapped_fonts(bytes: &[u8]) -> Result<Vec<Vec<String>>, String> {
                     suspect.insert(base);
                 }
             }
-            let mut current: Option<String> = None;
+            // The font is part of the graphics state, so `Q` brings back the one `q` saved.
+            let (mut current, mut saved): (Option<String>, Vec<Option<String>>) =
+                (None, Vec::new());
             let ops = doc
                 .get_and_decode_page_content(id)
                 .map(|c| c.operations)
@@ -770,6 +772,14 @@ pub fn unmapped_fonts(bytes: &[u8]) -> Result<Vec<Vec<String>>, String> {
                     "Tf" => {
                         current = (op.operands.first().and_then(|o| o.as_name().ok()))
                             .and_then(|k| key.get(k).cloned());
+                        Vec::new()
+                    }
+                    "q" => {
+                        saved.push(current.clone());
+                        Vec::new()
+                    }
+                    "Q" => {
+                        current = saved.pop().unwrap_or(current);
                         Vec::new()
                     }
                     "Tj" | "'" => op.operands.iter().filter_map(|o| o.as_str().ok()).collect(),
@@ -2516,7 +2526,7 @@ mod tests {
         };
         let pdf = pdf_of(&[
             "<< /Type /Catalog /Pages 2 0 R >>".into(),
-            "<< /Type /Pages /Kids [6 0 R 7 0 R 8 0 R] /Count 3 >>".into(),
+            "<< /Type /Pages /Kids [6 0 R 7 0 R 8 0 R 12 0 R] /Count 4 >>".into(),
             "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
             // Draws "±" at the code of "6", as a PLoS table of 2014 does.
             "<< /Type /Font /Subtype /Type1 /BaseFont /PMHEAB+AdvP3D3256 /Encoding /WinAnsiEncoding >>".into(),
@@ -2527,6 +2537,9 @@ mod tests {
             stream("BT /F1 9 Tf 72 720 Td (8.91) Tj /F2 9 Tf (6) Tj /F1 9 Tf (1.19) Tj ET"),
             stream("BT /F1 9 Tf 72 720 Td (Yield rose by 6 2 percent in 2019, on all plots.) Tj ET"),
             stream("BT /F1 9 Tf 72 720 Td (82.20) Tj /F3 9 Tf (6 \\(xy\\) <=>) Tj ET"),
+            // After `Q` the words are Helvetica's again, not the symbol font's set inside `q`.
+            page(13),
+            stream("BT /F1 9 Tf 72 700 Td (4.21) Tj ET q BT /F2 9 Tf 100 700 Td (6) Tj ET Q BT 130 700 Td (Yield rose on all plots) Tj ET"),
         ]);
         let pages = unmapped_fonts(&pdf).unwrap();
         assert_eq!(
@@ -2534,7 +2547,8 @@ mod tests {
             [
                 vec!["AdvP3D3256".to_owned()],
                 vec![],
-                vec!["AdvPi2".to_owned()]
+                vec!["AdvPi2".to_owned()],
+                vec!["AdvP3D3256".to_owned()]
             ]
         );
         // All of the readers here read it as the digit.

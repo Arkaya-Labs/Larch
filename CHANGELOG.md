@@ -29,8 +29,8 @@ Fixes for 0.1.5, and:
   right now; one that Larch read before does once its file changes.
 - Larch's own PDF table reader reads each table on a page apart from the running text, caption and
   notes around it, so its cells land in their rows and columns. On open-access crop and plant
-  science papers with poppler installed, 25% to 34% of table cells are now in the right row and
-  column, up from 3% to 9%; on a Mac without poppler, 16% to 19%.
+  science papers with poppler installed, 38% to 39% of table cells are now in the right row and
+  column, up from 3% to 9%.
 - Two attached files of the same name show with their folders, so an answer says which one it used.
 - "I start a new job on 5 January", told in December, is remembered for next January, not the one that is long past.
 - A scanned PDF too long to read whole is answered from the text read from its pages. It used to be
