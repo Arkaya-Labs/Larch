@@ -111,11 +111,13 @@ Fixes for 0.1.5, and:
 
 ### Install
 - On a Mac with Apple silicon, setup offers the PDF table readers, Docling and the tiny models of
-  Indra OCR, as an optional download (about 1 GB): a box in the installer, a question in
-  `larch-setup`, or `larch-setup tables get`. They come from the signed release with their own
-  Python, so a Mac with only the app needs nothing else, and setup checks each file against the
-  release. The release builds them from hash-pinned packages and models and stops on a license it
-  does not allow.
+  Indra OCR (which Larch does not use yet), as an optional download (about 1 GB, 2.5 GB on disk):
+  a box in the installer, a question in `larch-setup`, or `larch-setup tables get`. They come from
+  the signed release with their own Python, so a Mac with only the app needs nothing else, and
+  setup checks the free space before it downloads and each file against the release. Readers it
+  did not install stay, under another name. The release builds them from hash-pinned packages and
+  models, stops on a license it does not allow, and attaches the source of the LGPL and GPL
+  libraries some of those packages bundle.
 
 ### Engine
 - Faster answers on Apple silicon with several chats at once. See [Performance](docs/performance.md).

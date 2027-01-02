@@ -34,6 +34,8 @@ ARCHIVE = re.compile(r"^(cli|app|setup|tables|cuda|rocm-gfx[0-9]+)-(" + "|".join
 # installs; Wayland, Vulkan and fontconfig are loaded at run time, not linked).
 # The PDF table readers' pins: Python, hash-locked packages, model files and the license gate (readers.toml).
 TABLES = ROOT / "crates/larch-setup/release/tables"
+# The targets whose release ships the table readers, as release.yml's version job decides.
+TABLE_TARGETS = ("aarch64-apple-darwin",)
 # The SPDX identifiers of the license classifiers the readers' packages state instead of an expression.
 CLASSIFIERS = {"MIT License":"MIT", "BSD License":"BSD-3-Clause", "Apache Software License":"Apache-2.0", "Mozilla Public License 2.0 (MPL 2.0)":"MPL-2.0", "Python Software Foundation License":"PSF-2.0", "ISC License (ISCL)":"ISC"}
 SYSTEM_LIBS = re.compile(r"(?:lib(?:c|m|pthread|dl|rt|gcc_s|stdc\+\+|cuda|drm|drm_amdgpu|numa|tinfo|z|elf|atomic|xcb|xcb-xkb|xkbcommon|xkbcommon-x11|Xau|Xdmcp|bsd|md)\.so(?:\.[0-9]+)*|ld-linux-x86-64\.so\.2)")
@@ -765,21 +767,45 @@ def pinned(url, digest, cache):
     return path
 
 
-def declared(meta, reviewed):
-    """A package's license as an SPDX expression: its reviewed entry, else what its metadata states."""
+# What an installed wheel holds that its metadata does not describe, by its RECORD's paths: native libraries
+# it bundles (delocate's .dylibs, auditwheel's <name>.libs, any .dylib or versioned .so) and packages it
+# vendors (a _vendor or vendor folder).
+BUNDLED = re.compile(r"^((?:.*?/)?(?:\.dylibs|[^/]+\.libs)|.*?/_?vendor(?:ed)?/[^/]+)/|^(.*\.dylib|.*\.so(?:\.[0-9]+)+)$")
+
+
+def bundled(record):
+    """The libraries and vendored packages, from the RECORD file at `record`, that an installed wheel
+    bundles: a folder of them or a library file each."""
+    if not record.is_file():
+        return []
+    found = (BUNDLED.match(line.rsplit(",", 2)[0]) for line in record.read_text().splitlines())
+    return sorted({m.group(1) or m.group(2) for m in found if m})
+
+
+def declared(meta, reviewed, bundles=()):
+    """A package's license as an SPDX expression and None, or None and why there is none: its reviewed entry,
+    else what its metadata states. What a wheel bundles (`bundles`), its metadata does not cover, and a
+    license classifier this script does not know may contradict the rest: those need a reviewed entry."""
     key = meta["Name"] + "==" + meta["Version"]
     if key in reviewed:
-        return reviewed[key]
-    if meta.get("License-Expression"):
-        return meta["License-Expression"].strip()
+        return reviewed[key], None
+    if bundles:
+        more = " and " + str(len(bundles) - 3) + " more" if len(bundles) > 3 else ""
+        return None, "bundles " + ", ".join(bundles[:3]) + more + ", which its metadata does not cover; review their licenses and add it to readers.toml"
     prefix = "License :: OSI Approved :: "
-    found = [CLASSIFIERS.get(c.removeprefix(prefix)) for c in meta.get_all("Classifier") or [] if c.startswith(prefix)]
-    if found and None not in found:
-        return " AND ".join(dict.fromkeys(found))
+    # "License :: OSI Approved" alone, the parent of the others, names no license.
+    classifiers = [c for c in meta.get_all("Classifier") or [] if c.startswith("License :: ") and c != "License :: OSI Approved"]
+    unknown = [c for c in classifiers if c.removeprefix(prefix) not in CLASSIFIERS]
+    if unknown:
+        return None, "the license classifier " + repr(unknown[0]) + " is not one this script reads; review it and add it to readers.toml"
+    if meta.get("License-Expression"):
+        return meta["License-Expression"].strip(), None
+    if classifiers:
+        return " AND ".join(dict.fromkeys(CLASSIFIERS[c.removeprefix(prefix)] for c in classifiers)), None
     text = (meta.get("License") or "").strip()
     if re.fullmatch(r"[A-Za-z0-9.+-]+(?: (?:AND|OR|WITH) [A-Za-z0-9.+-]+)*", text):
-        return text
-    return None
+        return text, None
+    return None, "no license stated; review it and add it to readers.toml"
 
 
 def unlicensed(expression, allow):
@@ -787,22 +813,28 @@ def unlicensed(expression, allow):
     return sorted({t for t in re.split(r"[\s()]+", expression or "") if t and t not in ("AND", "OR", "WITH") and t not in allow})
 
 
-def license_gate(site, cpython, models, spec):
+def license_gate(site, cpython, models, spec, sources=()):
     """Every package, CPython component and model with its license, or a failure naming each one the
-    allow list does not cover: the rows of a reader's NOTICES.txt."""
+    allow list does not cover: the rows of a reader's NOTICES.txt. A `with_source` license passes only for a
+    package that `sources` (readers.toml's [[sources]]) pins the source of."""
     allow, reviewed, refused, rows = set(spec["allow"]), spec.get("reviewed", {}), [], []
+    copyleft, sourced = set(spec.get("with_source", [])), {p for source in sources for p in source["packages"]}
     expression = " AND ".join(dict.fromkeys(cpython["licenses"] + sorted({l for variants in cpython["build_info"]["extensions"].values() for v in variants for l in v.get("licenses") or []})))
-    rows.append(("CPython " + cpython["python_version"] + " (python-build-standalone)", expression))
+    checked = [("CPython " + cpython["python_version"] + " (python-build-standalone)", expression, None, None)]
     for path in sorted(site.glob("*.dist-info/METADATA")):
         meta = email.message_from_bytes(path.read_bytes())
-        rows.append((meta["Name"] + " " + meta["Version"], declared(meta, reviewed)))
+        checked.append((meta["Name"] + " " + meta["Version"], *declared(meta, reviewed, bundled(path.with_name("RECORD"))), meta["Name"] + "==" + meta["Version"]))
     for repo, revision in models:
-        rows.append((repo + " at " + revision, spec["models"].get(repo)))
-    for name, expression in rows:
-        if expression is None:
-            refused.append(name + ": no license stated; review it and add it to readers.toml")
-        elif unlicensed(expression, allow):
-            refused.append(name + ": " + ", ".join(unlicensed(expression, allow)))
+        checked.append((repo + " at " + revision, spec["models"].get(repo), None if repo in spec["models"] else "no license stated; review it and add it to readers.toml", None))
+    for name, expression, why, key in checked:
+        outside = unlicensed(expression, allow)
+        if why:
+            refused.append(name + ": " + why)
+        elif outside and not (key in sourced and set(outside) <= copyleft):
+            unsourced = " (pin its source in [[sources]])" if set(outside) <= copyleft else ""
+            refused.append(name + ": " + ", ".join(outside) + unsourced)
+        else:
+            rows.append((name, expression))
     if refused:
         raise ValueError("table reader licenses outside the allow list: " + "; ".join(refused))
     return rows
@@ -863,14 +895,24 @@ exec "$here/python{version}" -I -B -c 'import sys; from {module} import {functio
         provenance.append({"url":url, "sha256":model["sha256"]})
         if (model["repo"], model["revision"]) not in models:
             models.append((model["repo"], model["revision"]))
-    rows = license_gate(home / "venv/lib" / ("python" + version) / "site-packages", cpython, models, licenses)
+    site = home / "venv/lib" / ("python" + version) / "site-packages"
+    rows = license_gate(site, cpython, models, licenses, pins.get("sources", []))
+    installed = {(meta := email.message_from_bytes(m.read_bytes()))["Name"] + "==" + meta["Version"] for m in site.glob("*.dist-info/METADATA")}
+    sourced = [s for s in pins.get("sources", []) if installed & set(s["packages"])]
+    copyleft = "" if not sourced else f"""Libraries some packages bundle are under the LGPL or the GPL: dynamic libraries that can be replaced, in
+each package's .dylibs folder, or Python files it vendors. Their source, as those packages were built from it,
+is attached to the same Larch release as this package:
+""" + "".join(f"  tables-source-{s['file']}: {s['name']} ({s['url']})\n" for s in sourced)
+    if any(p.startswith("opencv-python-headless==") for p in installed):
+        copyleft += "FFmpeg's build options are the configure line in cv2/.dylibs/libavutil, as printed by `strings`.\n"
+    loose = "" if "torchvision==0.29.2" not in installed else """torchvision's wheel bundles libpng, libjpeg-turbo, zlib and libwebp in torchvision/.dylibs without their license
+texts: the same libraries' texts are in site-packages/pillow-13.0.0.dist-info/licenses/LICENSE, and the LLVM
+license of its libc++ is in site-packages/torch-2.16.0.dist-info/licenses/third_party/llvm-openmp/LICENSE.txt.
+"""
     (home / "NOTICES.txt").write_text(f"""{name} for Larch's PDF table reading, as Larch's release packages it ({TABLES.relative_to(ROOT).as_posix()}).
 Each package's own license is in venv/lib/python{version}/site-packages/<package>.dist-info, CPython's and
 those of what it links in are in venv/licenses, and each model's is in its model card under models.
-opencv-python-headless's wheel includes FFmpeg libraries under the LGPL 2.1 or later, as dynamic libraries
-in cv2/.dylibs that can be replaced; its LICENSE-3RD-PARTY.txt names them, and their source is at
-https://ffmpeg.org and https://github.com/opencv/opencv-python.
-
+{copyleft}{loose}
 """ + "".join(f"{row}: {expression}\n" for row, expression in rows))
     return provenance
 
@@ -904,6 +946,23 @@ def tables(args):
         notices(outer)
         # The payload is compressed already: a fast level costs nothing in size.
         emit_runtime(args, "tables", outer, provenance, "cpu", ("-3",))
+    # Beside the package, for the release to attach: the source its LGPL and GPL libraries were built from.
+    for source in pins.get("sources", []):
+        path = pinned(source["url"], source["sha256"], cache)
+        if path.stat().st_size != source["size"]:
+            raise ValueError("source size differs from its pin: " + source["url"])
+        shutil.copyfile(path, args.archives / ("tables-source-" + source["file"]))
+
+
+def payload_size(path):
+    """The bytes the nested payload of the tables archive at `path` unpacks to, from its payload.json:
+    the manifest signs it, for setup to check the free space before it downloads."""
+    with unpacked(path) as stream, tarfile.open(fileobj=stream, mode="r|") as archive:
+        for entry in archive:
+            if entry.isfile() and entry.name.removeprefix("./") == "payload.json":
+                with archive.extractfile(entry) as content:
+                    return sum(size for _, _, size in json.loads(content.read()))
+    raise ValueError("tables archive has no payload.json: " + path.name)
 
 
 def table_payload(stage):
@@ -1039,6 +1098,8 @@ def assemble(args):
         if table == "runtimes":
             provenance = path.with_name(path.name.removesuffix(".tar.zst") + ".provenance.json")
             item["provenance"] = json.dumps(json.loads(provenance.read_text()), separators=(",", ":"))
+        if name == "tables":
+            item["unpacked"] = payload_size(path)
         manifest[table].setdefault(name, {})[target + "-" + flavour] = item
     if not manifest["components"]:
         raise ValueError("no component archives")
@@ -1087,6 +1148,13 @@ def assemble(args):
                 for name in names:
                     if target + "-" + flavour not in manifest["runtimes"].get(name, {}):
                         raise ValueError("missing declared runtime flavour")
+            if target in TABLE_TARGETS:
+                # The readers and, beside them, the source their release must offer (readers.toml).
+                if target + "-cpu" not in manifest["runtimes"].get("tables", {}):
+                    raise ValueError("missing the table readers package")
+                for source in tomllib.loads((TABLES / "readers.toml").read_text()).get("sources", []):
+                    if not (args.archives / ("tables-source-" + source["file"])).is_file():
+                        raise ValueError("missing the table readers' source: tables-source-" + source["file"])
             suffix = ".exe" if "windows" in target else ""
             # The Mac's window ships as a disk image, which only a Mac can open: release-sign compares it.
             for binary, label in [("larch-setup", "bootstrap executable")] + ([] if "apple" in target else [("larch-installer", "installer window")]):

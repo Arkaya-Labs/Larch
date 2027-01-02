@@ -10,6 +10,7 @@ import os
 import pathlib
 import re
 import tempfile
+import tomllib
 import textwrap
 import threading
 import unittest
@@ -305,6 +306,11 @@ class Draft(unittest.TestCase):
                     (self.dist / (name + "-" + target + suffix)).write_bytes(body)
                     inside.append((name + suffix, hashlib.sha256(body).hexdigest(), len(body)))
             self.archive(f"setup-{target}-cpu-{V}.tar.zst", inside)
+            if target in rm.TABLE_TARGETS:
+                self.archive(f"tables-{target}-cpu-{V}.tar.zst")
+                (self.dist / f"tables-{target}-cpu-{V}.provenance.json").write_text("[]")
+                for source in tomllib.loads((rm.TABLES / "readers.toml").read_text())["sources"]:
+                    (self.dist / ("tables-source-" + source["file"])).write_text("source")
         self.report()
 
     def archive(self, name, files=()):
@@ -322,7 +328,8 @@ class Draft(unittest.TestCase):
                                   report=None, reports=self.dist / "reports", upload=True)
         with mock.patch.dict(os.environ, {"RELEASES_WRITE": "t"}), mock.patch.object(rm, "open_draft", lambda *a: {"assets": []}), \
                 mock.patch.object(rm, "upload", lambda release, path, token: sent.append(path.name)), \
-                mock.patch.object(rm, "inventory", lambda path: self.files[path.name]):
+                mock.patch.object(rm, "inventory", lambda path: self.files[path.name]), \
+                mock.patch.object(rm, "payload_size", lambda path: 7):
             rm.assemble(args)
         return sent
 
@@ -330,6 +337,10 @@ class Draft(unittest.TestCase):
         sent = self.assemble()
         self.assertEqual(sent[0], "manifest.json")
         self.assertIn("larch-installer-x86_64-pc-windows-msvc.exe", sent)
+        # The table readers' entry signs what their payload unpacks to, for setup's space check.
+        manifest = json.loads((self.dist / "manifest.json").read_text())
+        self.assertEqual(manifest["runtimes"]["tables"]["aarch64-apple-darwin-cpu"]["unpacked"], 7)
+        self.assertNotIn("unpacked", manifest["runtimes"]["cuda"]["x86_64-unknown-linux-gnu-cuda"])
 
     def test_an_installer_that_is_not_the_audited_packages_copy_is_refused(self):
         for target in ("x86_64-pc-windows-msvc.exe", "x86_64-unknown-linux-gnu"):
@@ -363,6 +374,19 @@ class Draft(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "missing .*" + message):
                 self.assemble()
             path.write_bytes(body)
+
+    def test_a_mac_release_without_its_table_readers_or_their_source_is_refused(self):
+        tables = self.dist / f"tables-aarch64-apple-darwin-cpu-{V}.tar.zst"
+        source = self.dist / "tables-source-ffmpeg-n9.0.2.tar.gz"
+        self.assertTrue(tables.is_file() and source.is_file())
+        source.unlink()
+        with self.assertRaisesRegex(ValueError, "missing the table readers' source: tables-source-ffmpeg"):
+            self.assemble()
+        source.write_text("source")
+        tables.unlink()
+        self.report()
+        with self.assertRaisesRegex(ValueError, "missing the table readers package"):
+            self.assemble()
 
     def test_an_archive_of_another_version_is_refused(self):
         self.archive("cli-x86_64-unknown-linux-gnu-cpu-1.2.2.tar.zst")

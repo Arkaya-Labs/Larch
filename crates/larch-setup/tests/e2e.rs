@@ -1389,8 +1389,14 @@ fn window_opens_the_installer_from_the_signed_setup_package_and_installs_nothing
 }
 /// A release that offers the PDF table readers: an archive holding license files, the readers as a
 /// nested archive and that archive's inventory, as release-manifest.py --tables packs them. `extra`
-/// is one more payload file, and `wrong` lists a reader file with another hash than it has.
-fn tables_release(f: &Fixture, extra: Option<&str>, wrong: bool) -> (Artifact, Vec<u8>) {
+/// is one more payload file, `wrong` lists a reader file with another hash than it has, and
+/// `unpacked` is the payload's size the manifest signs, else the right one.
+fn tables_release(
+    f: &Fixture,
+    extra: Option<&str>,
+    wrong: bool,
+    unpacked: Option<u64>,
+) -> (Artifact, Vec<u8>) {
     let mut entries: Vec<(&str, &[u8], u8, Option<&str>)> = vec![
         (
             "docling/venv/bin/docling",
@@ -1438,6 +1444,7 @@ fn tables_release(f: &Fixture, extra: Option<&str>, wrong: bool) -> (Artifact, V
     let mut m = f.publish("1.2.3", &app, &setup);
     let mut runtime = serde_json::to_value(&a).unwrap();
     runtime["provenance"] = "[]".into();
+    runtime["unpacked"] = unpacked.unwrap_or(listed.iter().map(|f| f.2).sum()).into();
     m["runtimes"] = serde_json::json!({"tables": {format!("{}-cpu", f.target): runtime}});
     f.server.publish(&f.key, "1.2.3", m);
     (a, payload)
@@ -1445,11 +1452,14 @@ fn tables_release(f: &Fixture, extra: Option<&str>, wrong: bool) -> (Artifact, V
 #[test]
 fn table_readers_install_after_the_components_and_check_every_file() {
     let f = Fixture::new();
-    let (a, _) = tables_release(&f, None, false);
+    let (a, _) = tables_release(&f, None, false, None);
     let plan = &lines(&f.good(&["install", "--cli", "--yes", "--json", "--dry-run"]))[0];
+    // The download, the archive unpacked beside it and the readers from that, with the margin.
+    let (unpacked, peak) = (55, a.size + a.files.iter().map(|f| f.2).sum::<u64>() + 55);
     assert_eq!(
         plan["tables"],
-        serde_json::json!({"download": a.size, "installed": false})
+        serde_json::json!({"download": a.size, "unpacked": unpacked,
+                           "required": peak + peak.div_ceil(10), "installed": false})
     );
     f.good(&["install", "--cli", "--yes"]);
     let data = f.roots.data_dir();
@@ -1505,7 +1515,7 @@ fn table_readers_that_differ_from_their_inventory_leave_the_old_ones() {
         (Some("elsewhere/file"), false, "other folders"),
     ] {
         let f = Fixture::new();
-        tables_release(&f, extra, wrong);
+        tables_release(&f, extra, wrong, None);
         f.good(&["install", "--cli", "--yes"]);
         let data = f.roots.data_dir();
         fs::create_dir_all(data.join("docling")).unwrap();
@@ -1516,6 +1526,98 @@ fn table_readers_that_differ_from_their_inventory_leave_the_old_ones() {
         assert_eq!(fs::read_to_string(data.join("docling/old")).unwrap(), "old");
         assert!(!data.join("indra").exists() && !data.join("tables.json").exists());
     }
+}
+#[test]
+fn table_readers_left_aside_by_a_stopped_install_come_back_before_anything_is_deleted() {
+    let f = Fixture::new();
+    tables_release(&f, None, false, None);
+    f.good(&["install", "--cli", "--yes"]);
+    f.good(&["tables", "get"]);
+    let data = f.roots.data_dir();
+    // Setup stopped between moving the old Docling aside and moving a newer release's in.
+    let staging = data.join(".tables-staging");
+    fs::create_dir_all(&staging).unwrap();
+    fs::rename(data.join("docling"), staging.join("old-docling")).unwrap();
+    let plan = &lines(&f.good(&["install", "--cli", "--yes", "--json", "--dry-run"]))[0];
+    assert_eq!(plan["tables"]["installed"], false);
+    // The next try is for that newer release, and its download fails.
+    let record = data.join("tables.json");
+    let mut r: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    r["sha256"] = "0".repeat(64).into();
+    fs::write(&record, serde_json::to_vec(&r).unwrap()).unwrap();
+    let path = format!("/tables-{}-cpu-1.2.3.tar.zst", f.target);
+    f.server.put(&path, b"cut short".to_vec());
+    let out = f.run(&["tables", "get"]);
+    assert!(!out.status.success());
+    assert_eq!(
+        fs::read_to_string(data.join("docling/venv/bin/docling")).unwrap(),
+        "#!/bin/sh\necho docling\n"
+    );
+    assert!(!staging.join("old-docling").exists());
+}
+#[test]
+fn table_readers_setup_did_not_install_are_kept_under_another_name() {
+    let f = Fixture::new();
+    tables_release(&f, None, false, None);
+    f.good(&["install", "--cli", "--yes"]);
+    let data = f.roots.data_dir();
+    // As scripts/install-table-readers.sh leaves them: no record of setup's.
+    fs::create_dir_all(data.join("docling/venv/bin")).unwrap();
+    fs::write(data.join("docling/venv/bin/docling"), "script").unwrap();
+    fs::write(data.join("docling/notes"), "mine").unwrap();
+    // A name already taken stops the install before it downloads, and changes nothing.
+    fs::create_dir_all(data.join("docling.before-setup")).unwrap();
+    let out = f.run(&["tables", "get", "--json"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("is taken"), "{err}");
+    assert!(!lines(&out).iter().any(|l| l["event"] == "download"));
+    assert_eq!(
+        fs::read_to_string(data.join("docling/notes")).unwrap(),
+        "mine"
+    );
+    fs::remove_dir(data.join("docling.before-setup")).unwrap();
+    let out = f.good(&["tables", "get"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("Kept the PDF table readers"), "{err}");
+    assert_eq!(
+        fs::read_to_string(data.join("docling.before-setup/notes")).unwrap(),
+        "mine"
+    );
+    assert_eq!(
+        fs::read_to_string(data.join("docling/venv/bin/docling")).unwrap(),
+        "#!/bin/sh\necho docling\n"
+    );
+    assert!(!data.join("indra.before-setup").exists());
+    // A purge takes the kept copy with the rest of Larch's data.
+    f.good(&["uninstall", "--purge", "--yes"]);
+    assert!(!data.join("docling.before-setup").exists());
+}
+#[test]
+fn table_readers_without_room_are_refused_before_they_download() {
+    let f = Fixture::new();
+    tables_release(&f, None, false, Some(u64::MAX / 4));
+    f.good(&["install", "--cli", "--yes"]);
+    let out = f.run(&["tables", "get", "--json"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("GB free"), "{err}");
+    assert!(!lines(&out).iter().any(|l| l["event"] == "download"));
+    assert!(!f.roots.data_dir().join(".tables-staging").exists());
+}
+#[test]
+fn table_readers_that_unpack_to_more_than_their_signed_size_are_refused_and_cleared() {
+    let f = Fixture::new();
+    tables_release(&f, None, false, Some(54));
+    f.good(&["install", "--cli", "--yes"]);
+    let out = f.run(&["tables", "get"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("not the 54"), "{err}");
+    let data = f.roots.data_dir();
+    let staging = data.join(".tables-staging");
+    assert!(!staging.join("package").exists() && !staging.join("readers").exists());
+    // The checked download stays for the next try.
+    let name = format!("tables-{}-cpu-1.2.3.tar.zst", f.target);
+    assert!(staging.join(name).is_file());
+    assert!(!data.join("docling").exists() && !data.join("tables.json").exists());
 }
 #[test]
 fn a_release_without_table_readers_says_so() {
@@ -1534,7 +1636,7 @@ fn a_release_without_table_readers_says_so() {
 #[test]
 fn a_double_click_install_asks_for_the_table_readers_after_the_plan() {
     let f = Fixture::new();
-    tables_release(&f, None, false);
+    tables_release(&f, None, false, None);
     let mut child = f
         .command(&[])
         .stdin(Stdio::piped())

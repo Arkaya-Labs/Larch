@@ -73,17 +73,19 @@ the files of a folder that holds only documents, 26 at most. Each page is read o
 
 With `tables=true`, Larch reads a PDF page's tables as rows and columns from the places of its
 words: poppler's word boxes when poppler is installed, else Vision OCR of the page on a Mac.
-For much better tables, add the PDF table readers: [Docling](https://github.com/docling-project/docling)
-(MIT), a small table model that runs on your machine, and the tiny models of
-[Indra OCR](https://huggingface.co/datalab-to/indra-tiny) (Apache 2.0), a second table reader that
-`read` does not use yet. On a Mac with Apple silicon, tick **PDF table readers** in the installer,
-or answer yes when `larch-setup` asks, or run `larch-setup tables get` later. Setup downloads them
-from the signed release, each with its own Python, and checks every file; they need no Python or
-developer tools on the Mac. They are a 1 GB download and take about 2.5 GB of disk in your data
-directory. `larch-setup tables get` also puts back a reader whose files changed, and an update of
-Larch leaves them as they are until you run it. Some of their packages bundle libraries under the
-LGPL or the GPL (FFmpeg, GEOS, GCC's runtime and autocommand); the same release carries the source
-of each, as a `tables-source-` file.
+For much better tables, add the PDF table readers:
+[Docling](https://github.com/docling-project/docling) (MIT), a small table model that runs on your
+machine, and the tiny models of [Indra OCR](https://huggingface.co/datalab-to/indra-tiny) (Apache
+2.0), a second table reader that `read` does not use yet. On a Mac with Apple silicon, tick **PDF
+table readers** in the installer, or answer yes when `larch-setup` asks, or run `larch-setup tables
+get` later. Setup downloads them from the signed release, each with its own Python, and checks every
+file; they need no Python or developer tools on the Mac. They are a 1 GB download and take about 2.5
+GB of disk in your data directory. `larch-setup tables get` also puts back a reader whose files
+changed, and an update of Larch leaves them as they are until you run it. Readers that setup did not
+install, such as the script's below, stay in your data directory as `docling.before-setup` and
+`indra.before-setup` until you delete them. Some of their packages bundle libraries under the LGPL
+or the GPL (FFmpeg, GEOS, GCC's runtime and autocommand); the same release carries the source of
+each, as a `tables-source-` file.
 
 Elsewhere, or to build them yourself, `scripts/install-table-readers.sh` installs Docling 2.159.2,
 Indra 1.3.1 and onnxruntime 1.32.0 with the same models, each pinned by its commit, using uv or

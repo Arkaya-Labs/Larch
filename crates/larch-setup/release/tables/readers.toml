@@ -43,15 +43,17 @@ version = ["--version"]
 # source is on PyPI.
 allow = [
     "0BSD", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "CDLA-Permissive-2.0",
-    "CNRI-Python", "ISC", "LLVM-exception", "MIT", "MIT-CMU", "MPL-2.0", "OpenSSL", "PSF-2.0", "Python-2.0",
-    "TCL", "X11", "Zlib", "bzip2-1.0.6",
+    "CNRI-Python", "FTL", "IJG", "ISC", "LLVM-exception", "MIT", "MIT-CMU", "MIT-Modern-Variant", "MPL-2.0",
+    "OpenSSL", "PSF-2.0", "Python-2.0", "Qhull", "TCL", "X11", "Zlib", "bzip2-1.0.6", "libpng-2.0", "libtiff",
     # PDFium's dependencies in pypdfium2's wheel (FreeType, ICU, libjpeg-turbo, libpng, OpenJPEG and more),
     # all permissive; their texts are in the wheel's BUILD_LICENSES folder.
     "LicenseRef-pdfium-dependencies",
-    # The FFmpeg libraries in opencv-python-headless's wheel, LGPL-2.1-or-later as dynamic libraries a user
-    # can replace; the wheel's LICENSE-3RD-PARTY.txt names them and NOTICES.txt says where their source is.
-    "LicenseRef-opencv-ffmpeg-lgpl",
 ]
+# Copyleft terms of libraries some wheels bundle, as dynamic libraries a user can replace, or vendored
+# Python files. A package may have them only when [[sources]] pins the source of what is under them: the
+# release attaches that source beside the readers (decided 2 Jan 2027), as these licenses ask of whoever
+# passes on the binaries.
+with_source = ["GCC-exception-3.1", "GPL-3.0-or-later", "LGPL-2.1-only", "LGPL-2.1-or-later", "LGPL-3.0-only"]
 
 [licenses.models]
 # Each model repository's license, from its model card.
@@ -61,13 +63,116 @@ allow = [
 "datalab-to/indra-tiny" = "Apache-2.0"
 
 [licenses.reviewed]
-# Packages whose metadata states no SPDX expression or classifier, read from their license files. The key
-# carries the version so that a lock that moves one fails the gate until someone reads it again.
-"pypdfium2==5.16.1" = "BSD-3-Clause AND Apache-2.0 AND LicenseRef-pdfium-dependencies"
-"torchvision==0.29.2" = "BSD-3-Clause"
+# Packages read from their license files: those whose metadata states no SPDX expression or classifier, and
+# every wheel that bundles native libraries (.dylibs, a lib folder) or vendors other packages, which its
+# metadata does not cover. The key carries the version so that a lock that moves one fails the gate until
+# someone reads it again.
 "transformers==5.27.1" = "Apache-2.0"
 "flatbuffers==26.12.11" = "Apache-2.0"
-"opencv-python-headless==5.1.0.95" = "Apache-2.0 AND LicenseRef-opencv-ffmpeg-lgpl"
+# PDFium (BSD-3-Clause and Apache-2.0) and, in it, the libraries BUILD_LICENSES names.
+"pypdfium2==5.16.1" = "BSD-3-Clause AND Apache-2.0 AND LicenseRef-pdfium-dependencies"
+# torchvision/.dylibs: libpng, libjpeg-turbo, zlib, libwebp with libsharpyuv, and libc++. The wheel has no
+# texts for them: NOTICES.txt points to the same libraries' texts in Pillow's license file beside it, and
+# to LLVM's in torch's.
+"torchvision==0.29.2" = "BSD-3-Clause AND libpng-2.0 AND IJG AND Zlib AND Apache-2.0 WITH LLVM-exception"
+# cv2/.dylibs (cv2/LICENSE-3RD-PARTY.txt): FFmpeg 9.0.2's libav* and libsw* (LGPL-2.1-or-later), OpenSSL
+# 4.1.0 (Apache-2.0), dav1d (BSD-2-Clause), libvpx (BSD-3-Clause), libX11, libxcb, libXau and libXdmcp
+# (MIT and X11), liblzma (0BSD).
+"opencv-python-headless==5.1.0.95" = "Apache-2.0 AND LGPL-2.1-or-later AND BSD-2-Clause AND BSD-3-Clause AND MIT AND X11 AND 0BSD"
+# PIL/.dylibs, each in its license file: brotli, lcms2, raqm, xcb and Xau (MIT), aom, dav1d, libavif and
+# OpenJPEG (BSD-2-Clause), libwebp, libyuv and zstd (BSD-3-Clause), FreeType (FTL, one of its two
+# licenses), HarfBuzz (MIT-Modern-Variant), libjpeg-turbo (IJG AND BSD-3-Clause AND Zlib), zlib-ng (Zlib),
+# liblzma (0BSD), libpng (libpng-2.0), libtiff (libtiff), bzip2 (bzip2-1.0.6), Xdmcp (X11).
+"pillow==13.0.0" = "MIT-CMU AND MIT AND BSD-2-Clause AND BSD-3-Clause AND FTL AND MIT-Modern-Variant AND IJG AND Zlib AND 0BSD AND libpng-2.0 AND libtiff AND bzip2-1.0.6 AND X11"
+# rtree/lib: libspatialindex (MIT).
+"rtree==1.4.1" = "MIT"
+# scipy/.dylibs (the wheel's LICENSE.txt): the GCC runtime, libgfortran and libgcc_s (GPL-3.0-or-later WITH
+# GCC-exception-3.1), and libquadmath (LGPL-2.1-or-later), from GCC 13.4.0; Qhull built in.
+"scipy==1.18.1" = "BSD-3-Clause AND Qhull AND GPL-3.0-or-later WITH GCC-exception-3.1 AND LGPL-2.1-or-later"
+# shapely/.dylibs: GEOS 3.14.1, whose license file in the wheel (LICENSE_GEOS) says LGPL 2.1.
+"shapely==2.2.0" = "BSD-3-Clause AND LGPL-2.1-only"
+# setuptools/_vendor: autocommand 2.2.2 (LGPLv3), importlib_metadata (Apache-2.0), packaging (Apache-2.0 OR
+# BSD-2-Clause), and backports.tarfile, jaraco.*, more_itertools, platformdirs, tomli, wheel and zipp (MIT).
+"setuptools==84.2.1" = "MIT AND LGPL-3.0-only AND Apache-2.0"
+# omegaconf/vendor: the ANTLR 4 runtime (BSD-3-Clause, ATTRIBUTION/LICENSE-antlr4).
+"omegaconf==2.4.0" = "BSD-3-Clause"
+# torch/lib: libtorch, libc10, libshm and LLVM's libomp; torch/_vendor: packaging and quack. Its metadata's
+# expression covers them (libomp's text is in third_party/llvm-openmp).
+"torch==2.16.0" = "Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND ISC AND MIT AND Zlib"
+# Clipper, built into its extension module, is BSL-1.0, which asks for no notice in object code.
+"pyclipper==1.4.0" = "MIT AND BSL-1.0"
+# onnxruntime/capi: its own library; the libraries built into it are in ThirdPartyNotices.txt.
+"onnxruntime==1.32.0" = "MIT"
+
+# The source of each library under a `with_source` license, pinned as the packages above were built from it,
+# which the release attaches beside the readers as tables-source-<file>. `packages` are those that bundle it.
+
+[[sources]]
+name = "FFmpeg 9.0.2, the LGPL libraries in cv2/.dylibs"
+packages = ["opencv-python-headless==5.1.0.95"]
+url = "https://codeload.github.com/FFmpeg/FFmpeg/tar.gz/refs/tags/n9.0.2"
+file = "ffmpeg-n9.0.2.tar.gz"
+sha256 = "6e374ed621e48faa40639307dff48ba6fe574a509977956d2cce9669b7cc27e9"
+size = 17319950
+
+[[sources]]
+# travis_config.sh makes Homebrew's ffmpeg formula an LGPL one; libavutil holds the configure line it gave.
+name = "opencv-python 95's build scripts, which built that FFmpeg"
+packages = ["opencv-python-headless==5.1.0.95"]
+url = "https://codeload.github.com/opencv/opencv-python/tar.gz/refs/tags/95"
+file = "opencv-python-95.tar.gz"
+sha256 = "46ea292eca19af3a89cfe5874fe47ff239be1a6c3bdcbd76ce0895f87f779d90"
+size = 1129849
+
+[[sources]]
+name = "GEOS 3.14.1, libgeos and libgeos_c in shapely/.dylibs"
+packages = ["shapely==2.2.0"]
+url = "https://codeload.github.com/libgeos/geos/tar.gz/refs/tags/3.14.1"
+file = "geos-3.14.1.tar.gz"
+sha256 = "512118b3be3ccefbca66b36b0f3e895576d08d6ff330ba1511a31a306abbb477"
+size = 7564956
+
+[[sources]]
+name = "GCC 13.4.0, libgfortran, libgcc_s and libquadmath in scipy/.dylibs"
+packages = ["scipy==1.18.1"]
+url = "https://codeload.github.com/gcc-mirror/gcc/tar.gz/refs/tags/releases/gcc-13.4.0"
+file = "gcc-13.4.0.tar.gz"
+sha256 = "c1be0251330f238724c564e0ba90972eaf24d356784b7465786f8dd3291151d8"
+size = 138331139
+
+[[sources]]
+# Homebrew's gcc@13 built those libraries (their paths name its build folder). Its formula and two patches,
+# at a homebrew-core commit of 2 Jan 2027: the build of 27 Jun 2026 may have had an earlier copy.
+name = "Homebrew's gcc@13 formula, with which that GCC was built"
+packages = ["scipy==1.18.1"]
+url = "https://raw.githubusercontent.com/Homebrew/homebrew-core/51936025f111f0e7a2e132e7dc3609e6bee90041/Formula/g/gcc@13.rb"
+file = "homebrew-gcc@13.rb"
+sha256 = "f4e1e043a029b161f5f10478a4c52a3241602545295b6dc9018a6185304eb3e8"
+size = 6890
+
+[[sources]]
+name = "Homebrew's patch of GCC 13.4.0 for Apple silicon"
+packages = ["scipy==1.18.1"]
+url = "https://raw.githubusercontent.com/Homebrew/homebrew-core/51936025f111f0e7a2e132e7dc3609e6bee90041/Patches/gcc/gcc-13.4.0.diff"
+file = "homebrew-gcc-13.4.0.diff"
+sha256 = "60b22ae7f5f78b41e12c51d8c6e99ba933a7e124454fe8cdbff7200505167949"
+size = 590233
+
+[[sources]]
+name = "Homebrew's patch of GCC 12 and 13 for Darwin's version numbers"
+packages = ["scipy==1.18.1"]
+url = "https://raw.githubusercontent.com/Homebrew/homebrew-core/51936025f111f0e7a2e132e7dc3609e6bee90041/Patches/gcc/gcc-12-13-darwin-version-mapping.diff"
+file = "homebrew-gcc-12-13-darwin-version-mapping.diff"
+sha256 = "ec8f64ea6571afca8c0427a4b91e7d7cc9af5176fc219ef8a1b5d300280eabc3"
+size = 1724
+
+[[sources]]
+name = "autocommand 2.2.2, vendored in setuptools/_vendor"
+packages = ["setuptools==84.2.1"]
+url = "https://files.pythonhosted.org/packages/5b/18/774bddb96bc0dc0a2b8ac2d2a0e686639744378883da0fc3b96a54192d7a/autocommand-2.2.2.tar.gz"
+file = "autocommand-2.2.2.tar.gz"
+sha256 = "878de9423c5596491167225c2a455043c3130fb5b7286ac83443d45e74955f34"
+size = 22894
 
 # The model files, as a fresh install downloads them (the files of each Hugging Face repository at one
 # commit, without its .cache bookkeeping). `dest` is the path under <reader>/models.

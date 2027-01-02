@@ -60,11 +60,29 @@ pub struct Plan {
     tables: Option<Tables>,
 }
 
-/// The release's PDF table readers: their download in bytes, and whether they are in place.
+/// The release's PDF table readers, in bytes: their download, what they take once installed, and
+/// the free space their install needs at most; and whether they are in place.
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct Tables {
     download: u64,
+    unpacked: u64,
+    required: u64,
     installed: bool,
+}
+
+/// What the review screen sums for `plan`, a first model of `extra` bytes and the table readers
+/// `tables`: the download, the free space needed while installing, and the installed size.
+fn totals(plan: &Plan, extra: u64, tables: Option<Tables>) -> (u64, u64, u64) {
+    let download = plan.download + extra + tables.map_or(0, |t| t.download);
+    // The readers install after the rest, and their download and unpacked archive go once they
+    // are in place, so what their install needs at most counts on top.
+    let need = plan.required + extra + tables.map_or(0, |t| t.required);
+    // Archives are compressed; while installing, the download and what it unpacks to both sit on
+    // disk.
+    let installed = plan.components.values().map(|s| s.unpack).sum::<u64>()
+        + extra
+        + tables.map_or(0, |t| t.unpacked);
+    (download, need, installed)
 }
 
 /// A step that failed after Larch itself installed or was removed, with its cause.
@@ -993,8 +1011,9 @@ impl Setup {
                 false,
                 self.tables,
                 "PDF table readers",
-                "Docling and Indra OCR, which read the tables in PDFs cell by cell. Optional: Larch \
-                 reads tables less well without them.",
+                "Docling, which reads the tables in PDFs cell by cell, with Indra OCR, a second \
+                 reader Larch does not use yet. Optional: Larch reads tables less well without \
+                 them.",
                 size(tables.download),
                 on(cx, |s, _| s.tables = !s.tables),
             ));
@@ -1159,9 +1178,9 @@ impl Setup {
         if let Some(m) = &model {
             rows.push((m.display.clone(), size(m.size)));
         }
-        let tables = self.readers(Some(&plan)).map_or(0, |t| t.download);
-        if tables > 0 {
-            rows.push(("PDF table readers".into(), size(tables)));
+        let tables = self.readers(Some(&plan));
+        if let Some(t) = tables {
+            rows.push(("PDF table readers".into(), size(t.download)));
         }
         if let Some(at) = args.iter().position(|a| a == "--remove") {
             for k in &args[at + 1..] {
@@ -1169,14 +1188,8 @@ impl Setup {
             }
         }
         let extra = model.as_ref().map_or(0, |m| m.size);
-        // The readers' unpacked size is in their own archive: setup checks the space for it once
-        // they download, so only the download counts here.
-        let download = plan.download + extra + tables;
-        let need = plan.required + extra;
+        let (download, need, installed) = totals(&plan, extra, tables);
         let room = need <= plan.free;
-        // Archives are compressed; while installing, the download and what it unpacks to both
-        // sit on disk.
-        let installed = plan.components.values().map(|s| s.unpack).sum::<u64>() + extra;
         let mut sum = card(th).gap(u(0.)).py(u(8.));
         for (i, (t, s)) in rows.iter().enumerate() {
             sum = sum.child(line(th, i > 0, t, s.clone(), false));
@@ -2375,17 +2388,27 @@ mod tests {
         assert_eq!(plan.first_model.as_deref(), Some("m.gguf"));
         assert_eq!(plan.models[0].display, "M");
         assert_eq!(plan.components["app"].unpack, 2);
-        // A release without the table readers says null; one with them, their download.
+        // A release without the table readers says null; one with them, their sizes.
         assert!(plan.tables.is_none());
+        assert_eq!(totals(&plan, 4, None), (5, 7, 6));
         let plan: Plan = serde_json::from_value(serde_json::json!({
             "version": "0.1.0", "flavour": "metal", "gpu": null, "download": 1, "required": 3,
             "free": 9, "root": "/r", "data": "/d", "data_size": 0,
-            "tables": {"download": 5, "installed": false}
+            "components": {"app": {"download": 1, "unpack": 2}},
+            "tables": {"download": 5, "unpacked": 12, "required": 20, "installed": false}
         }))
         .unwrap();
+        let tables = plan.tables.unwrap();
         assert_eq!(
-            plan.tables.map(|t| (t.download, t.installed)),
-            Some((5, false))
+            (
+                tables.download,
+                tables.unpacked,
+                tables.required,
+                tables.installed
+            ),
+            (5, 12, 20, false)
         );
+        // The readers count in every sum: the window must not call 9 bytes free enough for them.
+        assert_eq!(totals(&plan, 4, Some(tables)), (10, 27, 18));
     }
 }

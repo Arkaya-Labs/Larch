@@ -558,8 +558,15 @@ fn review(
         "data_size": models::data_size(roots)?,
         "models": fitting,
         "first_model": first.map(|m| &m.file),
+        // The readers' download, the bytes they take once installed, and the free space their
+        // install needs at most (tables::required).
         "tables": match tables::offered(manifest, &machine.target) {
-            Some(a) => serde_json::json!({"download": a.size, "installed": tables::installed(roots, a)?}),
+            Some((a, unpacked)) => serde_json::json!({
+                "download": a.size,
+                "unpacked": unpacked,
+                "required": tables::required(a, unpacked)?,
+                "installed": tables::installed(roots, a)?,
+            }),
             None => serde_json::Value::Null,
         },
     }))
@@ -835,9 +842,12 @@ fn change(
     };
     let readers = interactive
         && match tables::offered(&manifest, &machine.target) {
-            Some(a) if !tables::installed(roots, a)? => ask(&format!(
-                "Also download the PDF table readers (Docling and Indra OCR, {:.1} GB), which read the tables in PDFs?",
-                a.size as f64 / 1e9
+            Some((a, unpacked)) if !tables::installed(roots, a)? => ask(&format!(
+                "Also download the PDF table readers, a {:.1} GB download that takes {:.1} GB of disk? \
+                 Docling reads the tables in PDFs; Indra OCR comes with it, a second reader Larch \
+                 does not use yet.",
+                a.size as f64 / 1e9,
+                unpacked as f64 / 1e9
             ))?,
             _ => false,
         };
@@ -928,18 +938,24 @@ fn change(
             args.json,
         )?;
     } else {
+        // Each optional download gets its try, whatever the one before did, and its own line.
+        let mut failed = Vec::new();
         if let Some(model) = model
             && let Err(e) = models::get(&t, roots, &model, true, args.json)
         {
-            return Err(Error::Refused(format!(
-                "components committed; model download failed: {e}; retry model get"
-            )));
+            failed.push(format!("model download failed: {e}; retry model get"));
         }
         if readers
             && let Err(e) = tables::get(&mut client, roots, &manifest, &machine.target, args.json)
         {
+            failed.push(format!(
+                "table reader download failed: {e}; retry tables get"
+            ));
+        }
+        if !failed.is_empty() {
             return Err(Error::Refused(format!(
-                "components committed; table reader download failed: {e}; retry tables get"
+                "components committed; {}",
+                failed.join("; ")
             )));
         }
         if args.json {

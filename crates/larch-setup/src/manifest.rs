@@ -86,6 +86,11 @@ pub struct RuntimeArtifact {
     pub artifact: Artifact,
     /// Upstream URL, hash or pinned image digest.
     pub provenance: String,
+    /// For a runtime that carries a nested archive (the PDF table readers), the bytes that archive
+    /// unpacks to, which `files` cannot show: setup checks the free space for them before it
+    /// downloads. Releases before the table readers leave it out, and older setups ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpacked: Option<u64>,
 }
 
 /// A release owner's hardware and driver support rule.

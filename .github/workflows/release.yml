@@ -292,7 +292,7 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           shopt -s failglob
-          python scripts/release-manifest.py --version "$VERSION" --stage dist/tables-aarch64-apple-darwin-*.tar.zst dist/tables-aarch64-apple-darwin-*.provenance.json
+          python scripts/release-manifest.py --version "$VERSION" --stage dist/tables-aarch64-apple-darwin-*.tar.zst dist/tables-aarch64-apple-darwin-*.provenance.json dist/tables-source-*
   audit:
     needs: [version, cpu, setup, backends, metal, runtimes, tables]
     if: ${{ !failure() && !cancelled() && !contains(needs.*.result, 'cancelled') && inputs.from != 'draft' }}
