@@ -67,8 +67,7 @@ pub struct Config {
     pub max_workers: usize,
     /// Parts whose pages ask-docs reads, and web-answer from pages too long to read whole.
     pub docs_workers: usize,
-    /// Tokens of a page a research worker reads on each side of its card's text; 0 is the card
-    /// alone.
+    /// Read and no longer used: a research worker's card has no text around it to add.
     pub docs_window: u32,
     /// Whether a chat's documents always go to ask_docs (`docs_route = "large"`) instead of by
     /// their size and the device (`"auto"`): a bench switch, so a picking A/B reads every row the

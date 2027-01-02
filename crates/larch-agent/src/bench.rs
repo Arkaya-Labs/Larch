@@ -3195,7 +3195,6 @@ pub fn run_docs(
         thinking,
         docs_workers: set.workers,
         facts_grammar: held,
-        ..AskDocs::default()
     };
     let runs: Vec<_> = set
         .questions

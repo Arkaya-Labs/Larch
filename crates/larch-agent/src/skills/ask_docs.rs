@@ -50,8 +50,6 @@ use crate::{
 /// Bytes in a chunk: about 256 tokens at four bytes a token. Small chunks rank sharper and keep
 /// the workers' prefill short.
 pub const CHUNK_BYTES: usize = 1024;
-/// Bytes a token takes, as the agent counts everywhere: the window's unit.
-const TOKEN_BYTES: usize = 4;
 /// The bytes of a heading title a chunk keeps, cut at a character boundary: a one-line 1 MiB
 /// heading would otherwise ride along with each of the file's 1,024 chunks.
 pub const HEADING_BYTES: usize = 120;
@@ -254,6 +252,9 @@ fn pages_read(
 
 /// The start of the note under `NOT_FOUND` when the answer was withheld for a name it lacks.
 pub const WITHHELD: &str = "An answer was withheld";
+
+/// The start of the note under a web answer whose cited pages never write a name of the question.
+pub const UNNAMED: &str = "The pages this answer cites never say";
 
 /// The error of a writer's turn whose thinking was cut and which then said "not found".
 pub(crate) const RETRIED: &str = "thinking cut, then no answer: answered again without thinking";
@@ -555,33 +556,13 @@ fn writes(claim: &str, line: &str) -> bool {
         && (dates(claim).iter()).all(|a| when.iter().any(|b| same_date(a, b)))
 }
 
-/// The excerpt of `chunk` from `g`: its own text, and whole lines of its file on each side, up to
-/// `window` tokens a side; a line that does not fit stops the side, as does the file's edge.
-pub fn excerpt(g: &Gathered, chunk: &Chunk, window: u32) -> Excerpt {
-    let budget = usize::try_from(window)
-        .unwrap_or(usize::MAX)
-        .saturating_mul(TOKEN_BYTES);
-    // A chunk of no file of `g` reads alone.
-    let file = g.texts.get(&chunk.file).map_or("", String::as_str);
-    let end = chunk.start.saturating_add(chunk.text.len());
-    let before = file.get(..chunk.start).unwrap_or_default();
-    let back = fits(before.split_inclusive('\n').rev(), budget);
-    let on = fits(
-        file.get(end..).unwrap_or_default().split_inclusive('\n'),
-        budget,
-    );
-    let text = file
-        .get(chunk.start - back..end + on)
-        .unwrap_or(&chunk.text);
-    let first = chunk
-        .line
-        .saturating_sub(lines(&before[before.len() - back..]));
+/// The excerpt of `chunk`: its own lines, headed by its file and headings.
+pub fn excerpt(chunk: &Chunk) -> Excerpt {
     Excerpt {
         file: chunk.file.clone(),
         header: chunk.header(),
-        first,
-        lines: text
-            .split_inclusive('\n')
+        first: chunk.line,
+        lines: (chunk.text.split_inclusive('\n'))
             .map(|l| l.trim_end_matches(['\n', '\r']).to_string())
             .collect(),
     }
@@ -2249,9 +2230,6 @@ pub struct AskDocs {
     pub thinking: Thinking,
     /// Parts whose pages are read (config.toml's `docs_workers`).
     pub docs_workers: usize,
-    /// Tokens of the chunk's file a worker reads on each side of its chunk (config.toml's
-    /// `docs_window`); 0 is the chunk alone.
-    pub docs_window: u32,
     /// The workers sample under `facts_grammar` (config.toml's `tool_grammar`, the switch the
     /// calls' grammar has).
     pub facts_grammar: bool,
@@ -2263,7 +2241,6 @@ impl Default for AskDocs {
             family: None,
             thinking: Thinking::default(),
             docs_workers: DOCS_WORKERS,
-            docs_window: 0,
             facts_grammar: true,
         }
     }
@@ -2323,7 +2300,6 @@ impl AskDocs {
             family,
             thinking: config.thinking,
             docs_workers: config.docs_workers,
-            docs_window: config.docs_window,
             facts_grammar: config.tool_grammar,
         }
     }
@@ -2502,6 +2478,10 @@ impl AskDocs {
                     larch, ctx, gathered, question, &pages, asked, check, log, stop,
                 ) {
                     Ok(mut second) => {
+                        if second.answer.is_empty() {
+                            second.answer = asked.not_found.into();
+                            second.notes.clear();
+                        }
                         // Neither answers: that the first was withheld is still said, so that the
                         // chat does not hand the question back to a model that makes it up.
                         if second.answer == asked.not_found {
@@ -2875,9 +2855,7 @@ impl AskDocs {
             },
         )?;
         let chunks: Vec<_> = chosen.iter().map(|&(i, _)| &gathered.chunks[i]).collect();
-        let excerpts: Vec<_> = (chunks.iter())
-            .map(|c| excerpt(gathered, c, self.docs_window))
-            .collect();
+        let excerpts: Vec<_> = chunks.iter().map(|c| excerpt(c)).collect();
         // The question in the system prompt, so every worker of the run shares its KV. The day too,
         // for its "latest" and "last" (a user's football score, 27 Oct).
         let system = format!("{WORKER_SYSTEM}\n\nToday is {today}.\nQuestion: {question}");
@@ -2958,9 +2936,6 @@ impl AskDocs {
                 facts.unparsed += 1;
                 continue;
             };
-            // ponytail: with docs_window over 0, two chosen chunks' windows can show one line, and
-            // both workers' facts on it go to the answer; drop repeats by file:line when a run
-            // at docs_window 128 shows them
             for fact in list {
                 match ex.cite(&fact) {
                     Some(c) => {

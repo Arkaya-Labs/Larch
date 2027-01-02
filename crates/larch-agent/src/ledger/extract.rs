@@ -271,13 +271,10 @@ const HEAD_LINES: usize = 3;
 /// as read. Each entry of a list is checked (`check`): one that fails a check, or repeats an id
 /// already kept, is dropped and counted in `Coverage::dropped` with why.
 pub fn entries(workers: &(impl Extract + ?Sized), documents: &[Document]) -> Extracted {
-    // The excerpt of a chunk with no file in the empty `Gathered` is the chunk's own lines.
-    let none = &Gathered::default();
     let chunks: Vec<(usize, Excerpt)> = (documents.iter().enumerate())
         .flat_map(|(i, d)| {
             let cut = ask_docs::split(&named(&d.origin), &d.text);
-            cut.into_iter()
-                .map(move |c| (i, ask_docs::excerpt(none, &c, 0)))
+            cut.into_iter().map(move |c| (i, ask_docs::excerpt(&c)))
         })
         .collect();
     let texts: Vec<Text> = documents.iter().map(Text::of).collect();

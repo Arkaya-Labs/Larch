@@ -27,7 +27,7 @@ use larch_agent::{
     parse::Family,
     skill::{SkillError, SkillRun},
     skills::{
-        ask_docs::{AskDocs, CHUNK_BYTES, FIXED},
+        ask_docs::{AskDocs, CHUNK_BYTES, FIXED, UNNAMED},
         web_answer::{self, NOT_FOUND, Park, Reader, WebAnswer},
     },
     tool::{ARGS_TOKENS, Permission, Registry, Tool, ToolCtx, ToolError, ToolSpec},
@@ -867,10 +867,18 @@ fn the_best_parts_are_read_in_one_turn_with_their_pages_title_and_day() {
     assert!(!fed.contains(address), "{fed}");
     // The re-check found the quote on the saved page's line, which has the links.
     let source = format!(
-        "[1] {}, \"The Harbor Tower is 212 metres tall and has 48 floors.\"",
-        tower.url(dated)
+        "[1] {}, \"The Harbor Tower is 212 metres tall and has 48 floors.\"\n\n{}",
+        tower.url(dated),
+        unnamed("Port, Ellis")
     );
     assert!(run.markdown.ends_with(&source), "{}", run.markdown);
+}
+
+/// The note under a web answer whose cited pages never say `names`.
+fn unnamed(names: &str) -> String {
+    format!(
+        "_{UNNAMED} {names}, which the question names: check that they are about the same thing._"
+    )
 }
 
 #[test]
@@ -881,19 +889,7 @@ fn a_number_no_page_shows_is_written_again_once_and_noted_when_it_stays() {
     let ask = |answers: &[&str]| {
         let tmp = tempfile::tempdir().unwrap();
         answers.iter().for_each(|a| fake.say(a));
-        let run = (WebAnswer::default().run_with(
-            &fake.larch,
-            &ctx(tmp.path()),
-            Workers {
-                max_workers: 1,
-                prefix_cache: false,
-            },
-            TOWER_QUESTION,
-            &registry(&found),
-            Seen::default(),
-            &AtomicBool::default(),
-        ))
-        .unwrap();
+        let run = ask_best(&fake, tmp.path(), &found, TOWER_QUESTION);
         assert_eq!(fake.unsaid(), 0, "{answers:?}");
         run.markdown
     };
@@ -915,6 +911,24 @@ fn a_number_no_page_shows_is_written_again_once_and_noted_when_it_stays() {
     let year = &larch::bench::utc_now()[..4];
     let dated = format!("As of {year}, the Harbor Tower has 48 floors [1].");
     assert!(ask(&[&dated]).starts_with(&dated));
+}
+
+/// Asks `question` of the best parts of the pages on `fake`'s engine, when the search returns
+/// `search`.
+fn ask_best(fake: &Fake, tmp: &Path, search: &str, question: &str) -> SkillRun {
+    (WebAnswer::default().run_with(
+        &fake.larch,
+        &ctx(tmp),
+        Workers {
+            max_workers: 1,
+            prefix_cache: false,
+        },
+        question,
+        &registry(search),
+        Seen::default(),
+        &AtomicBool::default(),
+    ))
+    .unwrap()
 }
 
 /// Asks `question` with the plain reader (`web_reader = "plain"`) on `fake`'s engine, when the
@@ -2561,11 +2575,88 @@ fn cards_that_do_not_answer_have_the_best_parts_of_the_pages_read_before_it_give
     assert_eq!(run.answer, height, "{}", run.markdown);
     assert!(run.markdown.contains(&tower.url(TOWER)), "{}", run.markdown);
     assert!(run.markdown.ends_with(TOO_LONG), "{}", run.markdown);
-    // Neither do the best parts: the refusal, with no such note and no read of the next ones.
-    let run = ask(&[NOT_FOUND, NOT_FOUND]);
+    assert!(!run.markdown.contains(UNNAMED), "{}", run.markdown);
+    // Neither do the best parts, in these or in other words: the refusal, with no such note and no
+    // read of the next ones.
+    let other_words = "Unfortunately, the fetched pages do not answer this question.";
+    for refusal in [NOT_FOUND, other_words] {
+        assert_eq!(ask(&[NOT_FOUND, refusal]).markdown, NOT_FOUND, "{refusal}");
+    }
+    // Nor does an empty answer, or a turn that fails, take the refusal's place.
+    assert_eq!(ask(&[NOT_FOUND, ""]).markdown, NOT_FOUND);
+    let template = format!(
+        "{{% if 'numbered parts of web pages' in messages[0].content %}}\
+         {{{{ raise_exception('the second read fails') }}}}{{% endif %}}{}",
+        include_str!("../../larch-model/tests/data/llama31.jinja")
+    );
+    let failing = Fake::with_template(32768, &template);
+    failing.say(NOT_FOUND);
+    let tmp = tempfile::tempdir().unwrap();
+    let run = read(&failing, tmp.path(), &found, TOWER_QUESTION);
     assert_eq!(run.markdown, NOT_FOUND);
+    assert!(
+        run.steps.iter().any(|e| e.error.is_some()),
+        "{:?}",
+        run.steps
+    );
     // An answer from the cards is the answer.
     assert_eq!(ask(&[READ_TOWER]).answer, READ_TOWER);
+}
+
+/// The cards refuse often because the pages are about something like what was asked, so an answer
+/// from their best parts says which names of the question its pages never write. The days that Rust
+/// writes out for "last Saturday" are no such names.
+#[test]
+fn an_answer_from_the_best_parts_says_which_names_its_pages_never_write() {
+    let page = floors(&TOWER_PAGE.replace("Port Ellis", "Glenmoor"), 2 * PER_PAGE);
+    let (_tower, found) = site(&[(TOWER, MD, page)]);
+    let fake = Fake::new(32768);
+    let height = "The Harbor Tower is 212 metres tall [1].";
+    for question in [
+        TOWER_QUESTION,
+        "How tall was the Harbor Tower in Port Ellis last Saturday?",
+    ] {
+        fake.say(NOT_FOUND);
+        fake.say(height);
+        let tmp = tempfile::tempdir().unwrap();
+        let run = read(&fake, tmp.path(), &found, question);
+        assert_eq!(run.answer, height, "{}", run.markdown);
+        let note = unnamed("Port, Ellis");
+        assert!(run.markdown.contains(&note), "{}", run.markdown);
+    }
+    assert_eq!(fake.unsaid(), 0);
+}
+
+/// In a web page's text a paragraph is one line, and the source under an answer is the sentence of
+/// it that shows the answer.
+#[test]
+fn a_source_from_a_long_paragraph_is_cut_to_what_shows_the_answer() {
+    let filler = "The lobby has a mural of ships and a cafe that opens early. ".repeat(20);
+    let clause = ", and its lifts are quick".repeat(20);
+    // A sentence of its own, and one that is longer than a source shows.
+    for (end, cut) in [(".", false), (clause.as_str(), true)] {
+        let page = format!("# Harbor Tower\n\n{filler}It is 212 metres tall{end} {filler}\n");
+        let (_tower, found) = site(&[(TOWER, MD, page.leak())]);
+        let fake = Fake::new(32768);
+        fake.say("The Harbor Tower is 212 metres tall [1].");
+        let tmp = tempfile::tempdir().unwrap();
+        let run = ask_best(&fake, tmp.path(), &found, "How tall is the Harbor Tower?");
+        let source = run
+            .markdown
+            .lines()
+            .find(|l| l.starts_with("[1] "))
+            .unwrap();
+        assert!(source.contains("212 metres tall"), "{source}");
+        assert!(!source.contains("mural"), "{source}");
+        assert_eq!(source.ends_with("...\""), cut, "{source}");
+        assert!(source.len() < 400, "{}: {source}", source.len());
+        // The re-check found the line it is from in the saved page.
+        assert!(
+            !run.markdown.contains("could not verify"),
+            "{}",
+            run.markdown
+        );
+    }
 }
 
 /// A reader that thinks to its budget and then says the pages do not answer reads once more

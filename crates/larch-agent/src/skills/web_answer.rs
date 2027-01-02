@@ -36,7 +36,8 @@ use crate::{
     skill::{Skill, SkillError, SkillInput, SkillRun, SkillSpec},
     skills::{
         ask_docs::{
-            self, AskDocs, Asked, Cited, Facts, Gathered, Log, citations, cites, ms, squash,
+            self, AskDocs, Asked, Cited, Facts, Gathered, Log, UNNAMED, citations, cites, ms,
+            squash,
         },
         read_papers::{KV_BLOCK_TOKENS, TEMPLATE_TOKENS, checkable},
         research::{self, Evidence},
@@ -657,7 +658,7 @@ impl WebAnswer {
         };
         match self.reader {
             Reader::Chunks => self.answer_pages(
-                larch, ctx, &resolved, today, &pages, older, false, log, stop,
+                larch, ctx, question, asked, today, &pages, older, false, log, stop,
             ),
             Reader::Plain => {
                 let read = self.read_pages(
@@ -690,16 +691,25 @@ impl WebAnswer {
                 // One turn after the cards: the next best parts answered none of the questions the
                 // best ones did not, and took about 5 s more (m18 on an M5, 28 Dec 2026).
                 let once = refusal.is_some();
-                let (answer, mut markdown, facts, line, evidence) = self
-                    .answer_pages(larch, ctx, &resolved, today, &pages, older, once, log, stop)?;
-                // Not under "not found", as `answered` leaves out `older`: the chat's refusal
-                // path shows the notes over the model's own answer.
-                match refusal {
-                    Some(refusal) if answer == NOT_FOUND => return Ok(refusal),
-                    _ if answer == NOT_FOUND => {}
-                    _ => markdown = format!("{markdown}\n\n{TOO_LONG}"),
+                let best = self.answer_pages(
+                    larch, ctx, question, asked, today, &pages, older, once, log, stop,
+                );
+                // `TOO_LONG` is not under "not found", as `answered` leaves out `older`: the chat's
+                // refusal path shows the notes over the model's own answer.
+                let answers = |read: &Sourced| read.0 != NOT_FOUND && !read.0.is_empty();
+                match (best, refusal) {
+                    (Ok(best), refusal) if !answers(&best) => Ok(refusal.unwrap_or(best)),
+                    // The cards already said that the pages do not answer, which an error of the
+                    // turn after them, in the log, does not change.
+                    (Err(SkillError::Engine(e)), Some(refusal)) if e != EngineError::Cancelled => {
+                        Ok(refusal)
+                    }
+                    (best, _) => {
+                        let (answer, markdown, facts, line, evidence) = best?;
+                        let markdown = format!("{markdown}\n\n{TOO_LONG}");
+                        Ok((answer, markdown, facts, line, evidence))
+                    }
                 }
-                Ok((answer, markdown, facts, line, evidence))
             }
         }
     }
@@ -817,16 +827,18 @@ impl WebAnswer {
         Ok((n, read.filter(stands)))
     }
 
-    /// One turn over the best parts of `pages` for `question`, told `today` and each page's title
-    /// and day, the re-check and the numbered sources, with `older` (the line that says every page
-    /// is older than the days asked about) first. The next best parts are read when those do not
-    /// answer, but with `once`.
+    /// One turn over the best parts of `pages` for `question`, with the `days` a relative date in it
+    /// names, told `today` and each page's title and day, the re-check and the numbered sources,
+    /// with `older` (the line that says every page is older than those days) first, and under it
+    /// the question's names that no page it cites writes. The next best parts are read when those
+    /// do not answer, but with `once`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn answer_pages(
         &self,
         larch: &Larch,
         ctx: &ToolCtx,
         question: &str,
+        days: Option<Range>,
         today: &str,
         pages: &[(PathBuf, Page)],
         older: Option<String>,
@@ -834,6 +846,8 @@ impl WebAnswer {
         log: &mut Log,
         stop: &AtomicBool,
     ) -> Result<Sourced, SkillError> {
+        let asked_about = question;
+        let question = &resolved(question, days);
         let gathered = gathered(pages);
         let about = |p: &Page| {
             let day = (p.published.as_ref()).map(|day| format!("published {day}"));
@@ -897,6 +911,7 @@ impl WebAnswer {
         let detail = json!({"checked": cited.len(), "failed": failed});
         log.write(ask_docs::step("recheck", ms(start), Some(detail)))?;
         let (text, sources) = number(&a.answer, &cited, &unverified);
+        let sources: Vec<Cited> = sources.into_iter().map(shown_part).collect();
         let listed = (1..)
             .zip(&sources)
             .map(|(n, c)| match c.quote.is_empty() {
@@ -907,6 +922,22 @@ impl WebAnswer {
             .collect();
         let mut notes = [not_verified(&cited, &unverified), a.notes].concat();
         notes.extend(not_in_pages(&off_pages(&text, &seen)));
+        // The whole pages, and a note only: a page may spell a name its own way ("Texas" for "UT").
+        // Of 81 questions on saved pages, the page with the answer left out a name of 2.
+        let whole: Vec<String> = (sources.iter().map(|c| page(pages, c)))
+            .map(|p| format!("{}\n{}\n{}", p.title, p.final_url, p.text))
+            .collect();
+        let unnamed = match whole.is_empty() {
+            true => Vec::new(),
+            false => ask_docs::missing_names(asked_about, &[], &whole),
+        };
+        if !unnamed.is_empty() {
+            notes.push(format!(
+                "_{UNNAMED} {}, which the question names: check that they are about the same \
+                 thing._",
+                unnamed.join(", ")
+            ));
+        }
         let (text, markdown) = answered(text, older, listed, notes);
         let line = format!(
             "{} sources, {} could not verify",
@@ -2621,7 +2652,7 @@ pub(crate) fn gathered(pages: &[(PathBuf, Page)]) -> Gathered {
     g
 }
 
-/// The answer, `text` after `older` (not over `NOT_FOUND`), and its Markdown: the answer, the
+/// The answer, `text` after `older` (not over `NOT_FOUND` or nothing), and its Markdown: the answer, the
 /// numbered `sources` and the `notes`.
 fn answered(
     text: String,
@@ -2630,7 +2661,7 @@ fn answered(
     notes: Vec<String>,
 ) -> (String, String) {
     // Rust, not the model, says the pages are older than the days asked about.
-    let text = match older.filter(|_| text != NOT_FOUND) {
+    let text = match older.filter(|_| text != NOT_FOUND && !text.is_empty()) {
         Some(older) => format!("{older}\n\n{text}"),
         None => text,
     };
@@ -2644,8 +2675,26 @@ fn answered(
 fn not_verified(cited: &[&Cited], unverified: &BTreeMap<String, String>) -> Vec<String> {
     (cited.iter())
         .filter_map(|c| Some((c, unverified.get(&c.source())?)))
-        .map(|(c, why)| format!("_Could not verify \"{}\": {why}._", c.quote))
+        .map(|(c, why)| format!("_Could not verify \"{}\": {why}._", shown_part(c).quote))
         .collect()
+}
+
+/// `c` with the part of its line that shows its claim as its quote: in a web page's text a paragraph
+/// is one line, which can be some thousand bytes.
+fn shown_part(c: &Cited) -> Cited {
+    let quote = match c.quote.len() <= EXCERPT_BYTES {
+        true => c.quote.clone(),
+        false => excerpt(&c.quote, &c.claim, &[]).map_or_else(
+            || {
+                format!(
+                    "{}...",
+                    &c.quote[..c.quote.floor_char_boundary(EXCERPT_BYTES)]
+                )
+            },
+            |(_, sentence)| sentence,
+        ),
+    };
+    Cited { quote, ..c.clone() }
 }
 
 /// The page `c` is a fact of.

@@ -992,7 +992,6 @@ fn catalogue(
         family,
         thinking: config.thinking,
         docs_workers: config.docs_workers,
-        docs_window: config.docs_window,
         facts_grammar: config.tool_grammar,
     };
     let papers = read_papers::Papers {
@@ -2640,7 +2639,6 @@ fn run() -> Result<ExitCode> {
                 family,
                 thinking: config.thinking,
                 docs_workers: config.docs_workers,
-                docs_window: config.docs_window,
                 facts_grammar: config.tool_grammar,
             };
             let run = skill.run(&larch, &ctx, workers, &input).with_context(|| {
@@ -2683,7 +2681,6 @@ fn run() -> Result<ExitCode> {
                     family: parse::family_for(&arch, config.tool_format.as_deref()),
                     thinking: config.thinking,
                     docs_workers: config.docs_workers,
-                    docs_window: config.docs_window,
                     facts_grammar: config.tool_grammar,
                 },
                 knows_until: larch_agent::knows_until(&arch),
@@ -2968,7 +2965,6 @@ fn web_answer(
         family: parse::family_for(&arch, config.tool_format.as_deref()),
         thinking: config.thinking,
         docs_workers: config.docs_workers,
-        docs_window: config.docs_window,
         facts_grammar: config.tool_grammar,
     };
     // It reads no folder: the audit log and the daily notes are its only files.

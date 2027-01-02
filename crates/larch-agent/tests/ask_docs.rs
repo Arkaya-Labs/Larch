@@ -542,10 +542,9 @@ fn every_planted_quote_occurs_exactly_once_in_its_file() {
 fn ranking_puts_every_planted_chunk_in_the_chunks_the_defaults_send() {
     let tmp = tempfile::tempdir().unwrap();
     let g = gather(&ctx(tmp.path(), Path::new(DOCS)), DOCS).unwrap();
-    // The production defaults: config.toml's and the skill's, the chunk alone (window 0).
+    // The production defaults: config.toml's and the skill's.
     let top = larch_agent::config::Config::default().docs_workers;
     assert_eq!((top, AskDocs::default().docs_workers), (7, 7));
-    assert_eq!(larch_agent::config::Config::default().docs_window, 0);
     assert!(g.chunks.len() > top);
     let mut missed = Vec::new();
     for q in questions() {
@@ -798,7 +797,7 @@ fn the_header_holds_the_file_and_the_heading_path() {
         ]
     );
     // The worker reads the header first.
-    let rendered = excerpt(&g, &g.chunks[2], 0).render();
+    let rendered = excerpt(&g.chunks[2]).render();
     assert!(
         rendered.starts_with(
             "# lease.md > Lease > Rent > Late fee\n9: ### Late fee\n10: \n11: Fee word"
@@ -1056,66 +1055,6 @@ fn a_page_whose_lines_all_score_about_zero_keeps_its_lead_beside_a_share_list() 
             chosen.iter().any(|(i, _)| lead(i)),
             "page {page}: {chosen:?}"
         );
-    }
-}
-
-#[test]
-fn docs_window_0_hands_the_chunk_alone_and_128_adds_up_to_128_tokens_a_side() {
-    let tmp = tempfile::tempdir().unwrap();
-    // Three chunks of 1,000 bytes and more, and lines of 20 bytes.
-    let text: String = (1..=150)
-        .map(|n| {
-            let blank = if n % 10 == 0 && n < 150 { "\n" } else { "" };
-            format!("line {n:03} of a file{blank}\n")
-        })
-        .collect();
-    let folder = folder(tmp.path(), &[("a.md", "Other file.\n"), ("b.md", &text)]);
-    let g = gather(&ctx(tmp.path(), &folder), folder.to_str().unwrap()).unwrap();
-    let chunks: Vec<_> = g
-        .chunks
-        .iter()
-        .filter(|c| c.file == Path::new("b.md"))
-        .collect();
-    assert!(chunks.len() >= 3, "{chunks:?}");
-    let file: Vec<&str> = text.lines().collect();
-    let shown = |e: &Excerpt| {
-        // The lines are the file's, numbered as in the file.
-        for (n, line) in (e.first..).zip(&e.lines) {
-            assert_eq!(file[n as usize - 1], line, "{n}");
-        }
-        e.lines.iter().map(|l| l.len() + 1).sum::<usize>()
-    };
-    for (i, chunk) in chunks.iter().enumerate() {
-        let alone = excerpt(&g, chunk, 0);
-        assert_eq!((alone.first, alone.header.as_str()), (chunk.line, "# b.md"));
-        assert_eq!(alone.lines.concat(), chunk.text.replace('\n', ""));
-        let wide = excerpt(&g, chunk, 128);
-        shown(&wide);
-        let before = (chunk.line - wide.first) as usize;
-        let after = wide.lines.len() - alone.lines.len() - before;
-        let bytes = |lines: &[String]| lines.iter().map(|l| l.len() + 1).sum::<usize>();
-        let (b, a) = (
-            bytes(&wide.lines[..before]),
-            bytes(&wide.lines[before + alone.lines.len()..]),
-        );
-        // Up to 512 bytes a side, and the next line would not fit, unless the file ends there.
-        assert!(b <= 512 && a <= 512, "{b} {a}");
-        assert!(
-            wide.first == 1 || b + file[wide.first as usize - 2].len() + 1 > 512,
-            "{b}"
-        );
-        let last = wide.first as usize + wide.lines.len() - 1;
-        assert!(last == file.len() || a + file[last].len() + 1 > 512, "{a}");
-        // The window stops at the file's edge.
-        if i == 0 {
-            assert_eq!((wide.first, before), (1, 0));
-        }
-        if i == chunks.len() - 1 {
-            assert_eq!((last, after), (file.len(), 0));
-        } else {
-            assert!(after > 0 && before + after > 20, "{before} {after}");
-        }
-        assert!(!wide.render().contains("Other file"));
     }
 }
 
@@ -1486,7 +1425,7 @@ fn excerpt_at(g: &Gathered, file: &str, line: u32) -> String {
 fn excerpt_of(g: &Gathered, file: &str, line: u32) -> Excerpt {
     g.chunks
         .iter()
-        .map(|c| excerpt(g, c, 0))
+        .map(excerpt)
         .find(|e| {
             e.file == Path::new(file) && (e.first..e.first + e.lines.len() as u32).contains(&line)
         })
@@ -2579,7 +2518,7 @@ fn attachments_of_one_name_are_told_apart_by_the_folder_above() {
         assert_eq!((g.files, g.texts.len()), (allowed.len(), allowed.len()));
         // Each chunk's excerpt is its own file's lines.
         for c in &g.chunks {
-            assert_eq!(excerpt(&g, c, 0).lines.join("\n"), c.text.trim_end());
+            assert_eq!(excerpt(c).lines.join("\n"), c.text.trim_end());
             assert!(g.texts[&c.file].contains(&c.text));
         }
         (g.texts.into_iter())
@@ -3062,6 +3001,12 @@ fn the_next_best_pages_are_read_when_the_first_do_not_answer() {
     let run = skill.run(&fake.larch, &ctx, Workers::default(), &input(&folder, rent));
     let read = "_Read 2 of 5 parts, those that best match the question._";
     assert_eq!(run.unwrap().markdown, format!("{NOT_FOUND}\n\n{read}"));
+    // So it does when the second one's answer is empty.
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = self::folder(tmp.path(), &files);
+    let (run, _) = ask_with(skill, tmp.path(), &folder, rent, &[NOT_FOUND, ""]);
+    let read = "_Read 4 of 5 parts, those that best match the question._";
+    assert_eq!(run.markdown, format!("{NOT_FOUND}\n\n{read}"));
     // A folder whose every part was read is not read again.
     let tmp = tempfile::tempdir().unwrap();
     let folder = self::folder(tmp.path(), &files[..2]);

@@ -1198,6 +1198,7 @@ impl Research {
             larch,
             ctx,
             question,
+            None,
             &run::today(),
             &pages,
             None,
