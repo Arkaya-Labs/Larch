@@ -581,6 +581,8 @@ fn review(
             }),
             None => serde_json::Value::Null,
         },
+        // The scan reader, offered on Apple silicon Macs (scans::offered), in the same sizes.
+        "scans": scans::offered(roots),
     }))
 }
 fn mutate(

@@ -19,11 +19,12 @@ fail() { echo "install-scan-reader: $1" >&2; exit 1; }
 # python-build-standalone CPython 3.12.13, the build the table readers use (tables/readers.toml).
 python_url=https://github.com/astral-sh/python-build-standalone/releases/download/20260718/cpython-3.12.13%2B20260718-aarch64-apple-darwin-install_only_stripped.tar.gz
 python_sha=9a1e9e06175c10efd8378b904b07fa21bd791ab3345d7cdffeb4a76c9ff55903
-# llama.cpp's own macOS arm64 build at tag b13898 (MIT). Its SHA-256 is pinned from a Mac download; until then
-# LARCH_SCANS_LLAMA_SHA256 gives it, and without either the script refuses.
-llama_tag=b13898
+# llama.cpp's own macOS arm64 build at tag b13895 (MIT), 18,000,338 bytes, its hash read on a Mac
+# (2 Jan 2027; b13898, which the cloud build used, had no assets then).
+llama_tag=b13895
 llama_url=https://github.com/ggml-org/llama.cpp/releases/download/$llama_tag/llama-$llama_tag-bin-macos-arm64.tar.gz
-llama_sha=${LARCH_SCANS_LLAMA_SHA256:-}
+llama_size=18000338
+llama_sha=64fbdb46d3868fc7782ecd2f1e4e17d6002773afa1a6c900b7d7fef910c90fc1
 # Model files: repo revision file size sha256 destination (under <data dir>/paddleocr).
 models='
 PaddlePaddle/PP-DocLayoutV4 d77d29861881a39d6ca2585a586c34d8e0caffb1 inference.json 1277796 9c4cdcecfee996d8c3f209b896ed10171e5e82821e8de5fdeecdef8769a3793b paddlex/official_models/PP-DocLayoutV4
@@ -46,7 +47,6 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$data" ] && [ -f "$lock" ] && [ -f "$script" ] || fail 'needs --data-dir, --lock and --script (see --help)'
 [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || fail 'PaddleOCR-VL is installed on Apple silicon Macs only'
-[ -n "$llama_sha" ] || fail "no SHA-256 pinned for llama.cpp $llama_tag"
 
 # get URL FILE SIZE SHA256: URL downloaded to FILE, refused unless its size and SHA-256 match (a
 # size or hash of - is not checked: the model cards, which nothing reads).
@@ -90,7 +90,7 @@ echo "$models" | while read -r repo revision file size sha dest; do
 done
 
 echo 'llama-server'
-get "$llama_url" "$stage/llama.tar.gz" - "$llama_sha"
+get "$llama_url" "$stage/llama.tar.gz" "$llama_size" "$llama_sha"
 mkdir -p "$home/llama"
 tar -xzf "$stage/llama.tar.gz" -C "$home/llama" --strip-components 1
 [ -x "$home/llama/llama-server" ] || fail "llama.cpp $llama_tag has no llama-server"

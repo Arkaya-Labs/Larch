@@ -58,6 +58,9 @@ pub struct Plan {
     /// The PDF table readers, when the release offers them for this computer.
     #[serde(default)]
     tables: Option<Tables>,
+    /// PaddleOCR-VL, the scan reader, where setup offers it (Apple silicon), in the same sizes.
+    #[serde(default)]
+    scans: Option<Tables>,
 }
 
 /// The release's PDF table readers, in bytes: their download, what they take once installed, and
@@ -70,18 +73,19 @@ struct Tables {
     installed: bool,
 }
 
-/// What the review screen sums for `plan`, a first model of `extra` bytes and the table readers
-/// `tables`: the download, the free space needed while installing, and the installed size.
-fn totals(plan: &Plan, extra: u64, tables: Option<Tables>) -> (u64, u64, u64) {
-    let download = plan.download + extra + tables.map_or(0, |t| t.download);
+/// What the review screen sums for `plan`, a first model of `extra` bytes and the optional readers
+/// `readers` (the table readers, the scan reader): the download, the free space needed while
+/// installing, and the installed size.
+fn totals(plan: &Plan, extra: u64, readers: &[Option<Tables>]) -> (u64, u64, u64) {
+    let sum = |f: fn(&Tables) -> u64| readers.iter().flatten().map(f).sum::<u64>();
+    let download = plan.download + extra + sum(|t| t.download);
     // The readers install after the rest, and their download and unpacked archive go once they
     // are in place, so what their install needs at most counts on top.
-    let need = plan.required + extra + tables.map_or(0, |t| t.required);
+    let need = plan.required + extra + sum(|t| t.required);
     // Archives are compressed; while installing, the download and what it unpacks to both sit on
     // disk.
-    let installed = plan.components.values().map(|s| s.unpack).sum::<u64>()
-        + extra
-        + tables.map_or(0, |t| t.unpacked);
+    let installed =
+        plan.components.values().map(|s| s.unpack).sum::<u64>() + extra + sum(|t| t.unpacked);
     (download, need, installed)
 }
 
@@ -92,6 +96,8 @@ enum Missed {
     Model(String),
     /// The PDF table readers' download.
     Tables(String),
+    /// The scan reader's download.
+    Scans(String),
     /// Data that removing Larch could not delete: the cause names the files.
     Left(String),
 }
@@ -99,7 +105,7 @@ enum Missed {
 impl Missed {
     fn cause(&self) -> &str {
         match self {
-            Missed::Model(c) | Missed::Tables(c) | Missed::Left(c) => c,
+            Missed::Model(c) | Missed::Tables(c) | Missed::Scans(c) | Missed::Left(c) => c,
         }
     }
 }
@@ -304,6 +310,8 @@ pub struct Setup {
     model_picked: bool,
     /// A fresh install also downloads the PDF table readers.
     tables: bool,
+    /// A fresh install also downloads the scan reader.
+    scans: bool,
     purge: bool,
     run: Run,
     /// A dry run is in flight: the button that started it says Checking.
@@ -370,6 +378,7 @@ impl Setup {
             model: None,
             model_picked: false,
             tables: false,
+            scans: false,
             purge: false,
             run: Run::default(),
             checking: false,
@@ -621,6 +630,15 @@ impl Setup {
                 done: 0.,
             });
         }
+        let scans = self.scan_reader(plan);
+        if let Some(t) = scans {
+            self.run.tasks.push(Task {
+                id: "scans".into(),
+                label: "Download the scan reader".into(),
+                total: t.download as f64,
+                done: 0.,
+            });
+        }
         let title = match args[0].as_str() {
             "install" => "Installing Larch",
             "uninstall" => "Removing Larch",
@@ -650,7 +668,8 @@ impl Setup {
             }
             s.run.step("apply", 1., 1.);
             let model = model.filter(|_| !uninstall);
-            s.optional(model, tables.is_some(), args, fresh, Vec::new(), cx);
+            let readers = (tables.is_some(), scans.is_some());
+            s.optional(model, readers, args, fresh, Vec::new(), cx);
         });
     }
 
@@ -659,12 +678,17 @@ impl Setup {
         (plan?.tables).filter(|t| self.receipt.is_none() && self.tables && !t.installed)
     }
 
+    /// The scan reader a fresh install of `plan` downloads, likewise.
+    fn scan_reader(&self, plan: Option<&Plan>) -> Option<Tables> {
+        (plan?.scans).filter(|t| self.receipt.is_none() && self.scans && !t.installed)
+    }
+
     /// After the components commit, the first model and then the table readers, each on its own:
     /// one that fails is a note on the last screen, and the next still runs.
     fn optional(
         &mut self,
         model: Option<CatalogModel>,
-        tables: bool,
+        (tables, scans): (bool, bool),
         args: Vec<String>,
         fresh: bool,
         mut missed: Vec<Missed>,
@@ -680,7 +704,7 @@ impl Setup {
                         Ok(_) => s.run.step("model", total, total),
                         Err(e) => missed.push(Missed::Model(download_cause(&e.message))),
                     }
-                    s.optional(None, tables, args, fresh, missed, cx);
+                    s.optional(None, (tables, scans), args, fresh, missed, cx);
                 },
             );
         } else if tables {
@@ -689,7 +713,15 @@ impl Setup {
                     Ok(_) => s.run.step("tables", f64::INFINITY, 0.),
                     Err(e) => missed.push(Missed::Tables(download_cause(&e.message))),
                 }
-                s.optional(None, false, args, fresh, missed, cx);
+                s.optional(None, (false, scans), args, fresh, missed, cx);
+            });
+        } else if scans {
+            self.call(vec!["scans".into(), "get".into()], cx, move |s, r, cx| {
+                match r {
+                    Ok(_) => s.run.step("scans", f64::INFINITY, 0.),
+                    Err(e) => missed.push(Missed::Scans(download_cause(&e.message))),
+                }
+                s.optional(None, (false, false), args, fresh, missed, cx);
             });
         } else {
             self.finish(args, fresh, missed, cx);
@@ -1018,6 +1050,23 @@ impl Setup {
                 on(cx, |s, _| s.tables = !s.tables),
             ));
         }
+        if let Some(scans) = plan
+            .and_then(|p| p.scans)
+            .filter(|t| !modify && !t.installed)
+        {
+            parts = parts.child(option(
+                th,
+                "part-scans".into(),
+                false,
+                self.scans,
+                "Scan reader",
+                "PaddleOCR-VL, which reads scanned pages and tables kept as pictures for \
+                 /meta-analysis. Optional: without it Larch reads them with this Mac's own OCR. \
+                 Setup downloads it from PyPI, Hugging Face and GitHub.",
+                size(scans.download),
+                on(cx, |s, _| s.scans = !s.scans),
+            ));
+        }
         d = d.child(eyebrow(th, "What to install")).child(parts);
         if let Some(p) = plan.filter(|_| !modify) {
             d = d.child(
@@ -1182,13 +1231,17 @@ impl Setup {
         if let Some(t) = tables {
             rows.push(("PDF table readers".into(), size(t.download)));
         }
+        let scans = self.scan_reader(Some(&plan));
+        if let Some(t) = scans {
+            rows.push(("Scan reader".into(), size(t.download)));
+        }
         if let Some(at) = args.iter().position(|a| a == "--remove") {
             for k in &args[at + 1..] {
                 rows.push((cap(&part_name(k)), "Remove".into()));
             }
         }
         let extra = model.as_ref().map_or(0, |m| m.size);
-        let (download, need, installed) = totals(&plan, extra, tables);
+        let (download, need, installed) = totals(&plan, extra, &[tables, scans]);
         let room = need <= plan.free;
         let mut sum = card(th).gap(u(0.)).py(u(8.));
         for (i, (t, s)) in rows.iter().enumerate() {
@@ -1381,13 +1434,14 @@ impl Setup {
         // setup's warnings, such as a graphics check that did not finish.
         let warnings = self.run.warnings.clone();
         let model = missed.iter().any(|m| matches!(m, Missed::Model(_)));
-        let tables = missed.iter().any(|m| matches!(m, Missed::Tables(_)));
+        // The table readers and the scan reader say the same in the title: readers.
+        let tables = (missed.iter()).any(|m| matches!(m, Missed::Tables(_) | Missed::Scans(_)));
         let title = match (model, tables, warnings.is_empty(), fresh) {
             (true, true, ..) => {
-                "Larch is installed, but the model and the PDF table readers didn't download"
+                "Larch is installed, but the model and the PDF readers didn't download"
             }
             (true, false, ..) => "Larch is installed, but the model didn't download",
-            (false, true, ..) => "Larch is installed, but the PDF table readers didn't download",
+            (false, true, ..) => "Larch is installed, but the PDF readers didn't download",
             (false, false, false, _) => "Larch is installed, with a warning",
             (false, false, true, true) => "Larch is ready",
             (false, false, true, false) => "All done",
@@ -1415,6 +1469,7 @@ impl Setup {
                         _ if missed.len() == 1 => "What went wrong: ",
                         Missed::Model(_) => "For the model: ",
                         Missed::Tables(_) => "For the table readers: ",
+                        Missed::Scans(_) => "For the scan reader: ",
                         Missed::Left(_) => "What went wrong: ",
                     };
                     format!("{lead}{}.", m.cause())
@@ -1430,6 +1485,12 @@ impl Setup {
                 Missed::Tables(_) => Some(
                     "To get the PDF table readers, run larch-setup tables get in a new terminal. \
                      Until then Larch reads tables itself."
+                        .into(),
+                ),
+                // Without it scanned pages are read by the Mac's own OCR (folio::paddle).
+                Missed::Scans(_) => Some(
+                    "To get the scan reader, run larch-setup scans get in a new terminal. Until \
+                     then Larch reads scanned pages with this Mac's OCR."
                         .into(),
                 ),
                 Missed::Left(_) => None,
@@ -2390,7 +2451,7 @@ mod tests {
         assert_eq!(plan.components["app"].unpack, 2);
         // A release without the table readers says null; one with them, their sizes.
         assert!(plan.tables.is_none());
-        assert_eq!(totals(&plan, 4, None), (5, 7, 6));
+        assert_eq!(totals(&plan, 4, &[None]), (5, 7, 6));
         let plan: Plan = serde_json::from_value(serde_json::json!({
             "version": "0.1.0", "flavour": "metal", "gpu": null, "download": 1, "required": 3,
             "free": 9, "root": "/r", "data": "/d", "data_size": 0,
@@ -2409,6 +2470,17 @@ mod tests {
             (5, 12, 20, false)
         );
         // The readers count in every sum: the window must not call 9 bytes free enough for them.
-        assert_eq!(totals(&plan, 4, Some(tables)), (10, 27, 18));
+        assert_eq!(totals(&plan, 4, &[Some(tables)]), (10, 27, 18));
+        // The scan reader, where setup offers it, counts on top of the table readers.
+        let plan: Plan = serde_json::from_value(serde_json::json!({
+            "version": "0.1.0", "flavour": "metal", "gpu": null, "download": 1, "required": 3,
+            "free": 9, "root": "/r", "data": "/d", "data_size": 0,
+            "components": {"app": {"download": 1, "unpack": 2}},
+            "scans": {"download": 7, "unpacked": 30, "required": 40, "installed": false}
+        }))
+        .unwrap();
+        assert!(plan.tables.is_none());
+        let scans = plan.scans.unwrap();
+        assert_eq!(totals(&plan, 4, &[Some(tables), Some(scans)]), (17, 67, 48));
     }
 }

@@ -21,6 +21,33 @@ const SCRIPT: &str = include_str!("../../../../scripts/install-scan-reader.sh");
 const LOCK: &str = include_str!("../../release/scans/paddleocr-aarch64-apple-darwin.txt");
 const READER_SCRIPT: &str = include_str!("../../../../scripts/paddle-pages.py");
 
+/// What installing the reader downloads and then takes on disk, in bytes, for the plan the
+/// installer window shows: measured with the script's Linux copy (2 Jan 2027: 3.6 GB installed;
+/// the pinned models are 1.95 GB and the packages' wheels 0.27 GB). Revisit when the pins change.
+const DOWNLOAD: u64 = 2_300_000_000;
+const UNPACKED: u64 = 3_600_000_000;
+
+/// The reader as the plan offers it, on Apple silicon Macs: its download, what it takes once
+/// installed, the free space its install needs at most (it is put together beside the reader
+/// there, with its downloads, and a ten percent margin), and whether this lock's reader is there.
+pub(super) fn offered(roots: &Roots) -> Option<serde_json::Value> {
+    if !(cfg!(target_os = "macos") && cfg!(target_arch = "aarch64")) {
+        return None;
+    }
+    let need = UNPACKED + DOWNLOAD / 10;
+    Some(serde_json::json!({
+        "download": DOWNLOAD,
+        "unpacked": UNPACKED,
+        "required": need + need.div_ceil(10),
+        "installed": installed(&roots.data_dir()),
+    }))
+}
+
+/// Whether `data` holds the reader this setup installs: the one its lock put there.
+fn installed(data: &Path) -> bool {
+    fs::read_to_string(data.join(READER).join("packages.txt")).is_ok_and(|l| l == LOCK)
+}
+
 /// `larch-setup scans get`: installs the reader in the data directory, replacing one there.
 pub(super) fn command(roots: &Roots, root: &Path, args: &Args) -> Result<()> {
     if !(cfg!(target_os = "macos") && cfg!(target_arch = "aarch64")) {
@@ -74,6 +101,20 @@ mod tests {
 
     /// What setup runs is the repository's own script, lock and reader, and the lock pins every
     /// package by hash, as the script's pip install requires.
+    #[test]
+    fn only_this_lock_is_installed() {
+        let data = std::env::temp_dir().join(format!("larch scans {}", std::process::id()));
+        let _ = fs::remove_dir_all(&data);
+        assert!(!installed(&data));
+        let reader = data.join(READER);
+        fs::create_dir_all(&reader).unwrap();
+        fs::write(reader.join("packages.txt"), "paddleocr==3.7.0\n").unwrap();
+        assert!(!installed(&data), "another lock's reader is offered again");
+        fs::write(reader.join("packages.txt"), LOCK).unwrap();
+        assert!(installed(&data));
+        fs::remove_dir_all(&data).unwrap();
+    }
+
     #[test]
     fn the_built_in_files_are_the_repositorys() {
         assert!(SCRIPT.starts_with("#!/bin/sh"));
