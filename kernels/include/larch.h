@@ -58,8 +58,8 @@ typedef enum {
   LARCH_Q5_0,
   LARCH_FP8_E4M3, /* KV pages only: OCP E4M3FN, one byte (bias 7, no infinity, S.1111.111 is NaN) */
   LARCH_Q3_K,     /* weights only: a GPU backend without its kernels answers UNSUPPORTED */
-  LARCH_Q2_K,     /* ABI 5, weights only: a GPU backend answers UNSUPPORTED where it has no kernel for it (CUDA has
-                      embed, dequant and the mmvq_id calls) */
+  LARCH_Q2_K,     /* ABI 5, weights only: a GPU backend answers UNSUPPORTED where it has no kernel for it (CUDA and
+                      HIP have embed, dequant and the mmvq_id calls) */
   LARCH_NVFP4,    /* ABI 7, weights only (GGML type 40): 64 weights a block in 36 bytes, four scales then 32 bytes of
                       E2M1 codes. Sub-block s (16 weights) has scale d_s = ggml_ue4m3_to_fp32(byte s): an unsigned
                       E4M3 (bias 7, the sign bit ignored) at half its value, 0x00 and 0x7F decoding to 0; its weight

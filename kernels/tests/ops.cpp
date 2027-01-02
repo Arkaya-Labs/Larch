@@ -2841,23 +2841,24 @@ int main() {
   else
     std::printf("ops: training ops not on this backend (%s): NOT RUN\n", props.name);
   // A GPU backend may lack Q3_K or IQ quant kernels (vv_ops::no_weights) and refuse their valid calls UNSUPPORTED;
-  // those cases are dropped and counted as not run. Malformed calls still must be INVALID_ARG. CUDA has them, so a
-  // refusal there is a failure, not a skip.
+  // those cases are dropped and counted as not run. Malformed calls still must be INVALID_ARG. CUDA and HIP have them,
+  // so a refusal there is a failure, not a skip.
   for (const larch_dtype q : {LARCH_Q3_K, LARCH_IQ4_NL, LARCH_IQ4_XS, LARCH_IQ3_S, LARCH_IQ3_XXS, LARCH_IQ2_S,
                               LARCH_IQ2_XXS, LARCH_IQ2_XS, LARCH_IQ1_S, LARCH_IQ1_M}) {
     if (!lacks_kernels(dut.dev, dut.s, q)) continue;
-    if (props.backend == LARCH_BACKEND_CUDA)
-      return std::fprintf(stderr, "ops: CUDA refused a valid %s mmvq\n", DTYPE[q]), 1;
+    if (props.backend == LARCH_BACKEND_CUDA || props.backend == LARCH_BACKEND_HIP)
+      return std::fprintf(stderr, "ops: %s refused a valid %s mmvq\n", props.name, DTYPE[q]), 1;
     const size_t all = tests.size();
     std::erase_if(tests, [q](const test& c) {
       return c.want == LARCH_OK && std::any_of(c.args.begin(), c.args.end(), [q](const arg& a) { return a.t == q; });
     });
     std::printf("ops: no %s on this device: %zu cases NOT RUN\n", DTYPE[q], all - tests.size());
   }
-  // Metal and HIP have no Q2_K kernels and refuse its valid calls UNSUPPORTED: dropped likewise. CUDA has the ops
+  // Metal has no Q2_K kernels and refuses its valid calls UNSUPPORTED: dropped likewise. CUDA and HIP have the ops
   // these cases call (embed, dequant, mmvq_id), so a refusal there is a failure.
   if (lacks_q2(dut)) {
-    if (props.backend == LARCH_BACKEND_CUDA) return std::fputs("ops: CUDA refused a valid q2_k dequant\n", stderr), 1;
+    if (props.backend == LARCH_BACKEND_CUDA || props.backend == LARCH_BACKEND_HIP)
+      return std::fprintf(stderr, "ops: %s refused a valid q2_k dequant\n", props.name), 1;
     const size_t all = tests.size();
     std::erase_if(tests, [](const test& c) {
       return c.want == LARCH_OK && std::any_of(c.args.begin(), c.args.end(), [](const arg& a) { return a.t == LARCH_Q2_K; });

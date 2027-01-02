@@ -765,3 +765,43 @@ fn a_panicking_progress_callback_does_not_hang() {
     etag.push(".etag");
     assert_eq!(fs::read_to_string(etag).unwrap(), "\"v1\"");
 }
+
+/// A weak validator never goes in `If-Range`: a server that keeps to RFC 9110 answers it with the
+/// whole file, and every piece after the first was then refused.
+#[test]
+fn a_weak_etag_is_not_sent_as_if_range() {
+    let dir = Temp::new();
+    let body: Vec<u8> = (0..20u32 << 20).map(|i| (i / 7) as u8).collect();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/m", listener.local_addr().unwrap());
+    let served = body.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (mut stream, body) = (stream.unwrap(), served.clone());
+            thread::spawn(move || {
+                let head = request(&stream).to_ascii_lowercase();
+                let range = (head.split("range: bytes=").nth(1))
+                    .and_then(|r| r.split("\r\n").next()?.split_once('-'))
+                    .map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>()));
+                let (status, part, at) = match range {
+                    Some((a, b)) if !head.contains("if-range: w/") => {
+                        let end = b.map_or(body.len(), |b| (b + 1).min(body.len()));
+                        let at = format!("Content-Range: bytes {a}-{}/{}\r\n", end - 1, body.len());
+                        ("206 Partial Content", &body[a..end], at)
+                    }
+                    _ => ("200 OK", &body[..], String::new()),
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nETag: W/\"v1\"\r\n{at}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    part.len()
+                );
+                let _ = stream.write_all(part);
+            });
+        }
+    });
+    let dest = dir.0.join("m.gguf");
+    let hash = hex(&Sha256::digest(&body));
+    download(&url, None, &dest, &hash, body.len() as u64, |_, _| true).unwrap();
+    assert_eq!(fs::read(&dest).unwrap(), body);
+}

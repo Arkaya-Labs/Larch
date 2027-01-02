@@ -146,6 +146,101 @@ fn a_split_file_reads_as_the_whole() {
     }
 }
 
+/// Two tensors or two keys of one name are refused, as llama.cpp refuses them, and so are parts of a
+/// split model that hold a tensor each of one name. The parts' own keys may repeat.
+#[test]
+fn a_name_given_twice_is_refused() {
+    let tensor = edit(Arch::Llama, |_, t| t.push(t[0].clone()));
+    let key = edit(Arch::Llama, |kv, _| {
+        kv.push(("llama.context_length".into(), Value::U32(7)))
+    });
+    let refusal = |b: &[u8]| match Gguf::parse(b) {
+        Err(LoadError::BadGguf(c, _)) => Some(c),
+        _ => None,
+    };
+    assert_eq!(refusal(&tensor), Some(code::TENSOR));
+    assert_eq!(refusal(&key), Some(code::KEY));
+    let mut parts = tiny::split(&tiny::gguf(Arch::Llama, 1), 2);
+    let open = |parts: &[Vec<u8>]| {
+        let first = write_split(parts, "twice");
+        let g = gguf::ModelFile::open(&first).map(|_| ());
+        std::fs::remove_dir_all(first.parent().unwrap()).unwrap();
+        g
+    };
+    let shared = ("general.name".to_string(), Value::Str("tiny".into()));
+    for p in &mut parts {
+        *p = edit_bytes(p, |kv, _| kv.push(shared.clone()));
+    }
+    assert_eq!(open(&parts), Ok(()));
+    // The second part's first tensor takes the first part's first one's name.
+    parts[1] = edit_bytes(&parts[1], |_, t| t[0].0 = "token_embd.weight".into());
+    let err = open(&parts).err();
+    assert!(
+        matches!(err, Some(LoadError::BadGguf(code::TENSOR, _))),
+        "{err:?}"
+    );
+}
+
+/// A split model whose first part holds no tensors (`gguf-split --no-tensor-first-split`) gives its
+/// config from that part's header alone, the same one the whole model gives, and loads. Only a
+/// header that says its tensors are in other parts does: a file without them is refused, and so is
+/// a block count past any model's.
+#[test]
+fn a_first_part_without_tensors_gives_the_config() {
+    let cfg = |b: &[u8]| ModelConfig::from_gguf(&Gguf::parse(b).unwrap());
+    for arch in [Arch::Llama, Arch::Qwen3Moe, Arch::Qwen35Moe, Arch::Qwen4] {
+        let name = tiny_arch(arch);
+        let keys = |no: u16, tensors: usize| {
+            [
+                ("split.no".to_string(), Value::U16(no)),
+                ("split.count".to_string(), Value::U16(2)),
+                (
+                    "split.tensors.count".to_string(),
+                    Value::I32(tensors as i32),
+                ),
+            ]
+        };
+        let tokens = Value::Arr(vec![Value::Str("t".into()); tiny::VOCAB as usize]);
+        for (key, vocab) in [
+            ("tokenizer.ggml.tokens".to_string(), tokens),
+            (format!("{name}.vocab_size"), Value::U32(tiny::VOCAB)),
+        ] {
+            let whole = edit(arch, |kv, _| kv.push((key, vocab)));
+            let first = edit_bytes(&whole, |kv, t| {
+                kv.extend(keys(0, t.len()));
+                t.clear();
+            });
+            let rest = edit_bytes(&whole, |kv, t| *kv = keys(1, t.len()).to_vec());
+            assert_eq!(cfg(&first), cfg(&whole), "{arch:?}");
+            assert!(cfg(&whole).is_ok(), "{arch:?}");
+            let path = write_split(&[first.clone(), rest], &format!("empty-first-{arch:?}"));
+            let dev = Device::open(CPU).unwrap();
+            let s = Stream::new(&dev).unwrap();
+            let loaded = Transformer::load(&path, &dev, &s, MAX_ROWS).map(|_| ());
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+            assert_eq!(loaded, Ok(()), "{arch:?}");
+            let blocks = |n: u32| {
+                let b = edit_bytes(&first, |kv, _| {
+                    set(kv, &format!("{name}.block_count"), Value::U32(n));
+                    kv.retain(|e| !e.0.ends_with(".compress_ratios"));
+                });
+                cfg(&b).map(|c| c.n_layers)
+            };
+            assert_eq!(blocks(512), Ok(512), "{arch:?}");
+            assert_eq!(blocks(513), Err(LoadError::BadGguf(code::KEY, 0)));
+            let alone = edit_bytes(&first, |kv, _| set(kv, "split.count", Value::U16(0)));
+            assert!(cfg(&alone).is_err(), "{arch:?} with no other part");
+        }
+    }
+}
+
+/// `arch`'s name in a GGUF's keys.
+fn tiny_arch(arch: Arch) -> String {
+    let g = Gguf::parse(&tiny::gguf(arch, 1)).unwrap();
+    let name = g.get("general.architecture").and_then(Value::as_str);
+    name.unwrap().to_owned()
+}
+
 /// Loads `bytes` onto the CPU reference, with room beyond the largest mmvq crossover.
 fn load(bytes: &[u8], name: &str) -> Result<(Stream, Transformer), LoadError> {
     load_placed(bytes, name, Placement::default())
@@ -379,14 +474,21 @@ fn q2_k_tensors_load_and_run() {
     assert!(Gguf::parse(&file[..at + 83]).is_err());
 }
 
-/// GGML types 20, 23 and 21 are IQ4_NL, IQ4_XS and IQ3_S (Unsloth's UD files): 18 bytes per 32
-/// weights, 136 and 110 per 256, each with its f16 d first; loaded and used on the CPU reference.
+/// The i-quants under ggml.h's type ids, with ggml's block sizes: loaded and used on the CPU
+/// reference. Each block starts with its f16 d, except IQ1_M's, whose d is the top 4 bits of the
+/// four u16 that end it.
 #[test]
 fn iq_tensors_load_and_run() {
     for (ty, dt, block, bytes_per) in [
         (20u32, DType::IQ4NL, 32usize, 18usize),
         (23, DType::IQ4XS, 256, 136),
         (21, DType::IQ3S, 256, 110),
+        (18, DType::IQ3XXS, 256, 98),
+        (22, DType::IQ2S, 256, 82),
+        (17, DType::IQ2XS, 256, 74),
+        (16, DType::IQ2XXS, 256, 66),
+        (29, DType::IQ1M, 256, 56),
+        (19, DType::IQ1S, 256, 50),
     ] {
         assert_eq!(gguf::dtype(ty), Ok(dt));
         assert_eq!(gguf::ggml_type(dt), Some(ty));
@@ -399,8 +501,12 @@ fn iq_tensors_load_and_run() {
                 .wrapping_add(1442695040888963407);
             *b = (seed >> 33) as u8;
         }
-        w.chunks_mut(bytes_per)
-            .for_each(|b| b[..2].copy_from_slice(&0x2000u16.to_le_bytes()));
+        w.chunks_mut(bytes_per).for_each(|b| match dt {
+            DType::IQ1M => (b[49..56].iter_mut().step_by(2))
+                .zip([0, 0, 0, 0x20])
+                .for_each(|(b, d)| *b = *b & 0x0F | d),
+            _ => b[..2].copy_from_slice(&0x2000u16.to_le_bytes()),
+        });
         let bytes = edit(Arch::Llama, |_, t| {
             let out = t.iter_mut().find(|e| e.0 == "output.weight").unwrap();
             (out.2, out.3) = (ty, w.clone());
@@ -2577,6 +2683,27 @@ fn repack_refuses_what_it_cannot_copy() {
     assert!(pool(b) >= both + (32 << 20), "{} < {both}", pool(b));
 }
 
+/// repack takes a file `gguf-split --merge` wrote, whose `split.count` is 0, and refuses a split
+/// model's part.
+#[test]
+fn repack_takes_a_merged_file() {
+    let dir = std::env::temp_dir().join(format!("larch-merged-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for count in [0, 1, 2] {
+        let file = edit(Arch::Qwen3Moe, |kv, t| {
+            kv.push(("split.no".into(), Value::U16(0)));
+            kv.push(("split.count".into(), Value::U16(count)));
+            kv.push(("split.tensors.count".into(), Value::I32(t.len() as i32)));
+        });
+        let (src, out) = (dir.join("m.gguf"), dir.join(format!("o{count}.gguf")));
+        std::fs::write(&src, file).unwrap();
+        let done = larch_model::q2k::repack(&src, &out, &[0]);
+        assert_eq!(done.is_ok(), count < 2, "split.count {count}: {done:?}");
+        assert_eq!(gguf::ModelFile::open(&out).is_ok(), count < 2);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// repack never replaces a file: an output naming its own source, or any existing file, is refused
 /// and both stay byte for byte; a source expert weight that is not finite (here an f16 NaN scale) is
 /// refused with no output, as Q2_K has no code for it.
@@ -2765,4 +2892,48 @@ fn nvfp4_outside_inkling_is_refused() {
     })
     .err();
     assert_eq!(err, Some(LoadError::UnsupportedQuant(40)));
+}
+
+/// A bias no load applies (the attention output's, the feed-forward's, the output's) refuses the
+/// file, which would answer wrongly without it, in every arch's trunk and in the MTP block a load
+/// takes. One past the layers a load takes, a vision tower's or an unknown tensor does not.
+#[test]
+fn a_bias_no_load_applies_is_refused() {
+    let with = |file: &[u8], name: &str| {
+        edit_bytes(file, |_, t| {
+            t.push((name.into(), vec![32], 0, [0, 0, 0x80, 0x3f].repeat(32)))
+        })
+    };
+    let refused = Some(LoadError::UnsupportedArch);
+    let hybrids = [Arch::Qwen35, Arch::Qwen35Moe, Arch::Qwen4];
+    for arch in ARCHS.into_iter().chain(hybrids) {
+        let file = tiny::gguf(arch, 1);
+        for (name, taken) in [
+            ("blk.0.attn_output.bias", false),
+            ("blk.1.ffn_down.bias", false),
+            ("output.bias", false),
+            ("output_norm.bias", false),
+            ("blk.2.attn_output.bias", true),
+            ("v.blk.0.attn_out.bias", true),
+            ("blk.0.no_such_tensor.weight", true),
+        ] {
+            let err = load(&with(&file, name), "bias").err();
+            assert_eq!(err, refused.filter(|_| !taken), "{arch:?} {name}");
+        }
+    }
+    for arch in hybrids {
+        let file = with(&tiny::gguf_mtp(arch, 1), "blk.2.nextn.eh_proj.bias");
+        assert!(
+            load(&file, "mtp-bias").is_ok(),
+            "{arch:?} without its block"
+        );
+        let block = |file: &[u8]| {
+            load_by(file, "mtp-bias", |p, d, s| {
+                Transformer::load_mtp(p, d, s, MAX_ROWS, Placement::default())
+            })
+            .err()
+        };
+        assert_eq!(block(&tiny::gguf_mtp(arch, 1)), None, "{arch:?}");
+        assert_eq!(block(&file), refused, "{arch:?} with its block");
+    }
 }

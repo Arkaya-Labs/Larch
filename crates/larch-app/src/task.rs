@@ -297,6 +297,23 @@ mod tests {
     }
 
     #[test]
+    fn each_step_gets_the_results_of_all_the_steps_before_it() {
+        let steps = ["find flats", "find commute times", "table of both"].map(String::from);
+        let definition = steps_definition(
+            "flats".into(),
+            steps.to_vec(),
+            vec![],
+            PlanningPolicy::Disabled,
+            vec![],
+        )
+        .unwrap();
+        let nodes = definition.initial_graph.unwrap().nodes;
+        for (i, node) in nodes.iter().enumerate() {
+            assert_eq!(node.depends_on, steps[..i]);
+        }
+    }
+
+    #[test]
     fn weekdays_read_as_people_say_them() {
         assert_eq!(super::weekdays(0x7f), "Every day");
         assert_eq!(super::weekdays(0b001_1111), "Weekdays");
@@ -818,8 +835,9 @@ pub fn step_activities(
     Ok(activities)
 }
 
-/// A definition whose steps run in the order given, each after the one before, done once it
-/// meets each of `acceptance`.
+/// A definition whose steps run in the order given, done once it meets each of `acceptance`. Each
+/// depends on every step before it, as a step reads the results of those it depends on alone: a
+/// third step that builds on the first's had to make them up.
 fn steps_definition(
     goal: String,
     steps: Vec<String>,
@@ -846,11 +864,7 @@ fn steps_definition(
             when: None,
             optional: Vec::new(),
             id: id.clone(),
-            depends_on: if i == 0 {
-                vec![]
-            } else {
-                vec![steps[i - 1].clone()]
-            },
+            depends_on: steps[..i].to_vec(),
             kind: NodeKind::Activity,
             inputs: Default::default(),
             outputs: Default::default(),

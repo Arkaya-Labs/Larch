@@ -6,7 +6,7 @@ use std::{
     ffi::OsString,
     io::{self, BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    process::{self, Child, ChildStderr, Command, ExitStatus, Stdio},
+    process::{Child, ChildStderr, Command, ExitStatus, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -243,7 +243,9 @@ pub fn exit_with_supervisor() -> Result<()> {
             // The supervisor never accepts or writes, so a read only returns once it is gone.
             let mut byte = [0u8; 1];
             let _ = conn.read(&mut byte);
-            process::exit(1);
+            // Not `process::exit`: its exit handlers can hang on a GPU fault, and this process
+            // would outlive its supervisor and keep the memory the next one needs.
+            larch_sys::exit_now(1);
         })?;
     Ok(())
 }
@@ -386,7 +388,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_log_takes_the_lines_after_ready() {
-        let path = std::env::temp_dir().join(format!("larch-tee-{}.log", process::id()));
+        let path = std::env::temp_dir().join(format!("larch-tee-{}.log", std::process::id()));
         let mut child = Command::new("sh")
             .args([
                 "-c",

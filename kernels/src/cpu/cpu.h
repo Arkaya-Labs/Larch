@@ -577,6 +577,8 @@ larch_status run(const char* op, F&& f) {
     return vv_fail(LARCH_ERR_INVALID_ARG, std::string(op) + ": " + e.what());
   } catch (const std::bad_alloc&) {
     return vv_fail(LARCH_ERR_OOM, std::string(op) + ": out of host memory");
+  } catch (const std::exception& e) {
+    return vv_fail(LARCH_ERR_LAUNCH, std::string(op) + ": " + e.what());
   } catch (...) {  // nothing may unwind into the C caller
     return vv_fail(LARCH_ERR_LAUNCH, std::string(op) + ": unexpected exception");
   }

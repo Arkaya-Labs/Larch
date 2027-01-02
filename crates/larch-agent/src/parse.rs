@@ -81,26 +81,7 @@ impl fmt::Display for ValidateError {
 /// Python `True`, `False` or `None`, as an XML-body value may be written, as JSON where the schema
 /// admits it. Runs before `validate`.
 pub fn coerce(call: &mut ToolCall, tools: &[Value]) {
-    larch::toolcall::coerce(call, tools);
-    let mut py = call.clone();
-    let Some(args) = py.args.as_object_mut() else {
-        return;
-    };
-    for v in args.values_mut() {
-        *v = match v.as_str() {
-            Some("True") => "true".into(),
-            Some("False") => "false".into(),
-            Some("None") => "null".into(),
-            _ => continue,
-        };
-    }
-    // A literal that stays a string (its schema takes a string) keeps the model's spelling.
-    larch::toolcall::coerce(&mut py, tools);
-    if let (Some(typed), Some(args)) = (py.args.as_object(), call.args.as_object_mut()) {
-        for (key, v) in typed.iter().filter(|(_, v)| !v.is_string()) {
-            args.insert(key.clone(), v.clone());
-        }
-    }
+    larch::toolcall::coerce(call, tools, true);
 }
 
 /// Checks the call's name and its arguments against `spec`'s JSON Schema; the first failure wins.

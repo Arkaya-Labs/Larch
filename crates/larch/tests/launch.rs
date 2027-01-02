@@ -60,7 +60,7 @@ fn models_once(context: u32) -> u16 {
             head.push(byte[0]);
         }
         let body = format!(
-            r#"{{"object":"list","data":[{{"id":"m12","object":"model","context_length":{context}}}]}}"#
+            r#"{{"object":"list","data":[{{"id":"m12","object":"model","owned_by":"larch","context_length":{context}}}]}}"#
         );
         let reply = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
@@ -132,6 +132,51 @@ fn serve_finds_an_ollama_model_by_its_tag() {
     fs::remove_dir_all(&home).unwrap();
 }
 
+/// An agent that is not installed is said before the model loads, which can take minutes.
+#[test]
+fn launch_looks_for_the_agent_before_it_starts_a_server() {
+    let home = scratch("no-agent");
+    // A port nothing listens on: bound, then let go.
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+    let port = port.unwrap().port().to_string();
+    let args = ["launch", "codex", "-m", "nothing:1b", "--port", &port];
+    // PATH without the folders that hold a codex. The rest stays: a CUDA build of larch.exe loads
+    // its runtime DLLs from it, and without them it ends before it says anything.
+    let paths = std::env::var_os("PATH").unwrap_or_default();
+    let names = ["codex", "codex.exe", "codex.cmd"];
+    let rest = std::env::split_paths(&paths)
+        .filter(|dir| !names.iter().any(|name| dir.join(name).is_file()));
+    let out = larch_command(&home, &args, None)
+        .env("PATH", std::env::join_paths(rest).unwrap())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("codex is not on PATH"), "{stderr}");
+    assert!(!stderr.contains("model not found"), "{stderr}");
+    fs::remove_dir_all(&home).unwrap();
+}
+
+/// `larch serve` with no GPU names the option that runs without one.
+#[test]
+fn serve_without_a_gpu_names_the_cpu_option() {
+    if larch_kernels::device_count() != Ok(0) {
+        return; // this machine has one
+    }
+    let home = scratch("no-gpu");
+    let model = home.join("m.gguf");
+    fs::write(&model, "").unwrap();
+    let out = larch(
+        &home,
+        &["serve", "-m", model.to_str().unwrap(), "--port", "0"],
+        None,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(larch::supervise::STARTUP_EXIT));
+    assert!(stderr.contains("use --cpu"), "{stderr}");
+    fs::remove_dir_all(&home).unwrap();
+}
+
 #[test]
 fn launch_without_a_server_or_a_model_says_what_to_pass() {
     let home = scratch("none");
@@ -154,10 +199,14 @@ fn launch_without_a_server_or_a_model_says_what_to_pass() {
     );
     // Codex runs as the others do: it starts a server for its model, which is not found here.
     let port = port.to_string();
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("codex"), "").unwrap();
+    fs::write(bin.join("codex.exe"), "").unwrap();
     let out = larch(
         &home,
         &["launch", "codex", "-m", "nothing:1b", "--port", &port],
-        None,
+        Some(&bin),
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
@@ -183,21 +232,47 @@ fn launch_runs_claude_against_a_running_server() {
     let home = scratch("claude");
     let bin = fake_claude(
         &home,
-        "echo \"url=$ANTHROPIC_BASE_URL sonnet=$ANTHROPIC_DEFAULT_SONNET_MODEL context=$CLAUDE_CODE_MAX_CONTEXT_TOKENS output=$CLAUDE_CODE_MAX_OUTPUT_TOKENS args=$*\"\nexit 7\n",
+        "echo \"url=$ANTHROPIC_BASE_URL sonnet=$ANTHROPIC_DEFAULT_SONNET_MODEL context=$CLAUDE_CODE_MAX_CONTEXT_TOKENS output=$CLAUDE_CODE_MAX_OUTPUT_TOKENS\"\nargs=\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = --settings ]; then cat \"$2\"; shift; args=\"$args SETTINGS\"; else args=\"$args $1\"; fi\n  shift\ndone\necho\necho \"args=$args\"\nexit 7\n",
     );
     for (context, output) in [(65_536, 16_384), (262_144, 32_000)] {
         let port = models_once(context).to_string();
-        let args = ["launch", "claude", "--port", &port, "--", "-p", "hi"];
+        // The user's own `--settings`, which would be the only one Claude Code reads, joins larch's,
+        // in its place: there it ends the list of tools before the prompt.
+        let own = r#"{"env": {"FOO": "1"}, "includeCoAuthoredBy": false}"#;
+        let args = [
+            "launch",
+            "claude",
+            "--port",
+            &port,
+            "--",
+            "-p",
+            "--allowedTools",
+            "Read",
+            "--settings",
+            own,
+            "hi",
+        ];
         let out = larch(&home, &args, Some(&bin));
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert_eq!(out.status.code(), Some(7), "{out:?}");
+        let lines: Vec<&str> = stdout.lines().collect();
         assert_eq!(
-            stdout.trim(),
-            format!(
-                "url=http://127.0.0.1:{port} sonnet=m12 context={context} output={output} args=-p hi"
-            )
+            lines[0],
+            format!("url=http://127.0.0.1:{port} sonnet=m12 context={context} output={output}")
         );
+        // The same through its settings, which the user's own settings file does not beat.
+        let settings: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(
+            settings["env"]["ANTHROPIC_BASE_URL"],
+            format!("http://127.0.0.1:{port}")
+        );
+        assert_eq!(settings["env"]["FOO"], "1");
+        assert_eq!(settings["includeCoAuthoredBy"], false);
+        assert_eq!(lines[2..], ["args= -p --allowedTools Read SETTINGS hi"]);
     }
+    // The settings file, which may hold the server's key, goes with the launch.
+    let left = fs::read_dir(home.join("data/larch/launch")).map_or(0, Iterator::count);
+    assert_eq!(left, 0);
     fs::remove_dir_all(&home).unwrap();
 }
 

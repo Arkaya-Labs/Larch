@@ -64,6 +64,17 @@ template <int T>
 constexpr bool IQ_TWO_RUNS = T == LARCH_IQ2_S || T == LARCH_IQ2_XS || T == LARCH_IQ1_M;
 template <int T>
 constexpr bool IS_IQ = IQ_GRID<T> || T == LARCH_IQ4_NL || T == LARCH_IQ4_XS;
+// The i-quants whose mmvq and mmvq_verify run a call's rows as one-row launches, so that no kernel is built for 2-16
+// rows: those are 30 (mmvq_k) and on CUDA 15 more (mmvq_rows_k) a format and architecture, most of the library's size.
+// ponytail: a dense weight of these is decoded once a row. Build the kernels for a format when a file whose dense
+// weights are of it shows mmvq at 2-16 rows in a serving or speculative-decoding profile.
+#if defined(__HIP_PLATFORM_AMD__)
+template <int T>
+constexpr bool MMVQ_ROW_BY_ROW = IS_IQ<T>;
+#else
+template <int T>
+constexpr bool MMVQ_ROW_BY_ROW = IQ_GRID<T> && T != LARCH_IQ3_S;
+#endif
 
 // The 32 signs of an XXS type's word: four 7-bit fields, each with an eighth bit that makes its count of ones even.
 __device__ __forceinline__ uint32_t signs_xxs(uint32_t s) {
@@ -1694,6 +1705,14 @@ static void mmvq_launch(const stream& s, const view& w, const view& x, const vie
   mmvq_kernel_launch<T>(s, ks == KS ? mmvq_k<T, R, KS> : mmvq_k<T, R, 0>, MMVQ_CW<T, R>, ks, w, x, b, o);
 }
 
+// Every row of x by one-row mmvq_k, at the one-row split: mmvq's and mmvq_verify's rows at a MMVQ_ROW_BY_ROW format.
+template <int T>
+static void mmvq_each_row(const stream& s, const view& w, view x, const view& b, view o, int sms) {
+  const int64_t rows = x.rows;
+  x.rows = o.rows = 1;
+  for (int64_t r = 0; r < rows; ++r, x.p += x.row_bytes, o.p += o.row_bytes) mmvq_launch<T, 1>(s, w, x, b, o, sms);
+}
+
 constexpr int ID_THREADS = 128;  // mmvq_id_k's block: 4 warps of 32 (2 of 64)
 
 // mmvq_id_k's dot of expert row wr with x row xr where pair_dot has no decoder (Q2_K, HIP): lane l takes pieces of 8
@@ -2278,7 +2297,9 @@ larch_status mmvq(larch_stream* vs, const larch_tensor* w_quant, const larch_ten
     const int sms = s.compute_units;
     with_dtype(w.dtype, [&](auto t) {
       constexpr int T = decltype(t)::value;
-      if constexpr (T != LARCH_F16 && T != LARCH_F32) {  // check_mmvq has refused f16 and f32 w
+      if constexpr (MMVQ_ROW_BY_ROW<T>) {
+        mmvq_each_row<T>(s, w, x, b, o, sms);
+      } else if constexpr (T != LARCH_F16 && T != LARCH_F32) {  // check_mmvq has refused f16 and f32 w
         with_rows(int(x.rows), [&](auto r) { mmvq_route<T, decltype(r)::value>(s, w, x, b, o, sms); });
       } else {
         throw failure{LARCH_ERR_UNSUPPORTED, "mmvq weight must be a quant dtype"};
@@ -2309,7 +2330,9 @@ larch_status mmvq_verify(larch_stream* vs, const larch_tensor* w_quant, const la
     const int sms = s.compute_units;
     with_dtype(w.dtype, [&](auto t) {
       constexpr int T = decltype(t)::value;
-      if constexpr (T != LARCH_F16 && T != LARCH_F32) {  // check_mmvq_verify has refused f16 and f32 w
+      if constexpr (MMVQ_ROW_BY_ROW<T>) {
+        mmvq_each_row<T>(s, w, c.a, b, c.c, sms);
+      } else if constexpr (T != LARCH_F16 && T != LARCH_F32) {  // check_mmvq_verify has refused f16 and f32 w
         const int ks1 = mmvq_split<T>(s, w, sms);
         std::optional<h2_x> hx;  // all rows' x', prepared once
         if (h2_route<T>(s)) hx.emplace(s, c.a);
@@ -3203,12 +3226,16 @@ __device__ __forceinline__ void mmvq_col(const uint8_t* w, int units, int splits
 // bytes mmvq_col does not give.
 template <int T, int R>
 static int mmvq_row_split(const stream& s, const view& w, int sms) {
-  bool rows_k = false;  // mmvq_rows_k: the one-row split
-  if constexpr (R > 1)
-    if constexpr (MMVQ_ALL_ROWS<T> || MMVQ_ROUTE[R - 2][T - LARCH_Q4_K])
-      rows_k = R <= arch::mmvq_rows_up_to(s.arch_code);
-  if ((R == 1 || rows_k) && h2_route<T>(s)) return 0;
-  return rows_k ? mmvq_split<T>(s, w, sms) : mmvq_split<T, R>(s, w, sms);
+  if constexpr (MMVQ_ROW_BY_ROW<T>) {
+    return mmvq_split<T>(s, w, sms);
+  } else {
+    bool rows_k = false;  // mmvq_rows_k: the one-row split
+    if constexpr (R > 1)
+      if constexpr (MMVQ_ALL_ROWS<T> || MMVQ_ROUTE[R - 2][T - LARCH_Q4_K])
+        rows_k = R <= arch::mmvq_rows_up_to(s.arch_code);
+    if ((R == 1 || rows_k) && h2_route<T>(s)) return 0;
+    return rows_k ? mmvq_split<T>(s, w, sms) : mmvq_split<T, R>(s, w, sms);
+  }
 }
 
 // larch_fused_moe_gate_up: mmvq_id_k's grid, a group's column of gate and of up by id_pair, each rounded to f16 as
@@ -3438,6 +3465,7 @@ __device__ void rms_row(const float* x, const float* w, int64_t w_ld, float eps,
   __syncthreads();
 }
 
+constexpr int NORM_PARTS = 32;  // norm_proj_k's static shared floats, which come out of the same 48 KB as its rows
 // rmsnorm of x's rows (rms_k's launch shape V, threads) into shared memory, block 0 also into h (when given), or
 // without x h's rows as they are; then each warp one column of the projections, every row (fused_moe_in,
 // fused_gdn_in).
@@ -3445,7 +3473,7 @@ __global__ void __launch_bounds__(ID_THREADS) norm_proj_k(const float* x, int64_
                                                          float eps, int64_t k, int V, int threads, int rows, __half* h,
                                                          int64_t h_ld, projs ps) {
   extern __shared__ __half hs[];
-  __shared__ float part[32];
+  __shared__ float part[NORM_PARTS];
   if (!x) {
     for (int64_t i = threadIdx.x; i < rows * k; i += blockDim.x) hs[i] = h[i / k * h_ld + i % k];
     __syncthreads();
@@ -3515,7 +3543,8 @@ static void norm_proj(const stream& s, const view& x, const view& nw, float eps,
   if (rows > (gemm ? GEMM_ROWS : MMVQ_ROWS)) throw failure{LARCH_ERR_UNSUPPORTED, "rows past gemm_rows_k's or mmvq's"};
   if (k % 8) throw failure{LARCH_ERR_UNSUPPORTED, "h rows not 16-byte aligned in shared memory"};
   const uint64_t smem = uint64_t(rows * k) * 2;
-  if (smem > 48 * 1024) throw failure{LARCH_ERR_UNSUPPORTED, "h past a block's shared memory"};
+  if (smem + NORM_PARTS * sizeof(float) > 48 * 1024)
+    throw failure{LARCH_ERR_UNSUPPORTED, "h past a block's shared memory"};
   int64_t cols = 0;
   for (int p = 0; p < ps.count; p += ps.p[p].pair ? 2 : 1) cols += ps.p[p].n;
   if ((cols + warps - 1) / warps > INT_MAX) throw failure{LARCH_ERR_UNSUPPORTED, "too many columns"};

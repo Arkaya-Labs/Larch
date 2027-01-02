@@ -51,9 +51,13 @@ pub fn seed(s: &mut Ecl) {
     s.st.data_dir = "~/.local/share/larch".into();
     s.st.libraries = vec!["/home/you/models".into(), "/mnt/d/gguf".into()];
     s.st.code_mode = true;
-    let fits = |max_seqs| Fit::Fits {
+    let fits = |gb: f64, max_seqs| Fit::Fits {
+        need_bytes: ((gb + 0.7) * GB) as u64,
         kv_bytes: 0,
+        kv_tokens: 8192 * u64::from(max_seqs),
         max_seqs,
+        cpu_layers: 0,
+        ssd_bytes: 0,
     };
     s.models = vec![
         model(
@@ -61,7 +65,15 @@ pub fn seed(s: &mut Ecl) {
             "Q3_K_M",
             15.9,
             "/home/you/models",
-            fits(3),
+            // On a 16 GB card a few layers' experts stay with the CPU.
+            Fit::Fits {
+                need_bytes: (14.9 * GB) as u64,
+                kv_bytes: 0,
+                kv_tokens: 24_576,
+                max_seqs: 3,
+                cpu_layers: 4,
+                ssd_bytes: 0,
+            },
             true,
         ),
         model(
@@ -69,7 +81,7 @@ pub fn seed(s: &mut Ecl) {
             "Q4_K_M",
             4.9,
             "/home/you/models",
-            fits(16),
+            fits(4.9, 16),
             true,
         ),
         model(
@@ -77,7 +89,7 @@ pub fn seed(s: &mut Ecl) {
             "Q4_K_M",
             9.0,
             "/home/you/models",
-            fits(6),
+            fits(9.0, 6),
             true,
         ),
         model(
@@ -85,7 +97,7 @@ pub fn seed(s: &mut Ecl) {
             "Q8_0",
             8.1,
             "/mnt/d/gguf",
-            fits(8),
+            fits(8.1, 8),
             true,
         ),
         model(
@@ -447,6 +459,24 @@ pub fn seed(s: &mut Ecl) {
             arch_runs: false,
         });
         let f = gguf(repo, q, gb, done);
+        let need = f.size_bytes + kv * 8192 + (GB / 2.) as u64;
+        let tokens = gpu.saturating_sub(f.size_bytes + (GB / 2.) as u64) / kv;
+        let fit = if need <= gpu {
+            Fit::Fits {
+                need_bytes: need,
+                kv_bytes: tokens * kv,
+                kv_tokens: tokens,
+                max_seqs: (tokens / 8192).min(16) as u32,
+                cpu_layers: 0,
+                ssd_bytes: 0,
+            }
+        } else {
+            Fit::TooBig {
+                need_bytes: need,
+                have_bytes: gpu,
+                short: Short::Gpu,
+            }
+        };
         s.hf.info.insert(
             (repo.into(), f.file.clone()),
             RemoteModel {
@@ -459,6 +489,7 @@ pub fn seed(s: &mut Ecl) {
                 context_length: Some(131_072),
                 expert_bytes: 0,
                 unloadable: vec![],
+                fit,
             },
         );
         s.hf.files.insert(
