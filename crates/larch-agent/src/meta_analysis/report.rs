@@ -7,39 +7,154 @@ use std::fmt::Write;
 use super::{
     Invalid, Printed,
     convert::{Reported, pooled_cv},
-    effect::Effect,
+    effect::{Arms, Effect, log_response_ratio},
     extract::{Cited, Measure, Problem, Row, flag, label},
     pool::{Clustered, Pooled, Tau2, Test, clustered, random_effects},
     run::{Extracted, converted, receipts},
 };
 
-/// The log response ratio, ln(treatment mean / control mean), of every row of `papers` code can
-/// convert (`run::converted`), pooled by REML with a z test and a 95% interval: metafor's `rma`
-/// defaults. It suits outcomes measured on a ratio scale with positive means, such as yields.
-pub fn pooled(papers: &[Extracted]) -> Result<Pooled, Invalid> {
-    pooled_by_paper(papers).map(|(p, _)| p)
+/// A row that goes into an outcome's pool: the paper it comes from, its place in that paper's
+/// rows, and whether it has a sure problem, which leaves it out of the main pool.
+#[derive(Clone, Copy)]
+struct Pooling<'a> {
+    paper: usize,
+    index: usize,
+    row: &'a Row,
+    sure: bool,
 }
 
-/// [`pooled`], with its interval clustered by paper (`pool::clustered`): rows of one paper share
-/// a site, a year or a control, so they are not independent, and the interval that treats them
-/// as independent is too narrow. `None` with rows from fewer than two papers.
-fn pooled_by_paper(papers: &[Extracted]) -> Result<(Pooled, Option<Clustered>), Invalid> {
-    pooled_where(papers, |_| true)
+/// The outcome a row is pooled under: its name in lower case, with its spaces as one.
+fn outcome_key(r: &Row) -> String {
+    r.outcome
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
-/// [`pooled_by_paper`] over the rows whose checks `keep` passes.
-fn pooled_where(
-    papers: &[Extracted],
-    keep: impl Fn(&[Problem]) -> bool,
-) -> Result<(Pooled, Option<Clustered>), Invalid> {
-    let (effects, paper): (Vec<Effect>, Vec<usize>) = (papers.iter().enumerate())
-        .flat_map(|(i, x)| x.rows.iter().zip(&x.problems).map(move |r| (i, r)))
-        .filter(|(_, (_, p))| keep(p))
-        .filter_map(|(i, (r, _))| Some((pool_row(r).ok()?, i)))
+/// The rows of `papers` that give an effect (`pool_row`), by outcome (`outcome_key`), each
+/// outcome with the name its first row gives it, in the order the papers give them. Each outcome
+/// is pooled on its own: one ratio over a yield and a plant height mixes them, and the system
+/// prompt asks for a row for every outcome (PR 118 review, finding 3: yield alone 1.113, with
+/// plant height 1.306).
+fn by_outcome(papers: &[Extracted]) -> Vec<(String, Vec<Pooling<'_>>)> {
+    let mut out: Vec<(String, String, Vec<Pooling>)> = Vec::new();
+    for (paper, x) in papers.iter().enumerate() {
+        for (index, (row, problems)) in x.rows.iter().zip(&x.problems).enumerate() {
+            if pool_row(row).is_err() {
+                continue;
+            }
+            let p = Pooling {
+                paper,
+                index,
+                row,
+                sure: problems.iter().any(Problem::sure),
+            };
+            let key = outcome_key(row);
+            match out.iter_mut().find(|(k, _, _)| *k == key) {
+                Some((_, _, rows)) => rows.push(p),
+                None => out.push((key, cell(&row.outcome), vec![p])),
+            }
+        }
+    }
+    out.into_iter()
+        .map(|(_, name, rows)| (name, rows))
+        .collect()
+}
+
+/// For each of `rows`, how many comparisons share its control: rows of one paper whose controls
+/// have the same mean, SD and count, with as many treatments as they name. One control compared
+/// with several treatments (eight doses, one untreated plot) is one group, and pooled as if each
+/// comparison had its own, the interval is too narrow (PR 118 review, finding 3: SE 0.0287, p
+/// 0.0002, against 0.0609 and p 0.08 with the control counted once). The Cochrane Handbook
+/// (23.3.4) splits the shared group: each comparison gets the control's count divided by the
+/// number of comparisons that share it.
+fn sharing(rows: &[Pooling]) -> Vec<usize> {
+    let bits = |(m, sd, n): (f64, f64, f64)| (m.to_bits(), sd.to_bits(), n.to_bits());
+    let arms: Vec<_> = (rows.iter())
+        .map(|p| {
+            converted(p.row)
+                .ok()
+                .map(|c| (bits(c.treatment), bits(c.control)))
+        })
+        .collect();
+    (rows.iter().zip(&arms))
+        .map(|(p, arm)| {
+            let Some((_, control)) = arm else { return 1 };
+            let mut treatments: Vec<_> = (rows.iter().zip(&arms))
+                .filter(|(q, _)| q.paper == p.paper)
+                .filter_map(|(_, a)| a.filter(|(_, c)| c == control).map(|(t, _)| t))
+                .collect();
+            treatments.sort_unstable();
+            treatments.dedup();
+            treatments.len().max(1)
+        })
+        .collect()
+}
+
+/// `p`'s effect with its control's count divided by `share` (`sharing`), as `escalc("ROM")`
+/// gives it with that count.
+fn shared_effect(p: &Pooling, share: usize) -> Option<Effect> {
+    let effect = pool_row(p.row).ok()?;
+    if share <= 1 {
+        return Some(effect);
+    }
+    let c = converted(p.row).ok()?;
+    let ((m1, sd1, n1), (m2, sd2, n2)) = (c.treatment, c.control);
+    log_response_ratio(&Arms {
+        m1,
+        sd1,
+        n1,
+        m2,
+        sd2,
+        n2: n2 / share as f64,
+    })
+    .ok()
+}
+
+/// One outcome's pool: the fit, its interval clustered by paper when its rows come from two
+/// papers or more, how many papers its rows come from, and how many rows share a control.
+struct Pool {
+    fit: Pooled,
+    by_paper: Option<Clustered>,
+    papers: usize,
+    shared: usize,
+}
+
+/// The log response ratio, ln(treatment mean / control mean), of `rows` pooled by REML with a z
+/// test and a 95% interval (metafor's `rma` defaults), each shared control's count split
+/// (`sharing`), and the interval clustered by paper (`pool::clustered`): rows of one paper share
+/// a site, a year or a control, so they are not independent. It suits outcomes measured on a
+/// ratio scale with positive means, such as yields.
+fn pool(rows: &[Pooling]) -> Result<Pool, Invalid> {
+    let share = sharing(rows);
+    let (effects, paper): (Vec<Effect>, Vec<usize>) = (rows.iter().zip(&share))
+        .filter_map(|(p, &s)| Some((shared_effect(p, s)?, p.paper)))
         .unzip();
     let fit = random_effects(&effects, Tau2::Reml, Test::Wald, 0.95)?;
     let by_paper = clustered(&effects, &paper, &fit, 0.95).ok();
-    Ok((fit, by_paper))
+    let mut papers = paper.clone();
+    papers.sort_unstable();
+    papers.dedup();
+    Ok(Pool {
+        fit,
+        by_paper,
+        papers: papers.len(),
+        shared: share.iter().filter(|&&s| s > 1).count(),
+    })
+}
+
+/// The rows of `rows` with no sure problem: the main pool's.
+fn checked<'a>(rows: &[Pooling<'a>]) -> Vec<Pooling<'a>> {
+    rows.iter().filter(|p| !p.sure).copied().collect()
+}
+
+/// "1 paper" or "3 papers".
+fn papers_text(n: usize) -> String {
+    match n {
+        1 => "1 paper".to_owned(),
+        n => format!("{n} papers"),
+    }
 }
 
 /// The row's log response ratio for the pool, or why it is left out. A ratio with no sampling
@@ -134,36 +249,35 @@ fn cell(text: &str) -> String {
         .replace('|', "\\|")
 }
 
-/// What a reader must know before using the pooled ratio: the pooled rows that have a sure
-/// problem (a value not found where its quote says, or a failed check), with the pool without
-/// them, and the outcomes and time points pooled together when there are more than one, since
-/// one ratio over a yield and a plant height, or over two dates of one crop, mixes them.
-fn pooled_mix(out: &mut String, papers: &[Extracted]) {
-    let pooled: Vec<(&Row, &Vec<Problem>)> = (papers.iter())
-        .flat_map(|x| x.rows.iter().zip(&x.problems))
-        .filter(|(r, _)| pool_row(r).is_ok())
-        .collect();
-    let sure = |p: &[Problem]| p.iter().any(Problem::sure);
-    let bad = pooled.iter().filter(|(_, p)| sure(p)).count();
-    if bad > 0 {
+/// What a reader must know before using an outcome's pool: the rows left out of it for a sure
+/// problem (a value not found where its quote says, or a failed check), with the pool with them,
+/// and the time points pooled together when there are more than one. A value that is nowhere in
+/// its paper gave a ratio of 11.111 and was pooled, its cell saying "yes" (PR 118 review, finding
+/// 2): the main pool leaves such rows out, as a sensitivity analysis (Cochrane Handbook 10.14).
+fn pool_notes(out: &mut String, rows: &[Pooling]) {
+    let left = rows.iter().filter(|p| p.sure).count();
+    if left > 0 {
         let _ = write!(
             out,
-            "{bad} of the {} pooled rows have a sure problem (see each paper's \"Values to \
-             check\"). ",
-            pooled.len()
+            "{left} of these {} rows {} a sure problem (Check \"must\" in each paper's table) and \
+             {} left out of this pool. ",
+            rows.len(),
+            if left == 1 { "has" } else { "have" },
+            if left == 1 { "is" } else { "are" },
         );
-        match pooled_where(papers, |p| !sure(p)) {
-            Ok((p, c)) => {
+        match pool(rows) {
+            Ok(p) => {
                 let _ = write!(
                     out,
-                    "Without them: {:.4} ({:.4} to {:.4}), a ratio of {:.3}, from {} rows",
-                    p.estimate,
-                    p.ci_lower,
-                    p.ci_upper,
-                    p.estimate.exp(),
-                    p.k
+                    "With {}: {:.4} ({:.4} to {:.4}), a ratio of {:.3}, from {} rows",
+                    if left == 1 { "it" } else { "them" },
+                    p.fit.estimate,
+                    p.fit.ci_lower,
+                    p.fit.ci_upper,
+                    p.fit.estimate.exp(),
+                    p.fit.k
                 );
-                if let Some(c) = c {
+                if let Some(c) = p.by_paper {
                     let _ = write!(
                         out,
                         "; clustered by paper {:.4} to {:.4}",
@@ -173,37 +287,19 @@ fn pooled_mix(out: &mut String, papers: &[Extracted]) {
                 out.push_str(".\n\n");
             }
             Err(why) => {
-                let _ = writeln!(out, "Without them nothing pools: {why}.\n");
+                let _ = writeln!(out, "With them nothing pools: {why}.\n");
             }
         }
     }
-    let mut outcomes: std::collections::BTreeMap<String, (String, usize)> = Default::default();
-    let mut times: std::collections::BTreeSet<String> = Default::default();
-    for (r, _) in &pooled {
-        let name = r.outcome.split_whitespace().collect::<Vec<_>>().join(" ");
-        let e = outcomes.entry(name.to_lowercase()).or_insert((name, 0));
-        e.1 += 1;
-        if let Some(t) = &r.time_point {
-            times.insert(
-                t.split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .to_lowercase(),
-            );
-        }
-    }
-    if outcomes.len() > 1 {
-        let list: Vec<String> = (outcomes.values())
-            .map(|(name, n)| format!("\"{}\" ({n})", cell(name)))
-            .collect();
-        let _ = writeln!(
-            out,
-            "The pool mixes {} outcome names: {}. If they are different outcomes, use each \
-             paper's rows of one outcome (rows.csv) and pool them apart.\n",
-            outcomes.len(),
-            list.join(", ")
-        );
-    }
+    let times: std::collections::BTreeSet<String> = (checked(rows).iter())
+        .filter_map(|p| p.row.time_point.as_deref())
+        .map(|t| {
+            t.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        })
+        .collect();
     if times.len() > 1 {
         let _ = writeln!(
             out,
@@ -237,14 +333,21 @@ fn bare(r: &Row) -> Option<(f64, f64, f64, f64)> {
 /// CV̄₁²/n₁ + CV̄₂²/n₂, with CV̄ the size-weighted mean CV (SD / mean) of each group over the
 /// rows that print a spread (`convert::pooled_cv`), as metafor's `escalc(measure = "ROM",
 /// vtype = "AV")` gives it. A row with its own SD keeps its own bias-corrected ratio; a filled
-/// row's ratio is corrected with CV̄. Returns the fit, its interval clustered by paper, and how
-/// many rows were filled; `None` when no row is filled.
+/// row's ratio is corrected with CV̄. Only `outcome`'s rows (`outcome_key`) with no sure problem
+/// are used. Returns the fit, its interval clustered by paper, and how many rows were filled;
+/// `None` when no row is filled.
 #[allow(clippy::type_complexity)]
-fn filled(papers: &[Extracted]) -> Option<Result<(Pooled, Option<Clustered>, usize), Invalid>> {
+fn filled(
+    papers: &[Extracted],
+    outcome: &str,
+) -> Option<Result<(Pooled, Option<Clustered>, usize), Invalid>> {
     let mut complete = Vec::new();
     let mut missing = Vec::new();
     for (i, x) in papers.iter().enumerate() {
-        for r in &x.rows {
+        for (r, problems) in x.rows.iter().zip(&x.problems) {
+            if outcome_key(r) != outcome || problems.iter().any(Problem::sure) {
+                continue;
+            }
             if let (Ok(e), Ok(c)) = (pool_row(r), converted(r)) {
                 complete.push((i, e, c.treatment, c.control));
             } else if let Some(b) = bare(r) {
@@ -290,11 +393,118 @@ fn filled(papers: &[Extracted]) -> Option<Result<(Pooled, Option<Clustered>, usi
     }))
 }
 
-/// How many of `papers` give at least one pooled row.
-fn papers_pooled(papers: &[Extracted]) -> usize {
-    (papers.iter())
-        .filter(|x| x.rows.iter().any(|r| pool_row(r).is_ok()))
-        .count()
+/// The pool of one outcome's `rows` in the report: its line, the note on shared controls, the
+/// interval clustered by paper, the prediction interval, the notes of `pool_notes`, and the line
+/// with the SDs filled in (`filled`). Each pooled row's share of its control goes into `shares`.
+fn outcome_pool<'a>(
+    out: &mut String,
+    papers: &[Extracted],
+    rows: &[Pooling<'a>],
+    shares: &mut std::collections::HashMap<(usize, usize), usize>,
+) {
+    let main = checked(rows);
+    for (p, s) in main.iter().zip(sharing(&main)) {
+        shares.insert((p.paper, p.index), s);
+    }
+    let pool = match pool(&main) {
+        Ok(pool) => pool,
+        Err(why) => {
+            let _ = writeln!(out, "Not pooled: {why}.\n");
+            pool_notes(out, rows);
+            return;
+        }
+    };
+    let (p, by_paper) = (&pool.fit, pool.by_paper);
+    let ratio = |v: f64| v.exp();
+    let _ = writeln!(
+        out,
+        "Pooled log response ratio (REML, 95% CI): {:.4} ({:.4} to {:.4}), a ratio of \
+         {:.3} ({:+.1}%), from {} rows of {}; tau² {:.4}, I² {:.1}%. Rows with no \
+         SD, SE or CV and both counts are listed but not pooled.\n",
+        p.estimate,
+        p.ci_lower,
+        p.ci_upper,
+        ratio(p.estimate),
+        100.0 * (ratio(p.estimate) - 1.0),
+        p.k,
+        papers_text(pool.papers),
+        p.tau2,
+        p.i2
+    );
+    if pool.shared > 0 {
+        let _ = writeln!(
+            out,
+            "{} of these rows compare a treatment with a control that another row of its paper \
+             compares too. Each such control's count is split among the comparisons that share \
+             it (Cochrane Handbook 23.3.4), so the control is not counted once for each.\n",
+            pool.shared
+        );
+    }
+    match by_paper {
+        Some(c) => {
+            let _ = writeln!(
+                out,
+                "Rows of one paper share a site, year or control, so they are not \
+                 independent, and the interval above treats them as if they were. \
+                 Clustered by paper (robust variance, as metafor's robust()), the 95% CI \
+                 is {:.4} to {:.4}, a ratio of {:.3} to {:.3} (t on {} df, p {:.4}). \
+                 With few papers this interval can itself be too narrow (Tipton 2015): \
+                 take the wider of the two.\n",
+                c.ci_lower,
+                c.ci_upper,
+                ratio(c.ci_lower),
+                ratio(c.ci_upper),
+                c.df,
+                c.p
+            );
+        }
+        None => out.push_str(
+            "All pooled rows come from one paper, so no interval clustered by paper can \
+             be made: if its rows share a site, year or control, the interval above is \
+             too narrow.\n\n",
+        ),
+    }
+    let _ = writeln!(
+        out,
+        "95% prediction interval, where the true effect of a new site or year is \
+         expected to fall: a ratio of {:.3} to {:.3}.\n",
+        ratio(p.pi_lower),
+        ratio(p.pi_upper)
+    );
+    pool_notes(out, rows);
+    match filled(papers, &outcome_key(rows[0].row)) {
+        None => {}
+        Some(Ok((f, c, n))) => {
+            let _ = write!(
+                out,
+                "With an SD filled in for the {n} rows that print means and counts but no \
+                 usable spread (each group's size-weighted mean CV of the rows that print \
+                 one; Nakagawa et al. 2023, \"all-cases\", as metafor's escalc(vtype = \
+                 \"AV\")): {:.4} ({:.4} to {:.4}), a ratio of {:.3} ({:+.1}%), from {} \
+                 rows",
+                f.estimate,
+                f.ci_lower,
+                f.ci_upper,
+                f.estimate.exp(),
+                100.0 * (f.estimate.exp() - 1.0),
+                f.k
+            );
+            if let Some(c) = c {
+                let _ = write!(
+                    out,
+                    "; clustered by paper {:.4} to {:.4}",
+                    c.ci_lower, c.ci_upper
+                );
+            }
+            out.push_str(
+                ". The filled SDs are not printed in the papers: use this line only if \
+                 the review's protocol allows it.\n\n",
+            );
+        }
+        Some(Err(why)) => {
+            let _ = writeln!(out, "Rows with no spread could not be filled in: {why}.\n");
+        }
+    }
 }
 
 /// The report for `question` over `papers`, in Markdown.
@@ -322,95 +532,23 @@ pub fn markdown(question: &str, papers: &[Extracted]) -> String {
         },
         ready = rows - flagged,
     );
-    match pooled_by_paper(papers) {
-        Ok((p, by_paper)) => {
-            let ratio = |v: f64| v.exp();
+    let outcomes = by_outcome(papers);
+    // Each row's cell: why it is not pooled, or how many comparisons share its control.
+    let mut shares = std::collections::HashMap::new();
+    match outcomes.len() {
+        0 => out.push_str("Not pooled: no row gives an effect code can pool.\n\n"),
+        1 => outcome_pool(&mut out, papers, &outcomes[0].1, &mut shares),
+        n => {
             let _ = writeln!(
                 out,
-                "Pooled log response ratio (REML, 95% CI): {:.4} ({:.4} to {:.4}), a ratio of \
-                 {:.3} ({:+.1}%), from {} rows of {}; tau² {:.4}, I² {:.1}%. Rows with no \
-                 SD, SE or CV and both counts are listed but not pooled.\n",
-                p.estimate,
-                p.ci_lower,
-                p.ci_upper,
-                ratio(p.estimate),
-                100.0 * (ratio(p.estimate) - 1.0),
-                p.k,
-                match papers_pooled(papers) {
-                    1 => "1 paper".to_owned(),
-                    n => format!("{n} papers"),
-                },
-                p.tau2,
-                p.i2
+                "The rows give {n} outcomes, and each is pooled on its own: one ratio over a yield \
+                 and a plant height mixes them. If two of these names are one outcome, pool their \
+                 rows from rows.csv.\n"
             );
-            match by_paper {
-                Some(c) => {
-                    let _ = writeln!(
-                        out,
-                        "Rows of one paper share a site, year or control, so they are not \
-                         independent, and the interval above treats them as if they were. \
-                         Clustered by paper (robust variance, as metafor's robust()), the 95% CI \
-                         is {:.4} to {:.4}, a ratio of {:.3} to {:.3} (t on {} df, p {:.4}). \
-                         With few papers this interval can itself be too narrow (Tipton 2015): \
-                         take the wider of the two.\n",
-                        c.ci_lower,
-                        c.ci_upper,
-                        ratio(c.ci_lower),
-                        ratio(c.ci_upper),
-                        c.df,
-                        c.p
-                    );
-                }
-                None => out.push_str(
-                    "All pooled rows come from one paper, so no interval clustered by paper can \
-                     be made: if its rows share a site, year or control, the interval above is \
-                     too narrow.\n\n",
-                ),
+            for (name, rows) in &outcomes {
+                let _ = writeln!(out, "### Outcome: {name}\n");
+                outcome_pool(&mut out, papers, rows, &mut shares);
             }
-            let _ = writeln!(
-                out,
-                "95% prediction interval, where the true effect of a new site or year is \
-                 expected to fall: a ratio of {:.3} to {:.3}.\n",
-                ratio(p.pi_lower),
-                ratio(p.pi_upper)
-            );
-            pooled_mix(&mut out, papers);
-            match filled(papers) {
-                None => {}
-                Some(Ok((f, c, n))) => {
-                    let _ = write!(
-                        out,
-                        "With an SD filled in for the {n} rows that print means and counts but no \
-                         usable spread (each group's size-weighted mean CV of the rows that print \
-                         one; Nakagawa et al. 2023, \"all-cases\", as metafor's escalc(vtype = \
-                         \"AV\")): {:.4} ({:.4} to {:.4}), a ratio of {:.3} ({:+.1}%), from {} \
-                         rows",
-                        f.estimate,
-                        f.ci_lower,
-                        f.ci_upper,
-                        f.estimate.exp(),
-                        100.0 * (f.estimate.exp() - 1.0),
-                        f.k
-                    );
-                    if let Some(c) = c {
-                        let _ = write!(
-                            out,
-                            "; clustered by paper {:.4} to {:.4}",
-                            c.ci_lower, c.ci_upper
-                        );
-                    }
-                    out.push_str(
-                        ". The filled SDs are not printed in the papers: use this line only if \
-                         the review's protocol allows it.\n\n",
-                    );
-                }
-                Some(Err(why)) => {
-                    let _ = writeln!(out, "Rows with no spread could not be filled in: {why}.\n");
-                }
-            }
-        }
-        Err(why) => {
-            let _ = writeln!(out, "Not pooled: {why}.\n");
         }
     }
     out.push_str(
@@ -418,9 +556,11 @@ pub fn markdown(question: &str, papers: &[Extracted]) -> String {
          mean / control mean) with the small-sample bias correction of Lajeunesse (2015), as \
          metafor's escalc(\"ROM\"); an SD is the printed SD, SE × √n, CV × mean, or from a confidence \
          interval, √n × width / 2t (t on n − 1 df); rows are pooled by REML with a z test, as \
-         metafor's rma. Each row's SD and how it was made are in rows.csv (sd_from).\n\n",
+         metafor's rma. Each row's SD and how it was made are in rows.csv (sd_from). A response \
+         ratio suits an outcome measured on a ratio scale with positive means, such as a yield or \
+         a mass, and not a score, a change or a percent.\n\n",
     );
-    for x in papers {
+    for (n, x) in papers.iter().enumerate() {
         let _ = writeln!(out, "## {}\n", x.paper);
         if let Some(e) = &x.error {
             let _ = writeln!(out, "Note: {e}\n");
@@ -441,11 +581,13 @@ pub fn markdown(question: &str, papers: &[Extracted]) -> String {
                 .flatten()
                 .map(String::as_str)
                 .collect();
-            let pooled = match pool_row(r) {
-                Ok(_) => "yes".to_owned(),
-                Err(why) => format!("no: {why}"),
-            };
             let problems = x.problems.get(i).map_or(&[][..], Vec::as_slice);
+            let pooled = match (pool_row(r), shares.get(&(n, i))) {
+                (Err(why), _) => format!("no: {why}"),
+                (Ok(_), None) => "no: a sure problem to fix first".to_owned(),
+                (Ok(_), Some(1)) => "yes".to_owned(),
+                (Ok(_), Some(s)) => format!("yes, its control's count split {s} ways"),
+            };
             let check = match () {
                 _ if problems.iter().any(Problem::sure) => "must",
                 _ if !problems.is_empty() => "maybe",
@@ -540,6 +682,13 @@ mod tests {
         }
     }
 
+    /// The main pool of `papers`, whose rows give one outcome.
+    fn main_pool(papers: &[Extracted]) -> Pool {
+        let outcomes = by_outcome(papers);
+        assert_eq!(outcomes.len(), 1);
+        pool(&checked(&outcomes[0].1)).unwrap()
+    }
+
     /// The pooled ratio is code's: two rows of 5.42 against 4.87 pool to that ratio, and a row
     /// with no spread is listed but left out of the pool.
     #[test]
@@ -550,7 +699,7 @@ mod tests {
             vec![row("5.42", "4.87"), row("5.42", "4.87"), bare],
             vec![vec![], vec![Problem::OneReading], vec![]],
         );
-        let p = pooled(std::slice::from_ref(&x)).unwrap();
+        let p = main_pool(std::slice::from_ref(&x)).fit;
         assert_eq!(p.k, 2);
         assert!(
             (p.estimate.exp() - 5.42 / 4.87).abs() < 1e-3,
@@ -597,7 +746,7 @@ mod tests {
             vec![row("5.42", "4.87"), row("5.80", "4.87"), zero],
             vec![vec![], vec![], vec![]],
         );
-        let p = pooled(std::slice::from_ref(&x)).unwrap();
+        let p = main_pool(std::slice::from_ref(&x)).fit;
         assert_eq!(p.k, 2);
         let md = markdown("q", &[x]);
         assert!(md.contains("from 2 rows"), "{md}");
@@ -609,11 +758,14 @@ mod tests {
         );
     }
 
-    /// Three rows of one paper that share its control, and one row of another. Pooled as four
-    /// independent rows, the 95% CI is metafor's rma(yi, vi); clustered by paper it is
-    /// robust(fit, cluster = c(1, 1, 1, 2)), much wider (metafor 5.3-7, R 4.3.3).
+    /// Three rows of one paper that share its control, and one row of another. The shared
+    /// control's count is split 3 ways (Cochrane Handbook 23.3.4): metafor 4.4.0, R 4.3.3,
+    /// escalc("ROM", ..., n2i = c(4/3, 4/3, 4/3, 4)) with the bias correction of Lajeunesse (2015)
+    /// added to yi, then rma(yi, vi) and robust(fit, cluster = c(1, 1, 1, 2)). Without the split,
+    /// the same rows give metafor 5.3-7's rma and robust of four independent rows (CI4, ROBUST):
+    /// an interval too narrow, as the control is counted once for each row.
     #[test]
-    fn rows_of_one_paper_get_an_interval_clustered_by_paper() {
+    fn rows_of_one_paper_that_share_a_control_split_its_count_and_cluster_by_paper() {
         let a = paper(
             vec![
                 row("5.42", "4.87"),
@@ -625,62 +777,92 @@ mod tests {
         let mut b = paper(vec![row("4.10", "4.30")], vec![vec![]]);
         b.paper = "other.pdf".into();
         let both = [a, b];
-        let (fit, by_paper) = pooled_by_paper(&both).unwrap();
-        let c = by_paper.unwrap();
+        let p = main_pool(&both);
+        assert_eq!((p.papers, p.shared), (2, 3));
+        let c = p.by_paper.unwrap();
         let close = |got: f64, want: f64| assert!((got - want).abs() < 1e-9, "{got} vs {want}");
+        close(p.fit.ci_lower, SPLIT[0]);
+        close(p.fit.ci_upper, SPLIT[1]);
+        close(c.ci_lower, SPLIT[2]);
+        close(c.ci_upper, SPLIT[3]);
+        close(c.p, SPLIT[4]);
+        // Unsplit, the rows pool as four independent ones.
+        let effects: Vec<Effect> = (both.iter())
+            .flat_map(|x| x.rows.iter().map(|r| pool_row(r).unwrap()))
+            .collect();
+        let fit = random_effects(&effects, Tau2::Reml, Test::Wald, 0.95).unwrap();
+        let robust = clustered(&effects, &[0, 0, 0, 1], &fit, 0.95).unwrap();
         close(fit.ci_lower, CI4[0]);
         close(fit.ci_upper, CI4[1]);
-        close(c.ci_lower, ROBUST[0]);
-        close(c.ci_upper, ROBUST[1]);
-        close(c.p, ROBUST[2]);
+        close(robust.ci_lower, ROBUST[0]);
+        close(robust.ci_upper, ROBUST[1]);
+        close(robust.p, ROBUST[2]);
         let md = markdown("q", &both);
         assert!(md.contains("from 4 rows of 2 papers"), "{md}");
+        assert!(
+            md.contains("3 of these rows compare a treatment with a control that another row"),
+            "{md}"
+        );
+        assert!(
+            md.contains("| yes, its control's count split 3 ways |"),
+            "{md}"
+        );
+        assert!(md.contains("| 7 |  | yes |"), "{md}");
         assert!(md.contains("Clustered by paper (robust variance"), "{md}");
         assert!(md.contains("t on 1 df"), "{md}");
         assert!(md.contains("take the wider of the two"), "{md}");
         assert!(md.contains("95% prediction interval"), "{md}");
     }
 
-    /// The pooled line says when it mixes outcomes, and when a pooled row has a sure problem,
-    /// with the pool without it: before, a row whose value is not on its page sat in the pool
-    /// and only the paper's own list showed it.
+    /// Each outcome is pooled on its own, and a row with a sure problem is left out of its pool,
+    /// with the pool with it beside: a value nowhere in its paper gave a ratio of 11.111 and was
+    /// pooled, its cell saying "yes", and yield with plant height gave one ratio of both (PR 118
+    /// review, findings 2 and 3).
     #[test]
-    fn the_pooled_line_names_sure_problems_and_mixed_outcomes() {
+    fn each_outcome_pools_apart_and_rows_with_a_sure_problem_are_left_out() {
         let mut height = row("62.0", "55.0");
         height.outcome = "plant height".into();
         let bad = Problem::Receipt {
             field: "treatment_mean",
-            value: "5.91".into(),
+            value: "54.2".into(),
             page: 7,
             receipt: super::super::extract::Receipt::NotOnPage,
         };
         assert!(bad.sure());
         let x = paper(
-            vec![row("5.42", "4.87"), row("5.91", "4.87"), height],
+            vec![row("5.42", "4.87"), row("54.2", "4.87"), height],
             vec![vec![Problem::OneReading], vec![bad], vec![]],
         );
+        let outcomes = by_outcome(std::slice::from_ref(&x));
+        let names: Vec<&str> = outcomes.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["grain yield", "plant height"]);
+        let yield_pool = pool(&checked(&outcomes[0].1)).unwrap().fit;
+        assert_eq!(yield_pool.k, 1);
+        assert!((yield_pool.estimate.exp() - 5.42 / 4.87).abs() < 1e-2);
         let md = markdown("q", &[x]);
         assert!(
-            md.contains("1 of the 3 pooled rows have a sure problem"),
+            md.contains("The rows give 2 outcomes, and each is pooled on its own"),
             "{md}"
         );
-        assert!(md.contains("Without them: "), "{md}");
-        assert!(md.contains("| 7 | must | yes |"), "{md}");
+        assert!(md.contains("### Outcome: grain yield\n"), "{md}");
+        assert!(md.contains("### Outcome: plant height\n"), "{md}");
+        assert!(
+            md.contains("1 of these 2 rows has a sure problem (Check \"must\""),
+            "{md}"
+        );
+        assert!(md.contains("With it: "), "{md}");
+        assert!(
+            md.contains("| 7 | must | no: a sure problem to fix first |"),
+            "{md}"
+        );
         assert!(
             md.contains("1 with a sure problem to fix before use"),
             "{md}"
         );
-        assert!(md.contains("from 2 rows."), "{md}");
-        assert!(
-            md.contains(
-                "The pool mixes 2 outcome names: \"grain yield\" (2), \"plant height\" (1)."
-            ),
-            "{md}"
-        );
-        // One outcome, no sure problem: neither line.
+        // One outcome, no sure problem: neither note.
         let clean = markdown("q", &[paper(vec![row("5.42", "4.87"); 2], vec![vec![]; 2])]);
         assert!(
-            !clean.contains("pooled rows have a sure problem") && !clean.contains("mixes"),
+            !clean.contains("sure problem (Check") && !clean.contains("### Outcome"),
             "{clean}"
         );
     }
@@ -701,7 +883,7 @@ mod tests {
         let mut b = paper(vec![row("5.60", "5.10"), lsd], vec![vec![]; 2]);
         b.paper = "other.pdf".into();
         let both = [a, b];
-        let (f, c, n) = filled(&both).unwrap().unwrap();
+        let (f, c, n) = filled(&both, "grain yield").unwrap().unwrap();
         assert_eq!((n, f.k), (2, 4));
         let close = |got: f64, want: f64| assert!((got - want).abs() < 1e-9, "{got} vs {want}");
         close(f.estimate, FILLED[0]);
@@ -714,7 +896,13 @@ mod tests {
         assert!(md.contains("With an SD filled in for the 2 rows"), "{md}");
         // The main line still pools only the rows that print a spread.
         assert!(md.contains("from 2 rows of 2 papers"), "{md}");
-        assert!(filled(&[paper(vec![row("5.42", "4.87")], vec![vec![]])]).is_none());
+        assert!(
+            filled(
+                &[paper(vec![row("5.42", "4.87")], vec![vec![]])],
+                "grain yield"
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -741,6 +929,13 @@ mod tests {
         -0.614_345_986_636_764_3,
         0.840_058_830_429_806_3,
         0.298_784_529_803_833_5,
+    ];
+    const SPLIT: [f64; 5] = [
+        -0.023387955510784514,
+        0.1967972025791527,
+        -0.930_580_530_637_745_8,
+        1.103_989_777_706_114,
+        0.47465596207950395,
     ];
     const FILLED: [f64; 5] = [
         0.15230197697110162,
