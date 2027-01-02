@@ -539,7 +539,13 @@ impl Paper {
             cannot_check,
             question: question.to_owned(),
             cells,
-            tables_note: tables_note.or(pages_note).or(scans_note),
+            // Scanned pages the reader has not read yet come first: the caller reads them next
+            // (`paddle::later`).
+            tables_note: (scans_note.clone())
+                .filter(|n| n.contains(paddle::NOT_YET))
+                .or(tables_note)
+                .or(pages_note)
+                .or(scans_note),
             charts_note,
             tables: Vec::new(),
             rules: protocol::rules().as_ref().ok().cloned().flatten(),

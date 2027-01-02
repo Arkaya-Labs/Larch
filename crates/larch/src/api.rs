@@ -837,6 +837,18 @@ impl Larch {
         Ok(())
     }
 
+    /// Runs `work` with the model set aside: the engine waits for the requests under way to end,
+    /// lets go of the model and its KV, runs `work` on its own thread, then loads the same model
+    /// with the same settings again ([`larch_engine::Between`]). For a program that cannot share
+    /// the machine's memory with the model, such as a page reader on a 16 GB Mac. Requests sent
+    /// meanwhile are refused as while any reload runs. A load that fails is the error.
+    pub fn set_aside(&self, work: impl Fn() + Send + Sync + 'static) -> Result<(), EngineError> {
+        self.runtime.engine.reload(ReloadChange {
+            between: Some(larch_engine::Between(std::sync::Arc::new(work))),
+            ..ReloadChange::default()
+        })
+    }
+
     /// `messages` rendered by the chat template with `tools` and the generation prompt, and
     /// tokenised as a request would be: the ids the engine sees for a turn, so a caller can find
     /// the prefix two renders share and pin it ([`Self::pin`]). `thinking` is the template's

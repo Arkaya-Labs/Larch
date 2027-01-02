@@ -5803,6 +5803,9 @@ impl Engine {
             self.sh.adapter_version.store(0, Ordering::Release);
             drop(self.loaded.take());
             self.kv_stages.release(KV_STAGES_RELEASE_WAIT);
+            if let Some(between) = &change.between {
+                (between.0)();
+            }
             if self.failed() {
                 // Teardown may outlive the watchdog. Unused captures can own failed resources.
                 std::mem::forget(load);
@@ -16195,6 +16198,42 @@ mod tests {
             question.extend([7; 3]);
             let out = drive(&mut e, &[h.submit(Request::new(question, 2)).unwrap()]);
             assert_eq!(out[0].usage.cached_tokens, 48, "the carried pin");
+            std::fs::remove_file(&e.opts.model).unwrap();
+        }
+
+        /// A reload's `between` work runs once, with the old model gone, and the same model is
+        /// loaded and answers after it.
+        #[test]
+        fn between_runs_with_the_model_gone() {
+            let (mut e, h) = engine(Arch::Llama, 0, Box::<SuffixDrafter>::default(), 64, false);
+            std::fs::write(&e.opts.model, tiny::gguf(Arch::Llama, 3)).unwrap();
+            plain_reload(&mut e);
+            let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = runs.clone();
+            let shared = e.sh.clone();
+            let before = shared.info.read().unwrap().caps;
+            let during = std::sync::Arc::new(Mutex::new(None));
+            let (state, health) = (during.clone(), shared.clone());
+            reload_with(
+                &mut e,
+                crate::ReloadChange {
+                    between: Some(crate::Between(std::sync::Arc::new(move || {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        *state.lock().unwrap() = Some(health.health.lock().unwrap().state);
+                    }))),
+                    ..crate::ReloadChange::default()
+                },
+            );
+            assert_eq!(runs.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                *during.lock().unwrap(),
+                Some(HealthState::Loading),
+                "no model meanwhile"
+            );
+            assert!(e.loaded.is_some(), "the model is back");
+            assert_eq!(shared.info.read().unwrap().caps, before);
+            let out = drive(&mut e, &[h.submit(Request::new(vec![1, 2, 3], 2)).unwrap()]);
+            assert_eq!(out.len(), 1);
             std::fs::remove_file(&e.opts.model).unwrap();
         }
 

@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
+    folio::paddle,
     meta_analysis::{
         extract::{Problem, Row},
         gaps,
@@ -440,9 +441,10 @@ impl Review {
             .map_err(|e| ToolError::Io(audit_path.display().to_string(), e))?;
         let namespace = crate::namespace(&ctx.data_dir);
         let (mut done, mut skipped, mut resumed) = (Vec::new(), Vec::new(), 0);
-        // Every paper is read before any model turn, so the readers that run beside the model
-        // (PaddleOCR-VL for scanned pages, `run::paddle_text`) run in one stretch at the start and
-        // never between two readings.
+        // Every paper is read before any model turn. PaddleOCR-VL (`run::paddle_text`) cannot
+        // share a 16 GB Mac with the model, so this first pass reads only its cache
+        // (`paddle::later`), and the papers with scanned pages it has not read are read again with
+        // the model set aside (`read_with_model_aside`).
         let mut read = Vec::with_capacity(files.len());
         for (i, file) in files.iter().enumerate() {
             if stop.load(Ordering::Relaxed) {
@@ -453,7 +455,28 @@ impl Review {
                 i + 1,
                 files.len()
             ));
-            read.push(Paper::read(&ctx.data_dir, file, i, question, false, stop));
+            read.push(paddle::later(|| {
+                Paper::read(&ctx.data_dir, file, i, question, false, stop)
+            }));
+        }
+        let waiting: Vec<usize> = (read.iter().enumerate())
+            .filter(|(_, r)| r.as_ref().is_ok_and(scans_not_read))
+            .map(|(i, _)| i)
+            .collect();
+        if !waiting.is_empty() && !stop.load(Ordering::Relaxed) {
+            progress(&format!(
+                "Reading the scanned pages of {} papers with the model set aside",
+                waiting.len()
+            ));
+            let todo: Vec<(usize, PathBuf)> =
+                (waiting.iter()).map(|&i| (i, files[i].clone())).collect();
+            read_with_model_aside(larch, &ctx.data_dir, todo, question, stop)
+                .map_err(|e| ToolError::Skill(format!("loading the model again: {e:?}")))?;
+            for &i in &waiting {
+                read[i] = paddle::later(|| {
+                    Paper::read(&ctx.data_dir, &files[i], i, question, false, stop)
+                });
+            }
         }
         // A stop while reading leaves papers unread: the run is stopped, not finished.
         let mut stopped = read.len() < files.len();
@@ -1077,6 +1100,51 @@ pub fn too_small(ctx_max: u32) -> Option<String> {
 /// `too_small` as the tool's error, for a run that does not come through the chat.
 fn context_fits(ctx_max: u32) -> Result<(), ToolError> {
     too_small(ctx_max).map_or(Ok(()), |why| Err(ToolError::Invalid(why)))
+}
+
+/// Whether PaddleOCR-VL left `paper`'s scanned pages to this machine's OCR only because it had not
+/// read them yet (`paddle::NOT_YET`).
+fn scans_not_read(paper: &Paper) -> bool {
+    (paper.tables_note.as_deref()).is_some_and(|n| n.contains(paddle::NOT_YET))
+}
+
+/// Reads `files` (each with its index) with the model set aside (`Larch::set_aside`), so
+/// PaddleOCR-VL keeps their scanned pages in its cache, then loads the model again. What the
+/// reading finds is not kept here: the next `Paper::read` takes it from the cache, and a page it
+/// could not read stays with this machine's OCR, with why. `stop` ends the reading; the model
+/// loads again either way.
+fn read_with_model_aside(
+    larch: &Larch,
+    data_dir: &Path,
+    files: Vec<(usize, PathBuf)>,
+    question: &str,
+    stop: &AtomicBool,
+) -> Result<(), larch::EngineError> {
+    // The reading runs on the engine's thread, which cannot borrow `stop`: a watcher copies it.
+    let halt = Arc::new(AtomicBool::new(false));
+    let done = AtomicBool::new(false);
+    let (data_dir, question) = (data_dir.to_owned(), question.to_owned());
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                if stop.load(Ordering::Relaxed) {
+                    halt.store(true, Ordering::Relaxed);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        });
+        let h = halt.clone();
+        let got = larch.set_aside(move || {
+            for (i, file) in &files {
+                if h.load(Ordering::Relaxed) {
+                    break;
+                }
+                let _ = Paper::read(&data_dir, file, *i, &question, false, &h);
+            }
+        });
+        done.store(true, Ordering::Relaxed);
+        got
+    })
 }
 
 #[cfg(test)]

@@ -1019,6 +1019,22 @@ pub struct ReloadChange {
     /// A documents plan's reload (the facade's `Larch::pin`): the engine remembers the plan it
     /// replaces and goes back to it when the last pin drops, at its next idle moment.
     pub documents: bool,
+    /// Work run while the old model is gone and before the next one loads (`Between`).
+    pub between: Option<Between>,
+}
+
+/// Work a reload runs on the engine's thread once the old model, its KV pool and stages are
+/// released and before the model loads again, with admission closed: for as long as it runs the
+/// model's memory is free for another program that cannot share the machine with it (a page
+/// reader on a 16 GB Mac, say). It may take minutes; the step watchdog is idle during a reload.
+/// Sessions the reload carries keep their host copies meanwhile.
+#[derive(Clone)]
+pub struct Between(pub Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for Between {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Between(..)")
+    }
 }
 
 /// What kind of model is loaded, so a caller sizes its concurrency by it, not by the model's name:
