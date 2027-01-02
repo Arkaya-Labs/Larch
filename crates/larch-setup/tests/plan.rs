@@ -100,6 +100,7 @@ fn release(p: &Paths) -> Manifest {
             RuntimeArtifact {
                 artifact: artifact(name, &p.target, flavour, &m.version),
                 provenance: "test upstream".into(),
+                unpacked: None,
             },
         );
     }

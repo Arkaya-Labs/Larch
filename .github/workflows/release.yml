@@ -50,6 +50,7 @@ jobs:
       cuda_linux: ${{ steps.version.outputs.cuda_linux }}
       hip_linux: ${{ steps.version.outputs.hip_linux }}
       metal: ${{ steps.version.outputs.metal }}
+      tables: ${{ steps.version.outputs.tables }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -80,7 +81,9 @@ jobs:
                'cuda_windows':'cuda' in flavours.get('x86_64-pc-windows-msvc', []),
                'cuda_linux':'cuda' in flavours.get('x86_64-unknown-linux-gnu', []),
                'hip_linux':'hip' in flavours.get('x86_64-unknown-linux-gnu', []),
-               'metal':'metal' in flavours.get('aarch64-apple-darwin', [])}
+               'metal':'metal' in flavours.get('aarch64-apple-darwin', []),
+               # The PDF table readers setup offers, for each target readers.toml pins (only macOS).
+               'tables':'aarch64-apple-darwin' in flavours}
           with Path(os.environ['GITHUB_OUTPUT']).open('a') as stream:
             for key, value in out.items(): stream.write(key+'='+(value if isinstance(value, str) else json.dumps(value))+'\n')
           PY
@@ -264,8 +267,34 @@ jobs:
             files=(dist/cuda-"$TARGET"-*.tar.zst dist/cuda-"$TARGET"-*.provenance.json)
           fi
           python scripts/release-manifest.py --version "$VERSION" --stage "${files[@]}"
+  # The PDF table readers setup offers (crates/larch-setup/release/tables/readers.toml): their own
+  # Python, hash-locked packages and pinned models, signed on the Mac they run on.
+  tables:
+    needs: version
+    if: ${{ !failure() && !cancelled() && !contains(needs.*.result, 'cancelled') && (!inputs.from || inputs.from == 'build' || inputs.from == 'runtimes') && needs.version.outputs.tables == 'true' }}
+    runs-on: macos-26
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ needs.version.outputs.tag }}
+          persist-credentials: false
+      - uses: ./.github/actions/release-tools
+      - name: Package the table readers
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: python scripts/release-manifest.py --tables --target aarch64-apple-darwin --version "$VERSION"
+      - name: Stage on the draft release
+        shell: bash
+        env:
+          RELEASES_WRITE: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          shopt -s failglob
+          python scripts/release-manifest.py --version "$VERSION" --stage dist/tables-aarch64-apple-darwin-*.tar.zst dist/tables-aarch64-apple-darwin-*.provenance.json dist/tables-source-*
   audit:
-    needs: [version, cpu, setup, backends, metal, runtimes]
+    needs: [version, cpu, setup, backends, metal, runtimes, tables]
     if: ${{ !failure() && !cancelled() && !contains(needs.*.result, 'cancelled') && inputs.from != 'draft' }}
     strategy:
       fail-fast: false
@@ -321,7 +350,7 @@ jobs:
           shopt -s failglob
           python scripts/release-manifest.py --version "$VERSION" --stage dist/reports/*.json
   draft:
-    needs: [version, cpu, setup, backends, metal, runtimes, audit]
+    needs: [version, cpu, setup, backends, metal, runtimes, tables, audit]
     if: ${{ !failure() && !cancelled() && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-24.04
     permissions:

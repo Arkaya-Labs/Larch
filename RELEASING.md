@@ -159,6 +159,20 @@ scripts, and refuses a tag that is not the one on GitHub.
 
 - One archive per component and flavour, the `larch-setup` bootstrap and the installer window
   (`larch-installer`, a disk image on macOS) for each target, and the CUDA and HIP runtimes.
+- On macOS, the PDF table readers setup offers (`tables-aarch64-apple-darwin-cpu-X.Y.Z.tar.zst`),
+  which the `tables` job builds from `crates/larch-setup/release/tables/readers.toml`: a
+  python-build-standalone CPython per reader, its packages from the hash-pinned lock beside it, and
+  its models pinned by revision and SHA-256, each Mach-O file signed ad hoc. The build stops when a
+  package's license is not in the allow list there, and the audit runs each reader from where it
+  unpacks with no developer tools on `PATH`. To move a version, regenerate the lock with the
+  command in its header, update the pins, and review each new license; the build names the ones it
+  cannot read, and each wheel that bundles libraries or vendors packages needs a reviewed entry.
+  The manifest's entry for the readers also signs the bytes their payload unpacks to, which setup
+  checks the free space for before it downloads.
+- Beside them, `tables-source-<file>`: the source of each LGPL or GPL library those packages
+  bundle (FFmpeg, GEOS, GCC's runtime, autocommand), which `readers.toml`'s `[[sources]]` pins by
+  hash and size. The draft step refuses a Mac release without the readers or any of these files.
+  They are not in `SHA256SUMS`; their hashes are in `readers.toml` at the release's tag.
 - `manifest.json` and `manifest.json.minisig`: the signed list of every file, hash and size. Setup
   checks this signature with the compiled-in key before it installs anything.
 - `SHA256SUMS` and `SHA256SUMS.minisig`: the sums of the manifest, the install scripts, the setup

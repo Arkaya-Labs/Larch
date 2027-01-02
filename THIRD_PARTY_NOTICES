@@ -305,6 +305,49 @@ redistributable with an application. The CUDA runtime package installs them in
 Larch's own runtime folder with NVIDIA's license text beside them
 (`libcublas-LICENSE.txt`, `libnvjitlink-LICENSE.txt`).
 
+## PDF table readers
+
+Release builds for Apple-silicon Macs offer the PDF table readers as a `tables`
+runtime, which setup installs only when asked (`docs/documents.md`). The release
+builds it from the pins in `crates/larch-setup/release/tables/` and checks every
+download against its hash. None of it is in this repository, and none of it is
+licensed under the Apache License:
+
+- Docling 2.159.2 (MIT, https://github.com/docling-project/docling) with its
+  models at the commits `readers.toml` pins: docling-layout-heron and
+  docling-layout-heron-onnx (Apache-2.0) and docling-models, whose TableFormer
+  reads the tables (CDLA-Permissive-2.0).
+- Indra OCR 1.3.1 (Apache-2.0) with its tiny models only (datalab-to/indra-tiny,
+  Apache-2.0), never Indra's default models.
+- For each reader, CPython 3.12.13 from python-build-standalone (Python-2.0, with
+  the licenses of what it links in) and the Python packages its lock file pins.
+
+Each reader's `NOTICES.txt` lists every package, CPython build and model with its
+license, and each package's own license files travel in its `.dist-info` folder.
+A license gate in `scripts/release-manifest.py` fails the build for a license
+outside `readers.toml`'s allow list, and for a package that bundles native
+libraries or vendors other packages without a reviewed entry there.
+
+Some packages bundle libraries under the LGPL or the GPL:
+
+- opencv-python-headless 5.1.0.95: FFmpeg 9.0.2's libavcodec, libavdevice,
+  libavfilter, libavformat, libavutil, libswresample and libswscale
+  (LGPL-2.1-or-later) in `cv2/.dylibs`, built by opencv-python's build scripts
+  at its tag 95 as Homebrew's formula with only LGPL options. Its configure line
+  is in `libavutil`.
+- shapely 2.2.0: GEOS 3.14.1's libgeos and libgeos_c (LGPL-2.1-only).
+- scipy 1.18.1: GCC 13.4.0's libgfortran and libgcc_s (GPL-3.0-or-later WITH
+  GCC-exception-3.1) and libquadmath (LGPL-2.1-or-later), built by Homebrew's
+  gcc@13.
+- setuptools 84.2.1: autocommand 2.2.2 (LGPL-3.0-only) in `setuptools/_vendor`.
+
+The same release carries the source of each, as the `tables-source-` files that
+`readers.toml`'s `[[sources]]` pins by hash: FFmpeg 9.0.2, opencv-python's build
+scripts at tag 95, GEOS 3.14.1, GCC 13.4.0 with Homebrew's gcc@13 formula and
+patches, and autocommand 2.2.2. The bundled libraries are dynamic libraries and
+plain Python files that a user can replace. certifi and tqdm are under MPL-2.0
+(tqdm also MIT); their files ship unmodified, and their source is on PyPI.
+
 ## Web fixtures, benchmark material and model assets
 
 Website-shaped HTML/PDF fixtures in
