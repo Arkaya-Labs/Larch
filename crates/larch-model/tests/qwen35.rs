@@ -1429,6 +1429,101 @@ fn qwen4_refuses_a_budget_of_part_blocks() {
     }
 }
 
+/// Qwen 4 files may keep some matrices in bf16 ([`tiny::qwen4_floats`]): the model loads and gives
+/// the logits it gives with the same values in f16, bit for bit.
+#[test]
+fn qwen4_reads_bf16_as_f16() {
+    let logits = [true, false].map(|bf16| {
+        let dev = Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("larch-q4-ple-{bf16}-{}.gguf", std::process::id()));
+        std::fs::write(&path, tiny::qwen4_floats(7, 8, bf16)).unwrap();
+        let model = Transformer::load(&path, &dev, &s, ROWS);
+        std::fs::remove_file(&path).unwrap();
+        let mut run = Run::on(s, model.expect("the model loads"), &dev, 1);
+        run.step(&[Part::prefill(0, 0, &tokens(24, 3))])
+    });
+    assert!(logits[0].iter().flatten().all(|x| x.is_finite()));
+    same(&logits[0], &logits[1], "bf16 and f16 tensors");
+}
+
+/// A bf16 token embedding in host memory, whose rows the load gathers from the file as f16, runs as
+/// the device's f16 copy of it, bit for bit, from one file and from a split model's part.
+#[test]
+fn qwen4_gathers_a_bf16_embedding_from_the_file() {
+    let dev = Device::open(CPU).unwrap();
+    let dir = std::env::temp_dir().join(format!("larch-q4-embd-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bytes = tiny::qwen4_floats(7, 8, true);
+    let whole = dir.join("whole.gguf");
+    std::fs::write(&whole, &bytes).unwrap();
+    for (i, b) in tiny::split(&bytes, 2).iter().enumerate() {
+        std::fs::write(dir.join(format!("m-{:05}-of-00002.gguf", i + 1)), b).unwrap();
+    }
+    let run = |path: &Path, host: bool| {
+        let mut r = Run::embedded(path, &dev, 1, Placement::default(), host);
+        assert_eq!(r.model.embed_and_head().is_none(), host);
+        let mut got = r.step(&[Part::prefill(0, 0, &tokens(20, 3))]);
+        got.extend(r.step(&[Part::decode(0, 20, 9)]));
+        got
+    };
+    let want = run(&whole, false);
+    same(&run(&whole, true), &want, "one file");
+    same(
+        &run(&dir.join("m-00001-of-00002.gguf"), true),
+        &want,
+        "a split model",
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A file cut short under a loaded model whose bf16 embedding stays in it fails the next step, and
+/// does not take the process with it, as reading the rows through a map would.
+#[test]
+fn qwen4_survives_a_file_cut_under_its_bf16_embedding() {
+    let dev = Device::open(CPU).unwrap();
+    let path = std::env::temp_dir().join(format!("larch-q4-cut-{}.gguf", std::process::id()));
+    std::fs::write(&path, tiny::qwen4_floats(7, 8, true)).unwrap();
+    let mut r = Run::embedded(&path, &dev, 1, Placement::default(), true);
+    r.step(&[Part::prefill(0, 0, &tokens(8, 3))]);
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_len(4096).unwrap();
+    assert!(r.model.embed_tokens(&r.s, &[9]).is_err());
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// A bf16 value past f16's range is refused, not read as infinity: at load where the tensor is a
+/// copy, and at the step that reads it where its rows stay in the file.
+#[test]
+fn qwen4_refuses_a_bf16_value_past_f16() {
+    let dev = Device::open(CPU).unwrap();
+    let s = Stream::new(&dev).unwrap();
+    let path = std::env::temp_dir().join(format!("larch-q4-big-{}.gguf", std::process::id()));
+    let file = |name: &str| {
+        let mut bytes = tiny::qwen4_floats(7, 8, true);
+        let g = larch_model::gguf::Gguf::parse(&bytes).unwrap();
+        let t = g.tensor(name).unwrap();
+        let at = (g.data_offset + t.offset) as usize + 2 * 5; // token 0's sixth value
+        bytes[at..at + 2].copy_from_slice(&1e5f32.to_le_bytes()[2..]);
+        std::fs::write(&path, bytes).unwrap();
+        g.data_offset + t.offset
+    };
+    for name in ["token_embd.weight", "blk.0.ple_key.weight"] {
+        let at = file(name);
+        assert_eq!(
+            Transformer::load(&path, &dev, &s, ROWS).err(),
+            Some(LoadError::BadGguf(larch_model::gguf::code::TENSOR, at)),
+            "{name}"
+        );
+    }
+    file("token_embd.weight");
+    let r = Run::embedded(&path, &dev, 1, Placement::default(), true);
+    assert!(r.model.embed_tokens(&r.s, &[9]).is_ok());
+    assert!(r.model.embed_tokens(&r.s, &[0]).is_err());
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// Qwen 4's history pages on the SSD give the logits the same steps give with every page in the
 /// pool, bit for bit: slot 0's pages 1 to 9 move to the page file (its first page and newest stay),
 /// then its decode rows, and a prompt chunk of it, read back the pages their sparse attention

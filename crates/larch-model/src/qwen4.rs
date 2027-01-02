@@ -892,10 +892,11 @@ impl Ple {
         let tap = |i: usize| -> f32 {
             match conv_t.ggml_type {
                 0 => f32::from_le_bytes(raw[4 * i..4 * i + 4].try_into().expect("4 bytes")),
+                gguf::BF16 => f32::from_le_bytes([0, 0, raw[2 * i], raw[2 * i + 1]]),
                 _ => f16_to_f32(u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]])),
             }
         };
-        if !matches!(conv_t.ggml_type, 0 | 1) {
+        if !matches!(conv_t.ggml_type, 0 | 1 | gguf::BF16) {
             return Err(LoadError::UnsupportedQuant(conv_t.ggml_type));
         }
         let conv = DType::F32.bytes(host.len() as u64);
@@ -925,8 +926,8 @@ impl Ple {
         let dalloc = |b: u64| Buffer::alloc(dev, b.max(1)).map_err(|e| fit_err(dev, b, e));
         Ok(Some(Ple {
             layer,
-            key: (f.need)(&n("key"), &[wide, width])?,
-            value: (f.need)(&n("value"), &[d, width])?,
+            key: side_or_need(f, &n("key"), &[wide, width])?,
+            value: side_or_need(f, &n("value"), &[d, width])?,
             norm_key: norm("norm_key")?,
             norm_query: norm("norm_query")?,
             norm_conv: norm("norm_conv")?,
