@@ -41,15 +41,16 @@ pub fn doc(index: usize, name: &str, sha256: &str, rep: Rep, text: String) -> Do
     // Printed page numbers are a PDF's, not a web page's or a note's.
     let printed = matches!(rep, Rep::Pdf | Rep::Ocr);
     let mut all = String::with_capacity(text.len());
-    let pages = (text.split('\u{c}'))
-        .map(|page| {
+    let pages = (text.split('\u{c}').enumerate())
+        .map(|(i, page)| {
             let page = read_papers::tidy(page);
             let start = all.len();
             all.push_str(&page);
             Page {
                 start,
                 end: all.len(),
-                label: label(&page).filter(|_| printed),
+                // Our own last line would hide the page's.
+                label: label(page.trim_end().trim_end_matches(&ocr::unread(i))).filter(|_| printed),
             }
         })
         .collect();
@@ -140,14 +141,37 @@ fn cached_at(data_dir: &Path, file: &Path, stamp: Stamp) -> PathBuf {
 /// The cached text of `file` with `stamp`, as its extractor gave it (a form feed after each PDF
 /// page); empty for a PDF that every reader failed on, which ask_docs caches so it is tried once.
 pub fn cached(data_dir: &Path, file: &Path, stamp: Stamp) -> Option<String> {
-    fs::read_to_string(cached_at(data_dir, file, stamp)).ok()
+    let text = fs::read_to_string(cached_at(data_dir, file, stamp)).ok()?;
+    // Larch 0.1.5 kept a Word or UTF-16 file's bytes as its text: such a file is read again. A new
+    // `EXTRACTOR` would also drop the text of each PDF whose file is gone since.
+    let bytes = text.starts_with("PK\x03\x04")
+        || text.starts_with("\u{fffd}\u{fffd}")
+        || text.chars().take(8000).any(|c| c == '\0');
+    let pdf = (file.extension()).is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    (pdf || !bytes).then_some(text)
+}
+
+/// Where the extract cache keeps `file`'s text with the text read from its pictures (`text`), beside
+/// its text layer's: by this OCR version too, so a newer one reads the pictures again.
+fn scanned_at(data_dir: &Path, file: &Path, stamp: Stamp) -> PathBuf {
+    cached_at(data_dir, file, stamp).with_extension(format!("ocr{}.txt", ocr::VERSION))
+}
+
+/// The cached text of a PDF with the text read from its pictures, as `cached` gives its text layer:
+/// what a reader that never waits on OCR reads. None until a read with pictures (`text`) found some.
+pub fn scanned(data_dir: &Path, file: &Path, stamp: Stamp) -> Option<String> {
+    fs::read_to_string(scanned_at(data_dir, file, stamp)).ok()
 }
 
 /// Keeps `text`, the text of `file` with `stamp`, in the extract cache, whole or not at all.
 pub fn save(data_dir: &Path, file: &Path, stamp: Stamp, text: &str) -> io::Result<()> {
-    let path = cached_at(data_dir, file, stamp);
+    store(&cached_at(data_dir, file, stamp), text)
+}
+
+/// Writes `text` to `path` in the extract cache.
+fn store(path: &Path, text: &str) -> io::Result<()> {
     fs::create_dir_all(path.parent().expect("a file in agent/extract"))?;
-    crate::write_atomic(&path, text, true)
+    crate::write_atomic(path, text, true)
 }
 
 /// A local file's text as `text` read it, and what its source record entry keeps.
@@ -161,14 +185,15 @@ pub struct Extract {
     pub sha256: String,
     /// Its size and change time when it was read.
     pub stamp: Stamp,
-    /// Some page's text was read from its pictures (`Rep::Ocr`).
+    /// Some page's pictures were read, or says they could not be (`with_pictures`; `Rep::Ocr`).
     pub ocr: bool,
 }
 
 /// The text of `file`, as read_papers reads it (`read_papers::text_of`): from the extract cache
 /// under `data_dir` when this extractor read the file before, else read and cached. With
 /// `pictures`, a PDF's thin pages get the text this machine's OCR reads from their pictures
-/// (`with_pictures`), and `pictures` hears each page. `stop` ends an extraction. A failure is not
+/// (`with_pictures`), and `pictures` hears each page; without, they have that text once such a read
+/// kept it (`scanned`). `stop` ends an extraction. A failure is not
 /// cached, so it is tried at each read and says why; a PDF that ask_docs cached as unreadable
 /// stays so until the file changes.
 pub fn text(
@@ -190,6 +215,9 @@ pub fn text(
         Some(text) => text,
         None => {
             let text = read_papers::text_in(file, &bytes, stop)?;
+            if stop.load(Ordering::Relaxed) {
+                return Err(larch::EngineError::Cancelled.to_string());
+            }
             // A cache that cannot be written only costs the next read another extraction.
             let _ = save(data_dir, file, stamp, &text);
             text
@@ -198,11 +226,22 @@ pub fn text(
     let sha = hex(&sha256(&bytes));
     let (text, ocr) = match (rep, pictures) {
         // The extract cache keeps the text layer alone, as ask_docs reads it; the OCR cache keeps
-        // each page's pictures' text beside it.
+        // each page's pictures' text beside it, and `scanned` the two together, for ask_docs.
         (Rep::Pdf, Some(progress)) if ocr::available() => {
-            with_pictures(data_dir, Some(file), &sha, between(&text), stop, progress)?
+            let read = with_pictures(data_dir, Some(file), &sha, between(&text), stop, progress)?;
+            if read.1 {
+                // One that cannot be written leaves ask_docs the text layer, as before the read.
+                let _ = store(
+                    &scanned_at(data_dir, file, stamp),
+                    &format!("{}\u{c}", read.0),
+                );
+            }
+            read
         }
-        (Rep::Pdf, _) => (between(&text).to_owned(), false),
+        (Rep::Pdf, _) => match scanned(data_dir, file, stamp) {
+            Some(read) => (between(&read).to_owned(), true),
+            None => (between(&text).to_owned(), false),
+        },
         _ => (text, false),
     };
     Ok(Extract {
@@ -216,10 +255,12 @@ pub fn text(
 
 /// `text`, a PDF's with a form feed between pages, with the text OCR reads from the pictures of
 /// each page whose text layer is too thin (`ocr::needs_ocr`) after that layer, marked as read
-/// from a picture, so no page moves; and whether a page got some. The pictures are `file`'s, or
-/// only the OCR cache's when it is not there as it was read. `progress` hears each page as it is
-/// read. A page OCR fails on keeps its text layer; the failure is the file's only on `stop`, or
-/// when no page has text without it.
+/// from a picture, so no page moves; and whether a page got some, or such a line, so a reopened
+/// document gets it again. The pictures are `file`'s, or only the OCR cache's when it is not there
+/// as it was read. `progress` hears each page as it is read. A page OCR fails on keeps its text
+/// layer, with a line that says its picture was not read (`ocr::unread`): an answer from the pages
+/// left would else pass for one from them all. The failure is the file's only on `stop`, or when
+/// no page has text without it.
 // ponytail: one page at a time; OCR pages at once when the Mac's scanned contract shows a
 // summary waiting on it
 fn with_pictures(
@@ -234,7 +275,7 @@ fn with_pictures(
     let thin: Vec<usize> = (0..pages.len())
         .filter(|&i| ocr::needs_ocr(&pages[i]))
         .collect();
-    let (mut any, mut failed) = (false, None);
+    let (mut any, mut failed) = (false, Vec::new());
     for (n, &i) in thin.iter().enumerate() {
         if stop.load(Ordering::Relaxed) {
             return Err(larch::EngineError::Cancelled.to_string());
@@ -255,14 +296,21 @@ fn with_pictures(
                 any = true;
             }
             Err(e) if stop.load(Ordering::Relaxed) => return Err(e),
-            Err(e) => failed = failed.or(Some(e)),
+            Err(e) => failed.push((i, e)),
         }
     }
-    let text = pages.join("\u{c}");
-    match failed {
-        Some(e) if text.trim().is_empty() => Err(e),
-        _ => Ok((text, any)),
+    if pages.iter().all(|p| p.trim().is_empty())
+        && let Some((_, e)) = failed.first()
+    {
+        return Err(e.clone());
     }
+    any |= !failed.is_empty();
+    for (i, _) in failed {
+        pages[i] = format!("{}\n{}\n", pages[i].trim_end(), ocr::unread(i))
+            .trim_start()
+            .into();
+    }
+    Ok((pages.join("\u{c}"), any))
 }
 
 /// The text of `page`, a PDF link read with follow-ups on, with the text OCR reads from the
@@ -317,7 +365,7 @@ impl Entry {
     }
 
     /// The entry for the link the user named `name`, read as `page` by `fetch::fetch_documents`,
-    /// a PDF or a web page; with `pictures` when some page's text was read from its pictures
+    /// a PDF or a web page; with `pictures` when some page's were read, or says they could not be
     /// (`link_pictures`).
     pub fn link(name: &str, page: &fetch::Page, pictures: bool) -> Entry {
         let rep = match page.pdf {
@@ -359,9 +407,17 @@ pub fn load(data_dir: &Path, chat_id: &str) -> io::Result<Vec<Entry>> {
     }
 }
 
+/// Held while a source record is read and written again, so two of this process's writers (the
+/// app's read at attach, `folio::prepare`, and a question's) never drop each other's entry, which
+/// would move a letter.
+static RECORD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Adds `entry` to chat `chat_id`'s source record, or puts it in the place, and the letter, of
 /// the entry with its source, which the chat read again; the document's index.
 pub fn add(data_dir: &Path, chat_id: &str, mut entry: Entry) -> io::Result<usize> {
+    let _held = RECORD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut docs = load(data_dir, chat_id)?;
     let index = (docs.iter().position(|d| d.source == entry.source)).unwrap_or(docs.len());
     entry.letter = doc(index, "", "", Rep::Text, String::new()).letter();
@@ -369,36 +425,70 @@ pub fn add(data_dir: &Path, chat_id: &str, mut entry: Entry) -> io::Result<usize
         Some(old) => *old = entry,
         None => docs.push(entry),
     }
-    let path = record_at(data_dir, chat_id);
-    fs::create_dir_all(path.parent().expect("a file in agent/docs"))?;
-    let json = serde_json::to_string_pretty(&docs).map_err(io::Error::other)?;
-    crate::write_atomic(&path, &json, true)?;
+    write(data_dir, chat_id, &docs)?;
     Ok(index)
 }
 
-/// Deletes what the extract cache keeps of the file at `path`: its text and the text OCR read from
-/// its pictures, for each time a chat's source record says it read it. The records themselves
-/// stay, so a document keeps its letter. Returns the SHA-256 of each snapshot that was read.
-pub fn forget(data_dir: &Path, path: &Path) -> io::Result<Vec<String>> {
+/// Gives the entry of chat `chat_id`'s source record with the source `source` the name `name`: a
+/// file is shown under its folder once another of its name is attached. The rest of the entry stays
+/// as the record has it now.
+pub fn rename(data_dir: &Path, chat_id: &str, source: &str, name: &str) -> io::Result<()> {
+    let _held = RECORD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut docs = load(data_dir, chat_id)?;
+    if let Some(entry) = docs.iter_mut().find(|d| d.source == source) {
+        entry.name = name.into();
+        write(data_dir, chat_id, &docs)?;
+    }
+    Ok(())
+}
+
+/// Writes chat `chat_id`'s source record, for a caller that holds `RECORD`.
+fn write(data_dir: &Path, chat_id: &str, docs: &[Entry]) -> io::Result<()> {
+    let path = record_at(data_dir, chat_id);
+    fs::create_dir_all(path.parent().expect("a file in agent/docs"))?;
+    let json = serde_json::to_string_pretty(docs).map_err(io::Error::other)?;
+    crate::write_atomic(&path, &json, true)
+}
+
+/// Every entry of every chat's source record.
+fn entries(data_dir: &Path) -> Vec<Entry> {
     let Ok(records) = fs::read_dir(data_dir.join("agent/docs")) else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
+    // A blob folder is no record, and each is replaced whole (`add`).
+    (records.flatten())
+        .filter_map(|r| serde_json::from_slice::<Vec<Entry>>(&fs::read(r.path()).ok()?).ok())
+        .flatten()
+        .collect()
+}
+
+/// Every local file a chat's source record names, there or not.
+pub fn files(data_dir: &Path) -> Vec<PathBuf> {
+    (entries(data_dir).into_iter())
+        .filter(|e| e.stamp.is_some())
+        .map(|e| PathBuf::from(e.source))
+        .collect()
+}
+
+/// Deletes what the extract cache keeps of the file at `path`: its text and the text OCR read from
+/// its pictures, for each time a chat's source record says it read it, and its text as the file
+/// is now, which ask_docs reads with no record. The records themselves stay, so a document keeps
+/// its letter. Returns the SHA-256 of each snapshot a record names.
+pub fn forget(data_dir: &Path, path: &Path) -> io::Result<Vec<String>> {
+    if let Some(stamp) = fs::metadata(path).ok().and_then(|m| Stamp::of(&m)) {
+        remove(&cached_at(data_dir, path, stamp))?;
+        remove(&scanned_at(data_dir, path, stamp))?;
+    }
     let source = path.display().to_string();
     let mut shas = Vec::new();
-    for record in records.flatten() {
-        let Ok(json) = fs::read(record.path()) else {
-            continue;
-        };
-        // A blob folder or a record being rewritten is no record; the next call sees it whole.
-        let Ok(entries) = serde_json::from_slice::<Vec<Entry>>(&json) else {
-            continue;
-        };
-        for e in entries.iter().filter(|e| e.source == source) {
-            if let Some(stamp) = e.stamp {
-                remove(&cached_at(data_dir, path, stamp))?;
-            }
-            shas.push(e.sha256.clone());
+    for e in (entries(data_dir).into_iter()).filter(|e| e.source == source) {
+        if let Some(stamp) = e.stamp {
+            remove(&cached_at(data_dir, path, stamp))?;
+            remove(&scanned_at(data_dir, path, stamp))?;
         }
+        shas.push(e.sha256);
     }
     shas.sort();
     shas.dedup();
@@ -419,22 +509,19 @@ pub fn forget(data_dir: &Path, path: &Path) -> io::Result<Vec<String>> {
 pub fn forget_chat(data_dir: &Path, chat_id: &str) -> io::Result<()> {
     let dir = super::cache::dir(data_dir);
     super::cache::keep_plan(&dir, chat_id, None)?;
+    // Another chat's `add` between the records' read and the deletes would lose the link it adds.
+    let _held = RECORD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let links: Vec<String> = (load(data_dir, chat_id).unwrap_or_default().into_iter())
         .filter(|e| e.stamp.is_none())
         .map(|e| e.sha256)
         .collect();
     remove(&record_at(data_dir, chat_id))?;
-    let mut named = Vec::new();
-    if let Ok(records) = fs::read_dir(data_dir.join("agent/docs")) {
-        for record in records.flatten() {
-            if let Ok(entries) =
-                serde_json::from_slice::<Vec<Entry>>(&fs::read(record.path()).unwrap_or_default())
-            {
-                named.extend(entries.into_iter().map(|e| e.sha256));
-            }
-        }
-    }
-    let gone: Vec<String> = links.into_iter().filter(|h| !named.contains(h)).collect();
+    let named = entries(data_dir);
+    let gone: Vec<String> = (links.into_iter())
+        .filter(|h| !named.iter().any(|e| e.sha256 == *h))
+        .collect();
     for sha in &gone {
         remove(&blob(data_dir, sha))?;
     }
@@ -837,6 +924,13 @@ pub(crate) mod tests {
         let (data, file) = (tmp.path().join("data"), tmp.path().join("scanned.pdf"));
         fs::copy(scanned(), &file).unwrap();
         let stop = no_stop();
+        // Before its pictures are read, the text layer alone: the scan is an empty page.
+        let plain = text(&data, &file, &stop, None).unwrap();
+        assert!(
+            !plain.ocr && plain.text.starts_with('\u{c}'),
+            "{:?}",
+            plain.text
+        );
         let heard = std::cell::RefCell::new(Vec::new());
         let progress = |line: &str| heard.borrow_mut().push(line.to_owned());
         let read = text(&data, &file, &stop, Some(&progress)).unwrap();
@@ -862,13 +956,8 @@ pub(crate) mod tests {
         let quote = "\"The warranty lasts seven years from delivery.\" [p. 1]";
         let checked = cite::check(quote, std::slice::from_ref(&d), &[]);
         assert_eq!((checked.matched, checked.notes), (1, Vec::<String>::new()));
-        // Without OCR, the text layer alone, as before: the scan is an empty page.
-        let plain = text(&data, &file, &stop, None).unwrap();
-        assert!(
-            !plain.ocr && plain.text.starts_with('\u{c}'),
-            "{:?}",
-            plain.text
-        );
+        // Read again without OCR, it is the text that was read.
+        assert_eq!(text(&data, &file, &stop, None).unwrap(), read);
         // The source record names the OCR, and a reopen gives the text that was read.
         let entry = Entry::file("scanned.pdf", &file, &read);
         assert_eq!(
@@ -892,6 +981,63 @@ pub(crate) mod tests {
         assert!(opened.doc.text.starts_with(&cached[..cached.len() - 1]));
         assert!(opened.note.unwrap().contains("no longer where it was read"));
         assert_eq!(original(&data, &entry), None);
+    }
+
+    /// Only pages OCR fails on are here, so every machine runs it: their engine has no file to
+    /// read, as after a scan's file moved.
+    #[test]
+    fn a_page_whose_picture_was_not_read_says_so_and_a_document_of_none_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gone = tmp.path().join("gone.pdf");
+        let read = |sha: &str, text: &str| {
+            with_pictures(tmp.path(), Some(&gone), sha, text, &no_stop(), &|_| {})
+        };
+        let full = "Rent is due on the first day of each month, and a late fee of forty dollars \
+                    applies after the fifth.\n"
+            .repeat(4);
+        let text = format!("{full}\u{c}Figure 3\n\u{c}");
+        let (said, any) = read(&"a1".repeat(32), &text).unwrap();
+        // Recorded as read with pictures, so a reopened document says it again.
+        assert!(any);
+        let pages: Vec<&str> = said.split('\u{c}').collect();
+        assert_eq!(
+            pages,
+            [
+                full.as_str(),
+                "Figure 3\n[any picture on page 2 could not be read]\n",
+                "[any picture on page 3 could not be read]\n",
+            ]
+        );
+        // A page number the page prints is still its label.
+        let (said, _) = read(&"a1".repeat(32), &format!("{full}\u{c}Exhibit B\n\n12\n")).unwrap();
+        let labels = doc(0, "a.pdf", "a1", Rep::Pdf, said).pages;
+        assert_eq!(labels[1].label.as_deref(), Some("12"));
+        // Nothing but failures is the file's failure, not a page of notes.
+        assert!(read(&"b2".repeat(32), "\u{c}").is_err());
+    }
+
+    /// Larch 0.1.5 kept the bytes of a Word or UTF-16 file as its text, under the key it has now.
+    #[test]
+    fn a_file_whose_bytes_were_kept_as_its_text_is_read_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        for said in ["Rent is $1,200.\n", "家賃は月額十二万円です。\n"] {
+            let file = tmp.path().join("lease.txt");
+            let units: Vec<u16> = std::iter::once(0xfeff).chain(said.encode_utf16()).collect();
+            let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+            fs::write(&file, &bytes).unwrap();
+            let stamp = Stamp::of(&fs::metadata(&file).unwrap()).unwrap();
+            save(&data, &file, stamp, &String::from_utf8_lossy(&bytes)).unwrap();
+            assert_eq!(text(&data, &file, &no_stop(), None).unwrap().text, said);
+            assert_eq!(cached(&data, &file, stamp).as_deref(), Some(said));
+        }
+        // A Word file that does not read says so.
+        let file = tmp.path().join("lease.docx");
+        let zipped = "PK\x03\x04 word/document.xml";
+        fs::write(&file, zipped).unwrap();
+        let stamp = Stamp::of(&fs::metadata(&file).unwrap()).unwrap();
+        save(&data, &file, stamp, zipped).unwrap();
+        assert!(text(&data, &file, &no_stop(), None).is_err());
     }
 
     #[test]

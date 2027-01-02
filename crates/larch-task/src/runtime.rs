@@ -221,6 +221,12 @@ enum ActorRequest {
         std::sync::mpsc::Sender<Result<Option<RunState>, String>>,
     ),
     List(std::sync::mpsc::Sender<Result<Vec<RunState>, String>>),
+    ListPage(
+        Option<String>,
+        usize,
+        usize,
+        std::sync::mpsc::Sender<Result<Vec<RunState>, String>>,
+    ),
     ListActive(std::sync::mpsc::Sender<Result<Vec<RunState>, String>>),
     Events(
         String,
@@ -503,6 +509,9 @@ impl ActorHandle {
                         ActorRequest::List(reply) => {
                             let _ = reply.send(store.list());
                         }
+                        ActorRequest::ListPage(after, offset, limit, reply) => {
+                            let _ = reply.send(store.list_page(after.as_deref(), offset, limit));
+                        }
                         ActorRequest::ListActive(reply) => {
                             let _ = reply.send(store.list_active());
                         }
@@ -701,7 +710,20 @@ impl ActorHandle {
             .map_err(|e| e.to_string())?;
         recv.recv().map_err(|e| e.to_string())?
     }
-    /// Runs that are not terminal: what the host's worker polls.
+    /// Up to `limit` runs after the run `after`, or from the `offset`-th.
+    pub fn list_page(
+        &self,
+        after: Option<String>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<RunState>, String> {
+        let (send, recv) = std::sync::mpsc::channel();
+        self.sender
+            .send(ActorRequest::ListPage(after, offset, limit, send))
+            .map_err(|e| e.to_string())?;
+        recv.recv().map_err(|e| e.to_string())?
+    }
+    /// Runs neither finished nor parked for the user: what the host's worker polls.
     pub fn list_active(&self) -> Result<Vec<RunState>, String> {
         let (send, recv) = std::sync::mpsc::channel();
         self.sender

@@ -7,6 +7,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{Image, ImageFormat};
+use image::ImageDecoder;
+use image::metadata::Orientation;
 
 /// `larch::session::MAX_MESSAGE_IMAGES`.
 pub const MAX_IMAGES: usize = 8;
@@ -73,11 +75,52 @@ pub fn readable(bytes: Vec<u8>) -> Result<(Vec<u8>, ImageFormat), String> {
     Ok((png, ImageFormat::Png))
 }
 
-/// What a chip or a saved message shows for an image of `format`: its bytes as they are, except a
-/// GIF, which shows its first frame (all the model reads) as a PNG. gpui decodes every frame of a
-/// GIF at the full canvas and keeps them all, so a few KB of one-pixel frames on a 4096 x 4096
-/// canvas would hold gigabytes.
+/// The longer side of what a chip or a message shows, in pixels: a message draws a picture at
+/// most 220 wide, so this is sharp on any screen.
+const PREVIEW_SIDE: u32 = 640;
+
+/// What a chip or a saved message shows for an image of `format`: a PNG of `PREVIEW_SIDE` at
+/// most, the way up its camera noted, which gpui does not look at. gpui decodes a picture whole
+/// and keeps it until the app quits, in memory and again on the GPU: 46 MB each time for a
+/// phone's photo. A picture that is small already is shown as it is, and so is one that does not
+/// decode here; a GIF is its first frame or an error, as in [`whole`]. Not for the UI thread: it
+/// decodes the whole picture.
 pub fn preview(format: ImageFormat, bytes: Vec<u8>) -> Result<Arc<Image>, String> {
+    let gif = matches!(format, ImageFormat::Gif);
+    match small(&bytes, gif) {
+        Ok(Some(png)) => Ok(Arc::new(Image::from_bytes(ImageFormat::Png, png))),
+        Err(e) if gif => Err(format!("That image could not be read: {e}")),
+        _ => Ok(Arc::new(Image::from_bytes(format, bytes))),
+    }
+}
+
+/// `bytes`, an image, as a PNG for [`preview`]; None when it is small and upright as it is and
+/// `always` does not ask for one.
+fn small(bytes: &[u8], always: bool) -> image::ImageResult<Option<Vec<u8>>> {
+    let mut decoder = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()?
+        .into_decoder()?;
+    let turn = (decoder.orientation()).unwrap_or(Orientation::NoTransforms);
+    let (w, h) = decoder.dimensions();
+    let large = w.max(h) > PREVIEW_SIDE;
+    if !always && !large && turn == Orientation::NoTransforms {
+        return Ok(None);
+    }
+    let mut image = image::DynamicImage::from_decoder(decoder)?;
+    if large {
+        image = image.thumbnail(PREVIEW_SIDE, PREVIEW_SIDE);
+    }
+    image.apply_orientation(turn);
+    let mut png = Vec::new();
+    image.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)?;
+    Ok(Some(png))
+}
+
+/// What the file panel shows for an image of `format`, at its full size: its bytes as they are,
+/// except a GIF, which shows its first frame (all the model reads) as a PNG. gpui decodes every
+/// frame of a GIF at the full canvas and keeps them all, so a few KB of one-pixel frames on a
+/// 4096 x 4096 canvas would hold gigabytes.
+pub fn whole(format: ImageFormat, bytes: Vec<u8>) -> Result<Arc<Image>, String> {
     if !matches!(format, ImageFormat::Gif) {
         return Ok(Arc::new(Image::from_bytes(format, bytes)));
     }
@@ -90,12 +133,24 @@ pub fn preview(format: ImageFormat, bytes: Vec<u8>) -> Result<Arc<Image>, String
     Ok(Arc::new(Image::from_bytes(ImageFormat::Png, png)))
 }
 
-/// Whether a dropped or picked file is an image by its name: one [`readable`] may take.
+/// Whether a dropped or picked file is an image by its name: one [`readable`] may take, or a
+/// phone's photo (HEIC, AVIF), which it refuses with [`TYPES`] rather than let it be attached as
+/// a document no one can read.
 pub fn image_path(p: &Path) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         matches!(
             e.to_ascii_lowercase().as_str(),
-            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff"
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "gif"
+                | "bmp"
+                | "tif"
+                | "tiff"
+                | "heic"
+                | "heif"
+                | "avif"
         )
     })
 }
@@ -187,6 +242,7 @@ pub fn os_clipboard_png() -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::Ecl;
 
     #[test]
     fn sniff_names_the_four_types_larch_decodes() {
@@ -290,6 +346,78 @@ mod tests {
         assert!(preview(ImageFormat::Gif, b"GIF89a".to_vec()).is_err());
     }
 
+    /// A photo is shown from a small copy, which keeps its shape and what is clear in it; a
+    /// picture that is small is never made larger.
+    #[test]
+    fn a_large_picture_previews_small() {
+        let encode = |img: &image::DynamicImage, f| {
+            let mut b = Vec::new();
+            img.write_to(&mut Cursor::new(&mut b), f).unwrap();
+            b
+        };
+        let shown = |format, bytes| {
+            let shown = preview(format, bytes).unwrap();
+            (shown.format, image::load_from_memory(&shown.bytes).unwrap())
+        };
+        // Clear on the left, red on the right.
+        let photo = image::RgbaImage::from_fn(1600, 1200, |x, _| match x {
+            0..800 => image::Rgba([0, 0, 0, 0]),
+            _ => image::Rgba([255, 0, 0, 255]),
+        });
+        let (format, small) = shown(
+            ImageFormat::Png,
+            encode(&photo.into(), image::ImageFormat::Png),
+        );
+        assert_eq!(format, ImageFormat::Png);
+        assert_eq!((small.width(), small.height()), (640, 480));
+        let small = small.to_rgba8();
+        assert_eq!(small.get_pixel(10, 10).0[3], 0);
+        assert_eq!(small.get_pixel(630, 470).0, [255, 0, 0, 255]);
+
+        let grey = |w, h| image::DynamicImage::from(image::GrayImage::new(w, h));
+        for (own, f) in [
+            (ImageFormat::Jpeg, image::ImageFormat::Jpeg),
+            (ImageFormat::Gif, image::ImageFormat::Gif),
+        ] {
+            let large = image::DynamicImage::from(grey(1000, 2000).to_rgb8());
+            let (_, small) = shown(own, encode(&large, f));
+            assert_eq!((small.width(), small.height()), (320, 640));
+        }
+        let icon = encode(&grey(640, 9), image::ImageFormat::Png);
+        assert_eq!(preview(ImageFormat::Png, icon.clone()).unwrap().bytes, icon);
+        // The panel keeps a picture's own size, to look at and to cut a part from.
+        let wide = encode(&grey(700, 9), image::ImageFormat::Png);
+        assert_eq!(whole(ImageFormat::Png, wide.clone()).unwrap().bytes, wide);
+    }
+
+    /// A phone stores a photo as its sensor sees it and notes how to turn it: it shows upright,
+    /// a small one too.
+    #[test]
+    fn a_photo_previews_the_way_up_it_was_taken() {
+        use image::ImageEncoder;
+        // A little-endian EXIF block with one entry: orientation 6, a quarter turn clockwise.
+        let exif = [
+            &b"II*\0\x08\0\0\0\x01\0"[..],
+            &[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0],
+            &[0; 4],
+        ]
+        .concat();
+        for (w, h, up) in [(1600, 800, (320, 640)), (80, 40, (40, 80))] {
+            let mut jpeg = Vec::new();
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut jpeg);
+            encoder.set_exif_metadata(exif.clone()).unwrap();
+            // Dark on the left, which is the top once turned.
+            let photo =
+                image::GrayImage::from_fn(w, h, |x, _| image::Luma([(x > w / 2) as u8 * 255]));
+            encoder.encode_image(&photo).unwrap();
+            let shown = preview(ImageFormat::Jpeg, jpeg).unwrap();
+            let shown = image::load_from_memory(&shown.bytes).unwrap().to_luma8();
+            assert_eq!(shown.dimensions(), up);
+            assert!(shown.get_pixel(up.0 / 2, 5).0[0] < 60);
+            assert!(shown.get_pixel(up.0 / 2, up.1 - 5).0[0] > 200);
+        }
+    }
+
     #[test]
     fn a_bmp_or_tiff_screenshot_becomes_a_png_and_svg_is_refused() {
         let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
@@ -322,6 +450,165 @@ mod tests {
         assert!(image_path(Path::new("c.jpeg")));
         assert!(image_path(Path::new("scan.tiff")));
         assert!(!image_path(Path::new("paper.pdf")));
+        // A phone's photo is an image larch cannot read: refused in words, not attached.
+        for photo in ["IMG_1.HEIC", "b.heif", "c.avif"] {
+            assert!(image_path(Path::new(photo)), "{photo}");
+        }
+        for brand in [b"heic", b"mif1", b"avif"] {
+            let head = [&[0, 0, 0, 24][..], b"ftyp", brand, &[0; 12]].concat();
+            assert_eq!(readable(head).unwrap_err(), TYPES);
+        }
         assert!(!image_path(Path::new("folder")));
+    }
+
+    /// The window over a real core with no model, as if it read images, and a folder of its own.
+    fn window<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        name: &str,
+    ) -> (
+        gpui::Entity<Ecl>,
+        std::path::PathBuf,
+        &'a mut gpui::VisualTestContext,
+    ) {
+        let dir = std::env::temp_dir().join(format!("larch-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let device = larch_app::default_device().unwrap();
+        let core = larch_app::App::new(dir.join("data"), device, |_| {}).unwrap();
+        let (_events, rx) = futures::channel::mpsc::unbounded();
+        let (app, cx) = cx.add_window_view(|w, cx| Ecl::new(Ok(None), false, false, rx, w, cx));
+        app.update_in(cx, |s, w, cx| {
+            s.new_chat(w, cx);
+            (s.core, s.data) = (Some(Arc::new(core)), dir.join("data"));
+            s.st.vision = true;
+        });
+        (app, dir, cx)
+    }
+
+    fn png(w: u32, h: u32) -> Vec<u8> {
+        let mut png = Vec::new();
+        image::DynamicImage::from(image::GrayImage::new(w, h))
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        png
+    }
+
+    /// A message waits for a picture still being read for it; a read that fails, or a picture
+    /// taken off, lets it go.
+    #[gpui::test]
+    fn a_message_waits_for_its_picture(cx: &mut gpui::TestAppContext) {
+        let (app, dir, cx) = window(cx, "wait");
+        let photo = png(700, 9);
+        let bytes = photo.clone();
+        let typed = |s: &Ecl, cx: &gpui::App| s.composer.read(cx).text.clone();
+        app.update_in(cx, |s, w, cx| {
+            s.composer
+                .update(cx, |i, cx| i.set_text("what is this?", cx));
+            s.add_image(move || Ok(bytes), cx);
+            assert_eq!(s.reading.len(), 1);
+            s.toast = None;
+            s.send(w, cx);
+            // Held: nothing left the composer, and the user is told.
+            assert_eq!(typed(s, cx), "what is this?");
+            assert!((s.toast.as_ref()).is_some_and(|t| t.text.starts_with("Still reading")));
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, w, cx| {
+            assert!(s.reading.is_empty() && s.chips.len() == 1);
+            // The core has the file's own bytes; the chip shows a small copy of them.
+            assert_eq!(s.chips[0].reference, larch_fetch::sha256_bytes(&photo));
+            assert_ne!(s.chips[0].image.bytes, photo);
+            s.send(w, cx);
+            assert!(s.chips[0].sending);
+            assert_eq!(typed(s, cx), "");
+        });
+        cx.run_until_parked();
+
+        app.update_in(cx, |s, w, cx| {
+            s.new_chat(w, cx);
+            s.composer.update(cx, |i, cx| i.set_text("and this?", cx));
+            s.add_image(|| Err("Cannot read it".into()), cx);
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, w, cx| {
+            assert!(s.reading.is_empty() && s.chips.is_empty());
+            assert_eq!(s.toast.as_ref().map(|t| &*t.text), Some("Cannot read it"));
+            s.send(w, cx);
+            assert_eq!(typed(s, cx), "");
+        });
+        cx.run_until_parked();
+
+        // Left behind with its chat, a picture joins no other message.
+        app.update_in(cx, |s, w, cx| {
+            s.new_chat(w, cx);
+            s.chips.clear();
+            s.add_image(|| Ok(png(8, 8)), cx);
+            s.new_chat(w, cx);
+            assert!(s.reading.is_empty());
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, _| assert!(s.chips.is_empty()));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Pictures dropped together join in the order they were dropped, whichever is read first,
+    /// and files that are no pictures are said to be left out.
+    #[gpui::test(iterations = 10)]
+    fn dropped_pictures_keep_their_order(cx: &mut gpui::TestAppContext) {
+        let (app, dir, cx) = window(cx, "drop");
+        let paths: Vec<_> = (1..=5).map(|n| dir.join(format!("{n}.png"))).collect();
+        for (n, p) in paths.iter().enumerate() {
+            std::fs::write(p, png(n as u32 + 1, 1)).unwrap();
+        }
+        let dropped = [paths.clone(), vec![dir.join("notes.txt")]].concat();
+        app.update_in(cx, |s, _, cx| {
+            s.drop_files(&dropped, cx);
+            let toast = s.toast.as_ref().map(|t| t.text.clone()).unwrap_or_default();
+            assert!(toast.starts_with("Only the images were added."), "{toast}");
+        });
+        cx.run_until_parked();
+        let want: Vec<String> = (1..=5)
+            .map(|n| larch_fetch::sha256_bytes(&png(n, 1)))
+            .collect();
+        app.update_in(cx, |s, _, _| {
+            let got: Vec<String> = s.chips.iter().map(|c| c.reference.clone()).collect();
+            assert_eq!(got, want);
+        });
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// One file that cannot be attached does not hide those that were: the chat's agent may read
+    /// them, so each has its chip.
+    #[gpui::test]
+    fn files_attached_beside_one_that_fails_are_shown(cx: &mut gpui::TestAppContext) {
+        let (app, dir, cx) = window(cx, "attach");
+        for name in ["a.txt", "c.txt"] {
+            std::fs::write(dir.join(name), "words").unwrap();
+        }
+        let at = |name: &str| dir.join(name).display().to_string();
+        let chat = app.update_in(cx, |s, _, cx| {
+            let chat = s.core.as_ref().unwrap().new_chat(None).unwrap();
+            s.open_chat(chat.clone(), cx);
+            chat
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, cx| {
+            s.attach_files(
+                chat.clone(),
+                vec![at("a.txt"), at("gone.txt"), at("c.txt")],
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |s, _, _| {
+            let shown = &s.threads[&chat].files;
+            assert_eq!(*shown, s.core.as_ref().unwrap().attachments(&chat).unwrap());
+            assert_eq!(shown.len(), 2);
+            assert!(
+                s.toast
+                    .as_ref()
+                    .is_some_and(|t| t.text.contains("gone.txt"))
+            );
+        });
+        std::fs::remove_dir_all(dir).ok();
     }
 }

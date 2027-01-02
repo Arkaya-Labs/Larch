@@ -162,6 +162,23 @@ pub(crate) fn first_day(text: &str, today: i64) -> Option<i64> {
     })
 }
 
+/// The first day, or month, that `text` writes with the year `y`: `2026-10-03`, `3 October 2026`,
+/// `October 2026`.
+pub(crate) fn dated(text: &str, y: i64, today: i64) -> Option<Range> {
+    let words = words(text);
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    (0..words.len()).find_map(|i| {
+        [3, 2, 1].into_iter().find_map(|n| {
+            let w = words.get(i..i + n)?;
+            let named = match n {
+                1 => w[0].contains('-'),
+                _ => year_of(w[n - 1]).is_some(),
+            };
+            term(w, today).filter(|r| named && year_month(r.0).0 == y)
+        })
+    })
+}
+
 /// A whole date phrase: `today` or `tonight`, `yesterday` or `last night`, `last` or `this past`
 /// a weekday or the weekend (the latest before today), `this week` (from Monday), `last week` (the
 /// Monday to Sunday before this week's Monday), `this` or `last` month or year, `in` a month or year, `on` a day,

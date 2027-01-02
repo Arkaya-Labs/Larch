@@ -1,12 +1,13 @@
 # Ask about your documents
 
 Larch can read PDFs, papers, notes and web pages and answer questions about them, quoting the text it
-relied on. This part of Larch is called Folio. This page covers how to use it and what to expect
-with long files.
+relied on. It reads `.pdf`, `.docx`, `.md` and `.txt` files, not older Word (`.doc`) or PowerPoint files. This part of Larch is called
+Folio.
+This page covers how to use it and what to expect with long files.
 
 ## In the app
 
-1. Start a chat and press **+ Attach**, or drag files into the window.
+1. Start a chat, press **+ Attach** and pick **Files…** or **Folder…**. Only images can be dropped on the message box.
 2. Ask your question.
 
 The answer quotes the document and puts the page after each quote, like
@@ -23,14 +24,17 @@ larch-agent chat -m model.gguf --allow ~/Papers
 
 Then name the file in your question, for example `Summarise the method in switch-routing.pdf`.
 
-## Checked quotes
+## Check the quotes
 
-After the model answers, Larch looks for each quote on the page it cites. When a quote isn't there,
-Larch adds a note under the answer saying so. It never edits the answer itself, so you see exactly
-what the model wrote and which parts it couldn't back up.
+Larch asks the model to quote the document and name the page, so you can look each quote up. While the model answers, Larch
+compares each quote and number with the documents. When one does not match, the chat says "Fixing a part that did not match
+the documents." and the model writes that part once more. If it still does not match, a line under the answer says what Larch
+could not find on the page. The checks miss some mistakes: look up any quote or number you rely on.
 
-A missing note doesn't prove the answer is right. It means the quoted words are on that page; the
-model can still draw the wrong conclusion from them.
+For a set too long to read whole, Larch answers from the pages it picked. It removes a citation of a page it did not read and
+says so under the answer.
+
+A quote that is on the page doesn't prove the answer is right: the model can still draw the wrong conclusion from it.
 
 ## Long documents
 
@@ -40,14 +44,14 @@ Larch picks one of three ways to read a set of documents, based on its size and 
 |---|---|
 | Fits easily in the context | Reads it as part of the chat |
 | Fits in the context with room for the conversation | Reads it once and keeps it in GPU memory, so each question only pays for its own words |
-| Too long for the context | Splits it into sections, reads the sections in parallel and answers from the ones that matter |
+| Too long for the context | Searches it for the pages that match your question best, reads those whole and answers from them |
 
 You don't choose. If a first read would take too long on your hardware, Larch stops it, says so in
-the chat, and reads the set by section instead.
+the chat, and searches the set for each question instead.
 
 ## After a restart
 
-With **Settings > Keep documents ready after restart** on (the default), Larch saves what it read
+With **Settings > Privacy > Keep documents ready after restart** on (the default), Larch saves what it read
 to disk. After you restart the app or the computer, it loads that instead of reading the documents
 again, which is much faster for long files. Turn it off to keep nothing on disk but the files
 themselves.
@@ -59,8 +63,11 @@ The cache lives in `doc-cache` in your data directory and uses at most 8 GiB, an
 ## Scanned PDFs
 
 For pages that are pictures, Larch reads the text with the OCR built into your OS: Vision on macOS
-and Windows OCR on Windows. On Linux it uses `tesseract` if it's installed. Some PDFs can't be read
+and Windows OCR on Windows. On Linux it uses `tesseract` and poppler's `pdftoppm`, if both are installed. Some PDFs can't be read
 by any of these, even though a viewer opens them; Larch says so instead of guessing.
+
+The app reads a scan when you attach it. `larch-agent chat` reads it when the chat starts: a file you name with `--allow`, or
+the files of a folder that holds only documents, 26 at most. Each page is read once and kept.
 
 ## Tables
 

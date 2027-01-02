@@ -11,6 +11,7 @@
 #include <exception>
 #include <functional>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -99,10 +100,14 @@ class pool {
     const int64_t chunks = (n + grain - 1) / grain;
     if (chunks <= 1 || threads <= 1) return f(0, n);  // on the caller alone: no lock, no helper
     std::lock_guard<std::mutex> one(job_);
-    const size_t helpers = size_t(std::min<int64_t>(threads, chunks)) - 1;
+    size_t helpers = size_t(std::min<int64_t>(threads, chunks)) - 1;
     {
       std::unique_lock<std::mutex> l(m_);
-      while (workers_.size() < helpers) workers_.emplace_back([this, i = workers_.size()] { work(i); });
+      try {
+        while (workers_.size() < helpers) workers_.emplace_back([this, i = workers_.size()] { work(i); });
+      } catch (const std::system_error&) {  // a process limit: the threads there are, or the caller alone, do the job
+        helpers = workers_.size();
+      }
       f_ = &f, n_ = n, grain_ = grain, next_ = 0, active_ = helpers, busy_ = helpers, error_ = nullptr, ++gen_;
     }
     wake_.notify_all();
@@ -111,15 +116,6 @@ class pool {
     std::unique_lock<std::mutex> l(m_);
     done_.wait(l, [this] { return busy_ == 0; });
     if (error_) std::rethrow_exception(std::exchange(error_, nullptr));
-  }
-
-  ~pool() {
-    {
-      std::lock_guard<std::mutex> l(m_);
-      stop_ = true;
-    }
-    wake_.notify_all();
-    for (std::thread& t : workers_) t.join();
   }
 
  private:
@@ -152,8 +148,7 @@ class pool {
       spin([&] { return gen_ != seen; });
       {
         std::unique_lock<std::mutex> l(m_);
-        wake_.wait(l, [&] { return stop_ || (gen_ != seen && i < active_); });
-        if (stop_) return;
+        wake_.wait(l, [&] { return gen_ != seen && i < active_; });
         seen = gen_;
       }
       take();
@@ -172,11 +167,12 @@ class pool {
   size_t active_ = 0;
   std::atomic<size_t> busy_{0};  // atomic, and gen_, for spin's reads outside m_; written under m_
   std::atomic<uint64_t> gen_{0};
-  bool stop_ = false;
 };
 
+// Never destroyed: exit() runs on one thread while another may be inside run (a supervisor's death, a step's timeout),
+// and a destructor would wait there for that job, keeping the process and its GPU memory. The OS ends the workers.
 pool& threads_pool() {
-  static pool p;
+  static pool& p = *new pool;
   return p;
 }
 

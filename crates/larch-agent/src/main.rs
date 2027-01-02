@@ -3,7 +3,7 @@
 
 use std::{
     env, fs,
-    io::{self, BufReader, Write},
+    io::{self, BufReader, IsTerminal, Write},
     net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     process::ExitCode,
@@ -302,7 +302,7 @@ enum Cmd {
         /// none.
         #[arg(long, default_value_t = config::Thinking::default().answer_max_tokens)]
         answer_max_tokens: u32,
-        /// Chunks each document question gives its workers, as config.toml's `docs_workers`.
+        /// Parts whose pages each document question reads, as config.toml's `docs_workers`.
         #[arg(
             long,
             requires = "docs",
@@ -310,10 +310,6 @@ enum Cmd {
             value_parser = clap::value_parser!(u64).range(1..=i64::MAX as u64)
         )]
         docs_workers: u64,
-        /// Tokens of a chunk's file a docs worker reads on each side of it, as config.toml's
-        /// `docs_window`: 0 is the chunk alone.
-        #[arg(long, requires = "docs", default_value_t = AskDocs::default().docs_window)]
-        docs_window: u32,
         /// The replay set (bench/agent/replay), run in place of the other sections: each web
         /// question that names its saved search and pages (`pages`, a folder under the set)
         /// answered by `--reader` on them, nothing searched or fetched, then scored. The shipped
@@ -465,6 +461,26 @@ enum Cmd {
         #[arg(long, value_name = "N", default_value_t = 1, requires = "idle",
               value_parser = clap::value_parser!(u32).range(1..))]
         idle_cycles: u32,
+    },
+    /// Tier 0 of the accuracy bench, with no model, in seconds: for each question with gold
+    /// passages, whether ask_docs reads them (its first and second reads) and their rank, then
+    /// right answers built from the passages, each changed in one way, through the document checks.
+    DocChecks {
+        /// The documents, in docfollow's `docs.json` schema.
+        #[arg(long)]
+        docs: PathBuf,
+        /// The questions, in docfollow's `questions.jsonl` schema, with an optional `search`.
+        #[arg(long)]
+        questions: PathBuf,
+        /// The folder holding the documents' files.
+        #[arg(long)]
+        cache: PathBuf,
+        /// Parts per read, each with its page, as config.toml's `docs_workers`.
+        #[arg(long, default_value_t = larch_agent::skills::ask_docs::DOCS_WORKERS)]
+        parts: usize,
+        /// Where the report goes.
+        #[arg(long)]
+        json: Option<PathBuf>,
     },
     /// Prints a saved `bench --replay` report's table, as the run printed it at its end.
     ReplayTable {
@@ -976,7 +992,6 @@ fn catalogue(
         family,
         thinking: config.thinking,
         docs_workers: config.docs_workers,
-        docs_window: config.docs_window,
         facts_grammar: config.tool_grammar,
     };
     let papers = read_papers::Papers {
@@ -1744,11 +1759,22 @@ fn run() -> Result<ExitCode> {
             agent.set_xml_body(xml_body);
             agent.set_model_sha256(model_sha256(&alias(&model.model)));
             eprintln!("chat {}", agent.chat_id());
+            // As the app reads what is attached to its chats. A failure costs only the scans: each
+            // question reads the documents again, and says what it cannot read.
+            match agent.read_ahead(&AtomicBool::new(false), &|line| eprintln!("{line}")) {
+                Ok(left_out) => {
+                    for (name, why) in left_out {
+                        eprintln!("{name} is left out of the documents: {why}.");
+                    }
+                }
+                Err(e) => eprintln!("the documents could not be read ahead: {e}"),
+            }
             repl(
                 &larch,
                 &mut agent,
                 &mut io::stdin().lock(),
                 &mut io::stdout().lock(),
+                io::stdin().is_terminal(),
             )?;
             Ok(ExitCode::SUCCESS)
         }
@@ -1775,7 +1801,6 @@ fn run() -> Result<ExitCode> {
             thinking_budget,
             answer_max_tokens,
             docs_workers,
-            docs_window,
             replay,
             reader,
             live,
@@ -1944,7 +1969,6 @@ fn run() -> Result<ExitCode> {
             }
             if let Some(set) = &mut inputs.docs {
                 set.workers = usize::try_from(docs_workers)?;
-                set.window = docs_window;
             }
             if quick {
                 inputs = inputs.quick();
@@ -1987,14 +2011,14 @@ fn run() -> Result<ExitCode> {
                 }),
                 docs: inputs.docs.as_ref().map(|_| bench::Docs::default()),
                 docs_workers: inputs.docs.as_ref().map(|s| s.workers),
-                docs_window: inputs.docs.as_ref().map(|s| s.window),
+                docs_window: None,
                 memory: inputs.memory.as_ref().map(|_| bench::Memory::default()),
                 replay: (replay.as_ref())
                     .filter(|_| !live)
-                    .map(|set| set.section(&readers, workers, thinking)),
+                    .map(|set| set.section(&readers, workers)),
                 live: (replay.as_ref())
                     .filter(|_| live)
-                    .map(|set| set.section(&readers, workers, thinking)),
+                    .map(|set| set.section(&readers, workers)),
                 everyday: everyday.as_ref().map(|set| bench::Everyday {
                     questions: set.file.clone(),
                     live,
@@ -2448,6 +2472,22 @@ fn run() -> Result<ExitCode> {
             save(&json, &report)?;
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::DocChecks {
+            docs,
+            questions,
+            cache,
+            parts,
+            json,
+        } => {
+            use larch_agent::bench::doc_checks;
+            let report = doc_checks::run(&docs, &questions, &cache, parts)?;
+            print!("{}", doc_checks::table(&report));
+            if let Some(json) = json {
+                fs::write(&json, serde_json::to_string_pretty(&report)?)
+                    .with_context(|| format!("writing {}", json.display()))?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::ReplayTable { report } => {
             let text = fs::read_to_string(&report)
                 .with_context(|| format!("reading {}", report.display()))?;
@@ -2599,7 +2639,6 @@ fn run() -> Result<ExitCode> {
                 family,
                 thinking: config.thinking,
                 docs_workers: config.docs_workers,
-                docs_window: config.docs_window,
                 facts_grammar: config.tool_grammar,
             };
             let run = skill.run(&larch, &ctx, workers, &input).with_context(|| {
@@ -2642,7 +2681,6 @@ fn run() -> Result<ExitCode> {
                     family: parse::family_for(&arch, config.tool_format.as_deref()),
                     thinking: config.thinking,
                     docs_workers: config.docs_workers,
-                    docs_window: config.docs_window,
                     facts_grammar: config.tool_grammar,
                 },
                 knows_until: larch_agent::knows_until(&arch),
@@ -2927,7 +2965,6 @@ fn web_answer(
         family: parse::family_for(&arch, config.tool_format.as_deref()),
         thinking: config.thinking,
         docs_workers: config.docs_workers,
-        docs_window: config.docs_window,
         facts_grammar: config.tool_grammar,
     };
     // It reads no folder: the audit log and the daily notes are its only files.

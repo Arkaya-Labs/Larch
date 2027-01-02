@@ -610,7 +610,11 @@ pub fn download_with(
         } else {
             return Err(Range);
         }
-        save_etag(dest, response.header("etag"), response.status() == 200)?;
+        save_etag(
+            dest,
+            strong(response.header("etag")),
+            response.status() == 200,
+        )?;
         let mut body = response.into_reader();
         let mut buf = vec![0; 256 << 10];
         loop {
@@ -753,7 +757,7 @@ fn download_parallel_in(
             if r.status() != 206 {
                 return Ok(None);
             }
-            let etag = r.header("etag").map(str::to_owned);
+            let etag = strong(r.header("etag")).map(str::to_owned);
             let piece = read_piece(r, have, PIECE, size, &halt, &fetched)?;
             Ok(Some((etag, piece)))
         })
@@ -923,9 +927,16 @@ fn open_partial(
     Ok((file, have, hash))
 }
 
+/// The validator an `If-Range` may carry: RFC 9110 (13.1.5) allows no weak one (`W/"..."`), and a
+/// server that keeps to it answers one with the whole file.
+fn strong(etag: Option<&str>) -> Option<&str> {
+    etag.filter(|e| !e.starts_with("W/"))
+}
+
 fn read_etag(dest: &Path) -> Result<Option<String>, DownloadError> {
     match fs::read_to_string(etag_path(dest)) {
-        Ok(etag) => Ok(Some(etag)),
+        // One an earlier version kept may be weak.
+        Ok(etag) => Ok(strong(Some(&etag)).map(str::to_owned)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(DownloadError::Write(e)),
     }

@@ -20,9 +20,9 @@ use crate::{
 
 /// The keys, as an error lists them.
 const KEYS: &str = "tool_format, git_tools, allowed, mcp_allow, max_workers, docs_workers, \
-docs_window, docs_keep_ready, docs_cache_bytes, web_pages, web_reader, research_keep, paper_tokens, \
-doc_followups, followup_tokens, thinking_budget, answer_max_tokens, recall_hits, memory_keys, memory_links, \
-memory_capture, router, router_margin, tool_grammar, \
+docs_window, docs_route, docs_keep_ready, docs_cache_bytes, web_pages, web_reader, research_keep, \
+paper_tokens, doc_followups, followup_tokens, thinking_budget, answer_max_tokens, recall_hits, \
+memory_keys, memory_links, memory_capture, router, router_margin, tool_grammar, \
 outside_pick, probe_low, probe_high, code_experts, code_verify, \
 brave_key, serper_key, tavily_key and exa_key";
 /// The most lines `recall_hits` lets a recall return.
@@ -65,10 +65,14 @@ pub struct Config {
     pub mcp_allow: Vec<PathBuf>,
     /// Sessions ask-docs runs at once, one of them kept free for the chat.
     pub max_workers: usize,
-    /// Chunks ask-docs gives its workers, one each.
+    /// Parts whose pages ask-docs reads, and web-answer from pages too long to read whole.
     pub docs_workers: usize,
-    /// Tokens of a chunk's file an ask-docs worker reads on each side of it; 0 is the chunk alone.
+    /// Read and no longer used: a research worker's card has no text around it to add.
     pub docs_window: u32,
+    /// Whether a chat's documents always go to ask_docs (`docs_route = "large"`) instead of by
+    /// their size and the device (`"auto"`): a bench switch, so a picking A/B reads every row the
+    /// same way whatever memory the Mac has free.
+    pub docs_large: bool,
     /// Whether pinned documents are kept on disk (`folio::cache`), so a restart does not read them
     /// again: "Keep documents ready after restart".
     pub docs_keep_ready: bool,
@@ -136,9 +140,10 @@ impl Default for Config {
             mcp_allow: Vec::new(),
             max_workers: Workers::default().max_workers,
             docs_workers: ask_docs::DOCS_WORKERS,
-            // ponytail: 0, as 7 workers with a window prefill several times the tokens; the Mac
-            // bench's --docs-window 0 against 128 picks the default
+            // ponytail: 0, as 7 workers with a window prefill several times the tokens; a run of
+            // web answers at 0 against 128 picks the default
             docs_window: 0,
+            docs_large: false,
             docs_keep_ready: true,
             docs_cache_bytes: None,
             // ponytail: 5, a guess at enough sources for a short answer; the GPU check's total
@@ -326,6 +331,13 @@ fn parse(text: &str) -> Result<Config, (usize, String)> {
                             u32::MAX
                         ))
                     })?;
+            }
+            "docs_route" => {
+                config.docs_large = match value.as_str() {
+                    Some("auto") => false,
+                    Some("large") => true,
+                    _ => return Err(wrong("\"auto\" or \"large\"")),
+                }
             }
             "docs_keep_ready" => {
                 config.docs_keep_ready = value.as_bool().ok_or_else(|| wrong("true or false"))?

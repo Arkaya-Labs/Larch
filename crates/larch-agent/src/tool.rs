@@ -212,7 +212,7 @@ impl ToolCtx {
             let first = self.allowed.first().map(|f| first_folder(f)).transpose()?;
             let inside = (self.allowed.iter()).any(|a| expanded.starts_with(a))
                 || first.as_ref().is_some_and(|f| expanded.starts_with(f));
-            let rest: PathBuf = expanded.components().skip(1).collect();
+            let rest = below_root(&expanded);
             let top = rest.components().next();
             match (first, top) {
                 (Some(first), Some(top)) if !inside && first.join(top).exists() => first.join(rest),
@@ -333,6 +333,14 @@ fn other_home(path: &str) -> bool {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     })
+}
+
+/// `path` less its root and, on Windows, its drive: joined onto a folder, a path that keeps its root
+/// replaces the folder there, so another folder's file was read from the first one's drive.
+fn below_root(path: &Path) -> PathBuf {
+    path.components()
+        .skip_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+        .collect()
 }
 
 /// The first allowed folder's real path: where relative paths start and the git tools run.
@@ -628,6 +636,8 @@ impl Registry {
             engine: None,
             stop: Default::default(),
             read: Default::default(),
+            docs: Vec::new(),
+            progress: None,
         }));
         tools.push(Box::new(crate::skills::web_answer::WebTool {
             engine: None,
@@ -826,6 +836,24 @@ pub fn near_path(call: &ToolCall, ctx: &ToolCtx, clues: &Clues) -> Option<String
     near.next().is_none().then(|| format!("{parent}{meant}"))
 }
 
+/// The file `call` reads when its full path is outside the folders and the first folder has one of
+/// its own under that path (`ToolCtx::resolve`): the result says so, as "/tmp/a.txt" may be meant.
+pub fn moved(call: &ToolCall, ctx: &ToolCtx) -> Option<String> {
+    if !NEAR_TOOLS.contains(&call.name.as_str()) {
+        return None;
+    }
+    let path = Path::new(call.args.get("path")?.as_str()?);
+    let first = first_folder(ctx.allowed.first()?).ok()?;
+    let inside = path.starts_with(&first) || ctx.allowed.iter().any(|a| path.starts_with(a));
+    if !path.is_absolute() || inside {
+        return None;
+    }
+    let real = plain(ctx.resolve(path.to_str()?, false).ok()?);
+    let there = first.join(below_root(path));
+    (fs::canonicalize(there).ok().map(plain) == Some(real.clone()))
+        .then(|| real.display().to_string())
+}
+
 /// `text` cut to `max_result_tokens * 4` bytes, at the last character boundary at or below that,
 /// with a `... N more lines` tail.
 // ponytail: bytes stand in for tokens (4 per token); count with the tokenizer when the bench shows
@@ -876,6 +904,18 @@ pub fn run(
     audit: &Audit,
     event: AuditEvent,
 ) -> Result<String, ToolError> {
+    run_or_stop(tool, args, ctx, audit, event, &AtomicBool::new(false))
+}
+
+/// `run`, given up once `stop` is set where the tool can be (`Tool::call_or_stop`).
+pub(crate) fn run_or_stop(
+    tool: &dyn Tool,
+    args: &Value,
+    ctx: &ToolCtx,
+    audit: &Audit,
+    event: AuditEvent,
+    stop: &AtomicBool,
+) -> Result<String, ToolError> {
     let spec = tool.spec();
     let mut event = AuditEvent {
         tool: Some(spec.name.clone()),
@@ -893,7 +933,7 @@ pub fn run(
             })
             .map_err(audit_failed)?;
     }
-    let result = tool.call(args, ctx);
+    let result = tool.call_or_stop(args, ctx, stop);
     event.kind = if write {
         EventKind::Outcome
     } else {
@@ -1006,6 +1046,26 @@ mod tests {
             PathBuf::from(r"\\server\share\repo")
         );
         assert_eq!(p("/home/u/repo"), PathBuf::from("/home/u/repo"));
+    }
+
+    #[test]
+    fn below_root_leaves_no_drive_and_no_root() {
+        assert_eq!(
+            below_root(Path::new("/src/../a.md")),
+            Path::new("src/../a.md")
+        );
+        #[cfg(windows)]
+        for path in [
+            r"D:\src\a.md",
+            r"\\?\D:\src\a.md",
+            r"\\server\share\src\a.md",
+        ] {
+            assert_eq!(
+                below_root(Path::new(path)),
+                Path::new(r"src\a.md"),
+                "{path}"
+            );
+        }
     }
 
     #[cfg(any(unix, windows))]

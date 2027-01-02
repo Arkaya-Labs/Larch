@@ -47,6 +47,7 @@ use crate::{
 };
 
 pub mod dashboard;
+pub mod doc_checks;
 pub mod folio;
 mod memory_chats;
 pub mod workflows;
@@ -812,12 +813,11 @@ pub struct Report {
     /// The answers' cap (`--answer-max-tokens`; 0 is none); `None` in a report from before it.
     #[serde(default)]
     pub answer_max_tokens: Option<u32>,
-    /// Chunks each document question gave its workers (`--docs-workers`); `None` without the
-    /// docs section, or in a report from before it.
+    /// Parts whose pages each document question read (`--docs-workers`); `None` without the docs
+    /// section, or in a report from before it.
     #[serde(default)]
     pub docs_workers: Option<usize>,
-    /// Tokens of a chunk's file a docs worker read on each side of it (`--docs-window`); `None`
-    /// without the docs section, or in a report from before it.
+    /// Tokens of a part's file read on each side of it, in a report from before whole pages were.
     #[serde(default)]
     pub docs_window: Option<u32>,
     /// The prompts.
@@ -3145,10 +3145,8 @@ pub struct DocSet {
     pub folder: String,
     /// Its `questions.json`.
     pub questions: Vec<Question>,
-    /// Chunks each question gives its workers (`--docs-workers`).
+    /// Parts whose pages each question reads (`--docs-workers`).
     pub workers: usize,
-    /// Tokens of a chunk's file a worker reads on each side of it (`--docs-window`).
-    pub window: u32,
     /// A throwaway data folder for the runs' audit lines and notes, so the bench adds nothing to
     /// the user's memory.
     data: tempfile::TempDir,
@@ -3163,12 +3161,10 @@ pub fn doc_set(dir: &Path) -> anyhow::Result<DocSet> {
         .context("the docs folder's path is not UTF-8")?
         .to_owned();
     let data = tempfile::tempdir().context("making a data folder for the docs runs")?;
-    let skill = AskDocs::default();
     Ok(DocSet {
         folder,
         questions,
-        workers: skill.docs_workers,
-        window: skill.docs_window,
+        workers: ask_docs::DOCS_WORKERS,
         data,
     })
 }
@@ -3198,7 +3194,6 @@ pub fn run_docs(
         family,
         thinking,
         docs_workers: set.workers,
-        docs_window: set.window,
         facts_grammar: held,
     };
     let runs: Vec<_> = set
@@ -3252,9 +3247,11 @@ fn before(
             followup: None,
         }),
         ask_docs::TOOL => Box::new(ask_docs::DocsTool {
-            engine: Some((larch.clone(), skill, workers)),
+            engine: Some((larch.clone(), skill)),
             stop,
             read: Default::default(),
+            docs: Vec::new(),
+            progress: None,
         }),
         name => {
             let found = (builtin.get(name)).filter(|t| t.spec().permission == Permission::Read);
@@ -3870,9 +3867,9 @@ pub struct ReplaySet {
 
 impl ReplaySet {
     /// The report's replay section before any question ran: `readers` on the chunks reader's
-    /// `workers` and the chunks writer's `thinking`. The plain reader reads as a small model
+    /// `workers`. The plain reader reads as a small model
     /// (`web_answer::READ_THINKING`, no pages' days) until `run_rows` sets the loaded model's.
-    pub fn section(&self, readers: &[Reader], workers: Workers, thinking: Thinking) -> Replay {
+    pub fn section(&self, readers: &[Reader], workers: Workers) -> Replay {
         Replay {
             questions: self.file.clone(),
             readers: readers.to_vec(),
@@ -3881,7 +3878,7 @@ impl ReplaySet {
             plain_thinking_budget: web_answer::READ_THINKING,
             page_dates: false,
             short_answer: self.short,
-            chunks_thinking_budget: thinking.budget,
+            chunks_thinking_budget: 0,
             rows: Vec::new(),
             repeated: None,
         }
@@ -4104,7 +4101,8 @@ pub struct Replay {
     /// before it.
     #[serde(default)]
     pub short_answer: bool,
-    /// The chunks writer's thinking budget (`--thinking-budget`).
+    /// The chunks reader's thinking budget: 0 since its one turn never thinks, `--thinking-budget`
+    /// for its writer up to 0.1.5.
     pub chunks_thinking_budget: u32,
     /// One per question and reader: the questions in file order, each one's readers in order,
     /// whichever ran first, run after run.
@@ -4210,7 +4208,7 @@ fn run_rows(
     *section(report, at) = Some(Replay {
         plain_thinking_budget: plain_thinking,
         page_dates: dates,
-        ..set.section(readers, workers, thinking)
+        ..set.section(readers, workers)
     });
     // So the first row does not pay the engine's cold start: weights paged in, GPU pipelines
     // built. Namespace 0 is no reader's, so it leaves their prefix cache as it was.
@@ -4835,7 +4833,7 @@ pub struct Stages {
 /// The stages of a run whose audit lines are `events`, with `first_visible_ms` as the caller
 /// timed it. Each turn's prefill is its time to first token, its generation its tokens over its
 /// speed, summed: wall time where the turns run one after another (a chat), more than it where
-/// workers run them at once (the chunks reader, ask_docs).
+/// workers run them at once (research's page readers).
 pub fn stages(events: &[AuditEvent], first_visible_ms: Option<f64>) -> Stages {
     let steps = |name: &str| {
         let ms = (events.iter())
@@ -4923,8 +4921,9 @@ pub fn repeated(runs: impl IntoIterator<Item = (String, bool)>) -> Repeated {
     }
 }
 
-/// The everyday set's categories, as a row's `category` and its ID name them.
-pub const CATEGORIES: [&str; 13] = [
+/// The everyday set's categories, as a row's `category` and its ID name them; cars, sports and
+/// news are `webfacts.jsonl`'s.
+pub const CATEGORIES: [&str; 16] = [
     "homework",
     "papers",
     "life",
@@ -4938,6 +4937,9 @@ pub const CATEGORIES: [&str; 13] = [
     "smalltalk",
     "followup",
     "myfiles",
+    "cars",
+    "sports",
+    "news",
 ];
 
 /// The tools that read or write the user's files, read_papers too (a chat with nothing attached

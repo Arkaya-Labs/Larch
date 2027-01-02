@@ -4187,6 +4187,59 @@ fn rope_sections_are_checked() {
     }
 }
 
+/// Qwen 4's sparse attention turns its index keys by the trunk's rope at four positions each, so a
+/// file without the rope's sections, or whose rope is wider than an index key (the dimension count
+/// left out: a whole head's), is refused at load, not at its first step.
+#[test]
+fn qwen4_rope_must_fit_its_index() {
+    let cfg = |without: &str| {
+        let mut g = Gguf::parse(&tiny::gguf(Arch::Qwen4, 7)).unwrap();
+        g.kv.remove(&format!("qwen4exp.rope.{without}"));
+        ModelConfig::from_gguf(&g).err()
+    };
+    let key = Some(LoadError::BadGguf(larch_model::gguf::code::KEY, 0));
+    assert_eq!(cfg("nothing"), None);
+    assert_eq!(cfg("dimension_sections"), key);
+    assert_eq!(cfg("dimension_count"), key);
+}
+
+/// Qwen 4's mix norms are read as f32, so a file that stores one in another type is refused.
+#[test]
+fn qwen4_mix_norms_are_f32() {
+    let file = tiny::gguf_mtp(Arch::Qwen4, 7);
+    let g = Gguf::parse(&file).unwrap();
+    let kv: Vec<_> = g.kv.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let (dev, path) = (
+        Device::open(CPU).unwrap(),
+        std::env::temp_dir().join(format!("larch-q4-norms-{}.gguf", std::process::id())),
+    );
+    let s = Stream::new(&dev).unwrap();
+    for (name, ty) in [
+        ("", 0),
+        ("blk.0.hc_attn_norm.weight", 1),
+        ("blk.1.hc_ffn_norm.weight", 30),
+        ("output_hc_norm.weight", 30),
+        ("blk.2.nextn.hc_head_norm.weight", 1),
+    ] {
+        let tensors: Vec<_> = (g.tensors.iter())
+            .map(|t| {
+                let at = (g.data_offset + t.offset) as usize;
+                let (ty, bytes) = match t.name == name {
+                    true => (ty, t.bytes / 2),
+                    false => (t.ggml_type, t.bytes),
+                };
+                let data = file[at..at + bytes as usize].to_vec();
+                (t.name.clone(), t.dims.clone(), ty, data)
+            })
+            .collect();
+        std::fs::write(&path, larch_model::gguf::write(&kv, &tensors)).unwrap();
+        let err = Transformer::load_mtp(&path, &dev, &s, ROWS, Placement::default()).err();
+        let refused = (!name.is_empty()).then_some(LoadError::UnsupportedQuant(ty));
+        assert_eq!(err, refused, "{name}");
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// GPT-2's byte-to-unicode map: printable bytes stand for themselves, the rest for 256 + n.
 fn byte_token(b: u8) -> String {
     let keep = |b: u8| (33..=126).contains(&b) || (161..=172).contains(&b) || b >= 174;

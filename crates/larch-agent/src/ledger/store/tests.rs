@@ -657,3 +657,31 @@ fn an_empty_record_with_no_reader_is_read_once_more() {
     assert_eq!(store.sources()[0].reader.as_deref(), Some("m"));
     assert!(store.stale(&seen).is_empty(), "read by it now");
 }
+
+/// The checks that read a source may have let through what those of now would not: it is read
+/// again, once, though its text is the same. A store from before records named their checks opens,
+/// and keeps what it shows until then.
+#[test]
+fn a_source_read_under_older_checks_is_read_again() {
+    let (data, store) = three();
+    let seen = [seen("a", "A1"), seen("b", "B1"), seen("c", "C1")];
+    assert!(store.stale(&seen).is_empty());
+    let path = data.path().join(DIR).join(SOURCES);
+    let records = fs::read_to_string(&path).unwrap();
+    let named = format!(",\"checks\":{CHECKS}");
+    assert_eq!(records.matches(&named).count(), 3, "{records}");
+    fs::write(&path, records.replacen(&named, "", 2)).unwrap();
+
+    let mut old = Store::open(data.path()).unwrap();
+    assert_eq!(old.entries(), store.entries());
+    let checks: Vec<u32> = old.sources().iter().map(|r| r.checks).collect();
+    assert_eq!(checks, [0, 0, CHECKS]);
+    let asked = RefCell::default();
+    let failing = |stale: &[(Origin, String)]| vec![Err("no reply".to_owned()); stale.len()];
+    // A read that fails leaves what was there, and does not pass for one under the new checks.
+    assert_eq!(old.refresh(&seen, at(10), failing).unwrap().failed, 2);
+    assert_eq!(old.entries().len(), 6);
+    assert_eq!(old.refresh(&seen, at(11), reader(&asked)).unwrap().read, 2);
+    assert_eq!(*asked.borrow(), [file("a"), file("b")]);
+    assert!(old.stale(&seen).is_empty());
+}

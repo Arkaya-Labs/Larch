@@ -311,8 +311,6 @@ fn a_row_with_no_answer_regex_or_an_unknown_key_fails_the_set() {
 
 /// The market page: its opening hour is on line 3.
 const PAGE: &str = "# Riverton Market\n\nThe Riverton market opens at 8 am every Saturday.\n";
-/// A worker's list for the market page.
-const FACT: &str = r#"[{"line": 3, "claim": "The Riverton market opens at 8 am"}]"#;
 /// The rows' day, which is not the machine's: the readers are told it.
 const DAY: &str = "2026-10-20";
 
@@ -411,14 +409,12 @@ fn a_note_under_the_answer_never_changes_its_verdict() {
     let mut open = open();
     open["not"] = json!(["not in the pages"]);
     let dir = market(&[open, close()]);
-    // No 40 is on the page, so each answer gets the note.
-    let rows = plain(
-        dir.path(),
-        &[
-            "The market opens at 8 am [1], 40 weeks a year.",
-            "It closes at 4 pm [1], 40 weeks a year.",
-        ],
+    // No 40 is on the page, so each answer is written once more (C2), the same, and gets the note.
+    let (opens, closes) = (
+        "The market opens at 8 am [1], 40 weeks a year.",
+        "It closes at 4 pm [1], 40 weeks a year.",
     );
+    let rows = plain(dir.path(), &[opens, opens, closes, closes]);
     let scored: Vec<_> = (rows.iter())
         .map(|r| (r.id.as_str(), r.right, r.notes.clone()))
         .collect();
@@ -474,14 +470,10 @@ fn both_readers_answer_each_web_question_on_its_day_and_each_answer_is_scored() 
     let dir = market(&[open(), close()]);
     let set = bench::replay_set(dir.path()).unwrap();
     // market-open, plain first: the plain answer breaks its line inside the match; the chunks
-    // writer's also says what the `not` regex rules out. market-close, chunks first: the chunks
-    // writer guesses an hour; plain says the pages do not answer.
+    // reader's also says what the `not` regex rules out. market-close, chunks first: the chunks
+    // reader guesses an hour; plain says the pages do not answer.
     fake.say("<think>Line 3 has it.</think>The market opens at 8\nam on Saturdays [1].");
-    fake.say(FACT);
-    fake.say(
-        "<think>One fact.</think>The market opens at 8 am [1], but it is closed on Saturdays.",
-    );
-    fake.say(FACT);
+    fake.say("The market opens at 8 am [1], but it is closed on Saturdays.");
     fake.say("It closes at 4 pm [1].");
     fake.say(NOT_FOUND);
     let out = dir.path().join("report.json");
@@ -534,13 +526,13 @@ fn both_readers_answer_each_web_question_on_its_day_and_each_answer_is_scored() 
         replay.rows
     );
     let thought: Vec<_> = replay.rows.iter().map(|r| r.thinking_tokens > 0).collect();
-    assert_eq!(thought, [true, true, false, false]);
+    assert_eq!(thought, [true, false, false, false]);
     // Each reader was told the rows' day, not the machine's.
     let fed = fake.fed();
     assert!(fed.contains("Today is October 20 2026."), "plain: {fed}");
     assert!(fed.contains("Today is 2026-10-20."), "chunks: {fed}");
     // One untimed turn, an empty message, before the first row; then plain reads first on even
-    // questions and the chunks workers on odd ones, so neither reader always runs on a GPU the
+    // questions and the chunks reader on odd ones, so neither reader always runs on a GPU the
     // other warmed.
     let at = |s: &str| fed.find(s).unwrap_or_else(|| panic!("{s:?} in {fed}"));
     let first = at("Question: When does the Riverton market open?\n\n");
@@ -553,8 +545,7 @@ fn both_readers_answer_each_web_question_on_its_day_and_each_answer_is_scored() 
         assert_eq!(plain < chunks, plain_first, "{q}: {fed}");
     }
     // The settings each reader ran with: the plain reader's own thinking budget and no pages'
-    // days (a small model's), the chunks writer's from the bench's, and the workers' prefix cache
-    // as passed.
+    // days (a small model's), none for the chunks reader, and the workers' prefix cache as passed.
     assert_eq!(
         (
             replay.plain_thinking_budget,
@@ -562,7 +553,7 @@ fn both_readers_answer_each_web_question_on_its_day_and_each_answer_is_scored() 
             replay.chunks_thinking_budget,
             replay.workers_prefix_cache
         ),
-        (READ_THINKING, false, Thinking::default().budget, false)
+        (READ_THINKING, false, 0, false)
     );
     let table = bench::replay_table(replay);
     println!("{table}");
@@ -633,8 +624,7 @@ fn a_question_the_engine_refuses_is_an_error_row_and_the_next_one_runs() {
     set.audit = Some(audit.clone());
     // The lines of the audit log's copy, one file.
     let copied = || fs::read_to_string(&audit).map_or(0, |text| text.lines().count());
-    // market-close runs the chunks reader first: its worker finds nothing, so no writer runs.
-    fake.say("[]");
+    fake.say(NOT_FOUND);
     fake.say(NOT_FOUND);
     let mut report = Report::default();
     let mut seen = Vec::new();
@@ -678,13 +668,13 @@ fn a_question_the_engine_refuses_is_an_error_row_and_the_next_one_runs() {
 #[test]
 fn a_plain_answer_that_fell_back_to_the_chunks_reader_says_so_on_its_row() {
     // Ten hits with long snippets: the plain reader's prompt holds them and is over the context
-    // at the smallest cards; the chunks reader's workers never see them.
+    // at the smallest cards; the chunks reader never sees them.
     let dir = market(&[open()]);
     let hit = json!({"title": "Market", "url": "https://riverton.example/",
                      "snippet": "Stalls, hours and parking. ".repeat(150)});
     let hits = json!({"query": "", "hits": vec![hit; 10]});
     fs::write(dir.path().join("web/market/hits.json"), hits.to_string()).unwrap();
-    let rows = plain(dir.path(), &[FACT, "The market opens at 8 am [1]."]);
+    let rows = plain(dir.path(), &["The market opens at 8 am [1]."]);
     let r = &rows[0];
     assert!((r.right, r.error.as_deref()) == (true, None), "{r:?}");
     let why = r.fallback.as_deref().unwrap_or_default();

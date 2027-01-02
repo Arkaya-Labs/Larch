@@ -54,25 +54,35 @@ trap 'rm -r -- "$temp"' EXIT
 # The one place the release repository is named here.
 repo=Arkaya-Labs/Larch
 api=https://api.github.com/repos/$repo
+# A busy server and a timeout are curl's own to retry; `get` does it for a connection that is refused or
+# cut, which curl before 7.71 cannot.
+retry=(--retry 3 --connect-timeout 30)
 get() {
+  local try rc
+  for try in 1 2 3; do
+    rc=0
+    fetch "$@" || rc=$?
+    case "$rc" in 7|18|35|52|56) [ "$try" = 3 ] || sleep "$try" ;; *) break ;; esac
+  done
+  return "$rc"
+}
+# `get` reads its result, which turns `set -e` off in here: every failure returns by itself.
+fetch() {
   local url=$1 dest=$2 accept=$3
   if [ -n "${LARCH_RELEASES_TOKEN:-}" ]; then
     case "$LARCH_RELEASES_TOKEN" in *[!a-zA-Z0-9_.-]*) fail 'invalid release token' ;; esac
     # Config arrives on stdin, so the credential is never a file or a command argument.
     local redirect
     redirect=$(printf 'header = "Authorization: Bearer %s"\n' "$LARCH_RELEASES_TOKEN" |
-      curl --config - --fail --silent --show-error --proto '=https' \
+      curl --config - "${retry[@]}" --fail --silent --show-error --proto '=https' \
         --user-agent larch-setup-bootstrap --header "Accept: $accept" --output "$dest" \
-        --write-out '%{redirect_url}' "$url")
-    if [ -n "$redirect" ]; then
-      case "$redirect" in https://*) ;; *) fail 'release redirect must use HTTPS' ;; esac
-      curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-        --user-agent larch-setup-bootstrap --header "Accept: $accept" --output "$dest" "$redirect"
-    fi
-  else
-    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-      --user-agent larch-setup-bootstrap --header "Accept: $accept" --output "$dest" "$url"
+        --write-out '%{redirect_url}' "$url") || return
+    [ -n "$redirect" ] || return 0
+    case "$redirect" in https://*) ;; *) fail 'release redirect must use HTTPS' ;; esac
+    url=$redirect
   fi
+  curl "${retry[@]}" --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    --user-agent larch-setup-bootstrap --header "Accept: $accept" --output "$dest" "$url"
 }
 if [ -n "${LARCH_RELEASES_TOKEN:-}" ]; then
   get "$api/contents/$channel.json?ref=channels" "$temp/pointer.json" application/vnd.github.raw+json

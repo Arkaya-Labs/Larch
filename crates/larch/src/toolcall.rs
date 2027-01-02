@@ -251,7 +251,11 @@ fn find_call(family: Family, text: &str) -> Option<(&str, Found<'_>)> {
         Family::Qwen3 => {
             // Prose may name the tag before the call, so each tag is tried in turn; a broken
             // call is reported only when no tag holds a call, at the first tag whose text starts
-            // like a call (a tag in prose is followed by words), else at the first tag.
+            // like a call (a tag in prose is followed by words), else at the first tag. A broken
+            // call that does not close before the next tag ends the search: what follows may be a
+            // call its own argument quotes (a file about tool calls, cut off at `max_tokens`),
+            // which is never made. A closing tag in an argument's text closes nothing. A call shown
+            // in a code block that more words follow is an example.
             // ponytail: a call that opens with <function= and no <tool_call> (Qwen3-Coder does at
             // times, llama.cpp reads it) is text; read it when IR-07d's parse rate shows it.
             fn more(rest: &str) -> Option<&str> {
@@ -271,12 +275,28 @@ fn find_call(family: Family, text: &str) -> Option<(&str, Found<'_>)> {
             tags.sort_unstable();
             for (at, tag, close) in tags {
                 let after = &text[at + tag.len()..];
+                // Whether a broken call closes, in the text left where its reading stopped.
+                let closes = |rest: &str, end: Option<usize>| {
+                    let next = (family.wrappers().iter())
+                        .filter_map(|(o, _)| rest.find(o))
+                        .min();
+                    end.is_some_and(|end| next.is_none_or(|next| end < next))
+                };
                 if let Some(body) = after.trim_start().strip_prefix("<function=") {
-                    let call = xml_call(body).map(|(c, rest)| (c, more(rest)));
-                    if call.is_ok() {
-                        return Some((&text[..at], call));
+                    let call = xml_call(body);
+                    if let Ok((_, rest)) = &call
+                        && example(&text[..at], rest)
+                    {
+                        continue;
                     }
-                    braced.get_or_insert((&text[..at], call));
+                    let (error, rest) = match call {
+                        Ok((c, rest)) => return Some((&text[..at], Ok((c, more(rest))))),
+                        Err(broken) => broken,
+                    };
+                    braced.get_or_insert((&text[..at], Err(error)));
+                    if !closes(rest, rest.find(close)) {
+                        break;
+                    }
                     continue;
                 }
                 // The JSON ends where its value ends, so a "</tool_call>" inside a string
@@ -286,16 +306,22 @@ fn find_call(family: Family, text: &str) -> Option<(&str, Found<'_>)> {
                     Some((inside, _)) => first_json(inside),
                     None => Err(e),
                 });
-                let call = json.and_then(|(v, rest)| Ok((to_call(v)?, more(rest))));
+                let call = json.and_then(|(v, rest)| Ok((to_call(v)?, rest)));
+                if let Ok((_, rest)) = &call
+                    && example(&text[..at], rest)
+                {
+                    continue;
+                }
+                let call = call.map(|(c, rest)| (c, more(rest)));
                 if call.is_ok() {
                     return Some((&text[..at], call));
                 }
-                let slot = if after.trim_start().starts_with('{') {
-                    &mut braced
-                } else {
-                    &mut first
-                };
+                let body = after.trim_start().starts_with('{');
+                let slot = if body { &mut braced } else { &mut first };
                 slot.get_or_insert((&text[..at], call));
+                if body && !closes(after, close_outside_strings(after, close)) {
+                    break;
+                }
             }
             braced.or(first)
         }
@@ -334,12 +360,56 @@ fn find_call(family: Family, text: &str) -> Option<(&str, Found<'_>)> {
     }
 }
 
+/// Where `close` first stands in the JSON at the start of `text`, broken or not, but outside its
+/// strings.
+fn close_outside_strings(text: &str, close: &str) -> Option<usize> {
+    let (mut quoted, mut escaped) = (false, false);
+    text.char_indices()
+        .find(|&(i, c)| {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                _ => return !quoted && text[i..].starts_with(close),
+            }
+            false
+        })
+        .map(|(i, _)| i)
+}
+
+/// Whether a call between `before` and `after` is an example the answer shows: it sits in a code
+/// block that is closed after it, and more words follow the block. Further calls are no words, in
+/// blocks of their own or not.
+fn example(before: &str, after: &str) -> bool {
+    let fence = |line: &&str| line.trim_start().starts_with("```");
+    if before.lines().filter(fence).count() % 2 == 0 {
+        return false;
+    }
+    let mut lines = after.lines();
+    if !lines.any(|line| fence(&line)) {
+        return false;
+    }
+    let after = lines.collect::<Vec<_>>().join("\n");
+    let (mut rest, mut words) = (&*after, String::new());
+    while let Some((at, close)) = (Family::Qwen3.wrappers().iter())
+        .filter_map(|&(open, close)| Some((rest.find(open)?, close)))
+        .min()
+    {
+        words += &rest[..at];
+        rest = rest[at..].split_once(close).map_or("", |(_, rest)| rest);
+    }
+    words += rest;
+    (words.lines()).any(|line| !line.trim().is_empty() && !fence(&line))
+}
+
 /// The Qwen3.5/3.6 XML body after its `<function=`: the call and the text after `</function>`.
-/// Each value is the text between the newlines that wrap it, kept as a string (`coerce` types it).
-fn xml_call(body: &str) -> Result<(ToolCall, &str), ParseError> {
-    let (name, mut rest) = tag_name(body, "<function=")?;
+/// Each value is the text between the newlines that wrap it, kept as a string (`coerce` types it);
+/// [`value_end`] finds where it ends. A call that does not read gives why, and the text left where
+/// that shows: none when the reply ended inside the call.
+fn xml_call(body: &str) -> Result<(ToolCall, &str), (ParseError, &str)> {
+    let (name, mut rest) = tag_name(body, "<function=").map_err(|e| (e, body))?;
     if name.is_empty() {
-        return Err(ParseError::MissingName);
+        return Err((ParseError::MissingName, rest));
     }
     let mut args = serde_json::Map::new();
     loop {
@@ -352,23 +422,66 @@ fn xml_call(body: &str) -> Result<(ToolCall, &str), ParseError> {
             return Ok((call, after));
         }
         let Some(param) = rest.strip_prefix("<parameter=") else {
-            return Err(ParseError::MalformedTag(match rest.is_empty() {
+            let why = ParseError::MalformedTag(match rest.is_empty() {
                 true => format!("<function={name}> has no </function>"),
                 false => format!("<function={name}> holds text outside <parameter=...> tags"),
-            }));
+            });
+            return Err((why, rest));
         };
-        let (key, after) = tag_name(param, "<parameter=")?;
+        let (key, after) = tag_name(param, "<parameter=").map_err(|e| (e, param))?;
         if key.is_empty() {
-            return Err(ParseError::MalformedTag("<parameter=> has no name".into()));
+            let why = ParseError::MalformedTag("<parameter=> has no name".into());
+            return Err((why, after));
         }
-        let Some((value, after)) = after.split_once("</parameter>") else {
+        let Some(end) = value_end(after) else {
             let why = format!("<parameter={key}> has no </parameter>");
-            return Err(ParseError::MalformedTag(why));
+            return Err((ParseError::MalformedTag(why), ""));
         };
+        let value = &after[..end];
         let value = value.strip_prefix('\n').unwrap_or(value);
         args.insert(key.into(), value.strip_suffix('\n').unwrap_or(value).into());
-        rest = after;
+        rest = &after[end + PARAM_CLOSE.len()..];
     }
+}
+
+/// The tag that ends an XML-body value.
+const PARAM_CLOSE: &str = "</parameter>";
+/// What opens an element of that name, in a value's text.
+const PARAM_OPEN: &str = "<parameter";
+
+/// Where the value at the start of `text` ends, the byte of its `</parameter>`. The templates write
+/// that tag as a whole line of its own; a model may leave out the break before it, so the tag also
+/// closes at the end of a line of words, or the break after it, so it closes where the call goes on
+/// on its line. In a Maven or Jenkins file, which has `<parameter>` elements, it is the value's text
+/// where its line holds the element's start or goes on after it with anything else, and where it is
+/// indented and the call does not go on after it. A value written without its line breaks ends at
+/// the first tag.
+// ponytail: a value whose own text has another such tag still ends there, as in llama.cpp: the
+// format has no escape. The grammar ends it at the same place.
+fn value_end(text: &str) -> Option<usize> {
+    let closes = || text.match_indices(PARAM_CLOSE).map(|(i, _)| i);
+    let first = closes().next()?;
+    if !text[..first].contains('\n') {
+        return Some(first);
+    }
+    let line = |i: usize| &text[text[..i].rfind('\n').map_or(0, |n| n + 1)..i];
+    let words = |i: usize| {
+        ![PARAM_OPEN, PARAM_CLOSE]
+            .iter()
+            .any(|tag| line(i).contains(tag))
+    };
+    let after = |i: usize| &text[i + PARAM_CLOSE.len()..];
+    let goes_on = |next: &str| next.starts_with("<parameter=") || next.starts_with("</function>");
+    // The call goes on after a tag that its line does not open.
+    let last = |i: usize| words(i) && goes_on(after(i).trim_start());
+    closes()
+        .find(|&i| {
+            let ends = after(i).is_empty() || after(i).starts_with('\n');
+            words(i)
+                && (goes_on(after(i).trim_start_matches(' '))
+                    || ends && (!line(i).ends_with([' ', '\t']) || last(i)))
+        })
+        .or_else(|| closes().find(|&i| last(i)))
 }
 
 /// The name in a tag that `open` starts, and the text after its `>`.
@@ -539,8 +652,14 @@ fn to_call(value: Value) -> Result<ToolCall, ParseError> {
     let args = o
         .remove("arguments")
         .or_else(|| o.remove("parameters"))
-        .or_else(|| o.remove("args"))
-        .unwrap_or_else(|| json!({}));
+        .or_else(|| o.remove("args"));
+    // A call without arguments may say null, and some models write the object as JSON text, as
+    // the OpenAI API does.
+    let args = match args {
+        Some(Value::String(text)) => serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        args => args.unwrap_or_default(),
+    };
+    let args = if args.is_null() { json!({}) } else { args };
     if !args.is_object() {
         return Err(ParseError::ArgsNotObject);
     }
@@ -555,11 +674,13 @@ pub fn xml_body(template: &str) -> bool {
 
 /// Types an XML-body call's string arguments: each one whose schema in `tools` (OpenAI function
 /// specs) admits more than a string is read as JSON (number, integer, boolean, null, object,
-/// array); a value that does not read stays a string, for the agent's validation to report.
-/// JSON-body arguments come typed, so it changes nothing there, except a non-string value the
-/// model quoted (`"3"` for an integer), which it reads as the agent's `ToolRegistry::coerce`
-/// does for integers. Callers run it after `parse`.
-pub fn coerce(call: &mut ToolCall, tools: &[Value]) {
+/// array), or with `python` as Python's `True`, `False` or `None`, which the Qwen 3.5 template
+/// writes into the history; a value that does not read stays a string, for the agent's validation
+/// to report. JSON-body arguments come typed, so it changes nothing there, except a non-string value
+/// the model quoted (`"3"` for an integer), which it reads as the agent's `ToolRegistry::coerce`
+/// does for integers: the word `None` that a JSON body quotes is text, so `python` is for the XML
+/// body. Callers run it after `parse`.
+pub fn coerce(call: &mut ToolCall, tools: &[Value], python: bool) {
     let Some(f) = (tools.iter().map(|t| &t["function"])).find(|f| f["name"] == call.name.as_str())
     else {
         return;
@@ -580,6 +701,13 @@ pub fn coerce(call: &mut ToolCall, tools: &[Value]) {
             (types.as_ref()).is_none_or(|ts| {
                 t != "string" && (ts.contains(&t) || t == "integer" && ts.contains(&"number"))
             })
+        };
+        let text = match text {
+            text if !python => text,
+            "True" => "true",
+            "False" => "false",
+            "None" => "null",
+            text => text,
         };
         if let Ok(v) = serde_json::from_str(text)
             && admits(&v)
@@ -615,10 +743,11 @@ pub enum Mode {
 ///   think block; a prompt that already ends in `</think>` needs nothing more.
 /// - JSON body: `{"name": "<tool>", "arguments": <json_schema_regex(parameters)>}` (Llama3:
 ///   `"parameters"`; Mistral: the template's `"id"` may follow) as the template spaces it.
-///   XML body: `<function=NAME>`, the properties as `<parameter=KEY>` in schema order with the
-///   required ones present (any names when the schema lists no properties), a value that admits
-///   a string any text without `</parameter>` (one of a string `enum` or `const`), any other
-///   `json_schema_regex` of its schema, then `</function>`.
+///   XML body: `<function=NAME>`, the properties as `<parameter=KEY>`, the required ones all
+///   present and in schema order, the optional ones anywhere among them (any names when the schema
+///   lists no properties), a value that admits a string any lines but a bare `</parameter>` (one
+///   of a string `enum` or `const`), any other `json_schema_regex` of its schema, then
+///   `</function>`.
 ///   A tool without `parameters` takes an empty object, as llama-server reads it.
 ///
 /// An unknown `Named` tool, no tools, a tool without a name and a schema `json_schema_regex`
@@ -713,7 +842,7 @@ pub fn grammar(
         });
     }
     let pattern = match family {
-        Family::Qwen3 => format!(r"\n{call}\n</tool_call>"),
+        Family::Qwen3 => format!("{QWEN_GAP}{call}\n</tool_call>"),
         Family::Mistral => format!(r" ?\[{call}\]"),
         _ => call,
     };
@@ -739,6 +868,35 @@ pub fn grammar(
     })
 }
 
+/// What Qwen writes between its marker and the call.
+const QWEN_GAP: &str = "\n";
+
+/// [`grammar`] under Auto for tools another program sent, which this one has not chosen and whose
+/// prompts may be about these formats:
+/// - a tool whose schema `json_schema_regex` refuses takes any arguments, where one such tool among
+///   a client's many would leave every other's calls unheld;
+/// - Qwen3's arms at its marker with the line break after it. A tag that words follow is an answer
+///   that names it, and a pattern armed there could only go on to write a call.
+pub fn offered(family: Family, tools: &[Value], xml: bool) -> Result<Grammar, GrammarError> {
+    let tools: Vec<Value> = (tools.iter().cloned())
+        .map(|mut tool| {
+            let one = grammar(family, std::slice::from_ref(&tool), xml, Mode::Auto);
+            if one.is_err() {
+                tool["function"]["parameters"] = json!({"type": "object"});
+            }
+            tool
+        })
+        .collect();
+    let mut g = grammar(family, &tools, xml, Mode::Auto)?;
+    if family == Family::Qwen3
+        && let (Some(trigger), Some(rest)) = (&mut g.trigger, g.pattern.strip_prefix(QWEN_GAP))
+    {
+        trigger.push_str(QWEN_GAP);
+        g.pattern = rest.into();
+    }
+    Ok(g)
+}
+
 /// `schema`'s `properties`, and those of every object nested in it, in key order.
 fn sort_properties(schema: &mut Value) {
     match schema {
@@ -755,9 +913,13 @@ fn sort_properties(schema: &mut Value) {
     }
 }
 
+/// The pattern bytes that a tool's optional parameters may add after its required ones, to be
+/// written in any order: room for many plain values, not for two free-form objects.
+const ORDER_BYTES: usize = 4 << 10;
+
 /// One tool's XML body, `<function=NAME>` through `</function>`.
 fn xml_call_regex(name: &str, params: &Value) -> Result<String, GrammarError> {
-    let (free, open) = (no_close_tag(), format!("<function={}>\n", escape(name)));
+    let (free, open) = (free_value(), format!("<function={}>\n", escape(name)));
     let Some(props) = params["properties"].as_object() else {
         if ["$ref", "anyOf", "oneOf"]
             .iter()
@@ -766,60 +928,103 @@ fn xml_call_regex(name: &str, params: &Value) -> Result<String, GrammarError> {
             let why = format!("the XML body of {name} needs its properties at the top level");
             return Err(GrammarError::Unsupported(why));
         }
-        let param = format!("<parameter=[^<>\n]+>\n{free}\n</parameter>\n");
+        let param = format!("<parameter=[^<>\n]+>\n{free}");
         return Ok(format!("{open}(?:{param})*</function>"));
     };
     let required = params["required"].as_array().map_or(&[][..], Vec::as_slice);
-    let mut out = open;
+    // A model writes them in an order of its own. Held to the schema's, it could not go back to an
+    // earlier one once a later one was written, and had to give a value to one it never meant.
+    // ponytail: a parameter may repeat (the parser keeps the last), and required ones keep the
+    // schema's order: a regex would need one branch per order.
+    let (mut needed, mut optional, mut ordered) = (Vec::new(), Vec::new(), String::new());
     for (key, schema) in props {
         let strings = types(schema, params, 0).is_some_and(|ts| ts.contains(&"string"));
         let value = match (strings, &schema["enum"], &schema["const"]) {
             (true, Value::Array(e), _) if e.iter().all(Value::is_string) => {
                 let e: Vec<String> = e.iter().filter_map(Value::as_str).map(escape).collect();
-                format!("(?:{})", e.join("|"))
+                format!("(?:{})\n{PARAM_CLOSE}\n", e.join("|"))
             }
-            (true, _, Value::String(c)) => escape(c),
+            (true, _, Value::String(c)) => format!("{}\n{PARAM_CLOSE}\n", escape(c)),
             (true, ..) => free.clone(),
             (false, ..) => {
                 // Referenced from the whole schema, so the value's local `$ref`s still resolve.
                 let mut root = params.clone();
                 let pointer = key.replace('~', "~0").replace('/', "~1");
                 root["$ref"] = format!("#/properties/{pointer}").into();
-                json_schema_regex(&root)?
+                format!("{}\n{PARAM_CLOSE}\n", json_schema_regex(&root)?)
             }
         };
-        let param = format!("<parameter={}>\n{value}\n</parameter>\n", escape(key));
-        out += &match required.contains(&json!(key)) {
-            true => param,
-            false => format!("(?:{param})?"),
-        };
+        let param = format!("<parameter={}>\n{value}", escape(key));
+        match required.contains(&json!(key)) {
+            true => {
+                ordered += &param;
+                needed.push(param);
+            }
+            false => {
+                ordered += &format!("(?:{param})?");
+                optional.push(param);
+            }
+        }
     }
-    Ok(out + "</function>")
+    // The optional ones are written out again after each required one. Free-form objects are the
+    // large ones, and copies of them alone could pass the size a grammar may have, which refuses
+    // every tool: such a tool's parameters keep the schema's order, each written once.
+    if needed.len() * optional.iter().map(String::len).sum::<usize>() > ORDER_BYTES {
+        return Ok(format!("{open}{ordered}</function>"));
+    }
+    let any = match optional.is_empty() {
+        true => String::new(),
+        false => format!("(?:{})*", optional.join("|")),
+    };
+    let needed: String = needed.iter().map(|param| format!("{param}{any}")).collect();
+    Ok(format!("{open}{any}{needed}</function>"))
 }
 
-/// Any text without `</parameter>`: plain chars, or a `<` and partial close tags each broken by a
-/// char that does not continue it, ending in at most one partial tag.
-fn no_close_tag() -> String {
-    let rest: Vec<char> = "/parameter>".chars().collect();
-    let prefix = (rest[..rest.len() - 1].iter().rev())
-        .fold(String::new(), |inner, c| format!("(?:{c}{inner})?"));
-    let broken = rest
-        .iter()
-        .rev()
-        .fold(String::new(), |inner, c| match inner.is_empty() {
+/// A string value and the `</parameter>` that ends it, where [`value_end`] ends it: any text, with
+/// the tag inside it where its line opens it too or goes on after it with other than the call, or
+/// where a space or tab stands before it. Held to be still inside a value whose tag ends a line of
+/// words, or that the call goes on after, a reply could not end after its call and ran on to its
+/// token limit.
+// Each text reads one way only, past the few characters that show what follows a tag. Were the rest
+// of a value to read both ways, every parameter would double the DFA.
+// ponytail: a value whose own close tag stands after a space or tab, its line's last word, reads as
+// text still, so such a reply runs on to its token limit, though the parser would end it there.
+// Telling the two apart took a third more DFA (11.2 to 15.0 MB for Claude Code's twelve tools), and
+// a tool list past the limit has no grammar at all. Take it when a model is seen to write that.
+fn free_value() -> String {
+    let (opens, closes) = (&PARAM_OPEN[1..], &PARAM_CLOSE[1..]);
+    // A tag's start and no more of it, which another `<` follows: neither tag whole.
+    let part = format!("<(?:[a-z]{{0,{}}}|/[a-z]*)", opens.len() - 1);
+    // The characters that show a tag's start was none.
+    let other = |tag: &str| {
+        (tag[1..].chars().rev()).fold(String::new(), |rest, c| match rest.is_empty() {
             true => format!("[^{c}<]"),
-            false => format!("(?:[^{c}<]|{c}{inner})"),
-        });
-    let lead = format!("<(?:{prefix}<)*");
-    format!("(?:[^<]|{lead}{broken})*(?:{lead}{prefix})?")
+            false => format!("(?:[^{c}<]|{c}{rest})"),
+        })
+    };
+    let other = format!("[^p/<]|p{}|/{}", other(opens), other(closes));
+    // What stands after a close tag on its line: not the call's own `<parameter=` or `</function>`.
+    // ponytail: nor an element whose name only starts as `function` does, to keep this short.
+    let word = r"[^ \n<]|<(?:[^p/\n]|p[a-z]*[^a-z=\n]|/(?:[^f\n]|f[^u\n]))";
+    let tag = format!(r"{other}|{opens}[^\n]*\n|{closes} *(?: |(?:{word})[^\n]*)\n");
+    let text = format!(r"[ \t]*(?:[^ \t<]|(?:{part})*<(?:{tag}))|[ \t]+{PARAM_CLOSE}\n");
+    // The tag ends its line, or the call goes on after it there.
+    let end = format!(r"(?:[ \t]*(?:{part})+)?{PARAM_CLOSE}(?:\n| *)|[ \t]+{PARAM_CLOSE} *");
+    format!("(?:{text})*(?:{end})")
 }
 
 /// The JSON types `schema` admits, from its `type`, `enum` or `const` values, or the members of
-/// its `anyOf`/`oneOf`, with local `$ref`s resolved in `root`. None takes any value: the schema
-/// names no type, or its references nest past eight.
+/// its `anyOf`/`oneOf`/`allOf` when it names no `type` itself, with local `$ref`s resolved in
+/// `root`. None takes any value: the schema names no type, or its references nest past eight.
 fn types<'a>(schema: &'a Value, root: &'a Value, depth: u8) -> Option<Vec<&'a str>> {
     if depth > 8 {
         return None;
+    }
+    // Its own `type` bounds a value, whatever stands beside it.
+    match &schema["type"] {
+        Value::String(t) => return Some(vec![t.as_str()]),
+        Value::Array(ts) => return Some(ts.iter().filter_map(Value::as_str).collect()),
+        _ => {}
     }
     if let Some(r) = schema["$ref"].as_str() {
         let target = r.strip_prefix('#').and_then(|p| root.pointer(p))?;
@@ -829,12 +1034,11 @@ fn types<'a>(schema: &'a Value, root: &'a Value, depth: u8) -> Option<Vec<&'a st
         let each = members.iter().map(|m| types(m, root, depth + 1));
         return each.collect::<Option<Vec<_>>>().map(|ts| ts.concat());
     }
-    match (&schema["type"], &schema["enum"], schema.get("const")) {
-        (Value::String(t), ..) => Some(vec![t.as_str()]),
-        (Value::Array(ts), ..) => Some(ts.iter().filter_map(Value::as_str).collect()),
-        (_, Value::Array(e), _) => Some(e.iter().map(json_type).collect()),
-        (_, _, Some(c)) => Some(vec![json_type(c)]),
-        _ => None,
+    match (&schema["enum"], schema.get("const")) {
+        (Value::Array(e), _) => Some(e.iter().map(json_type).collect()),
+        (_, Some(c)) => Some(vec![json_type(c)]),
+        // Each member of an `allOf` narrows the last, so the first that names types bounds them.
+        _ => (schema["allOf"].as_array()?.iter()).find_map(|m| types(m, root, depth + 1)),
     }
 }
 
@@ -1123,18 +1327,18 @@ mod tests {
                 "a": "[1, \"x\"]", "s": "42", "e": "1", "u": "7", "any": "{}", "bad": "three",
                 "extra": "5"}),
         };
-        coerce(&mut call, &tools);
+        coerce(&mut call, &tools, true);
         let typed = json!({"n": 1.5, "i": -2, "b": true, "z": null, "o": {"k": [1]}, "a": [1, "x"],
             "s": "42", "e": "1", "u": 7, "any": {}, "bad": "three", "extra": "5"});
         assert_eq!(call.args, typed);
         // A JSON-body call comes typed, and an unknown tool's call is left alone.
-        coerce(&mut call, &tools);
+        coerce(&mut call, &tools, true);
         assert_eq!(call.args, typed);
         let mut other = ToolCall {
             name: "g".into(),
             args: json!({"i": "1"}),
         };
-        coerce(&mut other, &tools);
+        coerce(&mut other, &tools, true);
         assert_eq!(other.args, json!({"i": "1"}));
     }
 
@@ -1147,21 +1351,34 @@ mod tests {
             "type": "object", "properties": {
                 "zip": {"type": ["string", "null"]},
                 "opt": {"anyOf": [{"type": "string"}, {"type": "null"}]},
-                "ref": {"$ref": "#/$defs/n"}, "rs": {"$ref": "#/$defs/s"}},
+                "ref": {"$ref": "#/$defs/n"}, "rs": {"$ref": "#/$defs/s"},
+                // A type beside an `allOf` is the argument's, and one inside it bounds the rest.
+                "name": {"type": "string", "allOf": [{"minLength": 1}]},
+                "code": {"type": "string", "anyOf": [{"minLength": 2}, {"maxLength": 0}]},
+                "id": {"type": ["string", "null"], "oneOf": [{"pattern": "^4"}, {"type": "null"}]},
+                "all": {"allOf": [{"minLength": 1}, {"type": "string"}]}},
             "$defs": {"n": {"type": "integer"}, "s": {"type": "string"}}}}}),
         ];
         let mut c = call(
             "f",
-            json!({"zip": "12345", "opt": "123", "ref": "4", "rs": "5"}),
+            json!({"zip": "12345", "opt": "123", "ref": "4", "rs": "5", "name": "42", "all": "7",
+                "code": "42", "id": "42"}),
         );
-        coerce(&mut c, &tools);
+        coerce(&mut c, &tools, true);
         assert_eq!(
             c.args,
-            json!({"zip": "12345", "opt": "123", "ref": 4, "rs": "5"})
+            json!({"zip": "12345", "opt": "123", "ref": 4, "rs": "5", "name": "42", "all": "7",
+                "code": "42", "id": "42"})
         );
         let mut c = call("f", json!({"zip": "null", "opt": "null"}));
-        coerce(&mut c, &tools);
+        coerce(&mut c, &tools, true);
         assert_eq!(c.args, json!({"zip": null, "opt": null}));
+        // Python's words are the XML body's: in a JSON one the model quoted them as text.
+        for (python, opt) in [(true, Value::Null), (false, "None".into())] {
+            let mut c = call("f", json!({"opt": "None"}));
+            coerce(&mut c, &tools, python);
+            assert_eq!(c.args, json!({"opt": opt}));
+        }
     }
 
     #[test]
@@ -1316,7 +1533,7 @@ mod tests {
                         let what = format!("{family:?} xml={xml} {mode:?}: {text:?}");
                         assert!(ok(&g, &text), "{what}");
                         let mut parsed = parse(family, &text, false).call.expect(&what);
-                        coerce(&mut parsed, &tools);
+                        coerce(&mut parsed, &tools, true);
                         assert_eq!(&parsed, c, "{what}");
                     }
                 }
@@ -1331,7 +1548,7 @@ mod tests {
         );
         assert!(ok(&g, &text));
         let mut parsed = parse(Family::Qwen3, &text, false).call.unwrap();
-        coerce(&mut parsed, &tools);
+        coerce(&mut parsed, &tools, true);
         assert_eq!(parsed, calls[0]);
     }
 
@@ -1359,7 +1576,7 @@ mod tests {
             let mut p = qwen(&format!("Both.\n{two}"));
             assert_eq!((p.text_before.as_str(), p.error.clone()), ("Both.", None));
             for c in p.call.iter_mut().chain(&mut p.later) {
-                coerce(c, &tools);
+                coerce(c, &tools, true);
             }
             assert_eq!(
                 (p.call, p.later),
@@ -1418,12 +1635,133 @@ mod tests {
             "</</parameter",
             "a\n</parameter b",
             "</parameter",
+            "a</parameter>b",
+            "<parameter>a</parameter>",
+            "  </parameter>\n</parameters>",
+            "</parameter> ",
         ] {
-            assert!(ok(&g, &text(city)), "{city:?}");
+            let text = text(city);
+            assert!(ok(&g, &text), "{city:?}");
+            // The parser ends the value where the grammar did.
+            let read = parse(Family::Qwen3, &text, false).call.unwrap();
+            assert_eq!(read.args["city"], city);
         }
-        for city in ["a</parameter>b", "<</parameter>", "</parameter>"] {
+        for city in ["</parameter>", "<</parameter>", "a\n</parameter>\nb"] {
             assert!(!ok(&g, &text(city)), "{city:?}");
         }
+    }
+
+    /// A model may leave out the line break before a value's close. The grammar ends the value there
+    /// as the parser does: held to be still inside it, the reply could not end after its call and ran
+    /// on to its token limit.
+    #[test]
+    fn a_reply_ends_after_a_value_closed_on_its_own_line() {
+        let days = "<parameter=days>\n1\n</parameter>\n";
+        for mode in [Mode::Auto, Mode::Required] {
+            let g = grammar(Family::Qwen3, &tools(), true, mode).unwrap();
+            for city in ["Oslo", "Oslo\nwest", "<b>a</b>", ""] {
+                let city_line = format!("<parameter=city>\n{city}</parameter>\n");
+                let text = format!(
+                    "<tool_call>\n<function=get_weather>\n{city_line}{days}</function>\n</tool_call>"
+                );
+                assert!(ok(&g, &text), "{text}");
+                let read = parse(Family::Qwen3, &text, false).call.unwrap();
+                assert_eq!(read.args["city"], city);
+            }
+        }
+    }
+
+    /// The call may go on right after a value's close tag, on its line: the next parameter is one of
+    /// its own, never the text of the value before it. The grammar and the parser read it alike.
+    #[test]
+    fn a_call_may_go_on_after_a_values_close_on_its_line() {
+        let params = json!({"type": "object", "required": ["path", "text"],
+            "properties": {"path": {"type": "string"}, "text": {"type": "string"}}});
+        let tool = json!({"type": "function", "function": {"name": "write", "parameters": params}});
+        let g = grammar(Family::Qwen3, &[tool], true, Mode::Required).unwrap();
+        for path in [
+            "a.txt\n",
+            "a.txt",
+            "a.txt\nb.txt\n",
+            "a.txt\nb.txt",
+            "",
+            "<b>\n</parameters>\n",
+            "<parameter>a</parameter>\n",
+            "<parameter>\n  a\n  </parameter>\n",
+            "</parameter></parameters>\n",
+        ] {
+            for gap in ["", " "] {
+                let text = format!(
+                    "<tool_call>\n<function=write>\n<parameter=path>\n{path}</parameter>{gap}<parameter=text>\nhello\nthere\n</parameter>{gap}</function>\n</tool_call>"
+                );
+                assert!(ok(&g, &text), "{text}");
+                let read = parse(Family::Qwen3, &text, false).call.unwrap().args;
+                let path = path.strip_suffix('\n').unwrap_or(path);
+                assert_eq!(
+                    read,
+                    json!({"path": path, "text": "hello\nthere"}),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    /// A tool with many parameters of both kinds keeps a grammar that fits: they keep the schema's
+    /// order, each written once.
+    #[test]
+    fn many_xml_parameters_keep_the_grammar_small() {
+        let key = |i: usize| format!("p{i:03}");
+        let props: serde_json::Map<_, _> = (0..200)
+            .map(|i| (key(i), json!({"type": "string"})))
+            .collect();
+        let required: Vec<String> = (0..100).map(key).collect();
+        let params = json!({"type": "object", "properties": props, "required": required});
+        let tool = json!({"type": "function", "function": {"name": "big", "parameters": params}});
+        let g = grammar(Family::Qwen3, &[tool], true, Mode::Auto).unwrap();
+        assert!(g.pattern.len() < 100_000, "{}", g.pattern.len());
+        let text = |args| render(Family::Qwen3, true, &call("big", args));
+        let mut args: serde_json::Map<_, _> = (0..100).map(|i| (key(i), "a".into())).collect();
+        assert!(ok(&g, &text(args.clone().into())));
+        args.insert("p150".into(), "b".into());
+        assert!(ok(&g, &text(args.clone().into())));
+        args.insert("other".into(), "c".into());
+        assert!(!ok(&g, &text(args.into())));
+    }
+
+    /// The tools of a connector that takes free-form objects share one grammar that compiles: over
+    /// its size, no chat turn that lists them could run.
+    #[test]
+    fn a_connectors_free_form_arguments_fit_the_grammar() {
+        let (object, string) = (json!({"type": "object"}), json!({"type": "string"}));
+        let tools: Vec<Value> = ["get", "post", "put", "patch", "delete"]
+            .iter()
+            .map(|method| {
+                let mut props = json!({"url": string, "headers": object, "query": object});
+                if !["get", "delete"].contains(method) {
+                    props["body"] = object.clone();
+                }
+                let params = json!({"type": "object", "properties": props, "required": ["url"]});
+                let name = format!("rest__{method}");
+                json!({"type": "function", "function": {"name": name, "parameters": params}})
+            })
+            .collect();
+        let g = grammar(Family::Qwen3, &tools, true, Mode::Auto).unwrap();
+        assert!(
+            larch_engine::grammar::Compiled::new(&g.pattern, vec![b"a".to_vec()].into()).is_ok()
+        );
+    }
+
+    /// A tool's own `properties` and `required` say nothing about an argument that is an object or
+    /// of any type: its headers may hold any names.
+    #[test]
+    fn an_object_argument_takes_names_of_its_own() {
+        let params = json!({"type": "object", "required": ["url"],
+            "properties": {"url": {"type": "string"}, "headers": {"type": "object"}, "body": {}}});
+        let tool = json!({"type": "function", "function": {"name": "post", "parameters": params}});
+        let g = grammar(Family::Qwen3, &[tool], true, Mode::Auto).unwrap();
+        let args = json!({"url": "https://a.b", "headers": {"Accept": "text/html", "n": 1},
+            "body": [1, {"url": 2}]});
+        assert!(ok(&g, &render(Family::Qwen3, true, &call("post", args))));
     }
 
     #[test]
@@ -1463,6 +1801,28 @@ mod tests {
                 assert!(unsupported(g), "{params} xml={xml}");
             }
         }
+    }
+
+    /// Another program's tools: one with a schema that has no pattern takes any arguments, and the
+    /// others keep theirs; a tag that words follow is text.
+    #[test]
+    fn offered_tools_keep_their_grammar_beside_one_without() {
+        let all_of =
+            json!({"type": "object", "properties": {"a": {"allOf": [{"type": "integer"}]}}});
+        let behind = json!({"$ref": "#/$defs/a", "$defs": {"a": {"type": "object"}}});
+        for params in [all_of, behind] {
+            let tool = json!({"type": "function", "function": {"name": "f", "parameters": params}});
+            for xml in [false, true] {
+                let both = [tool.clone(), tools()[0].clone()];
+                let g = offered(Family::Qwen3, &both, xml).unwrap();
+                let any = call("f", json!({"x": "y"}));
+                assert!(ok(&g, &render(Family::Qwen3, xml, &any)), "{params}");
+                let bad = call("get_weather", json!({"days": "soon"}));
+                assert!(!ok(&g, &render(Family::Qwen3, xml, &bad)), "{params}");
+                assert!(ok(&g, "A call opens with <tool_call> and a line break."));
+            }
+        }
+        assert_eq!(offered(Family::Qwen3, &[], false), Err(GrammarError::Empty));
     }
 
     /// Inkling 2's reply as its template lays a turn out (data/inkling2.jinja in larch-model): its

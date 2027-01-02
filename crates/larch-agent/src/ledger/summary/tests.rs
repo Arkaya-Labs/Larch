@@ -519,6 +519,230 @@ fn maybe_seen_twice() {
     );
 }
 
+/// What October 2026 shows spent, and the pairs of files it lists as maybe one payment.
+fn october(entries: &[Entry]) -> (Vec<Money>, Vec<[String; 2]>) {
+    let s = summarize(entries, day(2026, 10, 1), day(2026, 10, 31));
+    let spent = s.spent.values().flat_map(|t| t.amounts.clone()).collect();
+    let file = |e: &Entry| match &e.source.origin {
+        Origin::File { path } => path.display().to_string(),
+        other => format!("{other:?}"),
+    };
+    let mut maybe: Vec<[String; 2]> = (s.coverage.maybe_same.iter())
+        .map(|[a, b]| {
+            let mut files = [file(a), file(b)];
+            files.sort();
+            files
+        })
+        .collect();
+    maybe.sort();
+    (spent, maybe)
+}
+
+#[test]
+fn statements_that_cover_the_same_days_count_them_once() {
+    let line = |file: &str, payee: &str, minor, d| {
+        entry(file, Kind::Charge, payee, usd(minor), day(2026, 10, d))
+    };
+    // A month's statement and a 90-day export of one account, which holds that month too and
+    // names one shop with its branch; two coffees of one day are two in each.
+    let month = |file: &str, grocer: &str| {
+        [
+            line(file, "Larkspur Lane Rentals", 185_000, 1),
+            line(file, "Cafe Aurora", 450, 7),
+            line(file, "Cafe Aurora", 450, 7),
+            line(file, grocer, 6_210, 9),
+        ]
+    };
+    let mut entries = month("october.txt", "Corner Grocer").to_vec();
+    entries.extend(month("last-90-days.txt", "CORNER GROCER 0042"));
+    entries.push(entry(
+        "last-90-days.txt",
+        Kind::Charge,
+        "Cafe Aurora",
+        usd(450),
+        day(2026, 8, 7),
+    ));
+    assert_eq!(october(&entries), (vec![usd(192_110)], vec![]));
+    // A third export of the same days, and a receipt of one of its lines: still one month, and
+    // every source of a figure stays on it.
+    entries.extend(month("last-30-days.txt", "Corner Grocer"));
+    entries.push(line("receipt.txt", "Corner Grocer", 6_210, 9));
+    assert_eq!(october(&entries), (vec![usd(192_110)], vec![]));
+    let s = summarize(&entries, day(2026, 10, 1), day(2026, 10, 31));
+    assert_eq!(s.spent[&Category::Other].entries.len(), 13);
+}
+
+#[test]
+fn statements_of_two_accounts_are_not_one() {
+    let line = |file: &str, payee: &str, minor, d| {
+        entry(file, Kind::Charge, payee, usd(minor), day(2026, 10, d))
+    };
+    // Two cards of one household pay the same fare on two days: both count, and are listed.
+    let mut entries = Vec::new();
+    for (card, shop) in [("a.txt", "Corner Grocer"), ("b.txt", "Quillnest Books")] {
+        entries.extend([
+            line(card, "City Metro", 275, 5),
+            line(card, "City Metro", 275, 6),
+            line(card, shop, 1_000, 5),
+            line(card, shop, 1_100, 6),
+        ]);
+    }
+    let pair = ["a.txt".to_owned(), "b.txt".to_owned()];
+    let listed = vec![pair.clone(), pair.clone()];
+    assert_eq!(october(&entries), (vec![usd(5_300)], listed));
+    // Two cards that hold nothing but the fare are no more one account.
+    let fares: Vec<Entry> = (entries.iter())
+        .filter(|e| e.payee == "City Metro")
+        .cloned()
+        .collect();
+    let listed = vec![pair.clone(), pair.clone()];
+    assert_eq!(october(&fares), (vec![usd(1_100)], listed));
+    // One line alike is no overlap, however short the two are.
+    let entries = [
+        line("a.txt", "City Metro", 275, 5),
+        line("a.txt", "Corner Grocer", 1_000, 1),
+        line("b.txt", "City Metro", 275, 5),
+        line("b.txt", "Quillnest Books", 1_100, 9),
+    ];
+    assert_eq!(october(&entries), (vec![usd(2_650)], vec![pair]));
+}
+
+/// Entries of October 2026 in the bank's and the card's statements: each a file, kind, payee,
+/// sum and day.
+fn lines_of(lines: &[(&str, Kind, &str, i64, u32)]) -> Vec<Entry> {
+    (lines.iter())
+        .map(|&(file, kind, payee, minor, d)| {
+            entry(file, kind, payee, usd(minor), day(2026, 10, d))
+        })
+        .collect()
+}
+
+#[test]
+fn money_moved_between_accounts_is_not_spent() {
+    let (c, bank, card, savings) = (Kind::Charge, "bank.txt", "card.txt", "savings.txt");
+    let mut entries = lines_of(&[
+        (card, c, "Corner Grocer", 6_017, 5),
+        (card, c, "Quillnest Books", 4_000, 6),
+        (bank, c, "Larkspur Lane Rentals", 185_000, 1),
+        // The card's payment leaves the bank, and arrives on the card two days later.
+        (bank, c, "Orchardine Card", 10_017, 25),
+        (card, c, "Payment thank you", -10_017, 27),
+        // A round sum, which both lines call a transfer.
+        (bank, c, "Savings 5530", 40_000, 26),
+        (savings, Kind::Income, "Checking 2208", 40_000, 26),
+        (savings, Kind::Income, "Interest", 312, 30),
+    ]);
+    entries[5].source.quote = "10/26 TRANSFER TO SAVINGS 5530 $400.00".into();
+    entries[6].source.quote = "10/26 TRANSFER FROM CHECKING 2208 $400.00".into();
+    let s = summarize(&entries, day(2026, 10, 1), day(2026, 10, 31));
+    assert_eq!(s.spent[&Category::Other].amounts, [usd(195_017)]);
+    assert_eq!(s.income.amounts, [usd(312)]);
+    assert!(s.coverage.maybe_same.is_empty());
+    // Each of the four lines is listed, the transfer's first, with where the other is.
+    let listed: Vec<Option<u32>> = s.coverage.dropped.iter().map(|d| d.line).collect();
+    assert_eq!(
+        listed,
+        [5, 6, 3, 4].map(|i: usize| Some(entries[i].source.line))
+    );
+    let why = format!(
+        "not counted as spent: the same $100.17 arrives in card.txt line {} on 2026-10-27, so it \
+         moved between your accounts",
+        entries[4].source.line
+    );
+    assert_eq!(s.coverage.dropped[2].reason, why);
+}
+
+#[test]
+fn a_refund_still_lowers_spending() {
+    let (c, bank, card) = (Kind::Charge, "bank.txt", "card.txt");
+    let none: Vec<[String; 2]> = vec![];
+    let both = vec![[bank.to_owned(), card.to_owned()]];
+    let cases = [
+        (
+            "$20 spent in one account and an unrelated $20 refunded in another: both count",
+            lines_of(&[
+                (bank, c, "Corner Grocer", 2_000, 9),
+                (bank, c, "City Metro", 275, 28),
+                (card, c, "Quillnest Books", 5_100, 3),
+                (card, c, "Larkspire Outfitters", -2_000, 11),
+            ]),
+            usd(5_375),
+            both,
+        ),
+        (
+            "a refund of what its own statement shows bought, whatever another shows",
+            lines_of(&[
+                (bank, c, "Corner Grocer", 13_142, 9),
+                (bank, c, "City Metro", 275, 28),
+                (card, c, "Larkspire Outfitters", 13_142, 8),
+                (card, c, "Larkspire Outfitters", -13_142, 11),
+            ]),
+            usd(13_417),
+            none.clone(),
+        ),
+        (
+            "a purchase and its refund in two months' statements of one card",
+            lines_of(&[
+                ("september.txt", c, "Corner Grocer", 1_000, 1),
+                ("september.txt", c, "Larkspire Outfitters", 13_142, 3),
+                (card, c, "Larkspire Outfitters", -13_142, 5),
+                (card, c, "Corner Grocer", 1_100, 6),
+            ]),
+            usd(2_100),
+            none.clone(),
+        ),
+        (
+            "a refund that comes with no purchase in sight",
+            lines_of(&[
+                (card, c, "Corner Grocer", 9_900, 2),
+                (card, c, "Larkspire Outfitters", -4_217, 5),
+            ]),
+            usd(5_683),
+            none,
+        ),
+    ];
+    for (name, entries, spent, maybe) in cases {
+        assert_eq!(october(&entries), (vec![spent], maybe), "{name}");
+    }
+}
+
+#[test]
+fn a_confirmation_and_a_receipt_of_one_day_are_listed() {
+    let one = |file: &str, d| {
+        let (payee, date) = ("Quillnest Books", day(2026, 10, d));
+        entry(file, Kind::Charge, payee, usd(6_420), date)
+    };
+    let pair = ["order.eml".to_owned(), "receipt.pdf".to_owned()];
+    let entries = [one("order.eml", 7), one("receipt.pdf", 7)];
+    assert_eq!(october(&entries), (vec![usd(12_840)], vec![pair]));
+    let entries = [one("order.eml", 7), one("receipt.pdf", 8)];
+    assert_eq!(october(&entries), (vec![usd(12_840)], vec![]));
+}
+
+#[test]
+fn a_file_saved_twice_counts_once_whatever_kind_each_read_gave() {
+    let line = entry(
+        "a/october.txt",
+        Kind::Charge,
+        "Streamly",
+        usd(1_549),
+        day(2026, 10, 5),
+    );
+    let source = Source {
+        origin: Origin::File {
+            path: "b/october.txt".into(),
+        },
+        ..line.source.clone()
+    };
+    let copy = Entry {
+        id: EntryId::of(&source, Kind::Subscription),
+        kind: Kind::Subscription,
+        source,
+        ..line.clone()
+    };
+    assert_eq!(october(&[line, copy]), (vec![usd(1_549)], vec![]));
+}
+
 #[test]
 fn subscriptions_and_their_price_changes() {
     struct Case {
@@ -777,6 +1001,122 @@ fn subscriptions_and_their_price_changes() {
     }
 }
 
+/// A subscription's amount, cadence and last day.
+type Row = (Money, Option<Cadence>, NaiveDate);
+
+/// The subscriptions, and each price change, of October 2026 from charges at one payee, each a
+/// named plan's (`true`) or not.
+fn rows_of(
+    charges: &[(bool, i64, NaiveDate)],
+    month: NaiveDate,
+) -> (Vec<Row>, Vec<(Money, Money)>) {
+    let entries: Vec<Entry> = (charges.iter())
+        .map(|&(named, minor, date)| {
+            let kind = if named {
+                Kind::Subscription
+            } else {
+                Kind::Charge
+            };
+            entry("statements/card.txt", kind, "Rivermart", usd(minor), date)
+        })
+        .collect();
+    let s = summarize(&entries, month, month);
+    let rows = (s.subscriptions.iter()).map(|r| (r.amount, r.cadence, r.last_seen));
+    let changes = s.price_changes.iter().map(|c| (c.was, c.now));
+    (rows.collect(), changes.collect())
+}
+
+#[test]
+fn what_else_a_payee_sells_is_no_part_of_its_plan() {
+    let on = |m, d| day(2026, m, d);
+    let monthly = Some(Cadence::Monthly);
+    let cases = [
+        (
+            "a plan, then shopping in its first month",
+            vec![
+                (true, 1_499, on(10, 3)),
+                (false, 3_120, on(10, 9)),
+                (false, 8_312, on(10, 16)),
+            ],
+            vec![(usd(1_499), None, on(10, 3))],
+            vec![],
+        ),
+        (
+            "a storage plan, and a laptop from the same payee",
+            vec![
+                (true, 299, on(9, 3)),
+                (true, 299, on(10, 3)),
+                (false, 129_900, on(10, 20)),
+            ],
+            vec![(usd(299), monthly, on(10, 3))],
+            vec![],
+        ),
+        (
+            "a plan that went on under another kind of entry",
+            vec![
+                (true, 299, on(9, 3)),
+                (false, 299, on(10, 3)),
+                (false, 129_900, on(10, 20)),
+            ],
+            vec![(usd(299), monthly, on(10, 3))],
+            vec![],
+        ),
+        (
+            "a plan no entry names, and one more thing bought in its last month",
+            vec![
+                (false, 3_000, on(8, 5)),
+                (false, 3_000, on(9, 5)),
+                (false, 3_000, on(10, 5)),
+                (false, 800, on(10, 21)),
+            ],
+            vec![(usd(3_000), monthly, on(10, 5))],
+            vec![],
+        ),
+        (
+            "the named plan's own raise",
+            vec![(true, 999, on(9, 5)), (true, 1_299, on(10, 5))],
+            vec![(usd(1_299), monthly, on(10, 5))],
+            vec![(usd(999), usd(1_299))],
+        ),
+    ];
+    for (name, charges, rows, changes) in cases {
+        assert_eq!(rows_of(&charges, on(10, 1)), (rows, changes), "{name}");
+    }
+}
+
+#[test]
+fn a_plan_is_listed_until_it_misses_a_charge() {
+    let streamed = [(12, 2025), (1, 2026), (2, 2026)].map(|(m, y)| (true, 1_549, day(y, m, 5)));
+    let row = (usd(1_549), Some(Cadence::Monthly), day(2026, 2, 5));
+    // March's charge may not be on a statement yet; April says there was none.
+    for (month, rows) in [(2, vec![row]), (3, vec![row]), (4, vec![]), (11, vec![])] {
+        let got = rows_of(&streamed, day(2026, month, 1));
+        assert_eq!(got.0, rows, "2026-{month}");
+    }
+}
+
+#[test]
+fn a_yearly_plan_is_yearly_whatever_day_it_charges() {
+    let charges = [
+        (true, 9_600, day(2025, 11, 5)),
+        (true, 12_000, day(2026, 11, 5)),
+    ];
+    let row = |minor, y| (usd(minor), Some(Cadence::Yearly), day(y, 11, 5));
+    let raise = vec![(usd(9_600), usd(12_000))];
+    // From the second charge to the month it is due again, and not after.
+    for month in [day(2026, 11, 1), day(2027, 6, 1), day(2027, 11, 1)] {
+        assert_eq!(
+            rows_of(&charges, month),
+            (vec![row(12_000, 2026)], raise.clone()),
+            "{month}"
+        );
+    }
+    assert_eq!(rows_of(&charges, day(2027, 12, 1)), (vec![], vec![]));
+    // One charge says nothing of how often it comes.
+    let once = (usd(9_600), None, day(2025, 11, 5));
+    assert_eq!(rows_of(&charges, day(2026, 10, 1)), (vec![once], vec![]));
+}
+
 #[test]
 fn bills_and_renewals_by_their_due_dates() {
     let bill = |payee: &str, due| {
@@ -916,4 +1256,76 @@ fn a_sum_past_an_i64_is_dropped_not_wrapped() {
             reason: TOO_LARGE.into(),
         }]
     );
+}
+
+#[test]
+fn a_bill_and_its_reminders_are_one_and_a_paid_one_is_none() {
+    let today = day(2026, 11, 18);
+    let bill = |file: &str, minor, issued, due| {
+        due_on(
+            entry(file, Kind::BillDue, "Brightwave Power", usd(minor), issued),
+            due,
+        )
+    };
+    let (issued, due) = (day(2026, 11, 2), day(2026, 11, 24));
+    let paid = |minor, date| charge("BRIGHTWAVE POWER AUTOPAY", usd(minor), date);
+    let one = |minor| {
+        vec![
+            bill("bill.pdf", minor, issued, due),
+            bill("your bill is ready.eml", minor, issued, due),
+            bill("reminder.eml", minor, day(2026, 11, 17), due),
+        ]
+    };
+    let with = |mut entries: Vec<Entry>, more: Vec<Entry>| {
+        entries.extend(more);
+        entries
+    };
+    let october = bill("october.pdf", 8_420, day(2026, 10, 2), day(2026, 10, 24));
+    let cases = [
+        ("a bill, its mail and a reminder", one(8_420), 1),
+        (
+            "paid since",
+            with(one(8_420), vec![paid(8_420, day(2026, 11, 16))]),
+            0,
+        ),
+        (
+            "another sum paid",
+            with(one(8_420), vec![paid(8_410, day(2026, 11, 16))]),
+            1,
+        ),
+        // October's payment is October's bill's, also when that one came late.
+        (
+            "last month's paid",
+            with(one(8_420), vec![paid(8_420, day(2026, 10, 24))]),
+            1,
+        ),
+        (
+            "last month's paid late",
+            with(one(8_420), vec![october, paid(8_420, day(2026, 11, 3))]),
+            1,
+        ),
+        ("nothing to pay", one(0), 0),
+        (
+            "two bills of one text",
+            vec![
+                bill("bills.txt", 4_110, issued, due),
+                bill("bills.txt", 4_110, issued, due),
+            ],
+            2,
+        ),
+    ];
+    for (name, entries, bills) in cases {
+        let s = summarize(&entries, today, today);
+        assert_eq!(s.bills.len(), bills, "{name}: {:?}", s.bills);
+    }
+    let entries = one(8_420);
+    let s = summarize(&entries, today, today);
+    assert_eq!(s.bills[0].entries.len(), 3);
+
+    let plan = |file: &str| Entry {
+        kind: Kind::Renewal,
+        ..bill(file, 48_000, issued, day(2026, 12, 1))
+    };
+    let s = summarize(&[plan("notice.txt"), plan("notice.eml")], today, today);
+    assert_eq!(s.renewals.len(), 1);
 }
