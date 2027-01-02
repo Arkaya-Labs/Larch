@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use larch_kernels::{Backend, Buffer, CPU, DType, Device, KvPool, Stream, Tensor};
-use larch_model::gguf::Gguf;
+use larch_model::gguf::{Gguf, Value, code, write};
 use larch_model::oracle::{self, Dump, Top, compare};
 use larch_model::{EmbedRun, Inkling, InklingCfg, Model, StateBatch, StepBatch, Tokenizer, tiny};
 use larch_records::LoadError;
@@ -45,10 +45,45 @@ fn tiny_file(tag: &str) -> PathBuf {
     model_file(tag, tiny::inkling_gguf)
 }
 
+fn temp(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("larch-inkling-{tag}-{}.gguf", std::process::id()))
+}
+
 fn model_file(tag: &str, gguf: Generator) -> PathBuf {
-    let p = std::env::temp_dir().join(format!("larch-inkling-{tag}-{}.gguf", std::process::id()));
+    let p = temp(tag);
     std::fs::write(&p, gguf(SEED)).unwrap();
     p
+}
+
+/// A tensor as [`write`] takes it: name, GGML dims, GGML type, bytes.
+type RawTensor = (String, Vec<u64>, u32, Vec<u8>);
+
+/// The GGUF `bytes` with `change` made to its keys and tensors.
+fn edit(
+    bytes: &[u8],
+    change: impl FnOnce(&mut Vec<(String, Value)>, &mut Vec<RawTensor>),
+) -> Vec<u8> {
+    let g = Gguf::parse(bytes).unwrap();
+    let mut kv = g.kv.clone().into_iter().collect();
+    let mut tensors = (g.tensors.iter())
+        .map(|t| {
+            let at = (g.data_offset + t.offset) as usize;
+            let data = bytes[at..at + t.bytes as usize].to_vec();
+            (t.name.clone(), t.dims.clone(), t.ggml_type, data)
+        })
+        .collect();
+    change(&mut kv, &mut tensors);
+    write(&kv, &tensors)
+}
+
+/// `bytes` loaded onto the CPU reference, from a file of its own.
+fn load(tag: &str, bytes: &[u8]) -> Result<Inkling, LoadError> {
+    let p = temp(tag);
+    std::fs::write(&p, bytes).unwrap();
+    let dev = Device::open(CPU).unwrap();
+    let r = Inkling::load(&p, &dev, &Stream::new(&dev).unwrap(), ROWS);
+    std::fs::remove_file(&p).unwrap();
+    r
 }
 
 /// One sequence's part of a step: its slot (state and KV blocks), the position of its first row, its
@@ -306,25 +341,13 @@ fn the_generated_models_are_the_dumps() {
 /// llama.cpp's checks on the keys, as load errors.
 #[test]
 fn malformed_keys_are_refused() {
-    use larch_model::gguf::{Value, write};
     let bytes = tiny::inkling_gguf(SEED);
-    let g = Gguf::parse(&bytes).unwrap();
     let with = |key: &str, val: Option<Value>| {
-        let mut kv: Vec<(String, Value)> = g.kv.clone().into_iter().collect();
-        kv.retain(|(k, _)| k != key);
-        if let Some(v) = val {
-            kv.push((key.to_string(), v));
-        }
-        let tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = g
-            .tensors
-            .iter()
-            .map(|t| {
-                let at = (g.data_offset + t.offset) as usize;
-                let data = bytes[at..at + t.bytes as usize].to_vec();
-                (t.name.clone(), t.dims.clone(), t.ggml_type, data)
-            })
-            .collect();
-        InklingCfg::from_gguf(&Gguf::parse(&write(&kv, &tensors)).unwrap())
+        let edited = edit(&bytes, |kv, _| {
+            kv.retain(|(k, _)| k != key);
+            kv.extend(val.map(|v| (key.to_string(), v)));
+        });
+        InklingCfg::from_gguf(&Gguf::parse(&edited).unwrap())
     };
     let bad = Err(LoadError::BadGguf(8, 0));
     let k = |s: &str| format!("inkling2_loop.{s}");
@@ -358,6 +381,27 @@ fn malformed_keys_are_refused() {
         with("general.architecture", Some(Value::Str("llama".into()))),
         Ok(None)
     );
+}
+
+/// A file with a `.scale` of a weight other than the two expert stacks is refused: the forward would
+/// leave it out. Any other tensor larch does not read loads.
+#[test]
+fn unread_scales_are_refused() {
+    let bytes = tiny::inkling_gguf(SEED);
+    assert!(load("read", &bytes).is_ok());
+    let with = |name: &str| {
+        edit(&bytes, |_, t| {
+            t.push((name.into(), vec![1], 0, 4f32.to_le_bytes().to_vec()));
+        })
+    };
+    assert!(load("unread", &with("blk.1.extra.weight")).is_ok());
+    for name in ["blk.0.attn_q.scale", "output.scale"] {
+        let more = with(name);
+        let g = Gguf::parse(&more).unwrap();
+        let at = g.data_offset + g.tensor(name).unwrap().offset;
+        let r = load("unread", &more).map(|_| ());
+        assert_eq!(r, Err(LoadError::BadGguf(code::TENSOR, at)), "{name}");
+    }
 }
 
 /// llama.cpp b12723's dumps of the generated model, all on the CPU: the reference (flash attention on, the whole
@@ -447,6 +491,30 @@ fn oracle_gate(name: &str, gguf: Generator, sha: &str) {
         r.passes(bound),
         "{name}: the CPU reference misses llama.cpp's gate"
     );
+}
+
+/// A split model (`tiny::split`'s parts, as gguf-split writes them) gives the whole file's logits.
+#[test]
+fn a_split_file_answers_as_the_whole() {
+    let p = tiny_file("whole");
+    let toks = tokens(40, 3);
+    let whole = Run::new(&p).sequence(0, &toks, ROWS as usize);
+    std::fs::remove_file(&p).unwrap();
+    for n in [2, 3] {
+        let dir = temp(&format!("split{n}")).with_extension("");
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = |i: usize| dir.join(format!("m-{i:05}-of-{n:05}.gguf"));
+        for (i, b) in tiny::split(&tiny::inkling_gguf(SEED), n).iter().enumerate() {
+            std::fs::write(part(i + 1), b).unwrap();
+        }
+        let mut run = Run::new(&part(1));
+        std::fs::remove_dir_all(&dir).unwrap();
+        same(
+            &whole,
+            &run.sequence(0, &toks, ROWS as usize),
+            &format!("{n} parts"),
+        );
+    }
 }
 
 /// One prefill, chunks of 7, and a prefill then one-row decode steps give the same logits, bit for bit: the

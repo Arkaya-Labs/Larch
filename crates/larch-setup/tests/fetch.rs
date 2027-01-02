@@ -58,23 +58,40 @@ fn signed_fetch_resume_etag_and_inventory() {
             .is_err()
     );
 }
+/// The repository is public, so a missing file means a wrong channel or version, not a missing token.
 #[test]
-fn a_missing_release_without_a_token_names_the_token() {
+fn a_missing_release_names_the_channel_and_version_to_check() {
     let server = Server::new();
     let (_, keys) = signing();
-    let hint = |token: Option<&str>| {
-        let mut client = Client::new(
-            Some(server.base.clone()),
-            token.map(Into::into),
-            keys.clone(),
-        )
-        .unwrap();
+    for token in [None, Some("read-token".to_owned())] {
+        let mut client = Client::new(Some(server.base.clone()), token, keys.clone()).unwrap();
         let err = client.release("stable", None).err().unwrap().to_string();
         assert!(err.contains("HTTP 404"), "{err}");
-        err.contains("LARCH_RELEASES_TOKEN")
-    };
-    assert!(hint(None));
-    assert!(!hint(Some("read-token")));
+        assert!(err.contains("check the channel and version"), "{err}");
+        assert!(!err.contains("private"), "{err}");
+    }
+}
+/// GitHub caches the channel file and its signature apart, so for some minutes after a release they
+/// may not match. It is still refused, and says that waiting helps; bytes from the cache say no such
+/// thing.
+#[test]
+fn a_new_channel_file_with_the_old_signature_says_to_try_again() {
+    let server = Server::new();
+    let (key, keys) = signing();
+    server.publish(
+        &key,
+        "1.2.3",
+        serde_json::to_value(support::manifest()).unwrap(),
+    );
+    let client = Client::new(Some(server.base.clone()), None, keys).unwrap();
+    let cached = client.pointer("stable", None).unwrap();
+    let path = "/channels/stable.json";
+    let mut body = server.files.lock().unwrap()[path].clone();
+    body.push(b' ');
+    server.put(path, body);
+    let err = client.pointer("stable", None).err().unwrap().to_string();
+    assert!(err.contains("try again in a few minutes"), "{err}");
+    assert_eq!(cached.pointer.version, "1.2.3");
 }
 #[test]
 fn validly_hashed_archives_still_reject_unsafe_paths_links_and_extras() {
@@ -273,6 +290,14 @@ fn release_script_produces_a_manifest_accepted_by_rust_and_never_gates_unsigned_
     assert!(!catalog.is_empty());
     let displays: Vec<&str> = manifest.models.iter().map(|m| m.display.as_str()).collect();
     assert_eq!(displays, catalog);
+    // The graphics memory each is recommended at goes with them, for the first model's pick.
+    let first = |gib: u64| {
+        larch_setup::manifest::first_model(&manifest.models, gib << 30).map(|m| m.gpu_gb.unwrap())
+    };
+    assert!(manifest.models.iter().all(|m| m.gpu_gb.is_some()));
+    assert_eq!(first(4), Some(0.));
+    assert_eq!(first(16), Some(10.));
+    assert_eq!(first(24), Some(18.));
     let a = &manifest.components["cli"]["x86_64-unknown-linux-gnu-cpu"];
     assert_eq!(a.sha256, larch_fetch::sha256_bytes(&bytes));
     assert_eq!(a.size, bytes.len() as u64);

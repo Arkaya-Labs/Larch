@@ -1444,6 +1444,26 @@ fn used_spans(g: &Gguf, layers: u32) -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// The first bias in `g`, of its first `layers` layers or of the output, that no load applies.
+/// llama.cpp adds the ones a `llama` file may hold (attention output, feed-forward), so a load that
+/// passed over it would give wrong logits and no error; any other file with a bias its graph has no
+/// place for, llama.cpp refuses. Other tensors a load passes over (a drafter's, a vision tower's)
+/// change no logits.
+fn unused_bias(g: &Gguf, layers: u32) -> Option<&gguf::TensorInfo> {
+    g.tensors.iter().find(|t| {
+        let Some(name) = t.name.strip_suffix(".bias") else {
+            return false;
+        };
+        match name.strip_prefix("blk.").and_then(|r| r.split_once('.')) {
+            Some((i, rest)) => {
+                i.parse::<u32>().is_ok_and(|i| i < layers)
+                    && !matches!(rest, "attn_q" | "attn_k" | "attn_v" | "ssm_dt")
+            }
+            None => name.starts_with("output"),
+        }
+    })
+}
+
 /// LARCH_ROUTE_SHARE=1: every eager step logs its MoE routes and prints how far its rows share
 /// experts ([`Transformer::print_route_share`]). A measuring switch: it reads each step's routes
 /// back as the step ends, one more wait a step, so its timings are not a plain run's.
@@ -1531,11 +1551,12 @@ impl<'a> Experts<'a> {
         out: &Tensor,
     ) -> Result<(), KError> {
         let cold = self.cold.as_ref().map(|(c, t)| (c, t));
-        // mmvq_id_i8 takes only dtypes with an INT8 policy (larch.h): Q2_K, NVFP4 and the i-quants have none.
+        // mmvq_id_i8 takes only dtypes with an INT8 policy (larch.h: Q2_K, NVFP4 and the i-quants have none), and
+        // cold experts in the hot ones' dtype alone: any other call is invalid, not UNSUPPORTED.
         let policy = !matches!(
             self.hot.dtype(),
             DType::Q2K | DType::Nvfp4 | DType::IQ4NL | DType::IQ4XS | DType::IQ3S
-        );
+        ) && cold.is_none_or(|(c, _)| c.dtype() == self.hot.dtype());
         if self.i8 && policy && x.shape()[0] >= FUSED_ID_ROWS {
             match ops::mmvq_id_i8(s, &self.hot, cold, x, ids, weights, out) {
                 Err(KError::Unsupported) => {}
@@ -2051,6 +2072,10 @@ impl Transformer {
         let nextn = mtp
             && cfg.arch.hybrid()
             && g.tensor(&format!("blk.{n}.nextn.eh_proj.weight")).is_some();
+        if let Some(t) = unused_bias(&g, n + u32::from(nextn)) {
+            eprintln!("larch: {}: no support for this bias", t.name);
+            return Err(LoadError::UnsupportedArch);
+        }
         // Whole host layers or split ones, never both: they share the host experts' buffer.
         let host_layers = match plan {
             None => moe.map_or(0, |_| place.cpu_expert_layers.min(cfg.n_layers)),
@@ -3377,14 +3402,17 @@ impl Transformer {
         Ok(t)
     }
 
-    /// A load whose device lacks a call its Q2_K or IQ weights need is refused here with UnsupportedQuant
+    /// A load whose device lacks a call its Q2_K, Q3_K, NVFP4 or IQ weights need is refused here with UnsupportedQuant
     /// (the dtype's GGML type), not at its first step: mmvq for such a matrix that `linear` runs (or, for an IQ
     /// quant, the device's embedding table, which a backend without IQ mmvq has no embed for either), mmvq_id for
     /// such experts (a host layer's may stream to the device) and the mixed call for a mixed layer (Q2_K: any,
     /// as a repacked layer's cold experts are Q2_K; an IQ quant: one whose experts are of it), each a one-row
     /// call on zeros in a buffer of its own (a zero-row call may return before a backend looks at the dtype).
-    /// Qwen 4's own calls first, refused with UnsupportedArch.
+    /// The hybrids' and Qwen 4's own calls first, refused with UnsupportedArch.
     fn refuse_unsupported(&self, dev: &Device, s: &Stream) -> Result<(), LoadError> {
+        if let Some(h) = &self.hybrid {
+            h.refuse_unsupported(self.cfg.rms_eps, dev, s)?;
+        }
         if let Some(q4) = &self.q4 {
             q4.refuse_unsupported(dev, s)?;
         }
@@ -3445,7 +3473,14 @@ impl Transformer {
                 Ffn::Dense { .. } => false,
             })
         };
-        for dt in [DType::Q2K, DType::IQ4NL, DType::IQ4XS, DType::IQ3S] {
+        for dt in [
+            DType::Q2K,
+            DType::Q3K,
+            DType::Nvfp4,
+            DType::IQ4NL,
+            DType::IQ4XS,
+            DType::IQ3S,
+        ] {
             let of = |w: &W| w.dtype == dt && !w.side;
             let dense = of(&self.output)
                 || (dt != DType::Q2K && self.tok_embd.as_ref().is_some_and(of))
@@ -6207,8 +6242,9 @@ mod tests {
     use crate::{Arch, tiny};
     use larch_kernels::CPU;
 
-    /// An INT8 device's experts in a dtype with no INT8 policy (here IQ4_NL) run prompt rows as
-    /// `mmvq_id`, which `mmvq_id_i8` would refuse as an invalid call.
+    /// An INT8 device's experts in a dtype with no INT8 policy (here IQ4_NL), or with cold ones in
+    /// another dtype (`larch repack`'s Q2_K), run prompt rows as `mmvq_id` or `mmvq_id_mixed`:
+    /// `mmvq_id_i8` would refuse them as an invalid call.
     #[test]
     fn experts_without_an_int8_policy_keep_mmvq_id() {
         let dev = Device::open(CPU).unwrap();
@@ -6237,6 +6273,26 @@ mod tests {
             ..Experts::one(w)
         };
         int8.mmvq_id(&s, &x, &i, None, &o).unwrap();
+        // Rows of 256 weights: experts 0 and 1 hot in Q8_0, 2 and 3 cold in Q2_K.
+        let wide = 256i64;
+        let blocks = |bytes: i64| buf(&vec![0u8; (2 * n * bytes) as usize]);
+        let (hb, cb) = (blocks(wide / 32 * 34), blocks(84));
+        let table: Vec<u8> = [0i32, 1, -1, -2]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let tb = buf(&table);
+        let xb = buf(&vec![0u8; (rows * wide * 2) as usize]);
+        let x = Tensor::new(&xb, 0, DType::F16, &[rows, wide]).unwrap();
+        let mixed = Experts {
+            hot: Tensor::new(&hb, 0, DType::Q8_0, &[2 * n, wide]).unwrap(),
+            cold: Some((
+                Tensor::new(&cb, 0, DType::Q2K, &[2 * n, wide]).unwrap(),
+                Tensor::new(&tb, 0, DType::I32, &[e]).unwrap(),
+            )),
+            i8: true,
+        };
+        mixed.mmvq_id(&s, &x, &i, None, &o).unwrap();
     }
 
     /// INT8 experts run calls of [`FUSED_ID_ROWS`] rows or more (prompt chunks) as `mmvq_id_i8` and

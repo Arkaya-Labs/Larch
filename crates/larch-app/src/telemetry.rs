@@ -70,10 +70,17 @@ struct Telemetry {
     // already capped shows no cap; read NVML's default limit when DeviceSample carries it.
     full_w: f32,
     last: Option<larch_records::EngineSample>,
-    /// `last` at the start of this window: the engine's totals start at zero.
+    /// `last` at the last window with a step: the engine's totals start at zero.
     base: (u64, u64, u64),
-    /// A step ran in this window.
+    /// A step ended in this window.
     fresh: bool,
+    /// Requests that ended after `last`, those running and those still waiting: one stopped
+    /// between two steps has no sample of its own.
+    ended: (u32, u32),
+    /// The time since the last window with a step, while requests ran: a step can take many.
+    open: Duration,
+    /// The tokens of the last window with a step, and the time they took.
+    wrote: (u64, Duration),
 }
 
 impl Telemetry {
@@ -84,7 +91,13 @@ impl Telemetry {
             Record::EngineSample(_, s) => {
                 self.last = Some(s);
                 self.fresh = true;
+                self.ended = (0, 0);
             }
+            // Written before its step's sample, which leaves it out.
+            Record::RequestSpan(_, r) => match r.t_admit_ns {
+                0 => self.ended.1 += 1,
+                _ => self.ended.0 += 1,
+            },
             Record::ConfigurationRevision(h, c) => emit(Event::Config(ConfigChange {
                 engine: self.engine,
                 rev: c.rev,
@@ -144,21 +157,25 @@ impl Telemetry {
         let (generated, queue_ns, queued) = self.base;
         let fresh = std::mem::take(&mut self.fresh);
         self.base = (s.tot_gen_tokens, s.tot_queue_ns, s.tot_queued);
-        // No step in the window: nothing ran or waited (a waiting request is admitted at a step).
-        let (tok_s, running, waiting, queue_wait_ms) = if fresh {
+        let running = s.n_running.saturating_sub(self.ended.0);
+        let waiting = s.n_waiting.saturating_sub(self.ended.1);
+        self.open += window;
+        let mut queue_wait_ms = 0.0;
+        if fresh {
+            self.wrote = (s.tot_gen_tokens - generated, self.open);
+            self.open = Duration::ZERO;
             let queued = s.tot_queued - queued;
-            (
-                (s.tot_gen_tokens - generated) as f64 / window.as_secs_f64(),
-                s.n_running,
-                s.n_waiting,
-                if queued == 0 {
-                    0.0
-                } else {
-                    (s.tot_queue_ns - queue_ns) as f64 / queued as f64 / 1e6
-                },
-            )
-        } else {
-            (0.0, 0, 0, 0.0)
+            if queued > 0 {
+                queue_wait_ms = (s.tot_queue_ns - queue_ns) as f64 / queued as f64 / 1e6;
+            }
+        } else if running == 0 {
+            (self.wrote, self.open) = ((0, Duration::ZERO), Duration::ZERO);
+        }
+        // Between two steps the last rate stands, and falls once the next one takes longer.
+        let (tokens, took) = self.wrote;
+        let tok_s = match tokens {
+            0 => 0.0,
+            _ => tokens as f64 / took.max(self.open).as_secs_f64(),
         };
         Some(EngineSample {
             tok_s,
@@ -195,7 +212,7 @@ impl Telemetry {
 #[cfg(test)]
 mod tests {
     use bytemuck::Zeroable;
-    use larch_records::{DeviceSample, MF32, MU64};
+    use larch_records::{DeviceSample, MF32, MU64, RecordHeader};
 
     use super::*;
 
@@ -227,5 +244,65 @@ mod tests {
             ..sample(20.0, 0)
         };
         assert_eq!(see(unmeasured), None);
+    }
+
+    /// An engine sample of `running` requests after `generated` tokens in all.
+    fn step(running: u32, generated: u64) -> Record {
+        let s = larch_records::EngineSample {
+            n_running: running,
+            tot_gen_tokens: generated,
+            kv_block_tokens: 16,
+            ..larch_records::EngineSample::zeroed()
+        };
+        Record::EngineSample(RecordHeader::zeroed(), s)
+    }
+
+    /// What the page is sent for each window, given the records that came in it.
+    fn windows(records: &[&[Record]]) -> Vec<(u32, f64)> {
+        let emit: Emit = Arc::new(|_| {});
+        let mut t = Telemetry {
+            deployment: Some(DeploymentSnapshot::zeroed()),
+            ..Telemetry::default()
+        };
+        (records.iter())
+            .map(|window| {
+                window.iter().for_each(|r| t.record(*r, &emit));
+                let s = t.sample(TICK).unwrap();
+                (s.running, s.tok_s)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_step_longer_than_a_window_is_still_a_running_chat() {
+        // Two tokens a second: each step takes two windows, then the chat ends.
+        let seen = windows(&[
+            &[step(1, 1)],
+            &[],
+            &[step(1, 2)],
+            &[],
+            &[step(0, 3)],
+            &[],
+            &[step(1, 13)],
+        ]);
+        let rates = [4.0, 4.0, 2.0, 2.0, 2.0, 0.0, 40.0];
+        let running = [1, 1, 1, 1, 0, 0, 1];
+        assert_eq!(seen, running.into_iter().zip(rates).collect::<Vec<_>>());
+        // A step that hangs: the rate falls instead of standing for good.
+        let seen = windows(&[&[step(1, 10)], &[], &[], &[]]);
+        assert_eq!(seen, [(1, 40.0), (1, 40.0), (1, 20.0), (1, 40.0 / 3.0)]);
+    }
+
+    #[test]
+    fn a_chat_stopped_between_two_steps_no_longer_runs() {
+        let span = larch_records::RequestSpan {
+            t_admit_ns: 1,
+            ..larch_records::RequestSpan::zeroed()
+        };
+        let ended = Record::RequestSpan(RecordHeader::zeroed(), span);
+        let seen = windows(&[&[step(2, 10)], &[ended], &[ended], &[]]);
+        assert_eq!(seen, [(2, 40.0), (1, 40.0), (0, 0.0), (0, 0.0)]);
+        // A step's own ends come before its sample, which counts without them.
+        assert_eq!(windows(&[&[ended, step(1, 10)], &[]])[1].0, 1);
     }
 }

@@ -255,16 +255,22 @@ impl SystemHooks {
     pub fn failed_gpu(&self) -> bool {
         self.failed_gpu
     }
-    /// Records and prints deferred integration warnings after transaction recovery or commit.
-    pub fn report_warnings(&mut self) -> Result<()> {
-        for warning in self.effects.take_messages() {
-            self.log.line(&warning)?;
-            eprintln!("{}", crate::log::sentence(&warning));
+    /// Records and prints deferred integration warnings after transaction recovery or commit, and
+    /// returns them as printed. The change is done by then, so a log that cannot be written does not
+    /// make it a failure.
+    pub fn report_warnings(&mut self) -> Vec<String> {
+        let mut warnings = self.effects.take_messages();
+        for warning in &warnings {
+            if let Err(e) = self.log.line(warning) {
+                eprintln!("Setup log write failed: {e}");
+            }
         }
-        for warning in &self.unverified {
-            eprintln!("{}", crate::log::sentence(warning));
+        warnings.append(&mut self.unverified.clone());
+        for warning in &mut warnings {
+            *warning = crate::log::sentence(warning);
+            eprintln!("{warning}");
         }
-        Ok(())
+        warnings
     }
 }
 impl Hooks for SystemHooks {
