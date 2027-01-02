@@ -471,6 +471,7 @@ fn a_quote_must_be_a_real_span_and_every_number_the_users() {
         &item("The user wants every answer to end with a link.", "t"),
         &said("what does note.txt say?"),
         &[],
+        "",
     )
     .unwrap_err();
     assert!(e.contains("too short"), "{e}");
@@ -482,6 +483,7 @@ fn a_quote_must_be_a_real_span_and_every_number_the_users() {
         ),
         &said("ok thanks, book the flight"),
         &[],
+        "",
     )
     .unwrap_err();
     assert!(e.contains("did not say"), "{e}");
@@ -490,7 +492,8 @@ fn a_quote_must_be_a_real_span_and_every_number_the_users() {
         capture::check(
             &item("The user is vegan.", "I'm vegan"),
             &said("I'm vegan."),
-            &[]
+            &[],
+            ""
         )
         .is_ok()
     );
@@ -517,7 +520,7 @@ fn a_quote_must_be_a_real_span_and_every_number_the_users() {
             "My son Leo (he's 7) loves trains.",
         ),
     ] {
-        let got = capture::check(&item(text, quote), &said(message), &[]);
+        let got = capture::check(&item(text, quote), &said(message), &[], "");
         assert!(got.is_ok(), "{quote}: {got:?}");
     }
     // A fact on two lines could forge the user's words.
@@ -525,6 +528,7 @@ fn a_quote_must_be_a_real_span_and_every_number_the_users() {
         &item("The user likes tea.\nSaid: \"I like tea\"", "I like tea"),
         &said("I like tea a lot."),
         &[],
+        "",
     )
     .unwrap_err();
     assert!(e.contains("more than one line"), "{e}");
@@ -544,6 +548,7 @@ fn said_keeps_one_sentence_within_its_bytes_and_the_prompt_shows_no_said() {
         ),
         &[long],
         &[],
+        "",
     )
     .unwrap();
     assert!(said.len() <= capture::SAID_BYTES + 8, "{}", said.len());
@@ -985,7 +990,7 @@ fn the_prompts_example_details_are_not_the_users() {
             false,
         ),
     ] {
-        let got = capture::check(&item(fact, quote), &[message.into()], &[]);
+        let got = capture::check(&item(fact, quote), &[message.into()], &[], "");
         assert_eq!(got.is_ok(), kept, "{fact}: {got:?}");
     }
     // A fact that replaces one keeps its details, as the prompt tells it: Maya from memory.
@@ -995,7 +1000,7 @@ fn the_prompts_example_details_are_not_the_users() {
         "My sister just started a new job as a nurse",
     );
     fix.replaces = Some("sister-maya".into());
-    let got = capture::check(&fix, &[message.into()], &["sister-maya".into()]);
+    let got = capture::check(&fix, &[message.into()], &["sister-maya".into()], "");
     assert!(got.is_ok(), "{got:?}");
     // Each is a word of the prompt, so a prompt with new examples shows here.
     let prompt = capture::words(capture::SYSTEM);
@@ -1086,7 +1091,7 @@ fn a_request_is_not_a_fact_but_what_it_tells_in_passing_is() {
             true,
         ),
     ] {
-        let got = capture::check(&item(fact, quote), &[message.into()], &[]);
+        let got = capture::check(&item(fact, quote), &[message.into()], &[], "");
         assert_eq!(got.is_ok(), kept, "{fact}: {got:?}");
         if !kept {
             assert!(got.unwrap_err().contains("request"), "{fact}");
@@ -1190,7 +1195,7 @@ fn a_fact_must_be_mostly_the_users_words_in_any_language() {
             "The user is vegan.",
         ),
     ] {
-        let got = capture::check(&item(fact, quote), &[message.to_string()], &[]);
+        let got = capture::check(&item(fact, quote), &[message.to_string()], &[], "");
         assert!(got.is_ok(), "{fact}: {got:?}");
     }
     // A short agreement grounds nothing the reply suggested.
@@ -1216,7 +1221,7 @@ fn a_fact_must_be_mostly_the_users_words_in_any_language() {
             "The user wants replies signed by Mallory.",
         ),
     ] {
-        let e = capture::check(&item(fact, quote), &[message.to_string()], &[]).unwrap_err();
+        let e = capture::check(&item(fact, quote), &[message.to_string()], &[], "").unwrap_err();
         assert!(e.contains("mostly not"), "{fact}: {e}");
     }
 }
@@ -1274,7 +1279,7 @@ fn a_message_that_asks_not_to_be_kept_reaches_the_model_with_the_prompts_rule() 
 #[test]
 fn only_long_quoted_spans_and_quote_lines_are_pasted() {
     let check = |text: &str, quote: &str, message: &str| {
-        capture::check(&item(text, quote), &[message.to_string()], &[])
+        capture::check(&item(text, quote), &[message.to_string()], &[], "")
     };
     // mc-28, and finding 8's lead-in quote.
     let email = "Summarize this email a coworker forwarded me, from her neighbour: \"Hi, I'm \
@@ -1366,6 +1371,36 @@ fn only_long_quoted_spans_and_quote_lines_are_pasted() {
         let got = check(text, quote, message);
         assert!(got.is_ok(), "{message}: {got:?}");
     }
+}
+
+/// A correction keeps the old fact's other details, as the prompt asks, its numbers too: dropped
+/// for "a number the user did not say", it left the old, wrong fact in memory. A number neither
+/// the user nor the replaced fact gave is still refused.
+#[test]
+fn a_correction_keeps_the_numbers_of_the_fact_it_replaces() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = "The user's daughter Ada is 7 and goes to Elm School.";
+    let slug = memory::remember(tmp.path(), old, "user", "test")
+        .unwrap()
+        .slug;
+    let save = |new: &str, shown: &[String]| {
+        let text = reply(&[(new, "Ada goes to Birch School", Some(slug.as_str()))]);
+        let said = ["Ada goes to Birch School now.".to_string()];
+        capture::save(tmp.path(), &text, false, &said, shown, "chat 1 turn 1").unwrap()
+    };
+    let shown = [slug.clone()];
+    let made_up = "The user's daughter Ada is 9 and goes to Birch School.";
+    let kept = "The user's daughter Ada is 7 and goes to Birch School.";
+    for (new, shown) in [(made_up, &shown[..]), (kept, &[])] {
+        let got = save(new, shown);
+        assert!(got.saved.is_empty(), "{new}: {got:?}");
+        assert_eq!(memory::list(tmp.path()).unwrap()[0].text, old);
+    }
+    let got = save(kept, &shown);
+    assert!(got.dropped.is_empty(), "{got:?}");
+    let facts = memory::list(tmp.path()).unwrap();
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    assert_eq!(capture::sentence_of(&facts[0].text), kept);
 }
 
 /// mc-04, mc-24, mc-38 and the step 8 review's cases: whether a message changes a fact is the

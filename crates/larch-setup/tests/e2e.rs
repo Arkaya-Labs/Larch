@@ -130,8 +130,18 @@ impl Fixture {
         )
     }
     fn publish(&self, version: &str, app: &Artifact, setup: &Artifact) -> serde_json::Value {
+        self.publish_on("stable", version, app, setup)
+    }
+    fn publish_on(
+        &self,
+        channel: &str,
+        version: &str,
+        app: &Artifact,
+        setup: &Artifact,
+    ) -> serde_json::Value {
         let cli = self.artifact("cli", version);
         let mut m = serde_json::to_value(support::manifest()).unwrap();
+        m["channel"] = channel.into();
         m["version"] = version.into();
         m["flavours"] = serde_json::json!({self.target.clone():[FLAVOUR]});
         m["gated"] = serde_json::json!([FLAVOUR]);
@@ -160,6 +170,14 @@ fn install_cli_both_update_only_cli_rollback_modify_and_preserve_user_files() {
     let app_file = app_before.dest.join(&app_before.files[0].0);
     let app_bytes = fs::read(&app_file).unwrap();
     f.publish("1.2.4", &app, &setup);
+    // A flavour the user picked over setup's own choice: the update below keeps it as that.
+    let mut asked = f.receipt();
+    asked.detect.why = format!("explicit {FLAVOUR}; the runtime self-test decides");
+    fs::write(
+        f.root.join("receipt.json"),
+        serde_json::to_vec(&asked).unwrap(),
+    )
+    .unwrap();
     let before = fs::read(f.root.join("receipt.json")).unwrap();
     let check = f.good(&["update", "--check", "--json"]);
     let value: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
@@ -178,9 +196,11 @@ fn install_cli_both_update_only_cli_rollback_modify_and_preserve_user_files() {
     f.good(&["update", "--yes"]);
     assert_eq!(f.receipt().components["cli"].version, "1.2.4");
     assert_eq!(f.receipt().components["app"], app_before);
+    assert_eq!(f.receipt().detect.why, asked.detect.why);
     assert_eq!(fs::read(app_file).unwrap(), app_bytes);
     f.good(&["rollback", "cli", "--yes"]);
     assert_eq!(f.receipt().components["cli"].version, "1.2.3");
+    assert_eq!(f.receipt().detect.why, asked.detect.why);
     f.good(&["modify", "--remove", "app", "--yes"]);
     assert!(!f.receipt().components.contains_key("app"));
     let a = f.root.join("cli").join("user.txt");
@@ -221,6 +241,11 @@ fn dry_run_changes_nothing_and_json_streams_progress_errors_and_the_receipt() {
     assert_eq!(plan["version"], "1.2.3");
     let parts: Vec<_> = plan["components"].as_object().unwrap().keys().collect();
     assert_eq!(parts, ["app", "cli", "setup"]);
+    // The order they download in, which the window's progress list follows.
+    let order = plan["order"].as_array().unwrap();
+    let mut sorted: Vec<_> = order.iter().map(|v| v.as_str().unwrap()).collect();
+    sorted.sort_unstable();
+    assert_eq!(sorted, ["app", "cli", "setup"]);
     assert!(plan["required"].as_u64().unwrap() > plan["download"].as_u64().unwrap());
     assert!(!f.root.join("receipt.json").exists());
     f.server.cut.store(true, Ordering::Relaxed);
@@ -237,6 +262,11 @@ fn dry_run_changes_nothing_and_json_streams_progress_errors_and_the_receipt() {
             .any(|l| l["event"] == "download" && l["done"] == l["total"])
     );
     assert!(out.iter().any(|l| l["event"] == "apply"));
+    let mut seen: Vec<_> = (out.iter().filter(|l| l["event"] == "unpack"))
+        .map(|l| l["component"].clone())
+        .collect();
+    seen.dedup();
+    assert_eq!(&seen, order);
     let receipt: Receipt = serde_json::from_value(out.last().unwrap().clone()).unwrap();
     assert_eq!(receipt, f.receipt());
 }
@@ -263,6 +293,14 @@ fn pin_downgrade_and_a_cut_download_are_safe_and_resumable() {
     let pinned = fs::read(f.root.join("receipt.json")).unwrap();
     assert!(!f.run(&["update", "--yes"]).status.success());
     assert_eq!(fs::read(f.root.join("receipt.json")).unwrap(), pinned);
+    // Only an update is refused: a repair puts the pinned release back, not the newest.
+    f.publish("1.2.5", &app, &setup);
+    f.good(&["repair", "--yes"]);
+    assert_eq!(f.receipt().components["cli"].version, "1.2.4");
+    assert_eq!(f.receipt().pinned.as_deref(), Some("1.2.4"));
+    // So does another flavour, which the installer window offers after a failed GPU check.
+    f.good(&["install", "--cli", "--flavour", FLAVOUR, "--yes"]);
+    assert_eq!(f.receipt().components["cli"].version, "1.2.4");
     f.good(&["unpin", "--yes"]);
     f.publish("1.2.3", &app, &setup);
     let before = fs::read(f.root.join("receipt.json")).unwrap();
@@ -278,6 +316,57 @@ fn pin_downgrade_and_a_cut_download_are_safe_and_resumable() {
         "--yes",
     ]);
     assert_eq!(f.receipt().components["cli"].version, "1.2.3");
+}
+/// A rollback leaves setup at the newer release, which a repair of the pinned copy then put back
+/// over the program that was rolled back.
+#[test]
+fn a_repair_keeps_the_release_rolled_back_to_and_pinned() {
+    for app_too in [false, true] {
+        let f = Fixture::new();
+        f.initial();
+        let mut install = vec!["install", "--cli", "--flavour", FLAVOUR, "--yes"];
+        if app_too {
+            install.push("--app");
+        }
+        f.good(&install);
+        f.publish(
+            "1.2.4",
+            &f.artifact("app", "1.2.4"),
+            &f.artifact("setup", "1.2.4"),
+        );
+        f.good(&["update", "--yes"]);
+        f.good(&["rollback", "cli", "--yes"]);
+        assert_eq!(f.receipt().components["setup"].version, "1.2.4");
+        f.good(&["pin", "1.2.3", "--yes"]);
+        f.good(&["repair", "--yes"]);
+        let r = f.receipt();
+        assert_eq!(r.pinned.as_deref(), Some("1.2.3"));
+        for name in ["cli", "app"] {
+            let got = r.components.get(name).map(|c| c.version.as_str());
+            assert!(got.is_none_or(|v| v == "1.2.3"), "{name} {got:?}");
+        }
+    }
+}
+/// A candidate's manifest has a name of its own, so that is the one a pinned candidate is read from.
+#[test]
+fn a_pinned_candidate_is_repaired_from_its_own_release() {
+    let f = Fixture::new();
+    let (app, setup) = f.initial();
+    f.publish_on("candidate", "1.2.3", &app, &setup);
+    f.good(&[
+        "install",
+        "--cli",
+        "--channel",
+        "candidate",
+        "--flavour",
+        FLAVOUR,
+        "--yes",
+    ]);
+    f.good(&["pin", "1.2.3", "--yes"]);
+    f.publish_on("candidate", "1.2.4", &app, &setup);
+    f.good(&["repair", "--yes"]);
+    assert_eq!(f.receipt().components["cli"].version, "1.2.3");
+    assert_eq!(f.receipt().channel, "candidate");
 }
 #[test]
 fn locks_refuse_without_writes_and_name_the_shared_holder() {
@@ -314,11 +403,39 @@ fn locks_refuse_without_writes_and_name_the_shared_holder() {
     assert!(text.contains("larch") && text.contains(&holder.id().to_string()));
     assert_eq!(fs::read(f.root.join("receipt.json")).unwrap(), before);
     assert_eq!(fs::read(f.root.join("setup.log")).unwrap(), log);
-    writeln!(holder.stdin.take().unwrap(), "exit").unwrap();
-    assert!(holder.wait().unwrap().success());
+    // The setup that asks runs from the installation too, and is not what holds it.
+    #[cfg(unix)]
+    {
+        let setup = installed_setup(&f);
+        let repair = |exe: &std::path::Path| {
+            let out = f
+                .command_at(exe, &["repair", "--yes", "--json"])
+                .output()
+                .unwrap();
+            lines(&out).pop().unwrap()
+        };
+        let error = repair(&setup);
+        assert_eq!(error["setup"], false, "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains(&holder.id().to_string()), "{error}");
+        assert!(!message.contains("larch-setup"), "{error}");
+        writeln!(holder.stdin.take().unwrap(), "exit").unwrap();
+        assert!(holder.wait().unwrap().success());
+        let window = f.root.join("setup/larch-installer");
+        fs::copy(&setup, &window).unwrap();
+        let _guard = Transaction::acquire(&f.root).unwrap();
+        for exe in [&setup, &window] {
+            assert_eq!(repair(exe)["setup"], true);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        writeln!(holder.stdin.take().unwrap(), "exit").unwrap();
+        assert!(holder.wait().unwrap().success());
+    }
 }
 /// The folders and files Larch writes in the data directory, which a purge deletes without naming.
-const LARCH_DIRS: [&str; 9] = [
+const LARCH_DIRS: [&str; 10] = [
     "faster",
     "chat",
     "agent",
@@ -328,14 +445,19 @@ const LARCH_DIRS: [&str; 9] = [
     "spill",
     "runtime-service",
     "mcp-logs",
+    "dashboard/text",
 ];
-const LARCH_FILES: [&str; 8] = [
+const LARCH_FILES: [&str; 12] = [
+    "hf-token.json",
     "mcp.json.bad",
     "desktop.json.bad",
+    "desktop.json.bad2",
     "settings.json",
     "desktop.json",
     "mcp.json",
     "mcp-auth.json",
+    "mcp.lock",
+    "mcp-auth.lock",
     "models/m4.gguf.part",
     "models/m4.gguf.part.etag",
 ];
@@ -454,6 +576,188 @@ fn purge_asks_once_and_deletes_only_the_files_its_plan_named() {
     }
     assert!(!data.exists(), "data directory left behind");
 }
+/// Installs, then stops an uninstall part way, as closing the installer window does.
+fn stopped_uninstall() -> Fixture {
+    let f = Fixture::new();
+    f.initial();
+    f.good(&["install", "--cli", "--app", "--flavour", FLAVOUR, "--yes"]);
+    let out = f
+        .command(&["uninstall", "--yes"])
+        .env("LARCH_SETUP_CRASH_AT", "1")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(f.root.join("journal.json").exists());
+    f
+}
+/// The next command finishes a stopped uninstall to the end: no empty record that reads as
+/// "installed" stays, whichever command it is.
+#[test]
+fn a_stopped_uninstall_is_finished_by_the_next_command() {
+    let f = stopped_uninstall();
+    let out = f.good(&["recover", "--json"]);
+    assert_eq!(lines(&out), [serde_json::Value::Null]);
+    assert!(!f.root.join("receipt.json").exists());
+    assert!(!f.root.join("cli").exists() && !f.root.join("manifest.json").exists());
+
+    let f = stopped_uninstall();
+    f.good(&["uninstall", "--yes"]);
+    assert_eq!(files_under(&f.root), [""; 0]);
+
+    // From the installed setup, whose own file the rest of the uninstall deletes.
+    #[cfg(unix)]
+    {
+        let f = stopped_uninstall();
+        let out = f
+            .command_at(installed_setup(&f), &["uninstall", "--yes"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        assert!(!f.root.exists(), "install root left behind");
+    }
+
+    // An install cannot go on from there: the program it runs in is gone with the rest.
+    #[cfg(unix)]
+    {
+        let f = stopped_uninstall();
+        let out = f
+            .command_at(
+                installed_setup(&f),
+                &["install", "--cli", "--flavour", FLAVOUR, "--yes"],
+            )
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(err.contains("Download Larch again to install it"), "{err}");
+    }
+
+    let f = stopped_uninstall();
+    let out = f.run(&["repair", "--yes"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("Nothing is installed"), "{err}");
+
+    let f = stopped_uninstall();
+    f.good(&["install", "--cli", "--flavour", FLAVOUR, "--yes"]);
+    assert_eq!(f.receipt().components.len(), 2);
+}
+/// An empty record without a journal (a purge that stopped) is not an installed copy either.
+#[test]
+fn a_record_with_no_components_is_not_installed() {
+    let f = Fixture::new();
+    f.initial();
+    f.good(&["install", "--cli", "--flavour", FLAVOUR, "--yes"]);
+    let mut receipt = f.receipt();
+    receipt.components.clear();
+    let bytes = serde_json::to_vec(&receipt).unwrap();
+    fs::write(f.root.join("receipt.json"), bytes).unwrap();
+    // The removed programs, when it stopped while it deleted them.
+    let trash = f.root.join(".trash/1-2/0");
+    fs::create_dir_all(&trash).unwrap();
+    fs::write(trash.join("larch"), "removed").unwrap();
+    let status = f.good(&["status", "--json"]);
+    assert_eq!(lines(&status), [serde_json::Value::Null]);
+    f.good(&["recover", "--json"]);
+    assert!(!f.root.join("receipt.json").exists());
+    assert!(!f.root.join(".trash").exists());
+}
+/// A purge that was stopped is finished by the next command: before the data was reached, and part
+/// way through it, when no program is left and the record of the installation is empty or gone.
+#[test]
+fn a_stopped_purge_is_finished_by_the_next_command() {
+    for state in ["journal", "empty receipt", "no receipt"] {
+        let f = Fixture::new();
+        let (data, model, unknown) = purge_fixture(&f);
+        if state == "journal" {
+            let out = f
+                .command(&["uninstall", "--purge", "--yes"])
+                .env("LARCH_SETUP_CRASH_AT", "1")
+                .output()
+                .unwrap();
+            assert!(!out.status.success() && model.exists());
+        } else {
+            let mut receipt = f.receipt();
+            f.good(&["uninstall", "--yes"]);
+            fs::create_dir_all(&f.root).unwrap();
+            let write = |name: &str, bytes| fs::write(f.root.join(name), bytes).unwrap();
+            write("purge.json", serde_json::to_vec(&[&model]).unwrap());
+            if state == "empty receipt" {
+                receipt.components.clear();
+                write("receipt.json", serde_json::to_vec(&receipt).unwrap());
+            }
+        }
+        f.good(&["recover", "--json"]);
+        // `recover` keeps the lock, and on Windows the copy of itself that ran, which the next
+        // command deletes.
+        let mut left = files_under(&f.root);
+        left.retain(|p| !(cfg!(windows) && p.starts_with(".run")));
+        assert_eq!(left, [".lock"], "{state}");
+        fs::remove_dir_all(&f.root).unwrap();
+        assert_purged(&f, &data, &model);
+        assert!(unknown.iter().all(|p| p.exists()), "{state}");
+    }
+}
+/// The record of a purge whose uninstall was undone deletes nothing: the copy is still installed.
+#[test]
+fn an_undone_purge_deletes_nothing() {
+    let f = Fixture::new();
+    let (_, model, _) = purge_fixture(&f);
+    let record = f.root.join("purge.json");
+    fs::write(&record, serde_json::to_vec(&[&model]).unwrap()).unwrap();
+    f.good(&["repair", "--yes"]);
+    assert!(model.exists() && !record.exists());
+}
+/// The data can still be deleted after an uninstall that kept it.
+#[test]
+fn a_purge_after_the_uninstall_deletes_the_data() {
+    let f = Fixture::new();
+    let (data, model, unknown) = purge_fixture(&f);
+    f.good(&["uninstall", "--yes"]);
+    assert!(model.exists());
+    let out = f.run(&["uninstall", "--yes"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("Nothing is installed"), "{err}");
+    f.good(&["uninstall", "--purge", "--yes"]);
+    assert_purged(&f, &data, &model);
+    assert!(unknown.iter().all(|p| p.exists()));
+}
+/// One file that cannot be deleted leaves the others deleted and Larch removed, and is named.
+#[cfg(unix)]
+#[test]
+fn a_purge_goes_on_past_a_file_it_cannot_delete() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let (data, model, _) = purge_fixture(&f);
+    let chat = data.join("chat");
+    let mode = |m| fs::set_permissions(&chat, fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    // Root ignores the folder's mode, so the case cannot be set up there.
+    if fs::write(chat.join("probe"), "").is_ok() {
+        fs::remove_file(chat.join("probe")).unwrap();
+        mode(0o755);
+        eprintln!("not checked: running as root");
+        return;
+    }
+    let out = f.run(&["uninstall", "--purge", "--yes", "--json"]);
+    mode(0o755);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    let last = lines(&out).pop().unwrap();
+    assert_eq!(
+        (&last["event"], &last["removed"]),
+        (&"error".into(), &true.into())
+    );
+    let left = chat.join("known");
+    assert!(err.contains("Larch was removed"), "{err}");
+    assert!(err.contains(left.to_str().unwrap()), "{err}");
+    assert_eq!(fs::read_to_string(left).unwrap(), "fixture");
+    for name in LARCH_DIRS.iter().chain(&LARCH_FILES) {
+        assert!(*name == "chat" || !data.join(name).exists(), "{name} left");
+    }
+    assert!(!model.exists());
+    assert!(!f.root.exists(), "install root left behind");
+}
 /// Puts this build of setup where the install put setup's (a fake), so a command runs from the
 /// installed setup, as `larch-setup` on PATH does; an uninstall's Delete steps check no hashes.
 #[cfg(unix)]
@@ -461,7 +765,11 @@ fn installed_setup(f: &Fixture) -> PathBuf {
     let exe = f.root.join("setup/larch-setup");
     // A new file, not one written over: macOS kills a program whose signed file changed in place.
     fs::remove_file(&exe).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_larch-setup"), &exe).unwrap();
+    // `cp` writes it, not this process: a child another test forks meanwhile would inherit the write
+    // handle, and Linux refuses to run a file open for writing (ETXTBSY).
+    let mut cp = Command::new("cp");
+    cp.args([env!("CARGO_BIN_EXE_larch-setup").as_ref(), exe.as_os_str()]);
+    assert!(cp.status().unwrap().success());
     exe
 }
 /// The installed setup deletes its own folder, so it finishes the uninstall from a copy. (On
@@ -526,13 +834,15 @@ fn purge_leaves_a_symlinked_models_folders_index() {
     let outside = f.temp.0.join("outside-models");
     fs::rename(data.join("models"), &outside).unwrap();
     std::os::unix::fs::symlink(&outside, data.join("models")).unwrap();
-    let out = f.run(&["uninstall", "--purge", "--yes"]);
+    let plan = &lines(&f.good(&["uninstall", "--yes", "--dry-run", "--json"]))[0];
+    assert_eq!(plan["data_size"], 0, "counted a model it does not delete");
+    let out = f.run(&["uninstall", "--purge", "--yes", "--json"]);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{err}");
-    assert!(err.contains(&format!(
-        "Left model outside the data directory: {}",
-        model.display()
-    )));
+    let left = format!("Left model outside the data directory: {}", model.display());
+    assert!(err.contains(&left), "{err}");
+    let told = |l: &serde_json::Value| l["event"] == "warning" && l["message"] == left.as_str();
+    assert!(lines(&out).iter().any(told));
     for name in ["m3.gguf", "index.json", ".index.lock"] {
         assert!(
             outside.join(name).exists(),
@@ -542,6 +852,69 @@ fn purge_leaves_a_symlinked_models_folders_index() {
     assert!(!f.root.exists(), "install root left behind");
 }
 
+/// Every file under `dir`, as paths relative to it.
+fn files_under(dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pending = vec![dir.to_owned()];
+    while let Some(d) = pending.pop() {
+        for e in fs::read_dir(&d).into_iter().flatten() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                pending.push(p);
+            } else {
+                out.push(p.strip_prefix(dir).unwrap().to_string_lossy().into());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+/// What a stopped install leaves: a whole unpacked copy, a finished archive, and one of a release
+/// that is gone. Each is as big as a component, and nothing else would ever delete them.
+fn stopped_install(f: &Fixture) -> String {
+    let name = format!("cli-{}-{FLAVOUR}-1.2.3.tar.zst", f.target);
+    let old = f.root.join(".staging/123-456");
+    fs::create_dir_all(old.join("cli")).unwrap();
+    fs::write(old.join("cli/larch"), "unpacked").unwrap();
+    let bytes = f.server.files.lock().unwrap()[&format!("/{name}")].clone();
+    fs::write(old.join(&name), bytes).unwrap();
+    fs::write(old.join("cli-gone-1.0.0.tar.zst"), "old").unwrap();
+    fs::create_dir_all(f.root.join(".staging/mine")).unwrap();
+    fs::write(f.root.join(".staging/mine/keep.txt"), "user").unwrap();
+    name
+}
+#[test]
+fn an_install_reuses_what_a_stopped_one_downloaded_and_deletes_the_rest() {
+    let f = Fixture::new();
+    f.initial();
+    let name = stopped_install(&f);
+    fs::create_dir_all(f.root.join(".run")).unwrap();
+    let copy = format!(
+        "larch-setup-123-456{}.larch-9-0.tmp",
+        if cfg!(windows) { ".exe" } else { "" }
+    );
+    fs::write(f.root.join(".run").join(&copy), "half a copy").unwrap();
+    f.good(&["install", "--cli", "--flavour", FLAVOUR, "--yes"]);
+    let requests = f.server.requests.lock().unwrap();
+    assert!(!requests.iter().any(|r| r.contains(&name)), "{requests:?}");
+    drop(requests);
+    let keep = PathBuf::from("mine").join("keep.txt");
+    assert_eq!(
+        files_under(&f.root.join(".staging")),
+        [keep.to_string_lossy()]
+    );
+    assert!(!f.root.join(".run").join(copy).exists());
+}
+#[test]
+fn an_uninstall_deletes_what_a_stopped_install_left() {
+    let f = Fixture::new();
+    f.initial();
+    f.good(&["install", "--cli", "--flavour", FLAVOUR, "--yes"]);
+    stopped_install(&f);
+    fs::remove_dir_all(f.root.join(".staging/mine")).unwrap();
+    f.good(&["uninstall", "--yes"]);
+    assert_eq!(files_under(&f.root), [""; 0]);
+}
 #[test]
 fn explicit_selftest_failure_restores_components_receipt_and_offline_manifest() {
     let f = Fixture::new();
@@ -579,6 +952,12 @@ fn explicit_selftest_failure_restores_components_receipt_and_offline_manifest() 
     assert_eq!(fs::read(f.root.join("manifest.json")).unwrap(), manifest);
     assert_eq!(fs::read(f.root.join("cli/version")).unwrap(), old_cli);
     assert!(!f.root.join("journal.json").exists());
+    // The refused release is not left unpacked; its archives stay for the next try.
+    let staged = files_under(&f.root.join(".staging"));
+    assert!(
+        !staged.is_empty() && staged.iter().all(|p| p.ends_with(".tar.zst")),
+        "{staged:?}"
+    );
 }
 #[test]
 fn interactive_model_failure_happens_after_commit_and_yes_keeps_data() {
@@ -610,6 +989,36 @@ fn interactive_model_failure_happens_after_commit_and_yes_keeps_data() {
     fs::write(data.join("chat/user"), "keep").unwrap();
     f.good(&["uninstall", "--yes"]);
     assert_eq!(fs::read_to_string(data.join("chat/user")).unwrap(), "keep");
+}
+/// The window ticks the model the plan names, by the graphics memory it also gives; a model that is
+/// already on disk, whole, is only recorded.
+#[test]
+fn the_plan_names_a_first_model_and_one_on_disk_is_not_downloaded_again() {
+    let f = Fixture::new();
+    let (app, setup) = f.initial();
+    let mut m = f.publish("1.2.3", &app, &setup);
+    let model = |name: &str, gpu_gb: u64| {
+        serde_json::json!({"display": name, "repo": "org/repo", "file": format!("{name}.gguf"),
+            "revision": "a".repeat(40), "sha256": larch_fetch::sha256_bytes(b"fixture"), "size": 7,
+            "min_mem_gb": 0, "gpu_gb": gpu_gb, "license_url": "https://example.invalid/license"})
+    };
+    m["models"] = serde_json::json!([model("huge", 9000), model("small", 0)]);
+    f.server.publish(&f.key, "1.2.3", m);
+    let args = ["install", "--cli", "--flavour", FLAVOUR, "--yes"];
+    let plan = &lines(&f.good(&[&args[..], &["--dry-run", "--json"]].concat()))[0];
+    assert_eq!(plan["first_model"], "small.gguf");
+    assert!(plan["gpu_memory"].is_u64());
+    f.good(&args);
+    let file = f.roots.data_dir().join("models").join("small.gguf");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "fixture").unwrap();
+    // The catalog's repository does not exist, so a download would fail.
+    let out = lines(&f.good(&["model", "get", "small.gguf", "--yes", "--json"]));
+    assert!(
+        out.iter()
+            .any(|l| l["component"] == "model" && l["done"] == 7)
+    );
+    assert_eq!(f.receipt().models[0].file, file.to_string_lossy());
 }
 #[test]
 fn a_double_click_takes_its_channel_from_larch_setup_channel() {
@@ -721,6 +1130,109 @@ impl Drop for Reaped {
     }
 }
 
+/// Runs `command`, which must end by itself within a minute rather than wait on a lock.
+fn ends(command: &mut Command) -> Output {
+    let child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut child = Reaped(Some(child));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while child.child().try_wait().unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "still running");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    child.output()
+}
+/// The app and the installer window both check for updates as they open: on a slow network an
+/// uninstall or a repair must not be refused meanwhile.
+#[test]
+fn an_update_check_holds_no_lock_while_it_waits_for_the_network() {
+    let f = Fixture::new();
+    let (app, setup) = f.initial();
+    f.good(&["install", "--cli", "--yes", "--flavour", FLAVOUR]);
+    f.publish("1.2.4", &app, &setup);
+    let server_files = f.server.files.lock().unwrap();
+    let asked = f.server.requests.lock().unwrap().len();
+    let child = f
+        .command(&["update", "--check", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut check = Reaped(Some(child));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while f.server.requests.lock().unwrap().len() == asked {
+        assert!(check.child().try_wait().unwrap().is_none());
+        assert!(std::time::Instant::now() < deadline, "no request");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    drop(Transaction::acquire(&f.root).expect("the check holds the lock"));
+    drop(server_files);
+    let out = check.output();
+    assert!(out.status.success());
+    assert_eq!(lines(&out)[0]["version"], "1.2.4");
+}
+/// The installer window reads the status first: it opens while another setup works.
+#[test]
+fn status_answers_while_another_setup_holds_the_lock() {
+    let f = Fixture::new();
+    f.initial();
+    f.good(&["install", "--cli", "--yes", "--flavour", FLAVOUR]);
+    let _guard = Transaction::acquire(&f.root).unwrap();
+    let out = ends(&mut f.command(&["status", "--json"]));
+    let got: Receipt = serde_json::from_value(lines(&out)[0].clone()).unwrap();
+    assert_eq!(got, f.receipt());
+}
+/// The cache only saves a download, so one that does not read is as good as none.
+#[test]
+fn a_damaged_check_cache_does_not_stop_update_checks() {
+    let f = Fixture::new();
+    f.initial();
+    f.good(&["install", "--cli", "--yes", "--flavour", FLAVOUR]);
+    let cache = f.root.join("check-cache.json");
+    fs::write(&cache, "{").unwrap();
+    f.good(&["update", "--check"]);
+    let cached: serde_json::Value = serde_json::from_slice(&fs::read(cache).unwrap()).unwrap();
+    assert_eq!(cached["pointer"]["version"], "1.2.3");
+}
+/// "Restart to update" quits the app first, so whatever stops the update the app must come back,
+/// with the marker it shows a failed update for.
+#[test]
+fn a_relaunching_update_that_cannot_start_reopens_the_app() {
+    let f = Fixture::new();
+    let (app, setup) = f.initial();
+    f.good(&["install", "--app", "--cli", "--flavour", FLAVOUR, "--yes"]);
+    f.publish("1.2.4", &app, &setup);
+    let receipt = f.receipt();
+    let marker = f.root.join("relaunch-marker");
+    let reopened = |out: Output| {
+        assert!(!out.status.success());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !fs::read_to_string(&marker).is_ok_and(|s| s == "--setup-error") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the app was not reopened: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        fs::remove_file(&marker).unwrap();
+    };
+    let update = ["update", "--relaunch-app", "--yes"];
+    // `larch serve` in a terminal keeps the installation in use.
+    let held = fs::File::open(f.root.join(".lock")).unwrap();
+    held.lock_shared().unwrap();
+    reopened(ends(
+        f.command(&update).env("LARCH_SETUP_TEST_WAIT_MS", "300"),
+    ));
+    drop(held);
+    // An unfinished journal that does not read.
+    fs::write(f.root.join("journal.json"), "{}").unwrap();
+    reopened(ends(&mut f.command(&update)));
+    assert_eq!(f.receipt(), receipt);
+}
 #[test]
 fn a_second_setup_process_exits_busy_while_the_first_fetches() {
     let f = Fixture::new();

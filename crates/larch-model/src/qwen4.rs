@@ -444,6 +444,10 @@ impl Qwen4 {
         let mut host: Vec<f32> = Vec::new();
         let mut norm = |name: &str| -> Result<u64, LoadError> {
             let raw = (f.read)(name, &[wide])?;
+            // `read` checks the shape only, and these bytes are taken as f32.
+            if let Some(t) = g.tensor(name).filter(|t| t.ggml_type != 0) {
+                return Err(LoadError::UnsupportedQuant(t.ggml_type));
+            }
             let at = DType::F32.bytes(host.len() as u64);
             let k = 1.0 / hc as f32;
             host.extend(
@@ -644,6 +648,10 @@ fn sparse_shape(g: &Gguf, c: &ModelConfig) -> Result<Option<Shape>, LoadError> {
         need_u32(g, "attention.indexer.key_length")?,
         need_u32(g, "attention.indexer.top_k")?,
     );
+    // The pooled keys turn by the trunk's rope at four positions each (`Transformer::sparse_attn`).
+    if c.rope.sections.is_none() || c.rope.n_dims > idim {
+        return Err(bad);
+    }
     let row = c.n_kv_heads * c.head_dim;
     let top = top_k / block.max(1) as u32;
     if blocks.any(|b| b != block)

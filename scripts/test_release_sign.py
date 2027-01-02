@@ -1,6 +1,7 @@
 """Tests for scripts/release-sign: python3 -m unittest scripts/test_release_sign.py -v"""
 
 import argparse
+import base64
 import contextlib
 import hashlib
 import importlib.machinery
@@ -36,6 +37,7 @@ class FakeGitHub:
         flavours = flavours or {"x86_64-unknown-linux-gnu": ["cpu", "cuda"], "x86_64-pc-windows-msvc": ["cpu"],
                                 "aarch64-apple-darwin": ["cpu"]}
         self.blobs, self.inventory, self.channels, self.ref, self.next = {}, {}, {}, None, 1
+        self.local_tag = "tagged"
         self.release = {"id": 7, "tag_name": "v" + V, "draft": True, "prerelease": False, "assets": [],
                         "upload_url": "https://uploads.github.com/repos/x/releases/7/assets{?name}"}
         components = {"cli": {}, "setup": {}}
@@ -48,13 +50,17 @@ class FakeGitHub:
             body = b"setup " + target.encode()
             self.add("larch-setup-" + target + (".exe" if "windows" in target else ""), body)
             # Setup's package also carries the installer window, for the uninstall entry and launchers.
-            files = [[exe, hashlib.sha256(body).hexdigest(), len(body)], ["larch-installer", "0" * 64, 1]]
+            window = b"window " + target.encode()
+            files = [[exe, hashlib.sha256(body).hexdigest(), len(body)],
+                     [exe.replace("setup", "installer"), hashlib.sha256(window).hexdigest(), len(window)]]
             if "apple" in target:
                 # On macOS the window is a bundle, and the disk image holds the same bundle.
                 files[1:] = [[rs.MAC_SETUP + "/Contents/Info.plist", "1" * 64, 2],
                              [rs.MAC_SETUP + "/Contents/MacOS/larch-installer", "2" * 64, 3]]
                 self.image = [list(f) for f in files[1:]]
                 self.add("larch-installer-" + target + ".dmg", b"disk image")
+            else:
+                self.add(exe.replace("setup", "installer-" + target), window)
             components["setup"][target + "-cpu"] = self.archive(f"setup-{target}-cpu-{V}.tar.zst", b"pack " + body, files)
         manifest = {"schema": 1, "version": V, "channel": "stable", "components": components, "runtimes": {},
                     "flavours": flavours, "gated": []}
@@ -84,9 +90,16 @@ class FakeGitHub:
         if path.startswith("releases/assets/") and method == "DELETE":
             self.release["assets"] = [a for a in self.release["assets"] if str(a["id"]) != path.split("/")[-1]]
             return None
+        if path == "commits/v" + V:
+            return {"sha": "tagged"}
         if path == "releases/7" and method == "PATCH":
             self.release.update(body)
             return self.release
+        if path.startswith("contents/") and path.endswith(".json?ref=channels"):
+            name = path.removeprefix("contents/").removesuffix("?ref=channels")
+            if name not in self.channels:
+                raise urllib.error.HTTPError(path, 404, "Not Found", {}, None)
+            return {"content": base64.encodebytes(self.channels[name].encode()).decode()}
         if path == "git/ref/heads/channels":
             if not self.ref:
                 raise urllib.error.HTTPError(path, 404, "Not Found", {}, None)
@@ -121,6 +134,9 @@ def signing(gh):
     stack.enter_context(mock.patch.object(rs, "compiled_keys", lambda: ["PRIMARY", "BACKUP"]))
     stack.enter_context(mock.patch.object(rs, "disk_image", lambda path: gh.image))
     stack.enter_context(mock.patch.object(rs, "sign", lambda path, key, comment, primary: pathlib.Path(str(path) + ".minisig").write_text(comment)))
+    # The fake version has no tag: the checkout's scripts stand in for the tag's.
+    stack.enter_context(mock.patch.object(rs, "local_tag", lambda version: gh.local_tag))
+    stack.enter_context(mock.patch.object(rs, "installers", lambda version, temp: [r.ROOT / "scripts" / n for n in rs.INSTALLERS]))
     return stack
 
 
@@ -131,7 +147,7 @@ class MacOnly(unittest.TestCase):
             temp = pathlib.Path(temp)
             key = temp / "primary.key"
             key.write_text("secret")
-            args = argparse.Namespace(version=V, channel="stable", gate_record=None, secret_key=key)
+            args = argparse.Namespace(version=V, channel="stable", replace=False, allow_older=False, gate_record=None, secret_key=key)
             rs.candidate(args)
             pointer = json.loads(gh.channels["candidate.json"])
             self.assertEqual(list(pointer["setup"]), ["aarch64-apple-darwin"])
@@ -162,7 +178,7 @@ class MacOnly(unittest.TestCase):
         base = {"cpu-m8", "clean-windows", "gpu-update-open-app"}
         with tempfile.TemporaryDirectory() as temp:
             temp = pathlib.Path(temp)
-            args = argparse.Namespace(version=V, channel="stable", gate_record=gate_record(temp / "a.md", base | {"cuda-5070ti"}))
+            args = argparse.Namespace(version=V, channel="stable", replace=False, allow_older=False, gate_record=gate_record(temp / "a.md", base | {"cuda-5070ti"}))
             self.assertEqual(rs.gates(args, targets)[1], ["cpu", "cuda"])
             args.gate_record = gate_record(temp / "b.md", base | {"cuda-4060", "cuda-3050"})
             self.assertEqual(rs.gates(args, targets)[1], ["cpu"])
@@ -173,10 +189,121 @@ class MacOnly(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, signing(gh):
             key = pathlib.Path(temp) / "primary.key"
             key.write_text("secret")
-            args = argparse.Namespace(version=V, channel="stable", gate_record=None, secret_key=key)
+            args = argparse.Namespace(version=V, channel="stable", replace=False, allow_older=False, gate_record=None, secret_key=key)
             with self.assertRaisesRegex(ValueError, "disk image differs"):
                 rs.candidate(args)
             self.assertNotIn("candidate.json", gh.channels)
+
+
+class Shipped(unittest.TestCase):
+    def test_an_installer_window_that_differs_from_the_setup_package_is_refused_before_signing(self):
+        for target in ("x86_64-pc-windows-msvc.exe", "x86_64-unknown-linux-gnu"):
+            gh = FakeGitHub()
+            gh.add("larch-installer-" + target, b"cut")
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temp, signing(gh):
+                key = pathlib.Path(temp) / "primary.key"
+                key.write_text("secret")
+                args = argparse.Namespace(version=V, channel="stable", replace=False, allow_older=False, gate_record=None, secret_key=key)
+                with self.assertRaisesRegex(ValueError, "installer window differs"):
+                    rs.candidate(args)
+                self.assertNotIn("candidate.json", gh.channels)
+
+    def test_the_install_scripts_are_the_tags_not_the_checkouts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root, out = pathlib.Path(temp) / "checkout", pathlib.Path(temp) / "out"
+            (root / "scripts").mkdir(parents=True)
+            out.mkdir()
+
+            def git(*args):
+                r.run("git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.autocrlf=false",
+                      "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args)
+
+            git("init", "-q")
+            for name in rs.INSTALLERS:
+                (root / "scripts" / name).write_bytes(b"tagged\r\n")
+            git("add", ".")
+            git("commit", "-q", "-m", "tagged")
+            git("tag", "v" + V)
+            for name in rs.INSTALLERS:
+                (root / "scripts" / name).write_bytes(b"edited after the tag\n")
+            with mock.patch.object(r, "ROOT", root):
+                self.assertEqual([p.read_bytes() for p in rs.installers(V, out)], [b"tagged\r\n"] * 2)
+                with self.assertRaises(rs.subprocess.CalledProcessError):
+                    rs.installers("9.9.9", out)
+                commit = r.output("git", "-C", str(root), "rev-parse", "HEAD").strip()
+                self.assertEqual((rs.local_tag(V), rs.local_tag("9.9.9")), (commit, None))
+
+    def test_a_local_tag_that_is_not_githubs_is_refused_before_signing(self):
+        # `git fetch --tags` keeps the old one after a tag was moved, and with it the old install scripts.
+        for old in ("elsewhere", None):
+            gh = FakeGitHub()
+            gh.local_tag = old
+            with self.subTest(old=old), tempfile.TemporaryDirectory() as temp, signing(gh):
+                key = pathlib.Path(temp) / "primary.key"
+                key.write_text("secret")
+                record = gate_record(pathlib.Path(temp) / "gates.md", {"cpu-m8", "clean-windows", "clean-linux", "clean-macos"})
+                args = argparse.Namespace(version=V, channel="stable", replace=False, allow_older=False, gate_record=record, secret_key=key)
+                for command in (rs.candidate, rs.publish):
+                    with self.assertRaisesRegex(ValueError, "git fetch --force origin refs/tags/v1.2.3"):
+                        command(args)
+                self.assertEqual((gh.channels, gh.release["draft"]), ({}, True))
+
+    def test_a_file_that_differs_from_the_manifest_is_refused_before_signing(self):
+        archive = f"cli-x86_64-unknown-linux-gnu-cpu-{V}.tar.zst"
+        for name, change, message in ((archive, lambda gh: gh.add(archive, b"other"), "SHA-256 or size mismatch"),
+                                      (archive, lambda gh: gh.inventory.update({archive: [["extra", "0" * 64, 1]]}), "inventory differs"),
+                                      ("larch-setup", lambda gh: gh.add("larch-setup-x86_64-unknown-linux-gnu", b"other"), "bootstrap executable differs")):
+            gh = FakeGitHub()
+            change(gh)
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as temp, signing(gh):
+                key = pathlib.Path(temp) / "primary.key"
+                key.write_text("secret")
+                args = argparse.Namespace(version=V, channel="stable", replace=False, allow_older=False, gate_record=None, secret_key=key)
+                with self.assertRaisesRegex(ValueError, message):
+                    rs.candidate(args)
+                self.assertEqual((gh.channels, gh.release["draft"]), ({}, True))
+
+
+class Gates(unittest.TestCase):
+    BASE = {"cpu-m8", "clean-linux"}
+
+    def allowed(self, confirmed, edit=lambda text: text):
+        with tempfile.TemporaryDirectory() as temp:
+            path = gate_record(pathlib.Path(temp) / "gates.md", confirmed)
+            path.write_text(edit(path.read_text()))
+            return rs.gates(argparse.Namespace(version=V, channel="stable", gate_record=path), ["x86_64-unknown-linux-gnu"])[1]
+
+    def test_the_cpu_chat_and_the_clean_machine_gate_are_mandatory(self):
+        self.assertEqual(self.allowed(self.BASE), ["cpu"])
+        for gate in self.BASE:
+            with self.subTest(gate=gate), self.assertRaisesRegex(ValueError, "must pass before publication"):
+                self.allowed(self.BASE - {gate})
+
+    def test_a_gpu_flavour_needs_the_update_with_the_app_open(self):
+        with self.assertRaisesRegex(ValueError, "update-with-app-open"):
+            self.allowed(self.BASE | {"cuda-5070ti"})
+
+    def test_a_record_of_another_release_or_an_edited_one_is_refused(self):
+        for old, new, message in (("version=" + V, "version=1.2.2", "version or channel differs"), ("channel=stable", "channel=beta", "version or channel differs"),
+                                  ("- [ ] metal-m5", "- [ ] metal-m6", "unrecognized content"), ("- [x] cpu-m8: one CPU chat on m8\n", "", "exactly one recorded answer")):
+            with self.subTest(new=new), self.assertRaisesRegex(ValueError, message):
+                self.allowed(self.BASE, lambda text: text.replace(old, new))
+
+
+class CompiledKeys(unittest.TestCase):
+    def test_a_test_key_or_one_key_twice_is_refused(self):
+        source = (HERE.parent / "crates/larch-setup/src/keys.rs").read_text()
+        keys = rs.compiled_keys()
+        with tempfile.TemporaryDirectory() as temp:
+            path = pathlib.Path(temp) / "crates/larch-setup/src/keys.rs"
+            path.parent.mkdir(parents=True)
+            with mock.patch.object(r, "ROOT", pathlib.Path(temp)):
+                path.write_text(source.replace(keys[1], keys[0]))
+                with self.assertRaisesRegex(ValueError, "must be distinct"):
+                    rs.compiled_keys()
+                path.write_text(source.replace('pub const BACKUP: &str = "', 'pub const BACKUP: &str = "TEST ONLY '))
+                with self.assertRaisesRegex(ValueError, "TEST ONLY"):
+                    rs.compiled_keys()
 
 
 def mac_image(root):
@@ -227,18 +354,11 @@ class MacDiskImage(unittest.TestCase):
 class CandidateThenPublish(unittest.TestCase):
     def test_candidate_signs_every_built_flavour_then_publish_promotes_the_same_bytes_with_only_gated_ones(self):
         gh = FakeGitHub()
-        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {"RELEASES_WRITE": "t"}), \
-                mock.patch.object(r, "api", gh.api), \
-                mock.patch.object(r, "upload", lambda release, path, token: gh.add(path.name, path.read_bytes())), \
-                mock.patch.object(r, "inventory", lambda path: gh.inventory[path.name]), \
-                mock.patch.object(rs, "download", lambda asset, path, token: path.write_bytes(gh.blobs[asset["id"]])), \
-                mock.patch.object(rs, "compiled_keys", lambda: ["PRIMARY", "BACKUP"]), \
-                mock.patch.object(rs, "disk_image", lambda path: gh.image), \
-                mock.patch.object(rs, "sign", lambda path, key, comment, primary: pathlib.Path(str(path) + ".minisig").write_text(comment)):
+        with tempfile.TemporaryDirectory() as temp, signing(gh):
             temp = pathlib.Path(temp)
             key = temp / "primary.key"
             key.write_text("secret")
-            args = argparse.Namespace(version=V, channel="stable", gate_record=None, secret_key=key)
+            args = argparse.Namespace(version=V, channel="stable", replace=False, allow_older=False, gate_record=None, secret_key=key)
 
             rs.candidate(args)
             self.assertEqual((gh.release["draft"], gh.release["prerelease"]), (False, True))
@@ -271,15 +391,130 @@ class CandidateThenPublish(unittest.TestCase):
             self.assertEqual(gh.asset("SHA256SUMS.minisig").decode(), gh.asset("manifest.json.minisig").decode())
             self.assertEqual(gh.asset("install.ps1"), (r.ROOT / "scripts/install.ps1").read_bytes())
             sums = dict(reversed(line.split("  ")) for line in gh.asset("SHA256SUMS").decode().splitlines())
-            for name in ("manifest.json", "install.sh", "larch-setup-x86_64-pc-windows-msvc.exe", f"cli-x86_64-unknown-linux-gnu-cuda-{V}.tar.zst"):
+            for name in ("manifest.json", "install.sh", "larch-setup-x86_64-pc-windows-msvc.exe", "larch-installer-x86_64-pc-windows-msvc.exe",
+                         "larch-installer-x86_64-unknown-linux-gnu", "larch-installer-aarch64-apple-darwin.dmg", f"cli-x86_64-unknown-linux-gnu-cuda-{V}.tar.zst"):
                 self.assertEqual(sums[name], hashlib.sha256(gh.asset(name)).hexdigest(), name)
 
+            # Again, as after an answer that was lost: it is finished, and nothing is signed a second time.
+            before = (dict(gh.channels), list(gh.release["assets"]))
+            rs.publish(args)
+            self.assertEqual((gh.channels, gh.release["assets"]), before)
+            # Not finished: the public files are not the ones the channel names.
+            gh.add("manifest.json", gh.asset("manifest.json") + b" ")
             with self.assertRaisesRegex(ValueError, "draft or a candidate"):
                 rs.publish(args)
 
 
-@unittest.skipUnless(shutil.which("minisign"), "minisign is not installed")
+class CutOff(unittest.TestCase):
+    """A publish or candidate that a server error stopped part way, then the same command again."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.temp = pathlib.Path(temp.name)
+        (self.temp / "primary.key").write_text("secret")
+        self.args = argparse.Namespace(version=V, channel="stable", replace=False, allow_older=False, secret_key=self.temp / "primary.key",
+                                       gate_record=gate_record(self.temp / "gates.md", {"cpu-m8", "clean-windows", "clean-linux", "clean-macos"}))
+        self.gh = FakeGitHub()
+        self.enterContext(signing(self.gh))
+
+    def lose(self, name):
+        """upload() that deletes the old `name` and then fails, as an answer lost on every try does."""
+        def upload(release, path, token):
+            if path.name == name:
+                self.gh.release["assets"] = [a for a in self.gh.release["assets"] if a["name"] != name]
+                raise urllib.error.HTTPError(name, 502, "Bad Gateway", {}, None)
+            self.gh.add(path.name, path.read_bytes())
+        return mock.patch.object(r, "upload", upload)
+
+    def test_publish_finishes_after_any_of_its_uploads_failed(self):
+        rs.candidate(self.args)
+        for name in ("manifest.json", "manifest.json.minisig", "SHA256SUMS", "install.sh"):
+            with self.subTest(name=name), self.lose(name), self.assertRaises(urllib.error.HTTPError):
+                rs.publish(self.args)
+        rs.publish(self.args)
+        final = json.loads(self.gh.asset("manifest.json"))
+        self.assertEqual((final["channel"], final["gated"]), ("stable", ["cpu"]))
+        self.assertFalse(self.gh.release["prerelease"])
+
+    def test_the_pointer_moves_only_once_the_release_is_public_and_a_re_run_finishes(self):
+        def failing(step):
+            def api(path, token, body=None, method=None):
+                if path.startswith(step) and method in ("POST", "PATCH"):
+                    raise urllib.error.HTTPError(path, 502, "Bad Gateway", {}, None)
+                return self.gh.api(path, token, body, method)
+            return mock.patch.object(r, "api", api)
+
+        # The state each command leaves when its first and its second last step fails, and when it is done.
+        for command, pointer, before, after in ((rs.candidate, "candidate.json", (True, False), (False, True)),
+                                                (rs.publish, "stable.json", (False, True), (False, False))):
+            for step, state in (("releases/7", before), ("git/", after)):
+                with self.subTest(pointer=pointer, step=step), failing(step), self.assertRaises(urllib.error.HTTPError):
+                    command(self.args)
+                self.assertNotIn(pointer, self.gh.channels)
+                self.assertEqual((self.gh.release["draft"], self.gh.release["prerelease"]), state)
+            command(self.args)
+            self.assertEqual(json.loads(self.gh.channels[pointer])["version"], V)
+        # Once its channel names it, a release is finished; a candidate never takes a published one back,
+        # and publish signs it again for nobody.
+        with self.assertRaisesRegex(ValueError, "draft or a candidate"):
+            rs.candidate(self.args)
+        self.args.replace = True
+        with self.assertRaisesRegex(ValueError, "draft or a candidate"):
+            rs.publish(self.args)
+
+    def test_a_version_is_signed_again_with_other_files_only_on_request(self):
+        rs.candidate(self.args)
+        rs.candidate(self.args)  # the same files: a re-run
+        first = self.gh.channels["candidate.json"]
+        # The version is built again from another commit: a new draft of the same tag.
+        self.gh.release.update(draft=True, prerelease=False)
+        manifest = json.loads(self.gh.asset("manifest.json"))
+        name = f"cli-x86_64-unknown-linux-gnu-cpu-{V}.tar.zst"
+        manifest["components"]["cli"]["x86_64-unknown-linux-gnu-cpu"] = self.gh.archive(name, b"another build", [])
+        self.gh.add("manifest.json", json.dumps(manifest).encode())
+        with self.assertRaisesRegex(ValueError, "already serves 1.2.3 with a different manifest.*--replace"):
+            rs.candidate(self.args)
+        self.assertEqual((self.gh.channels["candidate.json"], self.gh.release["draft"]), (first, True))
+        self.args.replace = True
+        rs.candidate(self.args)
+        self.assertNotEqual(self.gh.channels["candidate.json"], first)
+
+    def test_a_channel_moves_back_to_an_older_version_only_on_request(self):
+        newer = json.dumps({"schema": 1, "version": "1.10.0", "manifest_sha256": "0" * 64})
+        self.gh.channels.update({"candidate.json": newer, "stable.json": newer})
+        assets = list(self.gh.release["assets"])
+        for command, channel in ((rs.candidate, "candidate.json"), (rs.publish, "stable.json")):
+            self.args.allow_older = False
+            with self.subTest(channel=channel):
+                with self.assertRaisesRegex(ValueError, "already serves 1.10.0; --allow-older"):
+                    command(self.args)
+                self.assertEqual((self.gh.channels[channel], self.gh.release["assets"]), (newer, assets))
+                self.args.allow_older = True
+                command(self.args)
+                self.assertEqual(json.loads(self.gh.channels[channel])["version"], V)
+                assets = list(self.gh.release["assets"])
+
+    def test_a_half_uploaded_manifest_counts_as_missing(self):
+        rs.candidate(self.args)
+        self.gh.add("manifest.json", b"", state="starter")
+        rs.publish(self.args)
+        self.assertEqual(json.loads(self.gh.asset("manifest.json"))["channel"], "stable")
+
+
+# CI installs minisign, so there its absence is an error, not a skip.
+@unittest.skipUnless(shutil.which("minisign") or os.environ.get("CI"), "minisign is not installed")
 class SignedSums(unittest.TestCase):
+    def test_a_signature_that_the_primary_key_does_not_verify_stops_the_release(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp = pathlib.Path(temp)
+            for name in ("primary", "other"):
+                rs.subprocess.run(["minisign", "-G", "-W", "-p", temp / (name + ".pub"), "-s", temp / (name + ".key")], check=True, capture_output=True)
+            primary = (temp / "primary.pub").read_text().splitlines()[-1]
+            (temp / "manifest.json").write_text("{}")
+            with self.assertRaises(rs.subprocess.CalledProcessError):
+                rs.sign(temp / "manifest.json", temp / "other.key", "version=" + V, primary)
+
     def test_a_replaced_archive_and_its_sum_fail_the_signature_without_the_offline_key(self):
         with tempfile.TemporaryDirectory() as temp:
             temp = pathlib.Path(temp)

@@ -1261,8 +1261,8 @@ fn a_scanned_pdf_links_summary_reads_its_pictures_and_a_followup_quotes_them() {
     let said = larch_agent::AgentEvent::Progress("Reading scanned pages: 2 of 2".into());
     assert!(got.contains(&said), "{got:?}");
     let fed = fake.fed();
-    // A page whose OCR failed keeps its text layer without a word of why: on a miss, the link's
-    // kept original and what OCR says of its first page tell a failed read from a lost one.
+    // A page whose OCR failed says that, and not why: on a miss, the link's kept original and what
+    // OCR says of its first page tell a failed read from a lost one.
     let why = || {
         let blob = source::blob(&fake.data(), &sha256);
         let page = ocr::read(

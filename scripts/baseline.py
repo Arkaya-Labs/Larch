@@ -405,6 +405,9 @@ def check_requests(d, want):
             bad.append(f"{r['conv']} turn {r['turn']}: error {r['error']!r}, hash or length off the manifest")
     if d["summary"]["failures"] or d["summary"]["requests"] != len(want):
         bad.append(f"summary: {d['summary']['requests']} requests, {d['summary']['failures']} failed")
+    cached = sum(r.get("cached_tokens") or 0 for r in reqs)
+    if not d["cache_prompt"] and cached:
+        bad.append(f"{cached} prompt tokens cached in a row that reuses nothing")
     return bad
 
 
@@ -618,6 +621,7 @@ def step_compare(a):
         die("refused:\n  " + "\n  ".join(bad))
     for line in compare_table(a.files, runs):
         print(line)
+    print("busy tok/s: until the first client has no more work, without the end of the run")
 
 
 def first_event_ttft(d):
@@ -627,15 +631,34 @@ def first_event_ttft(d):
     return d["engine"] == "openai" and not ttft_on_text(d)
 
 
+def busy_tok_s(d):
+    """Output tokens per second until the first client has no more work, each answer's tokens after its first spread
+    evenly up to its last. agg_tok_s also counts the end of the run, when fewer requests are left than clients, and an
+    engine that slows down there loses more of it than many chats that keep going would."""
+    reqs = [r for r in d["requests"] if r["error"] is None]
+    last = {}
+    for r in reqs:
+        last[r["client"]] = max(last.get(r["client"], 0.0), r["t_done_ms"])
+    start, end = min((r["t_submit_ms"] for r in reqs), default=0.0), min(last.values(), default=0.0)
+    if end <= start:
+        return float("nan")
+    tokens = 0.0
+    for r in reqs:
+        first, done = r["t_first_ms"], r["t_done_ms"]
+        if first is not None and (first < end or done <= end):
+            tokens += 1 + (r["gen_tokens"] - 1) * ((min(done, end) - first) / (done - first) if done > first else 1.0)
+    return tokens / (end - start) * 1000
+
+
 def compare_table(files, runs):
     """The compare step's table: a run whose TTFT timed the first event, text or not, is marked * with a
     note, as that is not its first token."""
-    lines = [f"{'':10}{'engine':>12}{'agg tok/s':>11}{'TTFT p50':>10}{'TTFT p99':>10}{'TPOT p50':>10}{'TPOT p99':>10}"]
+    lines = [f"{'':10}{'engine':>12}{'agg tok/s':>11}{'busy tok/s':>12}{'TTFT p50':>10}{'TTFT p99':>10}{'TPOT p50':>10}{'TPOT p99':>10}"]
     for p, d in zip(files, runs):
         s = d["summary"]
         q = lambda k, p: s[k][p] if s[k] else float("nan")  # noqa: E731
         mark = "*" if first_event_ttft(d) else " "
-        lines.append(f"{pathlib.Path(p).stem[:10]:10}{d['engine']:>12}{s['agg_tok_s']:11.2f}"
+        lines.append(f"{pathlib.Path(p).stem[:10]:10}{d['engine']:>12}{s['agg_tok_s']:11.2f}{busy_tok_s(d):12.2f}"
                      f"{q('ttft_ms', 'p50'):9.1f}{mark}{q('ttft_ms', 'p99'):9.1f}{mark}"
                      f"{q('tpot_ms', 'p50'):10.2f}{q('tpot_ms', 'p99'):10.2f}")
     if any(first_event_ttft(d) for d in runs):
