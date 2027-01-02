@@ -796,15 +796,16 @@ fn held_at(held: &[(u64, u64, u64)], start: u64, bytes: u64) -> Option<u64> {
     (end.0 + end.1 >= start + bytes).then_some(held[i].2)
 }
 
-/// The prompt rows from which a step whose copies took `ns` for `bytes` beats the CPU, which takes
-/// 1.1 ms a row for each GB of experts (Qwen 4 35B-A3B at 3 bits on a Ryzen 9 6900HS: 11 ms for 10 GB).
-/// From memory that is some 150 to 200 rows; from an SSD, whose reads come back at each step where
-/// memory does not hold the experts, more than most prompts have. The 50 ms are a step's overhead.
-// ponytail: one CPU's rate, and a pool whose last two copies were that slow streams only longer
+/// The prompt rows from which a step whose copies took `ns` for `bytes` beats the CPU: a row saves
+/// 0.44 ms for each GB of experts (Qwen 4 35B-A3B at 3 bits, 10.2 GB of them: a prompt row takes some
+/// 10 ms with them on a Ryzen 9 6900HS and 5.5 ms with them on a 6700S). From memory that is some 200
+/// rows; from an SSD, whose reads come back at each step where memory does not hold the experts, more
+/// than most prompts have. The 50 ms are a step's overhead.
+// ponytail: one machine's rate, and a pool whose last two copies were that slow streams only longer
 // steps until the next load; time the CPU's own steps if another machine's crossover is far off.
 fn rows_worth(ns: u64, bytes: u64) -> u32 {
-    let cpu_row_ns = bytes as f64 * 1.1e-3;
-    (ns.saturating_sub(50_000_000) as f64 / cpu_row_ns).ceil() as u32
+    let row_ns = bytes as f64 * 0.44e-3;
+    (ns.saturating_sub(50_000_000) as f64 / row_ns).ceil() as u32
 }
 
 /// A slot on its way to the copy thread, to be filled with one expert tensor: from the file map's
@@ -851,7 +852,8 @@ struct StreamPool {
     /// A copy ran out of memory: the steps take the CPU path from then on.
     disabled: bool,
     /// The bytes a step copies, and the prompt rows from which the last two steps' copies were worth
-    /// it ([`rows_worth`]), 0 where the host source holds the experts. A step streams from the smaller.
+    /// it ([`rows_worth`]; before them, copies from memory at 10 GB/s), 0 where the host source holds
+    /// the experts. A step streams from the smaller.
     bytes: u64,
     worth: [u32; 2],
     /// Tests: after this many `take`s, the next copy fails with this error.
@@ -885,6 +887,11 @@ impl StreamPool {
         let (src, held) = src.map_or((None, Vec::new()), |(c, at)| (Some(c), at));
         let slots = idle.len();
         let bytes = layers.iter().flatten().map(|p| p.1).sum();
+        let first = if held.is_empty() {
+            rows_worth(bytes / 10, bytes)
+        } else {
+            0
+        };
         let copy = Stream::new(s.device())?;
         let (tx, jobs) = channel::<CopyJob>();
         let (done, rx) = channel();
@@ -930,7 +937,7 @@ impl StreamPool {
             dirty: false,
             disabled: false,
             bytes,
-            worth: [0; 2],
+            worth: [first; 2],
             #[cfg(test)]
             fail: None,
             steps: 0,
@@ -7715,7 +7722,7 @@ mod tests {
     #[test]
     fn slow_copies_need_longer_prompts() {
         let rows = |ms: u64| rows_worth(ms * 1_000_000, 10_000_000_000);
-        assert_eq!([rows(40), rows(1_700), rows(4_450)], [0, 150, 400]);
+        assert_eq!([rows(40), rows(930), rows(2_250)], [0, 200, 500]);
         assert!(rows(65_000) > 5_000);
     }
 

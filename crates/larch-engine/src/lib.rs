@@ -2498,7 +2498,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
 /// [`Placement::stream_rows`] for a load onto `before`.
 fn stream_rows_for(before: &DeviceProps) -> u32 {
     // The crossover is CUDA's; unified memory reads the host experts in place anyway.
-    // ponytail: HIP takes it without a sweep of its own; sweep LARCH_PREFILL_STREAM_ROWS on an RDNA card.
+    // On HIP the experts stay in the file, where the pool raises it to what the copies are worth.
     if matches!(
         before.backend,
         larch_kernels::Backend::Cuda | larch_kernels::Backend::Hip
