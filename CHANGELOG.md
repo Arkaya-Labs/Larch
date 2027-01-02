@@ -14,8 +14,9 @@ Fixes for 0.1.5, and:
   beside Qwen 4 35B, and 0.03 to 0.3 s with adaptive mode (0.8 s at worst). That model answers slower
   while other apps are open (44 tokens a second against 67 beside that program); one that fits is as fast
   as before. An automatic context is usually 32,768 tokens at most with it, so a long chat is summed up
-  sooner and a long document read by section more often. Turn it
-  off in **Settings › General**. See [The desktop app](docs/app.md#memory-beside-your-other-apps).
+  sooner and a long document read by section more often. On mains power the Mac does not go to sleep by itself
+  while a reply or a task runs. Turn it off in **Settings › General**. See
+  [The desktop app](docs/app.md#memory-beside-your-other-apps).
 - **Qwen 4 35B on a Mac with 16 GB**: with adaptive mode it keeps a part of its experts in memory and reads
   the others from the SSD. Its context is 32,768 tokens at most there. This was built from measurements on a
   24 GB Mac and has not been measured on one with 16 GB yet.

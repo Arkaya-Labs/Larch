@@ -297,7 +297,8 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<()> {
     // Elsewhere Larch cannot read what the other apps hold: it would only answer one chat at a time.
     ensure!(
         cfg!(target_os = "macos") || !opts.adaptive,
-        "--adaptive works on a Mac only for now"
+        "--adaptive: {}",
+        larch_engine::MAC_ONLY
     );
     let key = env::var("LARCH_API_KEY").ok().filter(|k| !k.is_empty());
     // Checked before the weights load, so a bad --host fails fast under the supervisor.
@@ -1296,6 +1297,10 @@ fn memory_plan(server: &Server, raw: &[u8], out: &mut impl Write) -> Result<(), 
         "off" => None,
         other => return Err(bad(format!("plan {other:?} is not front, behind or off"))),
     };
+    // Elsewhere no plan has a budget: it would load the model again and hold it to nothing.
+    if plan.is_some() && cfg!(not(target_os = "macos")) {
+        return Err(bad(larch_engine::MAC_ONLY));
+    }
     let began = Instant::now();
     let switched = server.larch.set_memory_plan(plan);
     if let Some(f) = &server.follower {
@@ -5867,6 +5872,18 @@ mod tests {
                 "switching": false, "switched_at_ms": null, "switch_ms": null})
         );
         let (code, body) = f.post("/api/memory-plan", &json!({"plan": "front"}));
+        // Off a Mac nothing is loaded again for a plan that would hold it to nothing.
+        if cfg!(not(target_os = "macos")) {
+            assert_eq!(code, 400, "{body}");
+            assert!(body.contains("Mac only"), "{body}");
+            assert_eq!(status()["memory_plan"]["switched_at_ms"], Value::Null);
+            assert_eq!(
+                f.post("/api/memory-plan", &json!({"plan": "off"})).0,
+                200,
+                "leaving the mode is always allowed"
+            );
+            return;
+        }
         assert_eq!((code, &json(&body)["plan"]), (200, &json!("front")));
         let m = status()["memory_plan"].clone();
         assert_eq!(m["asked"], "front");
@@ -5886,6 +5903,7 @@ mod tests {
     /// `--adaptive` follows the other apps under the behind plan alone: another plan asked for stays, though
     /// the follower looks twice a second, and the behind plan has it follow again.
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "no memory plan runs off a Mac")]
     fn a_plan_asked_for_is_left_alone() {
         use crate::adaptive::Host;
         let (larch, tokenizer) = tiny_model(larch_model::Arch::Llama);

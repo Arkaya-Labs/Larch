@@ -930,7 +930,14 @@ mod tests {
         assert!(!left.exists());
         assert!(held.exists() && new.exists() && other.exists());
         drop(lock);
-        remove_left(&dir);
+        // A program that another test starts right now shares the lock until it runs.
+        for _ in 0..100 {
+            remove_left(&dir);
+            if !held.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         assert!(!held.exists());
         fs::remove_dir_all(&dir).unwrap();
     }

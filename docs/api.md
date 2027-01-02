@@ -242,7 +242,8 @@ stays 200 with the status `switching`. A newer call replaces one still waiting, 
 `plan` that runs and the one `asked` for, which differ where the model did not fit it. The first plan
 holds an automatic context to 32,768 tokens; chats under way that are longer keep what they need.
 On a Mac with 16 GB of memory or less `"front"` runs as `"behind"`, and both fields say so: a large model
-could leave the other apps too little memory under it. Adaptive mode works on a Mac only for now.
+could leave the other apps too little memory under it. Adaptive mode works on a Mac only for now: on Windows and
+Linux `"front"` and `"behind"` get a 400.
 
 `larch serve --adaptive` (and `larch launch <agent> --adaptive`) does this by itself, as the app does: it starts under
 `behind`, gives memory back when the other apps want more, and takes some again when they leave it, but not on

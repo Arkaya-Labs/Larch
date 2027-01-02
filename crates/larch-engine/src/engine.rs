@@ -1018,6 +1018,8 @@ pub(crate) struct Engine {
     /// When a request last ran or waited, the last pin dropped, a pin step ran or a documents
     /// reload ended.
     idle_since: Instant,
+    /// What the last step took ([`pin_wait`]).
+    last_step: Duration,
     /// What the documents plan reads from the model's file, read on the first
     /// [`Engine::doc_fit`] of a load.
     doc_terms: Option<crate::DocTerms>,
@@ -1177,9 +1179,15 @@ impl KvStages {
 /// answered an engine step, a document's checkpoint waited for some 45 steps of the prompt it is of: a minute
 /// for m13 reading 2,048 tokens a step with half of its experts on the SSD, in which its reader took the read
 /// for a slow one and gave it up (24 GB M5, 24 Dec 2026). So the engine waits this long for the next message,
-/// and goes on with its step after [`PIN_STEPS`]. Longer in tests, whose sender may be held up by the others.
+/// and goes on with its step after [`pin_wait`]. Longer in tests, whose sender may be held up by the others.
 const PIN_STEP_WAIT: Duration = Duration::from_millis(if cfg!(test) { 1000 } else { 20 });
 const PIN_STEPS: Duration = Duration::from_millis(if cfg!(test) { 5000 } else { 100 });
+
+/// How long a pin file's messages may hold up a step after one that took `last`: a small part of it, so a chat
+/// beside a document's save keeps its pace. Waits of a fixed length left one 17 of its 379 tokens a second.
+fn pin_wait(last: Duration) -> Duration {
+    (last / 20).min(PIN_STEPS)
+}
 
 /// Link buffers [`KvStages`] keeps free between spills.
 // ponytail: two of any size, as large as the spills they served.
@@ -3984,6 +3992,7 @@ impl Engine {
             restore_after: None,
             restoring: false,
             idle_since: Instant::now(),
+            last_step: Duration::ZERO,
             imports: HashMap::new(),
             torn: VecDeque::new(),
             doc_terms: None,
@@ -4253,7 +4262,7 @@ impl Engine {
                 break;
             };
             if matches!(m, crate::Msg::PinOp(..)) {
-                pins.get_or_insert_with(|| Instant::now() + PIN_STEPS);
+                pins.get_or_insert_with(|| Instant::now() + pin_wait(self.last_step));
             }
             if !self.handle(m)? {
                 return Ok(false);
@@ -4298,7 +4307,9 @@ impl Engine {
             self.sh.watch.idle();
             self.rebuild()
         } else {
+            let began = Instant::now();
             self.step()?;
+            self.last_step = began.elapsed();
             // Nothing to run: one tile of a prepared image, so a request that arrives meanwhile
             // waits for one tile at most.
             if self.sched.is_idle() && !self.prepare.is_empty() && !self.failed() {
@@ -16490,6 +16501,8 @@ mod tests {
             let (mut e, h, _) = on_documents_plan(Arch::Llama);
             let _busy = h.submit(Request::new(vec![1, 2, 3], 200)).unwrap();
             assert!(e.turn().unwrap() && !e.sched.is_idle());
+            // A long prompt's step, which the wait is small beside.
+            e.last_step = Duration::from_secs(100);
             let tx = h.tx.clone();
             let (told, step) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
@@ -16507,6 +16520,34 @@ mod tests {
             assert_eq!(step.recv(), Ok(0));
             assert!(e.turn().unwrap());
             assert_eq!(step.recv_timeout(Duration::from_secs(9)), Ok(5));
+            remove_documents_files(&e);
+        }
+
+        /// A chat whose steps are short goes on between a pin file's steps: the engine does not wait for a
+        /// writer that is slower than they are.
+        #[test]
+        fn a_chat_keeps_its_pace_beside_a_pin_files_steps() {
+            let (mut e, h, _) = on_documents_plan(Arch::Llama);
+            let _chat = h.submit(Request::new(vec![1, 2, 3], 500)).unwrap();
+            assert!(e.turn().unwrap() && !e.sched.is_idle());
+            let tx = h.tx.clone();
+            let writer = std::thread::spawn(move || {
+                for _ in 0..10 {
+                    let (reply, rx) = std::sync::mpsc::sync_channel(1);
+                    tx.send(crate::Msg::PinOp(crate::PinOp::Info, reply))
+                        .unwrap();
+                    assert!(rx.recv().unwrap().is_ok());
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+            });
+            let mut turns = 0;
+            while !writer.is_finished() {
+                assert!(e.turn().unwrap());
+                turns += 1;
+            }
+            writer.join().unwrap();
+            // One a message at least, but for a few that a busy machine's slow step lets in.
+            assert!(turns >= 7, "{turns} turns");
             remove_documents_files(&e);
         }
 

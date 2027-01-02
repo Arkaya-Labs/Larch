@@ -163,6 +163,9 @@ Off, Larch keeps all the memory it can use: a large model answers faster, and yo
 down badly. Name the apps you use for calls there, as the Finder shows them (`zoom.us`, `Microsoft Teams`),
 and Larch does not grow by itself while one of them is open. It does not on battery either.
 
+While a reply or a task runs on mains power, adaptive mode keeps the Mac from going to sleep by itself. The
+screen still turns off, and closing the lid still puts the Mac to sleep.
+
 `larch serve` and `larch launch` do the same with `--adaptive` (see [API](api.md)). Adaptive mode works on a
 Mac only for now: on Windows and Linux Larch does not read yet what the other apps hold.
 

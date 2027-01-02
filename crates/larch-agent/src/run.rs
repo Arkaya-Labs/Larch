@@ -3354,27 +3354,14 @@ impl Drop for Turn<'_> {
                 .and_then(|()| self.record(Terminal::Cancelled, None, 0));
             self.agent.notices.extend(stopped.err());
         }
-        // Dropped while the chat's older messages are summarized, or before the first step was
-        // sent: the message waits for a step that never comes.
+        // Dropped before the first step was sent: the message waits for a step that never comes. (One
+        // that waits for a summary is kept above.)
         let held = match (&state, self.agent.run.phase) {
-            (State::Step(_) | State::Send(_), Phase::Summary) => {
-                Some(std::mem::take(&mut self.agent.run.user))
-            }
             (State::Send(Next::Turn(text)), Phase::Chat) => Some(text.clone()),
             _ => None,
         };
         if let Some(user) = held {
-            let before = match state {
-                State::Step(step) => {
-                    let Step {
-                        mut stream, before, ..
-                    } = *step;
-                    stream.cancel();
-                    before
-                }
-                _ => self.agent.session.history(),
-            };
-            self.agent.run.phase = Phase::Chat;
+            let before = self.agent.session.history();
             let kept = self.keep_unanswered(before, user);
             self.agent.notices.extend(kept.err());
         } else if let State::Step(step) = state {

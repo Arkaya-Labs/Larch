@@ -491,10 +491,12 @@ fn macos_memory() -> Option<SystemMemory> {
     let mut count =
         (std::mem::size_of::<VmStatistics64>() / std::mem::size_of::<c_int>()) as c_uint;
     let (mut page, mut total, mut len) = (0usize, 0u64, std::mem::size_of::<u64>());
-    // SAFETY: mach_host_self returns this task's host port; `v` is `count` integers long and
-    // host_statistics64 writes at most that many; host_page_size writes one usize.
-    let host = unsafe { mach_host_self() };
-    // SAFETY: as above.
+    // Asked for once: each call gives this process one more reference to the port.
+    static HOST: std::sync::OnceLock<c_uint> = std::sync::OnceLock::new();
+    // SAFETY: mach_host_self takes nothing and returns this task's host port, which stays valid.
+    let host = *HOST.get_or_init(|| unsafe { mach_host_self() });
+    // SAFETY: `host` is the host port; `v` is `count` integers long and host_statistics64 writes at most that
+    // many; host_page_size writes one usize.
     let stats = unsafe { host_statistics64(host, HOST_VM_INFO64, (&raw mut v).cast(), &mut count) };
     // SAFETY: as above.
     let paged = unsafe { host_page_size(host, &mut page) };

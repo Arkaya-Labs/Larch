@@ -965,6 +965,10 @@ impl EngineOptions {
             context_floor: None,
             kv_pool_fraction: 0.85,
             adaptive: match std::env::var("LARCH_ADAPTIVE").as_deref() {
+                Ok("behind" | "front") if cfg!(not(target_os = "macos")) => {
+                    eprintln!("larch: LARCH_ADAPTIVE is ignored: {MAC_ONLY}");
+                    None
+                }
                 Ok("behind") => Some(MemoryPlan::Behind),
                 Ok("front") => Some(MemoryPlan::Front),
                 _ => None,
@@ -1615,6 +1619,9 @@ const MOE_PREFILL_CHUNK: f64 = 2048.0;
 /// took 44.3 s at 128, as without adaptive mode, and 61.6 at 64 (22 Dec). An MoE keeps its chunk: with the store a
 /// 64-token chunk read the cold experts 32 times as often, and m13's 7,411-token prompt took 70 s.
 pub(crate) const BEHIND_DENSE_CHUNK: usize = 128;
+
+/// Why a memory plan is refused on Windows and Linux, where nothing reads what the other apps hold.
+pub const MAC_ONLY: &str = "adaptive mode works on a Mac only for now";
 
 /// Adaptive mode's plans ([`EngineOptions::adaptive`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2730,8 +2737,10 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                     }
                     on.is_ok()
                 };
-                // Where the store steps on the host, a read-ahead lost more than it saved.
-                let store_ahead = store_ahead.unwrap_or(checked);
+                // Where the store steps on the host, a read-ahead lost more than it saved. Only under a budget,
+                // whose small share misses most, unless asked for.
+                let budgeted = before.budget.is_some();
+                let store_ahead = store_ahead.unwrap_or(checked && budgeted);
                 loaded.set_store_ahead(store_ahead);
                 // The store counts its own picks into the profile beside the model, so the next
                 // load keeps the experts this one picked most (the expert cache records only host
@@ -2741,7 +2750,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                     eprintln!("larch_expert_store_profile,{e:?}");
                 }
                 // Under a budget, whose small share misses most; it weighs picks by the profile set above.
-                loaded.set_store_guess(store_guess && checked && before.budget.is_some());
+                loaded.set_store_guess(store_guess && checked && budgeted);
                 // On the device: the weights less the split layers' experts, and the store buffer.
                 placed(
                     split.saturating_sub(loaded.store_bytes()),
