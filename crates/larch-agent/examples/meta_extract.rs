@@ -517,6 +517,7 @@ fn bears_on(problem: &Problem, field: &str) -> bool {
         },
         Problem::FromChart { field: f, .. }
         | Problem::FromPicture { field: f, .. }
+        | Problem::OtherArm { field: f }
         | Problem::OtherMeasure { field: f, .. } => from.contains(f),
         Problem::SpreadNamed { .. }
         | Problem::SdRatio

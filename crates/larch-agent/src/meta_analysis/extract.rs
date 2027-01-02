@@ -415,7 +415,7 @@ pub enum Receipt {
     /// It passes, flagged soft (`check_row`), so a person checks it.
     CannotCheck,
     /// The quote is on the page and prints the number, but after the other sign: "<0.05" quoted
-    /// from "p > 0.05". For a threshold the sign is the result.
+    /// from "p > 0.05", for a threshold whose sign is the result, or "0.38" quoted from "–0.38".
     OtherSign,
 }
 
@@ -431,9 +431,8 @@ impl Receipt {
 
 /// Numbers as a page prints them: an optional minus sign (a hyphen, the Unicode minus or an en
 /// dash, as `Printed::parse` reads them), digits with optional thousands commas, and an optional
-/// decimal part (".05" counts). An en dash between two numbers is a range ("0.60–0.94"); its
-/// second number then reads as negative, and `printed_in` matches a positive value to it, as it
-/// does a hyphen's.
+/// decimal part (".05" counts). A dash right after a digit is a range's ("0.60–0.94", "3-5"),
+/// which `numbers_in` reads as no sign.
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"[-\u{2212}\u{2013}]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|[-\u{2212}\u{2013}]?\.\d+",
@@ -441,11 +440,19 @@ static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
     .expect("a valid pattern")
 });
 
-/// The numbers in `text`, as printed.
+/// The numbers in `text`, as printed, each with its sign: the second number of a range ("3–5")
+/// is 5, not -5, as a dash right after a digit is no minus sign.
 pub(crate) fn numbers_in(text: &str) -> Vec<Printed> {
-    NUMBER
-        .find_iter(text)
-        .filter_map(|m| Printed::parse(m.as_str()))
+    (NUMBER.find_iter(text))
+        .filter_map(|m| {
+            let n = m.as_str();
+            let range = n.starts_with(['-', '\u{2212}', '\u{2013}'])
+                && (text[..m.start()].chars().next_back()).is_some_and(|c| c.is_ascii_digit());
+            Printed::parse(match range {
+                true => &n[n.chars().next()?.len_utf8()..],
+                false => n,
+            })
+        })
         .collect()
 }
 
@@ -492,10 +499,10 @@ pub fn printed_value(s: &str) -> Option<Printed> {
 /// number up to twenty spelled out. A minus sign in the text that the value does not have is a
 /// hyphen ("ha-1") as often as a sign, so the value without one matches either.
 pub(crate) fn printed_in(value: Printed, text: &str) -> bool {
-    let digits = numbers_in(text).iter().any(|n| {
-        n.decimals == value.decimals
-            && (n.value == value.value || (value.value >= 0.0 && n.value == -value.value))
-    });
+    // With its sign: "0.38" is not printed in "–0.38", and "-5" is not in the range "3–5" (PR
+    // 118 review, finding 9).
+    let digits =
+        (numbers_in(text).iter()).any(|n| n.decimals == value.decimals && n.value == value.value);
     let spelled = value.decimals == 0
         && (1.0..=20.0).contains(&value.value)
         && text
@@ -679,10 +686,15 @@ pub fn receipt(c: &Cited, doc: &Doc, cannot_check: &[bool]) -> Receipt {
         .next())
     .and_then(direction);
     if !quote.is_empty() && page.contains(&quote) {
+        let flipped = Printed {
+            value: -value.value,
+            ..value
+        };
         return match printed_in(value, &quote) {
             true if wants.is_some_and(|w| other_sign(value, w, &quote)) => Receipt::OtherSign,
             true => Receipt::Holds,
             false if minus_as_two(value, &quote) => Receipt::CannotCheck,
+            false if printed_in(flipped, &quote) => Receipt::OtherSign,
             false => Receipt::NotInQuote,
         };
     }
@@ -930,6 +942,13 @@ pub enum Problem {
         /// The levels the page prints, in percent.
         found: Vec<String>,
     },
+    /// Soft: the quote of one arm's mean or spread names the other arm and not its own, as
+    /// "Control 4.87 \u{b1} 0.28" for the treatment's mean does: arms swapped this way turned
+    /// +11.3% into -10.1% and passed every receipt (PR 118 review, finding 9).
+    OtherArm {
+        /// The field.
+        field: &'static str,
+    },
     /// Soft: the value is quoted from a table that also gives another measure of its outcome for
     /// its arm (`measures::other_measures`): a change beside a score, or another analysis
     /// population, so a person checks which one the question wants.
@@ -988,6 +1007,7 @@ impl Problem {
                 | Problem::FromPicture { .. }
                 | Problem::CiUnnamed { .. }
                 | Problem::CiLevel { .. }
+                | Problem::OtherArm { .. }
                 | Problem::OtherMeasure { .. }
                 | Problem::OutsideRules { .. }
                 | Problem::Unsure { .. }
@@ -1061,6 +1081,38 @@ pub fn check_row(row: &Row, doc: &Doc, cannot_check: &[bool]) -> Vec<Problem> {
                 page: c.page,
                 receipt: r,
             }),
+        }
+    }
+    for (field, c, own, other) in [
+        (
+            "treatment_mean",
+            &row.treatment_mean,
+            &row.treatment,
+            &row.control,
+        ),
+        (
+            "treatment_spread",
+            &row.treatment_spread,
+            &row.treatment,
+            &row.control,
+        ),
+        (
+            "control_mean",
+            &row.control_mean,
+            &row.control,
+            &row.treatment,
+        ),
+        (
+            "control_spread",
+            &row.control_spread,
+            &row.control,
+            &row.treatment,
+        ),
+    ] {
+        if c.as_ref()
+            .is_some_and(|c| names_other_arm(&c.quote, own, other))
+        {
+            loose.push(Problem::OtherArm { field });
         }
     }
     for (field, c) in [
@@ -1268,6 +1320,7 @@ fn line(problem: &Problem) -> Option<String> {
         | Problem::FromPicture { .. }
         | Problem::CiUnnamed { .. }
         | Problem::CiLevel { .. }
+        | Problem::OtherArm { .. }
         | Problem::OtherMeasure { .. }
         | Problem::OutsideRules { .. }
         | Problem::Unsure { .. }
@@ -1351,6 +1404,21 @@ fn label_numbers(text: &str) -> BTreeSet<String> {
     (tokens(text).into_iter())
         .filter(|t| t.starts_with(|c: char| c.is_ascii_digit()))
         .collect()
+}
+
+/// Whether `quote` names the arm labelled `other` and not the one labelled `own`, by the words
+/// each label has that the other has not: "Control 4.87" for "Kelpak" against "Control". A quote
+/// with neither arm's words, as a table cell's numbers alone, or with both, names no other arm.
+fn names_other_arm(quote: &str, own: &str, other: &str) -> bool {
+    let words = |t: &str| -> BTreeSet<String> {
+        (tokens(t).into_iter())
+            .filter(|w| w.starts_with(|c: char| c.is_ascii_alphabetic()))
+            .collect()
+    };
+    let (quote, own, other) = (words(quote), words(own), words(other));
+    let names =
+        |a: &BTreeSet<String>, b: &BTreeSet<String>| a.difference(b).any(|w| quote.contains(w));
+    names(&other, &own) && !names(&own, &other)
 }
 
 /// Whether two labels name different things by their numbers: both have numbers and share none,
@@ -1576,6 +1644,7 @@ fn key(problem: &Problem) -> (&'static str, Option<&'static str>) {
         Problem::FromPicture { field, .. } => ("from_picture", Some(*field)),
         Problem::CiUnnamed { .. } => ("ci_unnamed", None),
         Problem::CiLevel { .. } => ("ci_level", None),
+        Problem::OtherArm { field } => ("other_arm", Some(*field)),
         Problem::OtherMeasure { field, .. } => ("other_measure", Some(*field)),
         Problem::Rule { rule, .. } => ("rule", Some(*rule)),
         Problem::OutsideRules { .. } => ("outside_rules", None),
@@ -1682,6 +1751,10 @@ pub fn soft_note(problem: &Problem) -> Option<String> {
             "The intervals are taken as 95%, but page {page} prints {}% intervals: check which.",
             found.join("%, ")
         )),
+        Problem::OtherArm { field } => Some(format!(
+            "{field}: its quote names the other arm and not this one: check that the arms are \
+             not swapped."
+        )),
         Problem::OtherMeasure { field, other } => Some(format!(
             "{field}: the table also gives {other} for this arm: check which the question wants."
         )),
@@ -1750,6 +1823,7 @@ pub fn flag(problem: &Problem) -> String {
         | Problem::FromPicture { .. }
         | Problem::CiUnnamed { .. }
         | Problem::CiLevel { .. }
+        | Problem::OtherArm { .. }
         | Problem::OtherMeasure { .. }
         | Problem::OutsideRules { .. }
         | Problem::Unsure { .. }
@@ -2048,6 +2122,71 @@ mod tests {
         );
         // A row from before the keys were asked for reads as each arm's mean at no named time.
         assert!(readings_differ(&row(), &at("harvest", Measure::Mean)).is_empty());
+    }
+
+    /// Code checks a value's sign, and which arm its quote names (PR 118 review, finding 9):
+    /// "0.38" passed on "–0.38", "-5" passed on the range "3–5", and the treatment's mean quoted
+    /// as "Control 4.87 ± 0.28" passed with no flag.
+    #[test]
+    fn a_lost_sign_and_a_swapped_arm_are_flagged() {
+        let text = "Subsidence (mm) was \u{2013}0.38 (0.37) at week 12; range 3\u{2013}5 mm.\n";
+        let d = Doc {
+            index: 0,
+            name: "hip.pdf".into(),
+            sha256: String::new(),
+            rep: Rep::Pdf,
+            pages: vec![Page {
+                start: 0,
+                end: text.len(),
+                label: None,
+            }],
+            text: text.into(),
+        };
+        let r = |v: &str, q: &str| receipt(&c(v, 1, q).unwrap(), &d, &[]);
+        assert_eq!(r("-0.38", "was \u{2013}0.38 (0.37)"), Receipt::Holds);
+        assert_eq!(r("\u{2212}0.38", "was \u{2013}0.38 (0.37)"), Receipt::Holds);
+        assert_eq!(r("0.38", "was \u{2013}0.38 (0.37)"), Receipt::OtherSign);
+        assert!(!Receipt::OtherSign.passes());
+        assert_eq!(r("5", "range 3\u{2013}5 mm"), Receipt::Holds);
+        assert_eq!(r("-5", "range 3\u{2013}5 mm"), Receipt::OtherSign);
+        assert_eq!(r("0.37", "was \u{2013}0.38 (0.37)"), Receipt::Holds);
+        // The treatment's values quoted from the control's line: soft, for a person to check.
+        let swapped = Row {
+            treatment_mean: c("4.87", 2, "Control 4.87 \u{b1} 0.28 b"),
+            treatment_spread: c("0.28", 2, "Control 4.87 \u{b1} 0.28 b"),
+            control_mean: c("5.42", 2, "Kelpak 5.42 \u{b1} 0.31 a"),
+            control_spread: c("0.31", 2, "Kelpak 5.42 \u{b1} 0.31 a"),
+            ..row()
+        };
+        let other: Vec<Problem> = (check_row(&swapped, &doc(), &[]).into_iter())
+            .filter(|p| matches!(p, Problem::OtherArm { .. }))
+            .collect();
+        let field = |f| Problem::OtherArm { field: f };
+        assert_eq!(
+            other,
+            [
+                field("treatment_mean"),
+                field("treatment_spread"),
+                field("control_mean"),
+                field("control_spread")
+            ]
+        );
+        assert!(other.iter().all(|p| !p.sure()));
+        assert!(flag(&other[0]).contains("swapped"), "{}", flag(&other[0]));
+        let right = check_row(&row(), &doc(), &[]);
+        assert!(!right.iter().any(|p| matches!(p, Problem::OtherArm { .. })));
+        // A quote with both arms' words, or with neither, names no other arm.
+        assert!(!names_other_arm(
+            "Kelpak 5.42 vs control 4.87",
+            "Kelpak",
+            "Control"
+        ));
+        assert!(!names_other_arm("5.42 \u{b1} 0.31 a", "Kelpak", "Control"));
+        assert!(names_other_arm(
+            "untreated 4.87",
+            "Kelpak 2 L/ha",
+            "untreated control"
+        ));
     }
 
     /// Two readings of one comparison that name another dose, week or unit are flagged, even

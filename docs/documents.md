@@ -114,6 +114,11 @@ one. A value that is not on its page or not in its quote goes back to the model 
 failed. Larch reads each paper two times, first with thinking off and then with thinking on, and
 it flags each value where the two readings differ. What still fails is flagged, never changed.
 
+The checks show that each value is printed, with its sign, on its page and in its quote. They do
+not show that it is the right number for the row. A value whose quote names the other arm is
+flagged, but a value from the wrong cell of the right table, or from the wrong row when the quote
+names neither arm, can pass every check.
+
 Larch reads the papers in the folder itself. It does not read the files in its subfolders, hidden
 files, or a link that leads out of the folder.
 
