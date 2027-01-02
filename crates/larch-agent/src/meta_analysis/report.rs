@@ -8,9 +8,9 @@ use super::{
     Invalid, Printed,
     convert::{Reported, pooled_cv},
     effect::{Arms, Effect, log_response_ratio},
-    extract::{Cited, Measure, Problem, Row, flag, label},
+    extract::{Cited, Measure, Problem, Row, cited, flag, label},
     pool::{Clustered, Pooled, Tau2, Test, clustered, random_effects},
-    run::{Extracted, converted, receipts},
+    run::{Extracted, converted},
 };
 
 /// A row that goes into an outcome's pool: the paper it comes from, its place in that paper's
@@ -241,12 +241,40 @@ fn pages(row: &Row) -> String {
     pages.join(", ")
 }
 
-/// A table cell: one line, with the table's own bars escaped.
+/// A table cell: one line, with the table's own bars escaped, and the brackets and angle
+/// brackets a link, an image or HTML starts with, so a paper's text shows as text and does
+/// nothing.
 fn cell(text: &str) -> String {
-    text.split_whitespace()
+    let mut out = String::new();
+    for c in text
+        .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .replace('|', "\\|")
+        .chars()
+    {
+        if matches!(c, '|' | '[' | ']' | '<' | '>' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `text` as inline code on one line: its whitespace as single spaces, between runs of
+/// backticks longer than any it holds (CommonMark 0.31, 6.1 Code spans), so a quote's links,
+/// images and line breaks show as the paper's words and do not act (PR 118 review, finding 14).
+fn code(text: &str) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return "(none)".into();
+    }
+    let longest = (text.split(|c| c != '`')).map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest + 1);
+    let pad = match text.starts_with('`') || text.ends_with('`') {
+        true => " ",
+        false => "",
+    };
+    format!("{fence}{pad}{text}{pad}{fence}")
 }
 
 /// What a reader must know before using an outcome's pool: the rows left out of it for a sure
@@ -692,9 +720,13 @@ pub fn markdown(question: &str, papers: &[Extracted]) -> String {
             out.push_str("Values to check:\n\n");
             for (i, r, problems) in checks {
                 let flags: Vec<String> = problems.iter().map(flag).collect();
-                let _ = writeln!(out, "- {}: {}", label(i, r), flags.join("; "));
-                for receipt in receipts(r).split("; ").filter(|s| !s.is_empty()) {
-                    let _ = writeln!(out, "    - {receipt}");
+                let _ = writeln!(out, "- {}: {}", cell(&label(i, r)), flags.join("; "));
+                // One line per value, from the values: a quote that held "; " was split in two.
+                for (field, c) in cited(r) {
+                    if let Some(c) = c {
+                        let (value, quote) = (code(&c.value), code(&c.quote));
+                        let _ = writeln!(out, "    - {field} {value}, page {}: {quote}", c.page);
+                    }
                 }
             }
             out.push('\n');
@@ -796,15 +828,49 @@ mod tests {
         assert!(md.contains("| 1 | Kelpak \\| foliar | Untreated | grain yield | Ames, 2021 | 5.42 ± 0.31 (n 4) | 4.87 ± 0.28 (n 4) | 7 |  | yes |"), "{md}");
         assert!(md.contains("| 2 | Kelpak \\| foliar | Untreated | grain yield | Ames, 2021 | 5.42 ± 0.31 (n 4) | 4.87 ± 0.28 (n 4) | 7 | maybe | yes |"), "{md}");
         assert!(md.contains("| no: the paper prints no spread |"), "{md}");
-        // The flagged row gives each value's page and quote.
+        // The flagged row gives each value's page and quote, the quote as code.
         assert!(
-            md.contains("- Row 2 (Kelpak | foliar vs Untreated, Ames, 2021): "),
+            md.contains("- Row 2 (Kelpak \\| foliar vs Untreated, Ames, 2021): "),
             "{md}"
         );
         assert!(
-            md.contains("    - treatment_mean 5.42, page 7: \"Kelpak 5.42 ± 0.31 a\""),
+            md.contains("    - treatment_mean `5.42`, page 7: `Kelpak 5.42 ± 0.31 a`"),
             "{md}"
         );
+    }
+
+    /// A paper's text in the report shows as text (PR 118 review, finding 14): an image link or
+    /// a line break in a quote stayed live, and a quote with "; " was split into two bullets.
+    #[test]
+    fn a_quote_shows_as_the_papers_words_on_one_line() {
+        assert_eq!(
+            code("Kelpak 5.42\n\u{b1} 0.31"),
+            "`Kelpak 5.42 \u{b1} 0.31`"
+        );
+        assert_eq!(code("a `b` c"), "``a `b` c``");
+        assert_eq!(code("`x`"), "`` `x` ``");
+        assert_eq!(code(" "), "(none)");
+        assert_eq!(
+            cell("![x](http://a.b/c.png) <img>"),
+            "!\\[x\\](http://a.b/c.png) \\<img\\>"
+        );
+        let mut r = row("5.42", "4.87");
+        r.treatment = "![t](http://a.b/t.png)".into();
+        let q = "Kelpak 5.42; Control 4.87\n![p](http://a.b/p.png)";
+        r.treatment_mean.as_mut().unwrap().quote = q.into();
+        let md = markdown("q", &[paper(vec![r], vec![vec![Problem::OneReading]])]);
+        let list = md.split("Values to check:").nth(1).unwrap();
+        assert!(
+            list.contains("- Row 1 (!\\[t\\](http://a.b/t.png) vs "),
+            "{list}"
+        );
+        assert!(
+            list.contains(
+                "    - treatment_mean `5.42`, page 7: `Kelpak 5.42; Control 4.87 ![p](http://a.b/p.png)`\n"
+            ),
+            "{list}"
+        );
+        assert!(!list.contains("    - Control 4.87"), "{list}");
     }
 
     /// A row whose two arms both print a spread of 0 (germination 100 ± 0.0 in both arms) has a
