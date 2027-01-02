@@ -485,10 +485,10 @@ impl Paper {
         if pictures.is_some() && read.rep == Rep::Pdf {
             read.text = with_picture_parts(file, &read.sha256, &read.text, data_dir, stop);
         }
-        // With `LARCH_META_SCANS=paddle`, PaddleOCR-VL reads the pages OCR read (`paddle_text`); a
+        // When PaddleOCR-VL is installed (`scans_paddle`), it reads the pages OCR read (`paddle_text`); a
         // reader that fails leaves this machine's OCR, with why.
         let mut scans_note = None;
-        if scans_paddle() && read.rep == Rep::Pdf {
+        if scans_paddle(data_dir) && read.rep == Rep::Pdf {
             match paddle_text(file, &read.sha256, &read.text, data_dir, stop) {
                 Ok(text) => read.text = text,
                 Err(e) => {
@@ -623,14 +623,14 @@ fn docling_text(
     Ok(pages.join("\u{c}"))
 }
 
-/// Whether PaddleOCR-VL reads the pages OCR reads (`paddle_text`): `LARCH_META_SCANS=paddle`. Off by
-/// default. On 4 scanned and picture-table crop practice pages it kept a key mean with its other
-/// arm 182 times of 226 against 58 for OCR lines, and found 223 key means against 212 (cloud,
-/// tesseract in place of Vision, no model, 1 Jan 2027). Revisit (make it the default, or drop it)
-/// once a Mac smoke test on practice scans says whether the model gets more values right, and how
-/// long a page takes there.
-pub fn scans_paddle() -> bool {
-    std::env::var("LARCH_META_SCANS").is_ok_and(|v| v == "paddle")
+/// Whether PaddleOCR-VL reads the pages OCR reads (`paddle_text`): on whenever it is installed
+/// (`paddle::program`), unless `LARCH_META_SCANS=0`, because the app opened from Finder gets no
+/// environment. On 4 scanned and picture-table crop practice papers the 35B got 401 of 455 key
+/// values right with it against 247 with this machine's OCR, with no wrong value unflagged either
+/// way (M5, 1 Jan 2027).
+pub fn scans_paddle(data_dir: &Path) -> bool {
+    std::env::var_os("LARCH_META_SCANS").is_none_or(|v| v != "0")
+        && paddle::program(data_dir).is_some()
 }
 
 /// `text`, a PDF's with a form feed between pages, with each page that OCR read (it holds
@@ -1992,6 +1992,29 @@ mod tests {
 
     use super::*;
     use crate::folio::Rep;
+
+    /// The scan reader needs no switch: the app opened from Finder gets no environment, so it is on
+    /// once installed in the data folder and off (today's OCR) when it is not.
+    #[cfg(unix)]
+    #[test]
+    fn the_scan_reader_is_on_when_installed() {
+        if std::env::var_os("LARCH_PADDLE").is_some()
+            || std::env::var_os("LARCH_META_SCANS").is_some()
+        {
+            return;
+        }
+        let data = tempfile::tempdir().expect("a temp dir");
+        assert!(!scans_paddle(data.path()));
+        let dir = data.path().join("paddleocr");
+        std::fs::create_dir_all(dir.join("venv/bin")).unwrap();
+        std::fs::write(dir.join("venv/bin/python"), "").unwrap();
+        assert!(
+            !scans_paddle(data.path()),
+            "a Python with no script is not installed"
+        );
+        std::fs::write(dir.join("paddle-pages.py"), "").unwrap();
+        assert!(scans_paddle(data.path()));
+    }
 
     /// An installed chart reader whose Python fails costs a paper its chart lines, never the
     /// paper: before, `Paper::read` returned the error and the run skipped every PDF.

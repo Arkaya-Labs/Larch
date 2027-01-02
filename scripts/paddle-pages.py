@@ -81,22 +81,79 @@ def page_text(md):
     return re.sub(r"\n{3,}", "\n\n", text).strip(), tables
 
 
+def start_server():
+    """Start the llama-server installed beside this script on the GGUF beside it, if both are
+    there: (its /v1 URL, the process), else (None, None). It listens on a free local port and is
+    stopped when the pages are read, so it holds memory only while this script runs."""
+    import socket, subprocess, time, urllib.request
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    binary = os.path.join(here, "llama-server")
+    model = os.path.join(here, "gguf", "PaddleOCR-VL-1.8-GGUF.gguf")
+    mmproj = os.path.join(here, "gguf", "PaddleOCR-VL-1.8-GGUF-mmproj.gguf")
+    if not all(os.path.isfile(f) for f in (binary, model, mmproj)):
+        return None, None
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    proc = subprocess.Popen(
+        [binary, "-m", model, "--mmproj", mmproj, "-c", "16384", "--parallel", "1",
+         "--host", "127.0.0.1", "--port", str(port)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    for _ in range(600):
+        if proc.poll() is not None:
+            raise SystemExit(f"llama-server exited with {proc.returncode} before it was ready")
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
+                if r.status == 200:
+                    return f"http://127.0.0.1:{port}/v1", proc
+        except OSError:
+            pass
+        time.sleep(0.5)
+    proc.terminate()
+    raise SystemExit("llama-server was not ready after 5 minutes")
+
+
 def main():
     pdf, out, pages = sys.argv[1], sys.argv[2], [int(p) for p in sys.argv[3:]]
     import paddleocr, pypdfium2
     from paddleocr import PaddleOCRVL
 
-    pipe = PaddleOCRVL(pipeline_version=PIPELINE, device="cpu")
-    doc = pypdfium2.PdfDocument(pdf)
-    found = {}
-    with tempfile.TemporaryDirectory() as tmp:
-        for p in pages:
-            png = os.path.join(tmp, f"p{p}.png")
-            doc[p].render(scale=2).to_pil().save(png)
-            md = "\n\n".join(r.markdown.get("markdown_texts", "") for r in pipe.predict(png))
-            text, tables = page_text(md)
-            found[str(p)] = {"text": text, "tables": tables}
-    version = f"paddleocr {paddleocr.__version__} PaddleOCR-VL {PIPELINE}"
+    # With LARCH_PADDLE_SERVER (a llama.cpp llama-server serving PaddlePaddle/PaddleOCR-VL-1.8-GGUF,
+    # its OpenAI URL ending /v1), only the layout model runs here and the recognition model runs
+    # there: on Metal, in far less memory than this process's own copy. Without it, a llama-server
+    # and the GGUF installed beside this script are started for this run (`start_server`).
+    server = os.environ.get("LARCH_PADDLE_SERVER")
+    started = None
+    if not server:
+        server, started = start_server()
+    try:
+        if server:
+            pipe = PaddleOCRVL(
+                pipeline_version=PIPELINE,
+                device="cpu",
+                vl_rec_backend="llama-cpp-server",
+                vl_rec_server_url=server,
+                vl_rec_api_model_name="PaddleOCR-VL-1.8-0.9B",
+            )
+        else:
+            pipe = PaddleOCRVL(pipeline_version=PIPELINE, device="cpu")
+        doc = pypdfium2.PdfDocument(pdf)
+        found = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            for p in pages:
+                png = os.path.join(tmp, f"p{p}.png")
+                doc[p].render(scale=2).to_pil().save(png)
+                md = "\n\n".join(r.markdown.get("markdown_texts", "") for r in pipe.predict(png))
+                text, tables = page_text(md)
+                found[str(p)] = {"text": text, "tables": tables}
+    finally:
+        if started:
+            started.terminate()
+            started.wait(timeout=30)
+    version = f"paddleocr {paddleocr.__version__} PaddleOCR-VL {PIPELINE}" + (" gguf" if server else "")
     with open(out, "w") as f:
         json.dump({"version": version, "pages": found}, f)
 

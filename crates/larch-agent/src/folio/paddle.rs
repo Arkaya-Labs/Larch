@@ -1,5 +1,5 @@
 //! PaddleOCR-VL as the reader of pages that need OCR (scans, tables kept as pictures), for
-//! /meta-analysis behind `LARCH_META_SCANS=paddle` (`meta_analysis::run::scans_paddle`).
+//! /meta-analysis whenever it is installed (`meta_analysis::run::scans_paddle`).
 //!
 //! PaddleOCR-VL 1.8 (Apache 2.0 code and weights, 0.9B) reads a page's picture into text in reading
 //! order with each table as a table. On 4 scanned and picture-table crop practice pages it kept a
@@ -22,7 +22,7 @@ use crate::{skills::read_papers::output_until, tool::no_window};
 
 /// What the cache files are named for: the script's pipeline. Change it when the script's output
 /// changes, so old pages are read again.
-const CACHE: &str = "paddle1-vl1.8";
+pub const CACHE: &str = "paddle1-vl1.8";
 
 /// How long one run may take: a page takes minutes on a CPU.
 const LIMIT: Duration = Duration::from_secs(4 * 60 * 60);
