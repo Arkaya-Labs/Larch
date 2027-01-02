@@ -75,16 +75,20 @@ With `tables=true`, Larch reads a PDF page's tables as rows and columns from the
 words: poppler's word boxes when poppler is installed, else Vision OCR of the page on a Mac.
 For much better tables, install [Docling](https://github.com/docling-project/docling) (MIT), a
 small table model that runs on your machine, with `scripts/install-table-readers.sh`. It needs uv
-or Python 3.11 or later; its models take about 670 MB of disk, and its Python packages more. The
-script also installs the tiny models of [Indra OCR](https://huggingface.co/datalab-to/indra-tiny)
-(Apache 2.0, about 1 MB), which read each table a second time so that a value both read the same
-can be trusted more. Larch then reads tables with Docling, keeps what it read in `agent/extract`
-in your data directory, and falls back to its own reader if Docling fails. On a page where
-Docling finds no table, a table with a "Table N" caption that Larch's own reader finds is still
-shown. On 52 open-access crop-science papers, Docling put 64 to 76% of table cells in the right
-row and column, against 25 to 34% for Larch's own reader with poppler. Set `LARCH_DOCLING` to a
-`docling` program, or `LARCH_INDRA` to an `indra-ocr` program, to use one installed elsewhere.
-Larch runs both offline and never downloads their models.
+or Python 3.11 or later; its models take about 670 MB of disk, and its Python packages more:
+1.9 GB in all on a Mac, and about 6 GB on Linux, where about 4 GB are NVIDIA's CUDA libraries that
+PyPI's PyTorch brings and Docling does not use on a CPU. The script pins Docling, Indra and onnxruntime, and each model by
+its commit; the packages they depend on are whatever versions their own ranges allow on the day.
+The script also installs the tiny models of [Indra OCR](https://huggingface.co/datalab-to/indra-tiny)
+(Apache 2.0, about 1 MB), a second table reader that `read` does not use yet. Larch then reads
+tables with Docling, on the pages asked about, keeps what it read in `agent/extract` in your data
+directory, and falls back to its own reader if Docling fails; a file it failed on is not tried
+again until Larch restarts. On a page where Docling finds no table, a table with a "Table N"
+caption that Larch's own reader finds is still shown. On 52 open-access crop-science papers,
+Docling put 63 to 76% of table cells in the right row and column, against 38 to 39% for Larch's
+own reader with poppler. Set `LARCH_DOCLING` to a `docling` program, or `LARCH_INDRA` to an
+`indra-ocr` program, to use one installed elsewhere. Larch runs both offline and never downloads
+their models.
 
 ## Limits
 

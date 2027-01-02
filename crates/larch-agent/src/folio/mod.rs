@@ -1606,9 +1606,24 @@ mod tests {
             let stamp = source::Stamp::of(&fs::metadata(f).unwrap()).unwrap();
             source::cached(&data, &fs::canonicalize(f).unwrap(), stamp)
         };
+        // Readings kept under the bytes' hash: Docling's and Indra's tables, a run a crash left.
+        let kept = data.join("agent/extract");
+        let readings = |sha: &str| {
+            [
+                "docling2-2.60.0.json",
+                "indra1-0.4.json",
+                "docling-run8Xq2.json",
+            ]
+            .map(|r| kept.join(format!("{sha}.{r}")))
+        };
+        for f in readings(&da.sha256).iter().chain(&readings(&db.sha256)) {
+            fs::write(f, "the page's text").unwrap();
+        }
         assert_eq!(forget(&data, &a).unwrap(), 1);
         assert_eq!(forget(&data, &b).unwrap(), 0);
         assert!(extract(&a).is_none() && extract(&b).is_some());
+        assert!(readings(&da.sha256).iter().all(|f| !f.exists()));
+        assert!(readings(&db.sha256).iter().all(|f| f.exists()));
         assert!(!cache.join("a.pin").exists() && !cache.join("a.state").exists());
         assert!(cache.join("b.pin").exists() && cache.join("b.state").exists());
         // The user's files are never touched, and the chat's letters stay.

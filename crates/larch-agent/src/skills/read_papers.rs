@@ -598,13 +598,21 @@ fn pdfkit(_: &Path, _: &AtomicBool) -> Option<String> {
 const SAID_BYTES: usize = 300;
 
 /// `cmd`'s output, at most `MAX_FILE_BYTES`, when it exits with success within `limit`; past
-/// the limit, or once `stop` is set, it is killed and this is an error. One that fails says why in
-/// the first words of its standard error, or the error would hold an exit code alone.
+/// the limit, or once `stop` is set, it is killed with what it started (a wrapper script's
+/// reader), and this is an error. One that fails says why in the first words of its standard
+/// error, or the error would hold an exit code alone. The programs run here read untrusted
+/// files, so they get no `LARCH_API_KEY`.
 pub fn output_until(
     mut cmd: Command,
     limit: Duration,
     stop: &AtomicBool,
 ) -> Result<Vec<u8>, String> {
+    // The key of `larch serve` is no other program's (as `mcp::client` keeps it).
+    cmd.env_remove("LARCH_API_KEY");
+    // A group of its own, so `kill_tree` ends its children too: one left running would hold the
+    // pipes, and this call, open until it ended by itself.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let mut child = (cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -640,7 +648,9 @@ pub fn output_until(
         }
     };
     if ended.is_err() {
-        // Its end of the pipe closes with it, so the reader returns.
+        // Its end of the pipe closes with it, and its children's with theirs, so the reader
+        // returns.
+        crate::tool::kill_tree(child.id());
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -2341,6 +2351,43 @@ fn add(data: &Path, chat: &str, read: &Added, stop: &AtomicBool) -> Result<Doc, 
 
 #[cfg(test)]
 mod tests {
+
+    /// A wrapper script that waits on the reader it started (as `docker run` or a script that
+    /// calls Docling would): Stop ends both at once, where killing the script alone left the
+    /// reader holding the pipe until it ended by itself (#117 review). And no program it runs
+    /// gets the API key of `larch serve`.
+    #[cfg(unix)]
+    #[test]
+    fn stop_ends_what_a_program_started_and_no_program_gets_the_api_key() {
+        use std::{
+            process::Command,
+            sync::atomic::{AtomicBool, Ordering},
+            time::{Duration, Instant},
+        };
+
+        let stop = AtomicBool::new(false);
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30; true"]);
+        let start = Instant::now();
+        let said = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                stop.store(true, Ordering::Relaxed);
+            });
+            super::output_until(cmd, Duration::from_secs(60), &stop)
+        });
+        assert_eq!(said, Err("it was stopped".to_owned()));
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf %s \"${LARCH_API_KEY-none}\""])
+            .env("LARCH_API_KEY", "the key");
+        let said = super::output_until(cmd, Duration::from_secs(60), &AtomicBool::new(false));
+        assert_eq!(said.unwrap(), b"none");
+    }
 
     /// Paragraphs are lines, a table's row is one line with its cells apart, entities read as
     /// their characters, and a field's code and deleted words are left out.

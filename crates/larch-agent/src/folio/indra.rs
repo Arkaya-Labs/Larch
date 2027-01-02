@@ -2,8 +2,8 @@
 //! <https://huggingface.co/datalab-to/indra-tiny>), when they are installed: the second reader
 //! `cells` checks Docling's cells against. Indra reads each page's text layer where it passes its
 //! checks and the page picture elsewhere, and finds the rows and columns with its own models.
-//! On 52 open-access crop papers (28 Dec 2026), it read the same as Docling on 35% of the cells,
-//! against 19% for `table::table`, as often right (98%), and flagged fewer of Docling's right
+//! On 52 open-access crop papers (28 Dec 2026), it read the same as Docling on 32.6% of the cells,
+//! against 19.3% for `table::table`, as often right (98%), and flagged fewer of Docling's right
 //! cells (7.0% against 9.1%).
 //!
 //! Only the tiny models: Indra's default ones (`datalab-to/indra-ocr`) are under a modified
@@ -35,29 +35,25 @@ const LIMIT: Duration = Duration::from_secs(10 * 60);
 const CACHE: u32 = 1;
 
 /// The most places (rows times columns) of one table: more is a broken table, not a paper's.
-const MAX_PLACES: usize = 1 << 20;
+pub(super) const MAX_PLACES: usize = 1 << 20;
 
 /// The indra-ocr program to run: the one `LARCH_INDRA` names, else the one
-/// `scripts/install-table-readers.sh` put in `<data_dir>/indra/venv`; none when that is not a
-/// file.
-pub fn program(data_dir: &Path) -> Option<PathBuf> {
-    let path = match env::var_os("LARCH_INDRA") {
-        Some(p) => PathBuf::from(p),
-        None => {
-            let venv = data_dir.join("indra/venv");
-            match cfg!(windows) {
-                true => venv.join("Scripts/indra-ocr.exe"),
-                false => venv.join("bin/indra-ocr"),
-            }
-        }
+/// `scripts/install-table-readers.sh` put in `<data_dir>/indra/venv`; none when that is not
+/// installed, and an error when `LARCH_INDRA` names no file.
+pub fn program(data_dir: &Path) -> Result<Option<PathBuf>, String> {
+    let venv = data_dir.join("indra/venv");
+    let installed = match cfg!(windows) {
+        true => venv.join("Scripts/indra-ocr.exe"),
+        false => venv.join("bin/indra-ocr"),
     };
-    path.is_file().then_some(path)
+    docling::named("LARCH_INDRA", env::var_os("LARCH_INDRA"), installed)
 }
 
 /// The tables Indra's tiny models find in `pdf`, whose bytes hash to `sha256`, page by page: from
 /// `<data_dir>/agent/extract/` when this version of Indra read the file before, else by running
 /// `program`, then kept there. The models come from `<data_dir>/indra/models` when it is there.
-/// `stop` ends the run.
+/// `stop` ends the run, and a run on another file waits for it (`docling::one_at_a_time`). A read
+/// that failed is not tried again in this process, unless `stop` ended it.
 pub fn tables(
     program: &Path,
     pdf: &Path,
@@ -67,6 +63,19 @@ pub fn tables(
 ) -> Result<Vec<Found>, String> {
     // The hash names the cache file: check it before Indra runs.
     docling::cache_file(data_dir, sha256, "", "")?;
+    docling::once((program, sha256, None), stop, || {
+        run(program, pdf, sha256, data_dir, stop)
+    })
+}
+
+/// `tables` but for its memory of failures.
+fn run(
+    program: &Path,
+    pdf: &Path,
+    sha256: &str,
+    data_dir: &Path,
+    stop: &AtomicBool,
+) -> Result<Vec<Found>, String> {
     let version = docling::version_once(program, &["--version"], "Indra", version, stop)?;
     let (dir, cached) = docling::cache_file(
         data_dir,
@@ -74,7 +83,13 @@ pub fn tables(
         &format!("indra{CACHE}"),
         &format!("{version}-tiny"),
     )?;
-    if let Some(found) = (fs::read(&cached).ok()).and_then(|b| serde_json::from_slice(&b).ok()) {
+    let kept = || serde_json::from_slice(&fs::read(&cached).ok()?).ok();
+    if let Some(found) = kept() {
+        return Ok(found);
+    }
+    let _running = docling::one_at_a_time(stop)?;
+    // Another question about the file may have read it while this one waited.
+    if let Some(found) = kept() {
         return Ok(found);
     }
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -263,7 +278,7 @@ mod tests {
     fn a_missing_program_is_none_and_a_bad_hash_runs_nothing() {
         let dir = tempfile::tempdir().unwrap();
         if env::var_os("LARCH_INDRA").is_none() {
-            assert_eq!(program(dir.path()), None);
+            assert_eq!(program(dir.path()), Ok(None));
         }
         let bad = tables(
             Path::new("/no/indra"),

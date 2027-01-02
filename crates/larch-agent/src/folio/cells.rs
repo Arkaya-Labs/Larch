@@ -5,7 +5,7 @@
 //! person to check.
 //!
 //! On 52 open-access crop papers (28 Dec 2026), Docling's value was right 93.5% of the time.
-//! With Indra second, it was right 98.0% where Indra read the same, on 35% of the answer key's
+//! With Indra second, it was right 97.8% where Indra read the same, on 32.6% of the answer key's
 //! cells; Indra read otherwise on 3.6% of Docling's wrong cells and 7.0% of its right ones. With
 //! Larch's own reader second: 98.1% on 19% of the cells, 2.3% and 9.1%. So `Second::Same` can be
 //! trusted more, but neither reader finds Docling's mistakes: most are a table's rows or columns
@@ -62,7 +62,7 @@ impl fmt::Display for CellId {
     }
 }
 
-/// How Larch's own reader read a cell that Docling read.
+/// How the second reader (`PdfTables::second_reader`) read a cell that Docling read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Second {
     /// The same text, up to spaces, the minus sign, thousands commas and trailing zeros.
@@ -112,7 +112,8 @@ pub struct PdfTables {
     /// The tables in page order.
     pub tables: Vec<PdfTable>,
     /// For each page from 0, the fonts that can turn ± and − into digits there
-    /// (`read_papers::unmapped_fonts`): a value on such a page cannot be checked by its text.
+    /// (`read_papers::unmapped_fonts`): a value on such a page cannot be checked by its text. When
+    /// the fonts could not be read, every page names `UNCHECKED` alone.
     pub fonts: Vec<Vec<String>>,
     /// The reader each of Docling's cells was compared with: `Reader::Indra` when it is
     /// installed and read the file, else `Reader::Larch`.
@@ -125,11 +126,15 @@ pub struct PdfTables {
     pub pages: Vec<String>,
 }
 
+/// What `PdfTables::fonts` names on each page when the PDF's fonts could not be read: any of them
+/// may turn ± and − into digits.
+pub const UNCHECKED: &str = "(fonts not checked)";
+
 /// The tables of `pdf`, whose bytes hash to `sha256`: Docling's when it is installed and reads
 /// them, each cell compared with the second reader's on the same page (`second_reader`), and
 /// Larch's own captioned tables on pages where Docling found none; else Larch's own, with `note`
-/// saying why. A table read once has every cell `Second::Unread`. `stop` ends either reader. An error only when the
-/// file cannot be read as a PDF.
+/// saying why. A table read once has every cell `Second::Unread`. `stop` ends either reader. An
+/// error only when the file cannot be read.
 pub fn read(
     pdf: &Path,
     sha256: &str,
@@ -137,14 +142,21 @@ pub fn read(
     stop: &AtomicBool,
 ) -> Result<PdfTables, String> {
     let bytes = fs::read(pdf).map_err(|e| format!("{}: {e}", pdf.display()))?;
-    let fonts = read_papers::unmapped_fonts(&bytes)?;
     let mut notes = Vec::new();
+    // A file Larch's PDF parser refuses can still be one Docling and poppler read.
+    let fonts = read_papers::unmapped_fonts(&bytes)
+        .map_err(|e| notes.push(format!("the fonts could not be checked ({e})")))
+        .ok();
     let read = match docling::program(data_dir) {
-        None => {
+        Ok(None) => {
             notes.push("Docling is not installed (scripts/install-table-readers.sh)".to_owned());
             None
         }
-        Some(program) => (docling::read(&program, pdf, sha256, data_dir, stop))
+        Err(e) => {
+            notes.push(e);
+            None
+        }
+        Ok(Some(program)) => (docling::read(&program, pdf, (sha256, None), data_dir, stop))
             .map_err(|e| notes.push(format!("Docling could not read the tables: {e}")))
             .ok(),
     };
@@ -152,6 +164,8 @@ pub fn read(
         Some(r) => (Some(r.tables), r.pages),
         None => (None, Vec::new()),
     };
+    // Pages the font check could not count are the pages Docling read.
+    let fonts = fonts.unwrap_or_else(|| vec![vec![UNCHECKED.to_owned()]; pages.len()]);
     // Larch's own tables on every page: to compare with Docling's, and for a table with a
     // caption that Docling did not find (it can miss a plain table set like the text around it).
     let mut own: BTreeMap<usize, Vec<Grid>> = BTreeMap::new();
@@ -179,18 +193,21 @@ pub fn read(
     let larch = "so Docling's cells are compared with Larch's own reader";
     match (&found, indra::program(data_dir)) {
         (None, _) => {}
-        (Some(_), None) => notes.push(format!(
+        (Some(_), Ok(None)) => notes.push(format!(
             "Indra is not installed (scripts/install-table-readers.sh), {larch}"
         )),
-        (Some(_), Some(program)) => match indra::tables(&program, pdf, sha256, data_dir, stop) {
-            Ok(read) => {
-                second_reader = Reader::Indra;
-                for f in read {
-                    theirs.entry(f.page).or_default().push(f.grid);
+        (Some(_), Err(e)) => notes.push(format!("{e}, {larch}")),
+        (Some(_), Ok(Some(program))) => {
+            match indra::tables(&program, pdf, sha256, data_dir, stop) {
+                Ok(read) => {
+                    second_reader = Reader::Indra;
+                    for f in read {
+                        theirs.entry(f.page).or_default().push(f.grid);
+                    }
                 }
+                Err(e) => notes.push(format!("Indra could not read the tables ({e}), {larch}")),
             }
-            Err(e) => notes.push(format!("Indra could not read the tables ({e}), {larch}")),
-        },
+        }
     }
     if second_reader == Reader::Larch {
         theirs = own.clone();
@@ -665,6 +682,30 @@ mod tests {
         assert!(cells.iter().all(|c| c.second == Second::Unread));
     }
 
+    /// A PDF whose trailer points to the wrong place: Larch's PDF parser refuses it, which poppler
+    /// and Docling read. Its fonts are noted as not checked, and its tables are still read (#117
+    /// review).
+    #[test]
+    fn a_pdf_whose_fonts_cannot_be_read_still_has_its_tables_read() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pages/scanned.pdf");
+        let bytes = fs::read(fixture).unwrap();
+        let at = (bytes.windows(10).rposition(|w| w == b"startxref\n")).unwrap() + 10;
+        let mut broken = bytes[..at].to_vec();
+        broken.extend_from_slice(b"12\n%%EOF\n");
+        assert!(read_papers::unmapped_fonts(&broken).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("broken.pdf");
+        fs::write(&pdf, &broken).unwrap();
+        let sha = larch::bench::hex(&larch::bench::sha256(&broken));
+        let got = read(&pdf, &sha, dir.path(), &AtomicBool::new(false)).unwrap();
+        let note = got.note.unwrap();
+        assert!(note.contains("the fonts could not be checked"), "{note}");
+        // Docling counts the pages the font check could not, each of them unchecked.
+        assert_eq!(got.fonts.len(), got.pages.len());
+        assert!(got.fonts.iter().all(|f| f == &[UNCHECKED]));
+    }
+
     /// The fixture's page 2 holds "Table 1. Service levels": Level, Response and Fix over three
     /// rows. With `LARCH_DOCLING` naming a docling program, Docling reads it and Larch's own reader
     /// agrees where it can; without, Larch's own reader reads it once, or says why it cannot.
@@ -680,7 +721,7 @@ mod tests {
                 .find(|c| c.row_label == "Severe" && c.header == ["Response"])
                 .cloned()
         };
-        if docling::program(dir.path()).is_none() {
+        if docling::program(dir.path()).unwrap().is_none() {
             let note = got.note.unwrap();
             assert!(note.starts_with("Docling is not installed"), "{note}");
             assert!((got.tables.iter()).all(|t| t.reader == Reader::Larch));
@@ -696,7 +737,7 @@ mod tests {
             return;
         }
         // Indra checks Docling when it is installed, else Larch's own reader does.
-        match indra::program(dir.path()) {
+        match indra::program(dir.path()).unwrap() {
             Some(_) => assert_eq!((got.second_reader, &got.note), (Reader::Indra, &None)),
             None => {
                 assert_eq!(got.second_reader, Reader::Larch);
