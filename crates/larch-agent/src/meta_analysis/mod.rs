@@ -78,7 +78,9 @@ impl Printed {
         {
             return None;
         }
-        // Thousands commas only in groups of three after a first group of one to three digits.
+        // Thousands commas only in groups of three after a first group of one to three digits,
+        // which does not start with 0: "0,310" is a decimal comma (0.310), not 310 (PR 118
+        // review, finding 17).
         let groups: Vec<&str> = whole.split(',').collect();
         let grouped = groups.len() > 1;
         let whole_ok = groups.iter().enumerate().all(|(i, g)| {
@@ -86,7 +88,7 @@ impl Printed {
                 && if !grouped {
                     true
                 } else if i == 0 {
-                    (1..=3).contains(&g.len())
+                    (1..=3).contains(&g.len()) && !g.starts_with('0')
                 } else {
                     g.len() == 3
                 }
@@ -117,6 +119,17 @@ impl Printed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A comma after a leading 0 is a decimal comma, which the caller resolves: "0,310" was read
+    /// as 310. A thousands comma after another first group still reads.
+    #[test]
+    fn a_decimal_comma_after_zero_is_no_thousands_comma() {
+        assert_eq!(Printed::parse("0,310"), None);
+        assert_eq!(Printed::parse("-0,310"), None);
+        assert_eq!(Printed::parse("012,345"), None);
+        assert_eq!(Printed::parse("4,050").map(|p| p.value), Some(4050.0));
+        assert_eq!(Printed::parse("10,310.5").map(|p| p.value), Some(10310.5));
+    }
 
     #[test]
     fn reads_printed_numbers() {
