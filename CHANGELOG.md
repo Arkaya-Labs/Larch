@@ -8,6 +8,24 @@ before 1.0, a minor version can change interfaces and file formats.
 Fixes for 0.1.5, and:
 
 ### App
+- **Adaptive mode**, on by default on a Mac: Larch uses only the memory your other apps do not need,
+  gives some back when they want more, and takes it again when they leave it. In a test on a 24 GB Mac
+  a small program that uses 4 GB, with which the mode was tuned, typically waited 11 s for its memory
+  beside Qwen 4 35B, and 0.03 to 0.3 s with adaptive mode (0.8 s at worst). That model answers slower
+  while other apps are open (44 tokens a second against 67 beside that program); one that fits is as fast
+  as before. An automatic context is usually 32,768 tokens at most with it, so a long chat is summed up
+  sooner and a long document read by section more often. On mains power the Mac does not go to sleep by itself
+  while a reply or a task runs. Turn it off in **Settings › General**. See
+  [The desktop app](docs/app.md#memory-beside-your-other-apps).
+- **Qwen 4 35B on a Mac with 16 GB**: with adaptive mode it keeps a part of its experts in memory and reads
+  the others from the SSD. Its context is 32,768 tokens at most there. This was built from measurements on a
+  24 GB Mac and has not been measured on one with 16 GB yet.
+- `larch serve --adaptive` and `larch launch <agent> --adaptive` do the same without the app, and
+  `POST /api/memory-plan` sets the plan by hand. See [API](docs/api.md).
+- A notification says when a reply ends while you are in another app, if Larch may notify you.
+- A long chat shows all of its messages when you open it again. The older ones, which the assistant had
+  summed up for itself, were missing from the window, though not from the chat's file. Their pictures are
+  deleted when they are summed up, as before, and show as "image unavailable".
 - **Models** and **Discover** say whether a model fits this computer, before it is downloaded and
   after, from the engine's own plan of the load: how many chats it has room for, whether part of it
   runs on the CPU or is read from the SSD, or what it is short of. Every downloaded model used to
@@ -17,6 +35,7 @@ Fixes for 0.1.5, and:
 - A message sent while a model loads waits for it. Quitting names what it would stop, and asks first.
 - A download never replaces another model that has the same file name.
 - A message that could not be sent goes back to its own chat, with its pictures.
+- A message sent to a long chat is kept when summing up the chat's older messages fails.
 - Text fields have undo and redo, and the usual keys to move and select.
 - A second copy of the app says that Larch is already open, and ends.
 
@@ -57,6 +76,8 @@ Fixes for 0.1.5, and:
 - `larch bench` carries its prompts, so it runs from an installed copy.
 
 ### Engine
+- On a Mac, a model that reads experts from the SSD no longer keeps 80 to 100 MB of GPU memory each time it
+  loads again in the same process.
 - A model file that needs something larch does not run is refused when it loads, with the reason, and
   not at the first message. Split models load for Inkling 2 and repack.
 - Mac: a model loads right after another Larch closed. It was sometimes refused as too big, or ran slowly until

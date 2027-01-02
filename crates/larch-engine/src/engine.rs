@@ -951,6 +951,15 @@ type Swap = (
     SyncSender<Result<(), EngineError>>,
 );
 
+/// A memory plan to switch to ([`EngineHandle::set_memory_plan`]).
+pub(crate) struct PlanSwitch {
+    plan: Option<crate::MemoryPlan>,
+    /// The caller waiting for the switch.
+    caller: SyncSender<Result<(), EngineError>>,
+    /// Past this time answers the reload cannot carry no longer hold it.
+    by: u64,
+}
+
 /// Work on the resident model and the engine's stream, run at a boundary with no started request.
 pub(crate) type Job = Box<dyn FnOnce(Option<&Transformer>, &Stream) + Send>;
 
@@ -979,11 +988,17 @@ pub(crate) struct Engine {
     top_version: u64,
     /// Router deltas waiting for a boundary with no started request, their version and the caller.
     swap: Option<Swap>,
+    /// A memory plan to switch to ([`EngineHandle::set_memory_plan`]) and its caller.
+    plan: Option<PlanSwitch>,
+    /// The context the chats under way need past a plan's own, for a switch ([`Scheduler::longest`]).
+    longest: u32,
     /// A job waiting for such a boundary (learning's device trainer).
     job: Option<Job>,
     /// Images whose tiles the engine encodes while it has nothing else to run (S5, encode on
     /// paste), newest first.
     prepare: VecDeque<Prepared>,
+    /// [`EngineHandle::warm`] asked for the model's memory back.
+    touch: bool,
     /// The step before which no live state grow is tried again ([`Engine::grow_seats`]).
     grow_at: u64,
     /// `max_batch_seqs` was set or undone by hand since the load: [`Engine::replan_seats`] once
@@ -1003,6 +1018,8 @@ pub(crate) struct Engine {
     /// When a request last ran or waited, the last pin dropped, a pin step ran or a documents
     /// reload ended.
     idle_since: Instant,
+    /// What the last step took ([`pin_wait`]).
+    last_step: Duration,
     /// What the documents plan reads from the model's file, read on the first
     /// [`Engine::doc_fit`] of a load.
     doc_terms: Option<crate::DocTerms>,
@@ -1014,6 +1031,8 @@ pub(crate) struct Engine {
     /// measures on a stream of its own (`Engine::renew_stream`), so a reload finds what the first
     /// load did, not less by what the last plan's stream grew.
     base_free: u64,
+    /// Whether that load left experts in the file, under a budget ([`stored`]).
+    base_stored: bool,
     /// Imports in progress ([`PinOp::Begin`]): pin id to its blocks, taken but not yet published.
     imports: HashMap<u64, ImportJob>,
     /// Imports a reload broke off, oldest first: each one's next step is told `IMPORT_TORN`, not
@@ -1154,6 +1173,20 @@ impl KvStages {
             self.returned(&stage);
         }
     }
+}
+
+/// A pin file is written and read a layer a message, each sent after the answer to the one before. With one
+/// answered an engine step, a document's checkpoint waited for some 45 steps of the prompt it is of: a minute
+/// for m13 reading 2,048 tokens a step with half of its experts on the SSD, in which its reader took the read
+/// for a slow one and gave it up (24 GB M5, 24 Dec 2026). So the engine waits this long for the next message,
+/// and goes on with its step after [`pin_wait`]. Longer in tests, whose sender may be held up by the others.
+const PIN_STEP_WAIT: Duration = Duration::from_millis(if cfg!(test) { 1000 } else { 20 });
+const PIN_STEPS: Duration = Duration::from_millis(if cfg!(test) { 5000 } else { 100 });
+
+/// How long a pin file's messages may hold up a step after one that took `last`: a small part of it, so a chat
+/// beside a document's save keeps its pace. Waits of a fixed length left one 17 of its 379 tokens a second.
+fn pin_wait(last: Duration) -> Duration {
+    (last / 20).min(PIN_STEPS)
 }
 
 /// Link buffers [`KvStages`] keeps free between spills.
@@ -1430,6 +1463,9 @@ struct Loaded {
     logit_rows: usize,
     /// Weight bytes one step reads, when the GGUF header was read.
     weights_read: Option<u64>,
+    /// A dense model on a Mac's GPU, whose prompts go in short steps behind other apps
+    /// ([`crate::BEHIND_DENSE_CHUNK`]).
+    dense: bool,
     /// K and V bytes of one token, every layer.
     kv_token_bytes: u64,
     /// The KV pool's pages ([`kv_dtype`]).
@@ -1994,6 +2030,20 @@ fn spill_budget(available: Option<u64>) -> usize {
     quarter.min(crate::sched::SPILL_BYTES)
 }
 
+/// Sets what parked hybrid states may take of the host's memory ([`spill_budget`]). Under the behind
+/// plan that is the other apps' memory, which its budget cannot see Larch take (44 chats that differed
+/// left m13 with 2.4 GB of their states there in under two minutes, 22 Dec 2026): one state and one cut,
+/// the rest on disk, which gives a state back in about 15 ms.
+fn set_state_spill(sched: &mut Scheduler, opts: &EngineOptions, s: &Stream) {
+    let behind = opts.adaptive == Some(crate::MemoryPlan::Behind) && opts.kv_spill_bytes > 0;
+    let free = || s.device().props().ok().and_then(|p| host_available(&p));
+    sched.lean = behind;
+    sched.spill_bytes = match behind {
+        true => sched.state_size,
+        false => spill_budget(free()),
+    };
+}
+
 /// Whether host memory is the device's own (the CPU reference, Apple): a carry copy in RAM would
 /// stack on the pool it copies from.
 fn host_available_is_device(p: &larch_kernels::DeviceProps) -> bool {
@@ -2450,6 +2500,14 @@ fn read_at(file: &std::fs::File, buf: &mut [u8], at: u64) -> std::io::Result<()>
         let mut file = file;
         file.seek(std::io::SeekFrom::Start(at))?;
         std::io::Read::read_exact(&mut file, buf)
+    }
+}
+
+impl Loaded {
+    /// The model's weights and the captured graphs, which hold them, go: the chats' KV and state stay to be read.
+    fn free_weights(&mut self, s: &Stream) -> Result<(), KError> {
+        self.graphs.clear();
+        self.model.free_weights(s)
     }
 }
 
@@ -3108,10 +3166,14 @@ impl Loaded {
         // cost activations per token, so their ceiling is `chunk_cap`.
         let seqs_cap = knob_spec(knob_id::MAX_BATCH_SEQS).expect("registered").max as usize;
         let rows = seqs_cap + chunk_cap;
+        // Set by hand, a projector's or a document's, no window goes past what this device's experts leave.
+        let most =
+            (weights.as_ref()).map_or(u32::MAX, |w| crate::fit::most_context(&props, &w.experts));
+        let asked_context = opts.max_context.min(most);
         let startup_seqs = cfg.values[knob_id::MAX_BATCH_SEQS as usize] as u32;
         let draft_seats = crate::guess::draft_seats(startup_seqs, opts.guess_seqs());
         if let Some(w) = &weights {
-            *w.budget.lock().expect("load budget") = (opts.max_context, opts.kv_pool_fraction);
+            *w.budget.lock().expect("load budget") = (asked_context, opts.kv_pool_fraction);
             // A hybrid's state slot costs 64 MB on the hybrid MoE target; 16 of them keep it off a 24 GB Mac's
             // GPU and cost a 16 GB card more host layers. The loader gives what fits up to this cap;
             // requests past the slots wait (`limits`) or grow them live (`grow_seats`).
@@ -3274,19 +3336,21 @@ impl Loaded {
         // 8k). `opts` keeps the caller's context, so a reload that drops the projector asks for it.
         // Qwen 3.5's small KV asks for more (QWEN_VISION_MAX_CONTEXT).
         let mut max_context = match (&opts.mmproj, &vision) {
-            (Some(_), Some(v)) => opts.max_context.max(crate::vision_context(&v.config)),
-            (Some(_), None) => opts.max_context.max(crate::VISION_MAX_CONTEXT),
-            (None, _) => opts.max_context,
+            (Some(_), Some(v)) => asked_context.max(crate::vision_context(&v.config)),
+            (Some(_), None) => asked_context.max(crate::VISION_MAX_CONTEXT),
+            (None, _) => asked_context,
         }
         .min(mc.ctx_train);
         // A context the caller left to the load (a floor) grows as a projector's does: the weights
         // were placed for `opts.max_context`, and the memory that placement left holds as much of
         // the model's own context as fits, halved from there, never at decode speed's cost.
         let raised = opts.mmproj.is_some() || opts.context_floor.is_some();
-        if opts.context_floor.is_some() {
-            max_context = max_context.max(crate::fit::grown_context(&mc, props.backend));
-        }
-        let asked = opts.max_context;
+        let grown = match opts.context_floor {
+            Some(_) => crate::fit::grown_context(&mc, props.backend, props.budget.is_some()),
+            None => 0,
+        };
+        max_context = max_context.max(grown).min(most);
+        let asked = asked_context;
         // The largest context that fit only without decode graphs, kept while smaller ones are tried.
         let mut first_fit = None;
         // Where history pages may go to the SSD, the pool holds a context's first and newest pages.
@@ -3372,7 +3436,7 @@ impl Loaded {
             let projector = opts.mmproj.is_some();
             // The context halves down to a floor with a projector, or when the caller set one.
             let floor = match projector {
-                true => Some(crate::VISION_MIN_CONTEXT),
+                true => Some(crate::VISION_MIN_CONTEXT.max(opts.context_kept)),
                 false => opts.context_floor,
             };
             // A plan that fits only at a speed cost: decode graphs on and none kept whole, or the
@@ -3444,7 +3508,8 @@ impl Loaded {
                         break chosen;
                     }
                     None => {
-                        let (p, kept) = planned?;
+                        let over = dev.props().map_or(0, |p| p.over);
+                        let (p, kept) = planned.map_err(|e| crate::past_budget(e, over))?;
                         break (dims, bytes, scratch, p, kept);
                     }
                 },
@@ -3531,7 +3596,7 @@ impl Loaded {
             e => backend_err(e),
         };
         let model = partial.model.as_deref().expect("loaded model");
-        let draft = match drafter {
+        let mut draft = match drafter {
             Some(d) => Some(
                 Draft::dflash(d, dev, s, mc.d_model, rows, max_context, draft_seats)
                     .map_err(oom)?,
@@ -3545,6 +3610,9 @@ impl Loaded {
             }
             None => None,
         };
+        if let Some(d) = &mut draft {
+            d.rejoin = opts.adaptive.is_some();
+        }
         // After the mandatory KV and serving buffers, so the optional pool can never refuse a load.
         // ponytail: a pool that fails here leaves its reserved bytes out of the KV pool; fold them
         // back when a load shows pool failures.
@@ -3683,6 +3751,8 @@ impl Loaded {
             dims,
             logit_rows: seqs_cap,
             weights_read: weights.as_ref().map(|w| w.read_per_step),
+            dense: props.backend == KBackend::Metal
+                && weights.as_ref().is_some_and(|w| w.experts.is_empty()),
             kv_token_bytes: plan.kv_block_bytes / BLOCK_TOKENS as u64,
             kv_dtype: kv,
             info: Published {
@@ -3695,11 +3765,26 @@ impl Loaded {
                 host_layers: weights
                     .as_ref()
                     .map_or(0, |w| w.host_layers.load(Ordering::Relaxed)),
+                memory: crate::MemoryStatus {
+                    plan: opts.adaptive,
+                    budget: props.budget,
+                    store_share: planned.and_then(|l| l.store_share),
+                    held: dev.held().unwrap_or_default(),
+                    cut: opts.adaptive.is_some() && deployment.ctx_max < grown,
+                    least: false,
+                },
             },
             draft,
             vision,
         })
     }
+}
+
+/// Whether the load `l` leaves experts in the file (the SSD store) to stay within a budget: they give
+/// way to a document. Not where the share was asked for: a reload keeps that.
+fn stored(l: &Loaded) -> bool {
+    let m = &l.info.memory;
+    m.budget.is_some() && m.store_share.is_some() && crate::store_env().is_none()
 }
 
 impl Engine {
@@ -3730,6 +3815,7 @@ impl Engine {
         }
         let epoch = Instant::now();
         let dev = Device::open(opts.device).map_err(backend_err)?;
+        crate::hold_to_plan(&dev, &mut opts);
         let s = Stream::new(&dev).map_err(backend_err)?;
         let props = dev.props().map_err(backend_err)?;
         let backend = backend(props.backend);
@@ -3814,6 +3900,7 @@ impl Engine {
         if device.is_some() {
             loaded.info.caps.device_sample = MState::Measured;
         }
+        loaded.info.memory.least = props.budget > opts.budget_first.get().copied();
         let Published {
             deployment, caps, ..
         } = loaded.info;
@@ -3855,6 +3942,7 @@ impl Engine {
             tiles_encoded: AtomicU64::new(0),
             encode_slices: AtomicU64::new(0),
             switching: AtomicBool::new(false),
+            working: AtomicBool::new(false),
             pending_knobs: AtomicUsize::new(0),
             rejected: AtomicU64::new(0),
             eager_decode: AtomicU64::new(0),
@@ -3873,6 +3961,7 @@ impl Engine {
             s,
             base_host_layers: loaded.host_layers,
             base_free: loaded.free_before,
+            base_stored: stored(&loaded),
             loaded: Some(loaded),
             partial: Partial {
                 graphs_fit_gated,
@@ -3892,14 +3981,18 @@ impl Engine {
             graphs_forced_off: false,
             top_version: 0,
             swap: None,
+            plan: None,
+            longest: 0,
             job: None,
             prepare: VecDeque::new(),
+            touch: false,
             grow_at: 0,
             replan: false,
             docs_before,
             restore_after: None,
             restoring: false,
             idle_since: Instant::now(),
+            last_step: Duration::ZERO,
             imports: HashMap::new(),
             torn: VecDeque::new(),
             doc_terms: None,
@@ -3938,8 +4031,7 @@ impl Engine {
         }
         e.sched.kv_spill_bytes = e.opts.kv_spill_bytes;
         e.sched.kv_spill_dir = e.opts.kv_spill_dir.clone();
-        e.sched.spill_bytes =
-            spill_budget(e.s.device().props().ok().and_then(|p| host_available(&p)));
+        set_state_spill(&mut e.sched, &e.opts, &e.s);
         e.sched
             .pace_decode(backend == Backend::Metal, e.opts.decode_share);
         e.sched.pin_mark = e.opts.pin_mark.unwrap_or(crate::sched::PIN_MARK);
@@ -4005,10 +4097,11 @@ impl Engine {
                         Backend::Cuda | Backend::Metal => self.s.device().props().map_or(
                             (MU64::missing(), MU64::missing()),
                             |p| {
-                                (
-                                    MU64::measured(p.vram_total.saturating_sub(p.vram_free)),
-                                    MU64::measured(p.vram_total),
-                                )
+                                // Under a memory budget what is free is the budget's, and what the
+                                // engine holds is still its own.
+                                let held = p.budget.and_then(|_| self.s.device().held().ok());
+                                let used = held.unwrap_or(p.vram_total.saturating_sub(p.vram_free));
+                                (MU64::measured(used), MU64::measured(p.vram_total))
                             },
                         ),
                         _ => (u, u),
@@ -4094,7 +4187,9 @@ impl Engine {
         if self.failed() {
             return Ok(false);
         }
-        if !self.sched.is_idle() {
+        let working = !self.sched.is_idle();
+        self.sh.working.store(working, Ordering::Relaxed);
+        if working {
             self.idle_since = Instant::now();
         }
         // Not under router deltas, which a reload would undo with nobody told: once they are cleared.
@@ -4108,6 +4203,7 @@ impl Engine {
         if self.sched.is_idle()
             && self.reload.is_none()
             && self.swap.is_none()
+            && self.plan.is_none()
             && self.job.is_none()
             && self.prepare.is_empty()
             && self.switch.is_none()
@@ -4145,17 +4241,29 @@ impl Engine {
                 Err(RecvTimeoutError::Disconnected) => return Ok(false),
             }
         }
+        // Until when a pin file's next step is waited for ([`PIN_STEP_WAIT`]).
+        let mut pins: Option<Instant> = None;
         loop {
+            let wait = pins.map(|until| until.saturating_duration_since(Instant::now()));
             let message = self
                 .sh
                 .inbox
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
-                .map_or(Err(TryRecvError::Disconnected), |rx| rx.try_recv());
+                .map_or(Err(TryRecvError::Disconnected), |rx| match wait {
+                    Some(w) => (rx.recv_timeout(w.min(PIN_STEP_WAIT))).map_err(|e| match e {
+                        RecvTimeoutError::Timeout => TryRecvError::Empty,
+                        RecvTimeoutError::Disconnected => TryRecvError::Disconnected,
+                    }),
+                    None => rx.try_recv(),
+                });
             let Ok(m) = message else {
                 break;
             };
+            if matches!(m, crate::Msg::PinOp(..)) {
+                pins.get_or_insert_with(|| Instant::now() + pin_wait(self.last_step));
+            }
             if !self.handle(m)? {
                 return Ok(false);
             }
@@ -4173,6 +4281,14 @@ impl Engine {
             self.run_job();
         }
         self.watch_restore();
+        // Router deltas go with the model, and nothing says when they end: no plan waits for them.
+        if self.sched.version != 0
+            && self.swap.is_none()
+            && let Some(switch) = self.plan.take()
+        {
+            let code = crate::invalid::ROUTER_DELTAS;
+            let _ = switch.caller.send(Err(EngineError::InvalidRequest(code)));
+        }
         let resume = if self.switch_ready() {
             self.finish_saves()?;
             self.switch_seats()
@@ -4182,23 +4298,46 @@ impl Engine {
         } else if self.restore_ready() {
             self.finish_saves()?;
             self.restore_now()
+        } else if self.plan_ready() {
+            self.finish_saves()?;
+            self.switch_plan()
         } else if self.reload.is_some() && self.sched.is_idle() {
             self.finish_saves()?;
             // Loading has the same unbounded host/device setup as startup, not a step deadline.
             self.sh.watch.idle();
             self.rebuild()
         } else {
+            let began = Instant::now();
             self.step()?;
+            self.last_step = began.elapsed();
             // Nothing to run: one tile of a prepared image, so a request that arrives meanwhile
             // waits for one tile at most.
             if self.sched.is_idle() && !self.prepare.is_empty() && !self.failed() {
                 self.sh.watch.begin(self.sh.now());
                 self.prepare_tile()?;
             }
+            // A step used the memory already.
+            if std::mem::take(&mut self.touch) && self.sched.is_idle() && !self.failed() {
+                self.sh.watch.begin(self.sh.now());
+                self.touch_memory()?;
+            }
             true
         };
         self.sh.watch.complete(self.sh.now(), None);
         Ok(resume)
+    }
+
+    /// Four bytes copied on the device, which bring all of the engine's buffers back: on Metal every
+    /// buffer is in the residency set on the stream's queue, and wiring is by whole buffers (24 GB M5,
+    /// 20 Dec 2026). They land on the last step's logits, which nothing reads once idle.
+    fn touch_memory(&mut self) -> Result<(), KError> {
+        let Some(l) = self.loaded.as_ref() else {
+            return Ok(());
+        };
+        match self.s.copy(&l.k, 0, &l.logits, 0, 4) {
+            Err(KError::Unsupported) => Ok(()),
+            copied => copied.and_then(|()| self.s.sync()),
+        }
     }
 
     /// One slice of the encode of the first image unit a request has yet to read and the cache
@@ -4579,12 +4718,22 @@ impl Engine {
         if self.docs_before.is_none() {
             self.base_host_layers = l.host_layers;
             self.base_free = l.free_before;
+            self.base_stored = stored(l);
         }
         before.vram_free = self.base_free;
         let terms = self.doc_terms.as_ref().expect("read above");
         let base = self.base_host_layers;
-        crate::document_plan(terms, &before, state, max_seats, base, tokens, l.kv_dtype)
-            .map_err(refused)
+        crate::document_plan(
+            terms,
+            &before,
+            self.base_stored,
+            state,
+            max_seats,
+            base,
+            tokens,
+            l.kv_dtype,
+        )
+        .map_err(refused)
     }
 
     /// Returns false on Shutdown. Knob changes apply here, between steps (9.8).
@@ -4674,6 +4823,8 @@ impl Engine {
             }
             Msg::Reload(change, load, reply) => {
                 // enqueue_reload already closed admission under the same lock as submit.
+                // A person's own context counts, not what the engine's last reload had to keep.
+                self.longest = 0;
                 self.push(
                     Tier::T0,
                     &HealthEvent {
@@ -4700,7 +4851,18 @@ impl Engine {
                 self.job = Some(job);
                 self.sched.hold = true;
             }
+            Msg::Plan(plan, reply) => {
+                let switch = PlanSwitch {
+                    plan,
+                    caller: reply,
+                    by: self.sh.now() + SWITCH_HOLD_NS,
+                };
+                if let Some(old) = self.plan.replace(switch) {
+                    let _ = old.caller.send(Err(EngineError::Cancelled));
+                }
+            }
             Msg::Prepare(digest, pixels) => self.queue_prepare(digest, pixels),
+            Msg::Warm => self.touch = true,
             Msg::Shutdown => return Ok(false),
         }
         Ok(true)
@@ -4853,8 +5015,11 @@ impl Engine {
                 }
                 Msg::FinishStop(_, reply) => acks.push(reply),
                 Msg::RouterDeltas(.., reply) => drop(reply),
+                Msg::Plan(_, reply) => {
+                    let _ = reply.send(Err(EngineError::NotReady(to)));
+                }
                 Msg::Job(job) => drop(job),
-                Msg::Prepare(..) => {}
+                Msg::Prepare(..) | Msg::Warm => {}
                 Msg::Reload(_, _, reply) => {
                     let _ = reply.send(Err(EngineError::NotReady(to)));
                 }
@@ -4869,6 +5034,9 @@ impl Engine {
         drop(acks);
         if let Some(reload) = self.reload.take() {
             let _ = reload.reply.send(Err(queued));
+        }
+        if let Some(switch) = self.plan.take() {
+            let _ = switch.caller.send(Err(queued));
         }
         self.flush_spans();
         // Close the original intake after final records/replies, including sends racing the drain.
@@ -4967,6 +5135,9 @@ impl Engine {
         // Then the answers under way, before the parked sessions; one past the budget recomputes.
         for st in &mut self.started {
             let (blocks, slot, snap) = st.s.homes();
+            if !st.s.carries() {
+                continue;
+            }
             let kv_n = 2 * layers * blocks.len() * block;
             let (state_n, snap_n) = (slot.map_or(0, |_| key.state), snap.map_or(0, |_| key.state));
             // One with pages on the SSD recomputes: the copy reads pool blocks.
@@ -5103,7 +5274,10 @@ impl Engine {
         let diag = std::env::var("LARCH_PREFIX_DIAGNOSTICS").is_ok_and(|v| v == "1");
         let mut out = self.sched.take_kv_out();
         let mut staged = Vec::new();
-        if kv_spill_async() && !out.is_empty() {
+        // Behind other apps no thread takes a whole conversation's KV with it, past the budget: four agents on m18
+        // held 1.2 GB of stages and 3 GB beside them so (22 Dec 2026). A layer at a time the step waits for the disk.
+        let behind = self.opts.adaptive == Some(crate::MemoryPlan::Behind);
+        if kv_spill_async() && !behind && !out.is_empty() {
             let t0 = Instant::now();
             let mut sync = Vec::new();
             // A device error drops the stages of this step's spills, so they are lent no longer.
@@ -5492,6 +5666,12 @@ impl Engine {
         l.info.deployment.ctx_max as usize
     }
 
+    /// Notes the context the requests and the chats at rest need, for the engine's own reload that
+    /// follows to keep. Before the queue is taken out of the scheduler, which would hide its prompts.
+    fn note_longest(&mut self) {
+        self.longest = (self.sched.longest(crate::TURN_ROOM)).min(self.window() as u32);
+    }
+
     /// Each pin's blocks in the prefix cache, under the version in force.
     fn pinned_blocks(&self) -> HashMap<u64, usize> {
         let (cache, version) = (&self.sched.prefix, self.sched.version);
@@ -5531,7 +5711,10 @@ impl Engine {
                 && st.snap.len() == snap.map_or(0, |_| state_n);
             let lost = !same || !sized || st.s.n_kv() >= window;
             let id = st.s.id();
-            let Some((blocks, slot, snap)) = self.sched.resume(st.s, lost) else {
+            let later = (started.as_slice().iter())
+                .filter(|st| !st.kv.is_empty() && st.s.homes().1.is_some())
+                .count();
+            let Some((blocks, slot, snap)) = self.sched.resume(st.s, lost, later) else {
                 continue;
             };
             let copy = (|| {
@@ -5552,7 +5735,7 @@ impl Engine {
                 Err(e) => {
                     self.sched.unresume(id);
                     started.for_each(|st| {
-                        self.sched.resume(st.s, true);
+                        self.sched.resume(st.s, true, 0);
                     });
                     self.drop_carry(carried);
                     return Err(e);
@@ -5712,12 +5895,90 @@ impl Engine {
             if change.drafter_off {
                 (opts.drafter, opts.drafter_auto) = (None, None);
             }
-            // Header errors leave the current model, parked KV, knobs and A/B trial intact.
             let custom_loader = load.is_some();
-            let (load, weights) = match load {
-                Some(load) => (load, None),
-                None => model_loader(&opts)?,
+            let ran = self.s.device().props().ok().and_then(|p| p.budget);
+            let asked_context = (opts.max_context, opts.context_floor);
+            let switch = same_model && !custom_loader && change.adaptive.is_some();
+            // What loads where the change does not, after the smallest load of its plan. A plan switch
+            // goes back to the plan it leaves. Another reload keeps its change, in the budget that ran,
+            // then without one: refused, it would stop the engine.
+            let mut ways_back = match switch {
+                true => vec![(opts.clone(), ran)],
+                false => Vec::new(),
             };
+            if let Some(plan) = change.adaptive {
+                // The weights are placed for the window that serves now, so the expert store gives way
+                // to a smaller budget and the chats' context does not. Adaptive mode's first plan holds
+                // the context down ([`crate::fit::grown_context`]), but for the chats under way.
+                if plan.is_some() && self.loaded.is_some() {
+                    let keep = match opts.adaptive {
+                        Some(_) => self.window() as u32,
+                        None => self.longest,
+                    };
+                    opts.max_context = opts.max_context.max(keep);
+                    // Where memory is short the fit halves a context down to this floor: not below what an
+                    // answer under way needs, which would end it there.
+                    opts.context_floor = opts.context_floor.map(|f| f.max(self.longest));
+                    opts.context_kept = self.longest;
+                }
+                opts.adaptive = plan;
+            }
+            if !switch && !custom_loader && opts.adaptive.is_some() {
+                if same_model && ran.is_some() {
+                    ways_back.push((opts.clone(), ran));
+                }
+                // Without a plan a small Mac's main memory would take the experts that do not fit
+                // ([`crate::small_mac`]): the plan stays there, with all of the GPU, and shrinks later.
+                let whole = crate::small_mac(opts.device >= 0)
+                    .then(|| self.s.device().props().ok().map(|p| p.vram_total))
+                    .flatten();
+                let free = EngineOptions {
+                    adaptive: whole.and(opts.adaptive),
+                    ..opts.clone()
+                };
+                ways_back.push((free, whole));
+            }
+            // Under a plan a load grows its own context to 32,768 tokens only: a seat or drafter switch
+            // keeps what its chats need, as a plan switch does. The ways back keep the caller's ask.
+            if !switch && !replaced && told.is_some() && opts.adaptive.is_some() {
+                let need = self.longest.min(self.window() as u32);
+                opts.max_context = opts.max_context.max(need);
+                opts.context_floor = opts.context_floor.map(|f| f.max(need));
+                opts.context_kept = need;
+            }
+            // The plan's budget, read before the old model goes (see `plan_budget`).
+            let budget = crate::plan_budget(self.s.device(), opts.adaptive);
+            let taken = crate::taken(self.s.device().held().unwrap_or(0));
+            let smaller = switch && matches!((budget, ran), (Some(b), Some(ran)) if b < ran);
+            // The load reads the projector only after the teardown: one that went is refused here, while the
+            // old model still serves.
+            if let Some(path) = &opts.mmproj {
+                Projector::width(path)?;
+            }
+            // Another app waits for the memory, and with little left the header alone takes 0.2 to 0.4 s: the
+            // weights go before it is read, where it is the one they came from.
+            if smaller
+                && let Some(l) = &mut self.loaded
+                && l.file.is_some_and(|f| file_id(&opts.model) == Some(f))
+                && (opts.mtp()
+                    || (opts.drafter.iter().chain(&opts.drafter_auto))
+                        .all(|d| larch_model::DraftShape::read(d).is_ok()))
+            {
+                torn_down = true;
+                l.free_weights(&self.s)
+                    .map_err(|e| LoadError::Backend(e.code()))?;
+            }
+            let read = match load {
+                Some(load) => Ok((load, None)),
+                None => model_loader(&opts),
+            };
+            // Header errors leave the current model, parked KV, knobs and A/B trial intact; where its
+            // weights went first, the plan it ran loads again below (`ways_back`).
+            if let Err(e) = &read
+                && !torn_down
+            {
+                return Err(*e);
+            }
             self.end_ab(AbEnd::Stop);
             self.guard = Guard::default();
             if !self.transition(HealthState::Loading) {
@@ -5748,6 +6009,11 @@ impl Engine {
                 cfg.values[knob_id::DECODE_GRAPHS as usize] = self.graphs_before_custom;
             }
             torn_down = true;
+            // First: the copies below take memory of their own.
+            if let Some(l) = &mut self.loaded {
+                l.free_weights(&self.s)
+                    .map_err(|e| LoadError::Backend(e.code()))?;
+            }
             // A crowd's plan belongs to the model whose drafter the switch took off
             // ([`Partial::crowd`]), as that switch does (reset once it loads): another model plans
             // as its cold load would.
@@ -5805,7 +6071,7 @@ impl Engine {
             self.kv_stages.release(KV_STAGES_RELEASE_WAIT);
             if self.failed() {
                 // Teardown may outlive the watchdog. Unused captures can own failed resources.
-                std::mem::forget(load);
+                std::mem::forget(read);
                 self.drop_carry(carried);
                 return Err(LoadError::Backend(KError::DeviceLost.code()));
             }
@@ -5813,32 +6079,87 @@ impl Engine {
                 self.drop_carry(carried);
                 return Err(LoadError::Backend(e.code()));
             }
-            let shared = self.sh.clone();
-            let load: Loader = Box::new(move |dev, stream, rows| {
-                if shared.failed.load(Ordering::Acquire) {
-                    // The pre-load device query or header read may also outlive the watchdog.
-                    std::mem::forget(load);
-                    return Err(LoadError::Backend(KError::DeviceLost.code()));
+            // Smaller, for an app that may still be growing.
+            let budget = match (budget, taken) {
+                (Some(b), Some(taken)) if smaller => Some(crate::settled_budget(b, taken)),
+                _ => budget,
+            };
+            self.s.device().set_memory_budget(budget);
+            let sh = self.sh.clone();
+            let guarded = |load: Loader| -> Loader {
+                let shared = sh.clone();
+                Box::new(move |dev, stream, rows| {
+                    if shared.failed.load(Ordering::Acquire) {
+                        // The pre-load device query or header read may also outlive the watchdog.
+                        std::mem::forget(load);
+                        return Err(LoadError::Backend(KError::DeviceLost.code()));
+                    }
+                    let model = load(dev, stream, rows)?;
+                    if shared.failed.load(Ordering::Acquire) {
+                        // A held loader may return after fault. Retain its device resources and
+                        // stop before Loaded::load can start a new fit or allocate replacement
+                        // buffers.
+                        std::mem::forget(model);
+                        return Err(LoadError::Backend(KError::DeviceLost.code()));
+                    }
+                    Ok(model)
+                })
+            };
+            let cache_compatible = !custom_loader || opts.prefix_cache_custom_compatible;
+            let (opts_before, cfg_before) = (opts.clone(), cfg);
+            let mut loaded = match read {
+                Ok((load, weights)) => Loaded::load(
+                    &mut opts,
+                    &mut cfg,
+                    guarded(load),
+                    weights,
+                    &self.s,
+                    chunk_cap,
+                    &mut self.partial,
+                ),
+                Err(e) => Err(e),
+            };
+            if let Err(LoadError::DoesNotFit { need, have }) = &loaded
+                && opts_before.adaptive == Some(crate::MemoryPlan::Behind)
+                && let Some(b) = budget
+            {
+                let least = b + crate::shortfall(*need, *have);
+                ways_back.insert(0, (opts_before, Some(least)));
+            }
+            for (o, budget) in ways_back {
+                let Err(e) = &loaded else {
+                    break;
+                };
+                if self.failed() || !(switch || matches!(e, LoadError::DoesNotFit { .. })) {
+                    break;
                 }
-                let model = load(dev, stream, rows)?;
-                if shared.failed.load(Ordering::Acquire) {
-                    // A held loader may return after fault. Retain its device resources and stop
-                    // before Loaded::load can start a new fit or allocate replacement buffers.
-                    std::mem::forget(model);
-                    return Err(LoadError::Backend(KError::DeviceLost.code()));
-                }
-                Ok(model)
-            });
-            let cache_compatible = weights.is_some() || opts.prefix_cache_custom_compatible;
-            let loaded = Loaded::load(
-                &mut opts,
-                &mut cfg,
-                load,
-                weights,
-                &self.s,
-                chunk_cap,
-                &mut self.partial,
-            );
+                eprintln!(
+                    "larch: adaptive mode: the plan did not load ({e:?}): trying {:?} with {budget:?} bytes",
+                    o.adaptive
+                );
+                // What the refused load left, which the next would stand beside.
+                self.partial.model = None;
+                self.partial.buffers.clear();
+                (opts, cfg) = (o, cfg_before);
+                self.s.device().set_memory_budget(budget);
+                let again = (self.renew_stream())
+                    .map_err(|e| LoadError::Backend(e.code()))
+                    .and_then(|()| model_loader(&opts));
+                loaded = match again {
+                    Ok((load, weights)) => Loaded::load(
+                        &mut opts,
+                        &mut cfg,
+                        guarded(load),
+                        weights,
+                        &self.s,
+                        chunk_cap,
+                        &mut self.partial,
+                    ),
+                    Err(e) => Err(e),
+                };
+            }
+            (opts.max_context, opts.context_floor) = asked_context;
+            opts.context_kept = 0;
             let mut loaded = match loaded {
                 Ok(loaded) => loaded,
                 Err(e) => {
@@ -5847,6 +6168,11 @@ impl Engine {
                 }
             };
             loaded.info.caps.device_sample = old_caps.device_sample;
+            loaded.info.memory.least = loaded.info.memory.budget > budget;
+            // The switch dropped every chat's draft context, also one that ends adaptive mode.
+            if switch && let Some(d) = &mut loaded.draft {
+                d.rejoin = true;
+            }
             start_pool(&mut self.sched, &loaded, &self.s);
             self.sched.set_state_slots(loaded.model.state_slots());
             self.sched.state_size = loaded.model.state_size();
@@ -5856,13 +6182,7 @@ impl Engine {
             self.sched.kv_block_bytes = 2 * layers * block;
             self.sched.kv_spill_bytes = self.opts.kv_spill_bytes;
             self.sched.kv_spill_dir = self.opts.kv_spill_dir.clone();
-            self.sched.spill_bytes = spill_budget(
-                self.s
-                    .device()
-                    .props()
-                    .ok()
-                    .and_then(|p| host_available(&p)),
-            );
+            set_state_spill(&mut self.sched, &opts, &self.s);
             self.sched.allow_trees(takes_trees(&*loaded.model));
             self.sched.guess_max = guess_max(&opts, &loaded, self.sched.trees);
             self.sched.guess_chats = loaded.guess_chats as usize;
@@ -5945,15 +6265,11 @@ impl Engine {
                 return Ok(false);
             }
             let info = self.loaded.as_ref().expect("rebuilt engine").info;
+            // A memory plan sizes the window itself: no person set it, and no undo puts it back.
+            let cause = if switch { Cause::Reload } else { Cause::Human };
             for knob in [knob_id::MAX_CONTEXT, knob_id::KV_POOL_FRACTION] {
                 if cfg.values[knob as usize] != self.value(knob) {
-                    self.revise(
-                        knob,
-                        cfg.values[knob as usize],
-                        Cause::Human,
-                        0,
-                        self.sh.now(),
-                    );
+                    self.revise(knob, cfg.values[knob as usize], cause, 0, self.sh.now());
                 }
             }
             // The plan or the loader's kind decides these, not a person. Against what clients were
@@ -5990,7 +6306,7 @@ impl Engine {
         // recompute on what loads next or hear the fault with the rest.
         self.carry_started = false;
         for st in std::mem::take(&mut self.started) {
-            self.sched.resume(st.s, true);
+            self.sched.resume(st.s, true, 0);
         }
         let (resume, response) = match result {
             Ok(Ok(true)) => (true, Ok(())),
@@ -6219,6 +6535,7 @@ impl Engine {
             false => self.partial.seats_auto.max(1),
         };
         if self.replan_due(hybrid_slots(seats, arch)) {
+            self.note_longest();
             // A person's seats: the reload's own events report it.
             self.queue_replan();
         }
@@ -6345,6 +6662,8 @@ impl Engine {
     /// person's reload does.
     fn restore_now(&mut self) -> bool {
         self.restoring = false;
+        // The way back gives the documents' context back, whatever their chat holds.
+        self.longest = 0;
         let seats = knob_id::MAX_BATCH_SEQS as usize;
         let docs = self.docs_before.clone();
         let (context, fraction) = (self.opts.max_context, self.opts.kv_pool_fraction);
@@ -6578,10 +6897,11 @@ impl Engine {
     /// requests go across mid-answer and parked sessions keep their KV, where the reload can carry
     /// them (a started one it cannot recomputes its tokens). Coming back, it loads the drafter it took
     /// off and carries the parked sessions too ([`carry_back`]): their next turns start past the
-    /// drafter's cache, so they go on without guesses to their ends (as an answer carried mid-way
-    /// does) rather than read their histories again. An agent's chat comes back after every burst of
-    /// its subagents, and its history's prompt read (tens of thousands of tokens) would hold its next
-    /// turn far longer than its guesses save in a turn.
+    /// drafter's cache, so they go on without guesses to their ends, as an answer carried mid-way
+    /// does, rather than read their histories again (under adaptive mode they begin a new context
+    /// there: [`crate::guess::Draft::rejoin`]). An agent's chat comes back after every
+    /// burst of its subagents, and its history's prompt read (tens of thousands of tokens) would hold
+    /// its next turn far longer than its guesses save in a turn.
     /// A load that fails before the teardown keeps the old plan and ends switching for the engine,
     /// as a failed demand switch does; one that fails after it faults the engine as a person's
     /// reload does. (Coming back, the loader itself falls back to the plan without the drafter
@@ -6608,6 +6928,7 @@ impl Engine {
         // their whole contexts' prefill.
         self.carry_started = off && self.sched.started() && self.sched.can_suspend();
         let (running, preempted) = (self.sched.n_running(), self.sched.tot.preemptions);
+        self.note_longest();
         let queued = self.sched.take_unstarted();
         self.sh.switching.store(true, Ordering::Release);
         // Loading has the same unbounded host/device setup as startup, not a step deadline.
@@ -6650,6 +6971,66 @@ impl Engine {
                     self.auto = false;
                 }
             }
+        }
+        resume
+    }
+
+    /// Whether the waiting memory plan ([`EngineHandle::set_memory_plan`]) goes on now: no other
+    /// reload, switch or pin's import is under way, no router deltas are in force (they go with the
+    /// model), and every started request can go across. One that no copy carries (it reads a pinned
+    /// document or image rows still to come) holds it for [`SWITCH_HOLD_NS`], then computes again.
+    fn plan_ready(&self) -> bool {
+        let Some(switch) = &self.plan else {
+            return false;
+        };
+        let late = self.sh.now() >= switch.by;
+        self.reload.is_none()
+            && self.switch.is_none()
+            && self.swap.is_none()
+            && self.job.is_none()
+            && self.imports.is_empty()
+            && self.sched.version == 0
+            && self.drafter_switch.hold_by.is_none()
+            && (self.sched.can_suspend() || (late && self.sched.can_recompute()))
+    }
+
+    /// Reloads for the waiting memory plan, as [`Self::switch_drafter`] does: the answers under way
+    /// go across mid-answer, and the queue and requests sent meanwhile wait out the load.
+    fn switch_plan(&mut self) -> bool {
+        let switch = self.plan.take().expect("a plan");
+        let plan = switch.plan;
+        let t = Instant::now();
+        self.carry_started = self.sched.started();
+        self.note_longest();
+        let (running, preempted) = (self.sched.n_running(), self.sched.tot.preemptions);
+        let queued = self.sched.take_unstarted();
+        self.sh.switching.store(true, Ordering::Release);
+        // Loading has the same unbounded host/device setup as startup, not a step deadline.
+        self.sh.watch.idle();
+        let reply = self.queue_reload(ReloadChange {
+            adaptive: Some(plan),
+            ..ReloadChange::default()
+        });
+        let resume = reply.is_none() || self.rebuild();
+        self.carry_started = false;
+        self.pressure = None;
+        self.sh.switching.store(false, Ordering::Release);
+        queued.into_iter().for_each(|r| self.sched.admit(r));
+        self.hold_to_window();
+        match reply.map(|rx| rx.try_recv()) {
+            Some(Ok(done)) => {
+                let lost = (self.sched.tot.preemptions - preempted) as usize;
+                eprintln!(
+                    "larch_plan_switch,{},{},carried={},recomputed={lost}",
+                    plan.map_or("off", crate::MemoryPlan::name),
+                    t.elapsed().as_millis(),
+                    running.saturating_sub(lost)
+                );
+                let _ = switch.caller.send(done);
+            }
+            Some(Err(_)) => {}
+            // A caller's reload closed admission first: the plan follows it.
+            None => self.plan = Some(switch),
         }
         resume
     }
@@ -6697,6 +7078,7 @@ impl Engine {
     fn switch_seats(&mut self) -> bool {
         let sw = self.switch.take().expect("switch pending");
         let (t, seats) = (Instant::now(), self.partial.seats_auto);
+        self.note_longest();
         let queued = self.sched.take_unstarted();
         self.sh.switching.store(true, Ordering::Release);
         // Loading has the same unbounded host/device setup as startup, not a step deadline.
@@ -6734,9 +7116,16 @@ impl Engine {
             0 => usize::MAX,
             n => n as usize,
         };
+        // Only in place of the default: a chunk somebody set stays.
+        let chunk = self.value(knob_id::PREFILL_CHUNK_TOKENS);
+        let usual = knob_spec(knob_id::PREFILL_CHUNK_TOKENS).is_some_and(|k| k.default == chunk);
+        let behind = self.opts.adaptive == Some(crate::MemoryPlan::Behind);
         Limits {
             max_batch_seqs: (self.value(knob_id::MAX_BATCH_SEQS) as usize).min(seats),
-            prefill_chunk_tokens: self.value(knob_id::PREFILL_CHUNK_TOKENS) as usize,
+            prefill_chunk_tokens: match loaded.dense && behind && usual {
+                true => crate::BEHIND_DENSE_CHUNK,
+                false => chunk as usize,
+            },
             policy: match self.value(knob_id::SCHEDULE_POLICY) as u32 {
                 1 => Policy::Balanced,
                 2 => Policy::PrefillFirst,
@@ -7332,6 +7721,7 @@ impl Engine {
             fed.push(Fed {
                 id,
                 session: r.parks_as(),
+                background: r.class == crate::Class::Background,
                 start,
                 rows,
                 seq: &r.seq.tokens,
@@ -11385,6 +11775,41 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// With a projector the context halves no further than the chats under way need: where the device
+    /// cannot hold that, the load is refused and a plan switch tries a larger budget.
+    #[test]
+    fn with_a_projector_the_context_keeps_what_the_chats_need() {
+        let d = FakeModel::new(64).config().d_model;
+        let dir = std::env::temp_dir().join(format!("larch-ctx-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mmproj = dir.join("mmproj.gguf");
+        std::fs::write(&mmproj, tiny::Projector::new(d, 3).gguf()).unwrap();
+        let start = |kept: u32| {
+            let load = Box::new(move |_: &_, _: &_, _| {
+                let f = FakeModel::new(64);
+                let mut c = f.config().clone();
+                (
+                    c.n_layers,
+                    c.kv_layers,
+                    c.n_kv_heads,
+                    c.head_dim,
+                    c.ctx_train,
+                ) = (32, 32, 8, 128, 131_072);
+                Ok(Box::new(Shaped(f, c)) as Box<dyn Model>)
+            });
+            let mut opts = EngineOptions::new(PathBuf::from("fake"), CPU);
+            opts.max_context = 131_072;
+            opts.mmproj = Some(mmproj.clone());
+            opts.context_kept = kept;
+            start_with(opts, load)
+        };
+        let engine = start(0).expect("a smaller context fits");
+        assert!(engine.deployment().ctx_max < 65_536);
+        engine.shutdown();
+        assert!(matches!(start(65_536), Err(LoadError::DoesNotFit { .. })));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A context with a floor (`larch serve`'s own default) halves at load to what fits, then climbs
     /// back in 1,024-token steps toward the one that did not, reading the weights once; the same
     /// context without one, as a caller chose it, is refused.
@@ -13097,10 +13522,13 @@ mod tests {
         let (_, _, roomy, _, _) = fake_cuda_terms();
         let short = short_card(0);
         let hist = larch_model::Histogram::path(&fake_cuda_path(short, None));
-        let (_, _, whole, _) = fake_cuda_seats(short, |_, _| 1 << 30, None, Some(4), None);
+        let (without, _, whole, _) = fake_cuda_seats(short, |_, _| 1 << 30, None, Some(4), None);
+        assert_eq!(without.info.memory.store_share, None);
+        drop(without);
         crate::FAKE_STORE.set(Some(Some("0.5")));
         let (loaded, _, n, l) = fake_cuda_seats(short, |_, _| 1 << 30, None, Some(4), None);
         crate::FAKE_STORE.set(None);
+        assert_eq!(loaded.info.memory.store_share, Some(0.5));
         drop(loaded);
         assert!(whole > 0, "host layers without the store");
         assert_eq!(n, 0, "a host layer beside the store");
@@ -14409,7 +14837,7 @@ mod tests {
         }
 
         /// A drafter of the engine tests, guessing up to its cap (0: its own).
-        #[derive(Clone, Copy)]
+        #[derive(Clone, Copy, Debug)]
         enum Drafted {
             /// A tiny DFlash drafter.
             Dflash(u32),
@@ -15431,10 +15859,15 @@ mod tests {
             let (mut e, _h) = engine(Arch::Llama, 0, Box::<SuffixDrafter>::default(), 64, false);
             std::fs::write(&e.opts.model, tiny::gguf(Arch::Llama, 3)).unwrap();
             plain_reload(&mut e);
+            // Under a budget, with experts in the file: the plan's load may hold the model whole.
+            fn memory(e: &mut Engine) -> &mut crate::MemoryStatus {
+                &mut e.loaded.as_mut().unwrap().info.memory
+            }
+            (memory(&mut e).budget, memory(&mut e).store_share) = (Some(1 << 30), Some(0.6));
             let outside = e.doc_fit(1000).unwrap();
             let seats = e.cfg.values[knob_id::MAX_BATCH_SEQS as usize];
             reload_to(&mut e, documents(2048));
-            assert!(e.docs_before.is_some());
+            assert!(e.docs_before.is_some() && memory(&mut e).store_share.is_none());
             // The plan's own load found almost nothing free: with the seats it may pick as they
             // were, the fit inside it is still the one outside (the tiny model's seats follow the
             // memory, so a fit on the plan's own reading picks fewer).
@@ -16058,6 +16491,63 @@ mod tests {
             assert!(e.reload.is_none());
             assert_eq!(e.opts.max_context, 2048);
             assert_eq!(e.sched.prefix.pins().count(), 1);
+            remove_documents_files(&e);
+        }
+
+        /// A pin file's steps, each sent once the one before is answered, take one turn of a busy engine
+        /// together, not one each.
+        #[test]
+        fn a_pin_files_steps_share_a_turn() {
+            let (mut e, h, _) = on_documents_plan(Arch::Llama);
+            let _busy = h.submit(Request::new(vec![1, 2, 3], 200)).unwrap();
+            assert!(e.turn().unwrap() && !e.sched.is_idle());
+            // A long prompt's step, which the wait is small beside.
+            e.last_step = Duration::from_secs(100);
+            let tx = h.tx.clone();
+            let (told, step) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                for n in 0..5 {
+                    let (reply, rx) = std::sync::mpsc::sync_channel(1);
+                    tx.send(crate::Msg::PinOp(crate::PinOp::Info, reply))
+                        .unwrap();
+                    if n == 0 {
+                        told.send(n).unwrap();
+                    }
+                    assert!(rx.recv().unwrap().is_ok());
+                }
+                told.send(5).unwrap();
+            });
+            assert_eq!(step.recv(), Ok(0));
+            assert!(e.turn().unwrap());
+            assert_eq!(step.recv_timeout(Duration::from_secs(9)), Ok(5));
+            remove_documents_files(&e);
+        }
+
+        /// A chat whose steps are short goes on between a pin file's steps: the engine does not wait for a
+        /// writer that is slower than they are.
+        #[test]
+        fn a_chat_keeps_its_pace_beside_a_pin_files_steps() {
+            let (mut e, h, _) = on_documents_plan(Arch::Llama);
+            let _chat = h.submit(Request::new(vec![1, 2, 3], 500)).unwrap();
+            assert!(e.turn().unwrap() && !e.sched.is_idle());
+            let tx = h.tx.clone();
+            let writer = std::thread::spawn(move || {
+                for _ in 0..10 {
+                    let (reply, rx) = std::sync::mpsc::sync_channel(1);
+                    tx.send(crate::Msg::PinOp(crate::PinOp::Info, reply))
+                        .unwrap();
+                    assert!(rx.recv().unwrap().is_ok());
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+            });
+            let mut turns = 0;
+            while !writer.is_finished() {
+                assert!(e.turn().unwrap());
+                turns += 1;
+            }
+            writer.join().unwrap();
+            // One a message at least, but for a few that a busy machine's slow step lets in.
+            assert!(turns >= 7, "{turns} turns");
             remove_documents_files(&e);
         }
 
@@ -17062,6 +17552,568 @@ mod tests {
             }
         }
 
+        /// The memory status after a load outside adaptive mode, after a switch, and after a behind
+        /// plan that does not fit: it takes what its smallest load needs, never all there is.
+        #[test]
+        fn the_memory_status_follows_a_switch_and_a_fallback() {
+            use crate::MemoryPlan::{Behind, Front};
+            let (mut e, h) = engine(
+                Arch::Qwen35Moe,
+                0,
+                Box::<SuffixDrafter>::default(),
+                64,
+                false,
+            );
+            // The reloads read the file.
+            std::fs::write(&e.opts.model, tiny::gguf(Arch::Qwen35Moe, 3)).unwrap();
+            let switch = |e: &mut Engine, plan, bytes| {
+                crate::FAKE_BUDGET.set(Some(bytes));
+                let change = crate::ReloadChange {
+                    adaptive: Some(plan),
+                    ..Default::default()
+                };
+                reload_with(e, change);
+                crate::FAKE_BUDGET.set(None);
+                assert_eq!(h.health().state, larch_records::HealthState::Ready);
+                h.memory()
+            };
+            let bare =
+                |m: crate::MemoryStatus| (m.plan, m.budget, m.store_share) == (None, None, None);
+            assert!(bare(h.memory()));
+            // Past the fit's margin, a share of the whole machine.
+            let roomy = 1 << 40;
+            let front = switch(&mut e, Some(Front), roomy);
+            assert_eq!((front.plan, front.budget), (Some(Front), Some(roomy)));
+            assert!(!front.least && !front.cut, "{front:?}");
+            let least = switch(&mut e, Some(Behind), 1);
+            assert_eq!((least.plan, least.least), (Some(Behind), true));
+            assert!(
+                least.budget.is_some_and(|b| b > 1 && b < roomy),
+                "{least:?}"
+            );
+            let behind = switch(&mut e, Some(Behind), roomy);
+            assert_eq!((behind.plan, behind.budget), (Some(Behind), Some(roomy)));
+            assert!(!behind.least);
+            // A context left to the load, on a model whose own is longer than the smallest load holds.
+            (e.opts.max_context, e.opts.context_floor) = (32, Some(32));
+            let least = switch(&mut e, Some(Behind), 1).budget.unwrap();
+            let tight = switch(&mut e, Some(Behind), least - crate::shortfall(0, 0));
+            assert!(tight.cut && !tight.least, "{tight:?}");
+            assert!(!switch(&mut e, Some(Behind), roomy).cut);
+            // The cut and the growth back are the plan's, not a person's to undo.
+            let mut reader = h.ring().reader(larch_records::ReadFrom::Oldest);
+            let mut causes = Vec::new();
+            while let larch_records::Read::Record(r) = reader.next() {
+                if let larch_records::Record::ConfigurationRevision(_, r) = r
+                    && r.knob == knob_id::MAX_CONTEXT
+                {
+                    causes.push(r.cause());
+                }
+            }
+            assert!(
+                !causes.is_empty() && causes.iter().all(|&c| c == Cause::Reload),
+                "{causes:?}"
+            );
+            assert!(bare(switch(&mut e, None, roomy)));
+            std::fs::remove_file(&e.opts.model).unwrap();
+        }
+
+        /// A plan switch goes in one turn with answers under way: a greedy and a sampled one go on
+        /// from the same token and recompute nothing, and a request queued behind them runs. A newer
+        /// plan replaces one still waiting; an answer no reload can carry ends first while others
+        /// run; and a load that fails before the teardown keeps the plan and the answers.
+        #[test]
+        fn a_plan_switch_carries_the_answers_under_way() {
+            use crate::MemoryPlan::{Behind, Front};
+            let (mut e, h) = engine(
+                Arch::Qwen35Moe,
+                0,
+                Box::<SuffixDrafter>::default(),
+                64,
+                false,
+            );
+            // The switches read the file, and an answer goes across only between loads from it.
+            std::fs::write(&e.opts.model, tiny::gguf(Arch::Qwen35Moe, 3)).unwrap();
+            crate::FAKE_BUDGET.set(Some(1 << 40));
+            let ask = |e: &mut Engine, plan| {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                e.handle(crate::Msg::Plan(plan, tx)).unwrap();
+                rx
+            };
+            let greedy = || Request::new(vec![1, 2, 3], 40);
+            let sampled = || {
+                let mut r = Request::new(vec![4, 5], 40);
+                (r.sampling.temperature, r.sampling.seed) = (0.9, Some(11));
+                r
+            };
+            let mut plan = ask(&mut e, Some(Front));
+            assert!(e.turn().unwrap());
+            assert_eq!(plan.try_recv(), Ok(Ok(())), "idle");
+            let alone = [greedy(), sampled()].map(|r| {
+                let sent = h.submit(r).unwrap();
+                drive(&mut e, &[sent]).remove(0).ids
+            });
+            for to in [Some(Behind), None, Some(Front)] {
+                let mid = [h.submit(greedy()).unwrap(), h.submit(sampled()).unwrap()];
+                for _ in 0..5 {
+                    assert!(e.turn().unwrap());
+                }
+                let before = (e.sched.tot.preemptions, e.sched.tot.recomputed_tokens);
+                let older = ask(&mut e, Some(Front));
+                plan = ask(&mut e, to);
+                assert_eq!(older.try_recv(), Ok(Err(EngineError::Cancelled)));
+                let queued = h.submit(Request::new(vec![6, 7], 2)).unwrap();
+                assert!(e.turn().unwrap());
+                assert_eq!(plan.try_recv(), Ok(Ok(())), "{to:?}");
+                assert_eq!((h.memory().plan, e.sched.n_running()), (to, 2));
+                assert_eq!(h.health().state, HealthState::Ready);
+                let [a, b] = mid;
+                let out = drive(&mut e, &[a, b, queued]);
+                assert_eq!([&out[0].ids, &out[1].ids], [&alone[0], &alone[1]], "{to:?}");
+                assert_eq!(out[2].ids.len(), 2);
+                let after = (e.sched.tot.preemptions, e.sched.tot.recomputed_tokens);
+                assert_eq!(after, before, "nothing computed again");
+            }
+            // One no reload can carry (a pin read's, by its marks): others start and end beside it.
+            let pinned = h.submit(greedy()).unwrap();
+            assert!(e.turn().unwrap());
+            e.sched.set_pin_mark(pinned.id, 1 << 20);
+            plan = ask(&mut e, Some(Behind));
+            let beside = h.submit(Request::new(vec![6, 7], 2)).unwrap();
+            assert_eq!(drive(&mut e, &[beside])[0].ids.len(), 2);
+            assert!(plan.try_recv().is_err(), "it waits");
+            assert_eq!(drive(&mut e, &[pinned])[0].ids, alone[0]);
+            assert!(e.turn().unwrap());
+            assert_eq!(plan.try_recv(), Ok(Ok(())));
+            // Past its deadline it goes anyway: that one computes again, to the same end.
+            let pinned = h.submit(greedy()).unwrap();
+            for _ in 0..5 {
+                assert!(e.turn().unwrap());
+            }
+            e.sched.set_pin_mark(pinned.id, 1 << 20);
+            plan = ask(&mut e, Some(Front));
+            e.plan.as_mut().unwrap().by = 0;
+            assert!(e.turn().unwrap());
+            assert_eq!(plan.try_recv(), Ok(Ok(())));
+            assert_eq!(drive(&mut e, &[pinned])[0].ids, alone[0]);
+            // A budget no load fits: the smallest load's, not none, and the answer goes on.
+            let mid = h.submit(greedy()).unwrap();
+            for _ in 0..5 {
+                assert!(e.turn().unwrap());
+            }
+            crate::FAKE_BUDGET.set(Some(1));
+            plan = ask(&mut e, Some(Behind));
+            assert!(e.turn().unwrap());
+            assert_eq!(plan.try_recv(), Ok(Ok(())));
+            let least = h.memory();
+            assert_eq!(least.plan, Some(Behind));
+            assert!(least.budget.is_some_and(|b| b < 1 << 40), "{least:?}");
+            assert_eq!(drive(&mut e, &[mid])[0].ids, alone[0]);
+            crate::FAKE_BUDGET.set(Some(1 << 40));
+            // The new plan's load fails halfway through its buffers: the old plan loads again, and the
+            // answer goes on.
+            let mid = h.submit(greedy()).unwrap();
+            for _ in 0..5 {
+                assert!(e.turn().unwrap());
+            }
+            plan = ask(&mut e, Some(Front));
+            crate::fault::tests::set("oom@alloc:3");
+            assert!(e.turn().unwrap());
+            crate::fault::tests::set("");
+            assert_eq!(plan.try_recv(), Ok(Ok(())));
+            assert_eq!(h.memory().plan, Some(Behind));
+            assert_eq!(drive(&mut e, &[mid])[0].ids, alone[0]);
+            // Router deltas go with the model: a plan says so and does not wait for their end.
+            e.sched.version = 1;
+            plan = ask(&mut e, Some(Front));
+            assert!(e.turn().unwrap());
+            assert!(matches!(
+                plan.try_recv(),
+                Ok(Err(EngineError::InvalidRequest(_)))
+            ));
+            e.sched.version = 0;
+            // A prompt accepted against the window before the switch is refused on the new one, and
+            // the next request runs.
+            let window = e.window() as u32;
+            e.sh.info.write().unwrap().deployment.ctx_max = window * 2;
+            let long = h
+                .submit(Request::new(vec![1; window as usize + 9], 4))
+                .unwrap();
+            e.sh.info.write().unwrap().deployment.ctx_max = window;
+            let next = h.submit(greedy()).unwrap();
+            assert_eq!(drive(&mut e, &[next])[0].ids, alone[0]);
+            let end = long.events.try_iter().last();
+            assert!(matches!(
+                end,
+                Some(EngineEvent::Error(EngineError::PromptTooLong { .. }))
+            ));
+            // A projector that went is found before the weights go, as the model's own file is.
+            let mid = h.submit(greedy()).unwrap();
+            for _ in 0..5 {
+                assert!(e.turn().unwrap());
+            }
+            e.opts.mmproj = Some(std::env::temp_dir().join("larch-no-such-projector.gguf"));
+            crate::FAKE_BUDGET.set(Some(1 << 39));
+            plan = ask(&mut e, Some(Front));
+            assert!(e.turn().unwrap());
+            assert!(matches!(plan.try_recv(), Ok(Err(_))));
+            assert_eq!(h.health().state, HealthState::Ready);
+            assert_eq!(h.memory().plan, Some(Behind));
+            e.opts.mmproj = None;
+            crate::FAKE_BUDGET.set(Some(1 << 40));
+            assert_eq!(drive(&mut e, &[mid])[0].ids, alone[0]);
+            let mid = h.submit(greedy()).unwrap();
+            for _ in 0..5 {
+                assert!(e.turn().unwrap());
+            }
+            std::fs::remove_file(&e.opts.model).unwrap();
+            plan = ask(&mut e, Some(Front));
+            assert!(e.turn().unwrap());
+            assert!(matches!(plan.try_recv(), Ok(Err(_))));
+            assert_eq!(h.memory().plan, Some(Behind));
+            assert_eq!(drive(&mut e, &[mid])[0].ids, alone[0]);
+            crate::FAKE_BUDGET.set(None);
+        }
+
+        /// A plan with fewer state slots carries two answers that each hold a history-end snapshot.
+        #[test]
+        fn a_plan_with_fewer_slots_carries_both_answers() {
+            let (mut e, h) = engine(
+                Arch::Qwen35Moe,
+                0,
+                Box::<SuffixDrafter>::default(),
+                64,
+                false,
+            );
+            std::fs::write(&e.opts.model, tiny::gguf(Arch::Qwen35Moe, 3)).unwrap();
+            let plan = |e: &mut Engine, plan| {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                e.handle(crate::Msg::Plan(Some(plan), tx)).unwrap();
+                assert!(e.turn().unwrap());
+                assert_eq!(rx.try_recv(), Ok(Ok(())));
+            };
+            // An answer goes across only between loads from the file.
+            crate::FAKE_BUDGET.set(Some(1 << 40));
+            plan(&mut e, crate::MemoryPlan::Front);
+            let turn = |session: u64, base: u32| Request {
+                session,
+                keep_kv: true,
+                history_end: 37,
+                ..Request::new((base..base + 40).collect(), 40)
+            };
+            let alone = [(1, 1), (2, 60)].map(|(s, b)| {
+                let sent = h.submit(turn(s, b)).unwrap();
+                drive(&mut e, &[sent]).remove(0).ids
+            });
+            // Other sessions, so that nothing parked above is reused.
+            let mid = [(3, 1), (4, 60)].map(|(s, b)| h.submit(turn(s, b)).unwrap());
+            for _ in 0..6 {
+                assert!(e.turn().unwrap());
+            }
+            let before = (e.sched.tot.preemptions, e.sched.tot.recomputed_tokens);
+            crate::engine::FAKE_HYBRID_SLOTS.set(Some(2));
+            plan(&mut e, crate::MemoryPlan::Behind);
+            crate::engine::FAKE_HYBRID_SLOTS.set(None);
+            crate::FAKE_BUDGET.set(None);
+            assert_eq!(e.sched.n_running(), 2);
+            let out = drive(&mut e, &mid);
+            assert_eq!([&out[0].ids, &out[1].ids], [&alone[0], &alone[1]]);
+            let after = (e.sched.tot.preemptions, e.sched.tot.recomputed_tokens);
+            assert_eq!(after, before, "nothing computed again");
+            std::fs::remove_file(&e.opts.model).unwrap();
+        }
+
+        /// A switch to a smaller budget frees the weights before it reads the header: where that read
+        /// fails, the plan that ran loads again and the answer under way goes on.
+        #[test]
+        fn a_header_error_after_the_weights_went_loads_the_old_plan() {
+            use crate::MemoryPlan::{Behind, Front};
+            let (mut e, h) = engine(
+                Arch::Qwen35Moe,
+                0,
+                Box::<SuffixDrafter>::default(),
+                64,
+                false,
+            );
+            std::fs::write(&e.opts.model, tiny::gguf(Arch::Qwen35Moe, 3)).unwrap();
+            let ask = |e: &mut Engine, plan, bytes| {
+                crate::FAKE_BUDGET.set(Some(bytes));
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                e.handle(crate::Msg::Plan(Some(plan), tx)).unwrap();
+                rx
+            };
+            let plan = ask(&mut e, Front, 1 << 40);
+            assert!(e.turn().unwrap());
+            assert_eq!(plan.try_recv(), Ok(Ok(())));
+            let greedy = || h.submit(Request::new(vec![1, 2, 3], 40)).unwrap();
+            let sent = greedy();
+            let alone = drive(&mut e, &[sent]).remove(0).ids;
+            let mid = greedy();
+            for _ in 0..5 {
+                assert!(e.turn().unwrap());
+            }
+            let plan = ask(&mut e, Behind, 1 << 39);
+            crate::FAIL_HEADER.set(true);
+            assert!(e.turn().unwrap());
+            assert!(!crate::FAIL_HEADER.get(), "the read failed");
+            assert_eq!(plan.try_recv(), Ok(Ok(())));
+            assert_eq!(h.health().state, HealthState::Ready);
+            let memory = h.memory();
+            assert_eq!((memory.plan, memory.budget), (Some(Front), Some(1 << 40)));
+            assert_eq!(drive(&mut e, &[mid]).remove(0).ids, alone);
+            crate::FAKE_BUDGET.set(None);
+            std::fs::remove_file(&e.opts.model).unwrap();
+        }
+
+        /// A plan switch holds the context, and the floor the fit may halve it to, at what the longest answer
+        /// under way needs, and both are the caller's again after it.
+        #[test]
+        fn a_plan_switch_keeps_the_window_an_answer_needs() {
+            let (mut e, h) = engine(
+                Arch::Qwen35Moe,
+                0,
+                Box::<SuffixDrafter>::default(),
+                64,
+                false,
+            );
+            std::fs::write(&e.opts.model, tiny::gguf(Arch::Qwen35Moe, 3)).unwrap();
+            (e.opts.max_context, e.opts.context_floor) = (8, Some(8));
+            crate::FAKE_BUDGET.set(Some(1 << 40));
+            let ask = || h.submit(Request::new(vec![1, 2, 3], 40)).unwrap();
+            let alone = {
+                let sent = ask();
+                drive(&mut e, &[sent]).remove(0).ids
+            };
+            let sent = ask();
+            for _ in 0..5 {
+                assert!(e.turn().unwrap());
+            }
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            e.handle(crate::Msg::Plan(Some(crate::MemoryPlan::Behind), tx))
+                .unwrap();
+            assert!(e.turn().unwrap());
+            assert_eq!(rx.try_recv(), Ok(Ok(())));
+            assert_eq!(e.longest, 43);
+            assert_eq!((e.opts.max_context, e.opts.context_floor), (8, Some(8)));
+            assert_eq!(drive(&mut e, &[sent]).remove(0).ids, alone);
+            // A person's reload keeps nothing for an answer that has ended.
+            crate::fit::FAKE_PLAN_CONTEXT.set(Some(32));
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let change = ReloadChange {
+                max_batch_seqs: Some(2),
+                ..ReloadChange::default()
+            };
+            e.handle(crate::Msg::Reload(change, None, tx)).unwrap();
+            assert!(e.turn().unwrap());
+            assert_eq!((rx.try_recv(), e.window()), (Ok(Ok(())), 32));
+            crate::fit::FAKE_PLAN_CONTEXT.set(None);
+            crate::FAKE_BUDGET.set(None);
+            std::fs::remove_file(&e.opts.model).unwrap();
+        }
+
+        /// After a plan switch an answer under way and a parked session's next turn guess with the
+        /// drafter again, the model's own MTP block or one beside it, on its one seat, also after a
+        /// plan without it and as adaptive mode ends; the tokens are those of no switch.
+        #[test]
+        fn a_chat_drafts_again_after_a_plan_switch() {
+            use crate::MemoryPlan::{Behind, Front};
+            let switch = |e: &mut Engine, plan| {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                e.handle(crate::Msg::Plan(plan, tx)).unwrap();
+                assert!(e.turn().unwrap());
+                assert_eq!(rx.try_recv(), Ok(Ok(())), "{plan:?}");
+            };
+            crate::FAKE_BUDGET.set(Some(1 << 40));
+            let drafts = [
+                (Arch::Qwen35Moe, Drafted::Mtp(0)),
+                (Arch::Qwen4, Drafted::Mtp(0)),
+                (Arch::Qwen35Moe, Drafted::Dflash2(0)),
+            ];
+            for (arch, draft) in drafts {
+                // A switch for each of `loads`: with the drafter or without, and its plan.
+                let run = |loads: &[(bool, Option<crate::MemoryPlan>)]| {
+                    let some = Some(draft);
+                    let (mut e, h) = engine_with(arch, 0, Box::new(PromptLookup), 0, false, some);
+                    // A chat goes across only between loads from the file.
+                    let own = matches!(draft, Drafted::Mtp(_));
+                    let model = if own { tiny::gguf_mtp } else { tiny::gguf };
+                    std::fs::write(&e.opts.model, model(arch, 3)).unwrap();
+                    let drafter = e.opts.drafter.clone().expect("a drafter");
+                    if !own {
+                        std::fs::write(&drafter, tiny::dflash2_gguf(7)).unwrap();
+                    }
+                    e.opts.guess_chats = 1;
+                    switch(&mut e, Some(Front));
+                    let first = h.submit(session7(vec![1, 2, 3, 4])).unwrap();
+                    let first = drive(&mut e, &[first]).remove(0);
+                    let mid = h.submit(Request::new(vec![5, 6, 7], 40)).unwrap();
+                    for _ in 0..5 {
+                        assert!(e.turn().unwrap());
+                    }
+                    for &(on, plan) in loads {
+                        e.opts.drafter = on.then(|| drafter.clone());
+                        switch(&mut e, plan);
+                    }
+                    assert!(e.turn().unwrap());
+                    let answer = no_drift(&e);
+                    let mid = drive(&mut e, &[mid]).remove(0).ids;
+                    let next = h.submit(session7(next_turn(&first))).unwrap();
+                    assert!(e.turn().unwrap());
+                    assert_eq!((answer, no_drift(&e)), (1, 1), "{draft:?} {loads:?}");
+                    let next = drive(&mut e, &[next]).remove(0);
+                    assert_eq!(next.usage.cached_tokens, 8, "{arch:?}: its KV came along");
+                    std::fs::remove_file(&e.opts.model).unwrap();
+                    if !own {
+                        std::fs::remove_file(&drafter).unwrap();
+                    }
+                    (mid, next.ids)
+                };
+                let alone = run(&[]);
+                let (with, without) = ((true, Some(Behind)), (false, Some(Behind)));
+                for loads in [&[with][..], &[without, with], &[(true, None)]] {
+                    assert_eq!(run(loads), alone, "{arch:?} {draft:?} {loads:?}");
+                }
+            }
+            crate::FAKE_BUDGET.set(None);
+        }
+
+        /// Under a plan the one seat goes to the chat a person waits on: from a background request that
+        /// has it, which begins again once that chat is done. The tokens stay those of each alone.
+        #[test]
+        fn a_persons_chat_takes_the_draft_seat_of_background_work() {
+            let drafts = [
+                (Arch::Qwen35Moe, Drafted::Mtp(0)),
+                (Arch::Qwen4, Drafted::Mtp(0)),
+                (Arch::Qwen35Moe, Drafted::Dflash2(0)),
+            ];
+            for (arch, draft) in drafts {
+                let run = |with: [bool; 2]| {
+                    let draft = Some(draft);
+                    let (mut e, h) = engine_with(arch, 2, Box::new(PromptLookup), 0, false, draft);
+                    let seats = |e: &mut Engine| e.loaded.as_mut().unwrap().draft.take().unwrap();
+                    let mut draft = seats(&mut e);
+                    draft.one_seat();
+                    draft.rejoin = true;
+                    e.loaded.as_mut().unwrap().draft = Some(draft);
+                    let holds = |e: &Engine| {
+                        let live = (e.loaded.as_ref().unwrap().draft.as_ref().unwrap()).live();
+                        assert_eq!(live.len(), no_drift(e));
+                        live.first().map(|l| l.0)
+                    };
+                    let task = Request {
+                        class: crate::Class::Background,
+                        ..Request::new(vec![5, 6, 7], 60)
+                    };
+                    let task = with[0].then(|| h.submit(task).unwrap());
+                    for _ in 0..4 {
+                        e.turn().unwrap();
+                    }
+                    let first = holds(&e);
+                    let chat = Request::new(vec![1, 2, 3, 4], 8);
+                    let chat = with[1].then(|| h.submit(chat).unwrap());
+                    for _ in 0..3 {
+                        e.turn().unwrap();
+                    }
+                    if with == [true; 2] {
+                        assert!(
+                            first.is_some() && holds(&e) != first,
+                            "{arch:?}: the chat's"
+                        );
+                    }
+                    let chat = chat.map(|c| drive(&mut e, &[c]).remove(0).ids);
+                    if with == [true; 2] {
+                        for _ in 0..3 {
+                            e.turn().unwrap();
+                        }
+                        assert_eq!(holds(&e), first, "{arch:?}: the work's again");
+                    }
+                    (task.map(|t| drive(&mut e, &[t]).remove(0).ids), chat)
+                };
+                let (task, chat) = (run([true, false]).0, run([false, true]).1);
+                assert_eq!(run([true; 2]), (task, chat), "{arch:?}");
+            }
+        }
+
+        /// A dense model's prompts go in short steps only behind, and never where somebody set the chunk.
+        #[test]
+        fn a_dense_models_short_prompt_steps_follow_the_plan() {
+            use crate::MemoryPlan::{Behind, Front};
+            let (mut e, _h) = engine(Arch::Llama, 0, Box::<SuffixDrafter>::default(), 0, false);
+            let id = knob_id::PREFILL_CHUNK_TOKENS;
+            let usual = larch_records::knob_spec(id).unwrap().default;
+            e.cfg.values[id as usize] = usual;
+            let chunk = |e: &mut Engine, plan| {
+                e.opts.adaptive = plan;
+                e.limits().prefill_chunk_tokens
+            };
+            assert_eq!(
+                chunk(&mut e, Some(Behind)),
+                usual as usize,
+                "an MoE, or no Mac's GPU"
+            );
+            e.loaded.as_mut().unwrap().dense = true;
+            let plans = [Some(Behind), Some(Front), None].map(|p| chunk(&mut e, p));
+            assert_eq!(
+                plans,
+                [crate::BEHIND_DENSE_CHUNK, usual as usize, usual as usize]
+            );
+            e.cfg.values[id as usize] = 256.0;
+            assert_eq!(chunk(&mut e, Some(Behind)), 256);
+        }
+
+        /// A warm-up runs once the engine is idle, gives no request to the ring, leaves a parked
+        /// session's KV as it was, and gives way to a request sent with it.
+        #[test]
+        fn a_warm_up_runs_idle_and_shows_nothing() {
+            let (mut e, h) = engine(Arch::Llama, 0, Box::<SuffixDrafter>::default(), 0, false);
+            let asked = h.submit(session7(vec![1, 2, 3, 4])).unwrap();
+            assert!(e.turn().unwrap() && e.turn().unwrap());
+            assert!(h.working());
+            let first = drive(&mut e, &[asked]).remove(0);
+            let spans = |h: &EngineHandle| {
+                let mut reader = h.ring().reader(larch_records::ReadFrom::Oldest);
+                let mut n = 0;
+                while let larch_records::Read::Record(r) = reader.next() {
+                    n += u32::from(matches!(r, larch_records::Record::RequestSpan(..)));
+                }
+                n
+            };
+            let before = spans(&h);
+            h.warm();
+            assert!(e.turn().unwrap());
+            assert!(!e.touch && e.sched.is_idle());
+            assert_eq!(spans(&h), before);
+            assert!(!h.working());
+            let next = next_turn(&first);
+            h.warm();
+            let warmed = drive(&mut e, &[h.submit(session7(next.clone())).unwrap()]).remove(0);
+            assert!(!e.touch);
+            assert_eq!(warmed.usage.cached_tokens, 8, "the parked KV");
+            let (mut cold, c) = engine(Arch::Llama, 0, Box::<SuffixDrafter>::default(), 0, false);
+            let cold = drive(&mut cold, &[c.submit(session7(next)).unwrap()]).remove(0);
+            assert_eq!(warmed.ids, cold.ids);
+        }
+
+        /// At one seat a hybrid's real loader still gives a second state slot: requests run one at a
+        /// time, and a chat's next turn reuses what the last one computed.
+        #[test]
+        fn a_hybrid_at_one_seat_reuses_its_last_turn() {
+            let path = std::env::temp_dir().join(format!("larch-one-{}.gguf", std::process::id()));
+            std::fs::write(&path, tiny::gguf(Arch::Qwen35, 3)).unwrap();
+            let mut opts = EngineOptions::new(path.clone(), CPU);
+            opts.max_context = 512;
+            opts.prefix_cache_blocks = 64;
+            opts.knob_overrides = vec![(knob_id::MAX_BATCH_SEQS, 1.0)];
+            let (load, weights) = crate::model_loader(&opts).unwrap();
+            let (mut e, h) = Engine::init(opts, load, weights).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(e.loaded.as_ref().unwrap().model.state_slots(), 2);
+            assert_eq!(e.limits().max_batch_seqs, 1);
+            let first = drive(&mut e, &[h.submit(session7(vec![1, 2, 3, 4])).unwrap()]).remove(0);
+            let next = drive(&mut e, &[h.submit(session7(next_turn(&first))).unwrap()]).remove(0);
+            assert!(next.usage.cached_tokens > 0, "{:?}", next.usage);
+        }
+
         /// The ring's reclaims, oldest first.
         fn ring_reclaims(h: &EngineHandle) -> Vec<larch_records::ReclaimEvent> {
             let mut reader = h.ring().reader(larch_records::ReadFrom::Oldest);
@@ -17586,6 +18638,72 @@ mod tests {
             assert!(!on(&e), "a second chat");
             assert_eq!(e.drafter_switch.off, Some((Some(dflash), None)));
             assert_eq!(drive(&mut e, &[chat, note, second])[0].ids, plain[0].ids);
+        }
+
+        /// A drafter switch under a plan keeps the window the plan switch kept, for the answer under way
+        /// and for a long prompt that still waits in the queue.
+        #[test]
+        fn a_drafter_switch_under_a_plan_keeps_the_window() {
+            for (answer, prompt) in [(60, 2), (20, 50)] {
+                let draft = Some(Drafted::Dflash(0));
+                let made = engine_chats(
+                    CPU,
+                    0,
+                    Arch::Qwen35,
+                    0,
+                    Box::new(PromptLookup),
+                    0,
+                    false,
+                    draft,
+                );
+                let (mut e, h) = made.unwrap();
+                std::fs::write(&e.opts.model, tiny::gguf(Arch::Qwen35, 3)).unwrap();
+                let dflash = e.opts.drafter.clone().expect("a drafter");
+                std::fs::write(&dflash, tiny::dflash_gguf(7)).unwrap();
+                (e.opts.max_context, e.opts.context_floor) = (8, Some(8));
+                let ask = |n| h.submit(Request::new(vec![1, 2, 3], n)).unwrap();
+                let sent = ask(answer);
+                let alone = drive(&mut e, &[sent]).remove(0).ids;
+                crate::FAKE_BUDGET.set(Some(1 << 40));
+                crate::fit::FAKE_PLAN_CONTEXT.set(Some(32));
+                // A plan switch under a 63-token answer keeps 63 tokens.
+                let mut chat = ask(60);
+                for _ in 0..3 {
+                    assert!(e.turn().unwrap());
+                }
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                e.handle(crate::Msg::Plan(Some(crate::MemoryPlan::Front), tx))
+                    .unwrap();
+                assert!(e.turn().unwrap());
+                assert_eq!(rx.try_recv(), Ok(Ok(())));
+                assert_eq!(e.window(), 63);
+                if answer != 60 {
+                    drive(&mut e, &[chat]);
+                    chat = ask(answer);
+                    for _ in 0..3 {
+                        assert!(e.turn().unwrap());
+                    }
+                }
+                e.auto = true;
+                e.loaded.as_mut().unwrap().switchable = true;
+                // The second chat waits in the queue as the drafter goes.
+                e.sched.hold = true;
+                let second = h.submit(Request::new(vec![6; prompt], 2)).unwrap();
+                assert!(e.turn().unwrap() && e.turn().unwrap());
+                assert!(
+                    e.loaded.as_ref().unwrap().draft.is_none(),
+                    "the drafter went"
+                );
+                assert!(e.window() >= prompt + 2, "{}", e.window());
+                assert_eq!((e.opts.max_context, e.opts.context_floor), (8, Some(8)));
+                let out = drive(&mut e, &[chat, second]);
+                assert_eq!(out[0].ids, alone);
+                assert_eq!(out[1].ids.len(), 2);
+                crate::fit::FAKE_PLAN_CONTEXT.set(None);
+                crate::FAKE_BUDGET.set(None);
+                std::fs::remove_file(&e.opts.model).unwrap();
+                std::fs::remove_file(&dflash).unwrap();
+            }
         }
 
         /// The model's own MTP block stays on beside a second chat, and a second of pressure
@@ -19427,6 +20545,31 @@ mod tests {
                 format!("{stats:?}"),
                 "{arch:?}"
             );
+        }
+
+        /// Under a plan a chat that goes on from the prefix cache begins its context late, in the seat
+        /// a session parked: that session's is kept, as where a chat takes the seat from its start.
+        #[test]
+        fn a_chat_that_begins_late_keeps_the_context_whose_seat_it_takes() {
+            let reqs = prompts(5);
+            let draft = Some(Drafted::Dflash2(0));
+            let none = Box::new(PromptLookup);
+            let (mut e, h) =
+                engine_chats(CPU, 1, Arch::Qwen35Moe, 0, none, 64, false, draft).unwrap();
+            e.loaded.as_mut().unwrap().draft.as_mut().unwrap().rejoin = true;
+            let a = drive(&mut e, &[h.submit(reqs[1].clone()).unwrap()]).remove(0);
+            let mut other = reqs[0].clone();
+            (other.session, other.keep_kv) = (7, true);
+            drive(&mut e, &[h.submit(other).unwrap()]);
+            let mut next = reqs[1].clone();
+            next.prompt.extend(&a.ids);
+            next.prompt.extend([3, 4, 5]);
+            let next = h.submit(next).unwrap();
+            assert!(e.turn().unwrap() && e.turn().unwrap());
+            let draft = e.loaded.as_ref().unwrap().draft.as_ref().unwrap();
+            assert_eq!((draft.live().len(), draft.kept()), (1, vec![7]));
+            let next = drive(&mut e, &[next]).remove(0);
+            assert!(next.usage.cached_tokens > 0, "it went on from the cache");
         }
 
         /// A chat that takes a parked seat whose session's draft context finds no memory for the

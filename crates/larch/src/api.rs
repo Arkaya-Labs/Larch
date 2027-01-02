@@ -7,15 +7,15 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use larch_engine::grammar::{Compiled, Constraint};
 use larch_engine::{
     DOC_CONTEXT_STEP, DOC_POOL_FRACTION, EngineEvent, EngineHandle, ImageSpan, ReloadChange,
-    Request, RequestHandle, SamplingParams,
+    Request, RequestHandle, SamplingParams, runs_as, small_mac,
 };
 use larch_model::projector::{ImagePixels, ProjectorConfig};
 use larch_model::vision::{Image, image_tokens};
@@ -23,7 +23,8 @@ use larch_model::{
     ChatTemplate, Detokenizer, Message, ModelConfig, MoeCfg, Tokenizer, gguf::ModelFile,
 };
 use larch_records::{
-    DeploymentSnapshot, Health, HealthState, KnobControl, RejectReason, RingHandle, knob_id,
+    Backend, DeploymentSnapshot, Health, HealthState, KnobControl, RejectReason, RingHandle,
+    knob_id,
 };
 
 use crate::{Pin, Session, SessionOptions, TextStream};
@@ -31,7 +32,8 @@ use crate::{Pin, Session, SessionOptions, TextStream};
 pub use larch_engine::EngineOptions as LoadOptions;
 pub use larch_engine::grammar::{self, Grammar, GrammarError, json_schema_regex};
 pub use larch_engine::{
-    Class, DocFit, DocumentsPlan, ModelClass, RouterDeltas, TURN_ROOM, invalid,
+    Class, DocFit, DocumentsPlan, MemoryPlan, MemoryStatus, ModelClass, RouterDeltas, TURN_ROOM,
+    invalid,
 };
 pub use larch_model::ToolMessage;
 pub use larch_records::{EngineError, LoadError};
@@ -229,9 +231,38 @@ pub(crate) struct Runtime {
     pub prepared: Mutex<Vec<([u8; 32], Arc<ImagePixels>)>>,
     /// Milliseconds the last model load or reload took; 0 before one was measured.
     pub load_ms: AtomicU64,
+    /// Memory-plan switches in progress ([`Larch::set_memory_plan`]).
+    pub switching: AtomicU32,
+    /// The plan asked for, and the last switch ([`Larch::memory_plan`]).
+    pub switched: Mutex<Switched>,
     /// The template's generation prompts, thinking on and off, as tokens, longest first
     /// ([`Runtime::history_end`]); built on the first request.
     pub generation: OnceLock<Vec<Vec<u32>>>,
+}
+
+/// The plan the load or the last switch asked for, and when that switch ended.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Switched {
+    asked: Option<MemoryPlan>,
+    /// Its end in Unix ms, and the ms it took.
+    last: Option<(u64, u64)>,
+}
+
+/// Adaptive mode as the engine runs it ([`Larch::memory_plan`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MemoryPlanStatus {
+    /// The plan the load or the last switch asked for. `running.plan` differs where the model did
+    /// not fit it.
+    pub asked: Option<MemoryPlan>,
+    /// What the loaded model runs under.
+    pub running: MemoryStatus,
+    /// A switch is reloading the engine now.
+    pub switching: bool,
+    /// When the last switch ended, in Unix ms; None before one.
+    pub switched_at_ms: Option<u64>,
+    /// What it took, in ms, from the call to the new plan serving: the requests in flight it
+    /// waited for, and the reload.
+    pub switch_ms: Option<u64>,
 }
 
 /// The images [`Runtime::prepared`] keeps: a message carries at most 8, and one is about 8 MB.
@@ -266,6 +297,10 @@ pub(crate) fn tool_messages(messages: Vec<Message>) -> Vec<ToolMessage> {
 }
 
 impl Runtime {
+    fn switched(&self) -> std::sync::MutexGuard<'_, Switched> {
+        (self.switched.lock()).unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// `image` cut for the encoder: as [`Larch::prepare_image`] cut it (for this projector), or
     /// now, on the caller's thread. `IMAGE` when it does not decode.
     pub fn cut(&self, image: &Image, v: &ProjectorConfig) -> Result<Arc<ImagePixels>, EngineError> {
@@ -613,7 +648,9 @@ pub struct Larch {
 impl Larch {
     /// Loads the model and tokenizer and returns only after the engine reaches Ready.
     /// The tokenizer and template are read first, so a bad header fails before the weights load.
-    pub fn load(opts: LoadOptions) -> Result<Self, LoadError> {
+    /// On a Mac with 16 GB or less the front plan runs as the behind one ([`larch_engine::runs_as`]).
+    pub fn load(mut opts: LoadOptions) -> Result<Self, LoadError> {
+        opts.adaptive = runs_as(opts.adaptive, small_mac(opts.device >= 0));
         let (tokenizer, template, moe) = {
             // Every part of a split model: its config reads tensors of any part.
             let (_, g) = ModelFile::open(&opts.model)?; // dropped before the weights load
@@ -623,17 +660,20 @@ impl Larch {
             let moe = MoeCfg::from_gguf(&g, cfg.arch)?.map(|m| (cfg.n_layers as u16, m.experts));
             (tokenizer, template, moe)
         };
-        let path = opts.model.clone();
+        let (path, asked) = (opts.model.clone(), opts.adaptive);
         let began = Instant::now();
         let mut v = Self::from_engine(larch_engine::start(opts)?, tokenizer, template);
         let rt = Arc::get_mut(&mut v.runtime).expect("not yet shared");
         (rt.model_path, rt.moe) = (path, moe);
         *rt.load_ms.get_mut() = began.elapsed().as_millis() as u64;
+        // A model that did not fit its plan started under a roomier one (`larch_engine::start`).
+        rt.switched = Mutex::new(Switched { asked, last: None });
         Ok(v)
     }
 
     /// Takes shutdown ownership: the last facade/session/stream drops the engine, even with external clones.
     pub fn from_engine(engine: EngineHandle, tokenizer: Tokenizer, template: ChatTemplate) -> Self {
+        let asked = engine.memory().plan;
         Self {
             runtime: Arc::new(Runtime {
                 knobs: engine.knobs(),
@@ -647,6 +687,8 @@ impl Larch {
                 moe: None,
                 prepared: Mutex::new(Vec::new()),
                 load_ms: AtomicU64::new(0),
+                switching: AtomicU32::new(0),
+                switched: Mutex::new(Switched { asked, last: None }),
                 generation: OnceLock::new(),
             }),
         }
@@ -1017,6 +1059,88 @@ impl Larch {
     /// Returns the engine's controls for humans and the external tuning consumer.
     pub fn knobs(&self) -> Arc<dyn KnobControl> {
         self.runtime.knobs.clone()
+    }
+
+    /// Adaptive mode's switch: reloads the model under `plan`'s memory budget as it is now (None
+    /// leaves adaptive mode). Answers under way pause for the load and go on from the same token,
+    /// requests sent meanwhile queue, and parked conversations keep their KV
+    /// ([`EngineHandle::set_memory_plan`]). On a Mac with 16 GB or less front runs as behind.
+    pub fn set_memory_plan(&self, plan: Option<MemoryPlan>) -> Result<(), EngineError> {
+        self.switch_plan(plan, false)
+    }
+
+    /// [`Self::set_memory_plan`]. One that `follows` only sizes the plan asked for last: it is Cancelled
+    /// where that is another plan by now, or a switch is under way.
+    pub(crate) fn switch_plan(
+        &self,
+        plan: Option<MemoryPlan>,
+        follows: bool,
+    ) -> Result<(), EngineError> {
+        let plan = runs_as(
+            plan,
+            small_mac(self.deployment().backend() == Backend::Metal),
+        );
+        let began = Instant::now();
+        // Held until the engine has the message, not for the reload: a plan somebody asks for is
+        // seen here, or reaches the engine after this one and wins.
+        let last = self.runtime.switched();
+        if follows && (self.switching() || last.asked != plan) {
+            return Err(EngineError::Cancelled);
+        }
+        self.runtime.switching.fetch_add(1, Ordering::AcqRel);
+        let reloaded = self.runtime.engine.set_memory_plan(plan, || drop(last));
+        let ms = began.elapsed().as_millis() as u64;
+        if reloaded.is_ok() {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH);
+            let at = now.map_or(0, |d| d.as_millis() as u64);
+            *self.runtime.switched() = Switched {
+                asked: plan,
+                last: Some((at, ms)),
+            };
+        }
+        // After the record, so a status that says the switch is over has its time.
+        self.runtime.switching.fetch_sub(1, Ordering::AcqRel);
+        reloaded?;
+        self.runtime.load_ms.store(ms, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Whether the engine has requests, running or waiting.
+    pub fn working(&self) -> bool {
+        self.runtime.engine.working()
+    }
+
+    /// Under a memory plan, the most chats a hybrid model computes at once, a recurrent state each
+    /// (at least 1); None without a plan or for another model. A plan has no memory for more, so past
+    /// it a request waits its turn.
+    pub fn plan_chats(&self) -> Option<usize> {
+        let slots = self.runtime.engine.state_slots();
+        (self.runtime.engine.memory().plan.is_some() && slots > 0).then_some(slots as usize)
+    }
+
+    /// Whether a memory-plan switch is under way ([`Larch::set_memory_plan`]).
+    pub fn switching(&self) -> bool {
+        self.runtime.switching.load(Ordering::Acquire) > 0
+    }
+
+    /// Brings the model's memory back if the engine is idle, so the next request does not wait for
+    /// it ([`EngineHandle::warm`]). It answers at once.
+    pub fn warm(&self) {
+        self.runtime.engine.warm();
+    }
+
+    /// Adaptive mode as the engine runs it: the plan, its budget, the expert store's share and the
+    /// last switch. It never waits for the engine, so it answers during a switch.
+    pub fn memory_plan(&self) -> MemoryPlanStatus {
+        let switching = self.switching();
+        let s = *self.runtime.switched();
+        MemoryPlanStatus {
+            asked: s.asked,
+            running: self.runtime.engine.memory(),
+            switching,
+            switched_at_ms: s.last.map(|(at, _)| at),
+            switch_ms: s.last.map(|(_, ms)| ms),
+        }
     }
 
     /// Returns the engine's current health.

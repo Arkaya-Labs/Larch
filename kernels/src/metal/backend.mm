@@ -1303,10 +1303,14 @@ static larch_status buffer_alloc_link(larch_device* vd, uint64_t bytes, larch_bu
   if (bytes > d->dev.maxBufferLength)
     return vv_fail(LARCH_ERR_OOM, "buffer_alloc_link: " + std::to_string(bytes) + " bytes > maxBufferLength " +
                                        std::to_string(d->dev.maxBufferLength));
-  id<MTLBuffer> b = [d->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-  if (!b) return vv_fail(LARCH_ERR_OOM, "buffer_alloc_link: " + std::to_string(bytes) + " bytes");
-  *out = new mtl_buffer{{vv_metal_ops()}, b, bytes, false, resident(d, b)};
-  *host = b.contents;
+  // `contents` leaves its buffer in the thread's autorelease pool, and an engine's thread has none of its own: the
+  // memory would stay for as long as the thread.
+  @autoreleasepool {
+    id<MTLBuffer> b = [d->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (!b) return vv_fail(LARCH_ERR_OOM, "buffer_alloc_link: " + std::to_string(bytes) + " bytes");
+    *out = new mtl_buffer{{vv_metal_ops()}, b, bytes, false, resident(d, b)};
+    *host = b.contents;
+  }
   return LARCH_OK;
 }
 

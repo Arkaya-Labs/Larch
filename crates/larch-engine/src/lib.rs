@@ -711,6 +711,24 @@ pub struct EngineOptions {
     /// not enough.
     pub context_floor: Option<u32>,
     pub kv_pool_fraction: f32,
+    /// Adaptive mode's plan: the engine holds its device memory, weights, KV pool and scratch
+    /// together, to the budget [`adaptive_budget`] gives the plan from the machine's memory at
+    /// each load ([`larch_kernels::Device::set_memory_budget`]), so that other apps keep theirs.
+    /// Under it the KV pool holds at most what the seats' contexts fill, as the CPU reference's
+    /// does; any MoE on Metal may take the SSD expert store, at the largest share the budget seats
+    /// a chat with; and behind, on a Mac, a dense model's prompts step in 128-token chunks. None (the
+    /// default) plans with all the device reports free. LARCH_ADAPTIVE (`front` or `behind`)
+    /// initializes it; LARCH_ADAPTIVE_BUDGET (bytes) fixes the budget instead, for measurements.
+    pub adaptive: Option<MemoryPlan>,
+    /// Bytes past the plan's budget that the model's smallest load needs ([`start`] sets it).
+    #[doc(hidden)]
+    pub budget_more: u64,
+    /// The budget the first try of a plan's load read: the next adds [`Self::budget_more`] to it, and does
+    /// not read the machine again, which counts the refused load's memory as the other apps' for a while.
+    pub(crate) budget_first: Arc<std::sync::OnceLock<u64>>,
+    /// The window the chats under way need, for a plan switch's load with a projector: its fit halves the
+    /// context down to [`VISION_MIN_CONTEXT`], whatever [`Self::context_floor`] says, but not below this.
+    pub(crate) context_kept: u32,
     /// The KV pool's pages: `DType::F16` (the default), or `DType::Q8_0`, 8 bits a value and an f16
     /// scale a 32 (larch.h `larch_kv_pool`), 17 / 32 of the bytes, so the same pool holds about 1.9x
     /// the tokens. A backend without Q8_0 pages (CUDA and HIP today), a model whose head_dim is
@@ -946,6 +964,18 @@ impl EngineOptions {
             max_context: 8192,
             context_floor: None,
             kv_pool_fraction: 0.85,
+            adaptive: match std::env::var("LARCH_ADAPTIVE").as_deref() {
+                Ok("behind" | "front") if cfg!(not(target_os = "macos")) => {
+                    eprintln!("larch: LARCH_ADAPTIVE is ignored: {MAC_ONLY}");
+                    None
+                }
+                Ok("behind") => Some(MemoryPlan::Behind),
+                Ok("front") => Some(MemoryPlan::Front),
+                _ => None,
+            },
+            budget_more: 0,
+            budget_first: Arc::default(),
+            context_kept: 0,
             kv_dtype: match std::env::var("LARCH_KV_DTYPE").as_deref() {
                 Ok("q8_0") => DType::Q8_0,
                 _ => DType::F16,
@@ -1012,6 +1042,9 @@ pub struct ReloadChange {
     pub max_context: Option<u32>,
     /// Fraction of available memory reserved for the KV pool.
     pub kv_pool_fraction: Option<f32>,
+    /// A new [`EngineOptions::adaptive`] plan, `Some(None)` to leave adaptive mode. The reload's
+    /// budget is read while the old model is still loaded.
+    pub adaptive: Option<Option<MemoryPlan>>,
     /// New `max_batch_seqs`, which a hybrid's plan also pays its state slots for.
     pub max_batch_seqs: Option<u32>,
     /// Load without a drafter, whether named or automatic (a document's KV is worth more).
@@ -1102,6 +1135,8 @@ pub(crate) struct Ledger {
     pub(crate) split: bool,
     /// An automatic drafter's plan, and whether the load kept it.
     pub(crate) auto: Option<AutoPlan>,
+    /// The SSD expert store's share, where the load took the store ([`MemoryStatus::store_share`]).
+    pub(crate) store_share: Option<f64>,
 }
 
 /// An automatic drafter's plan ([`fit::plan_guessing`]).
@@ -1315,6 +1350,10 @@ enum Msg {
     ),
     /// Work on the resident model, run at the first boundary with no started request.
     Job(engine::Job),
+    /// Another memory plan ([`EngineHandle::set_memory_plan`]).
+    Plan(Option<MemoryPlan>, SyncSender<Result<(), EngineError>>),
+    /// Bring the model's memory back while the engine is idle ([`EngineHandle::warm`]).
+    Warm,
     /// An image's units, cut by the caller, to encode while the engine is idle (S5).
     Prepare([u8; 32], Arc<ImagePixels>),
     Reload(
@@ -1339,6 +1378,8 @@ struct Published {
     free_before: u64,
     /// Expert layers this load keeps in host memory ([`EngineHandle::host_expert_layers`]).
     host_layers: u32,
+    /// The memory this load was held to ([`EngineHandle::memory`]).
+    memory: MemoryStatus,
 }
 
 /// State the engine publishes to every handle.
@@ -1372,6 +1413,8 @@ struct Shared {
     encode_slices: AtomicU64,
     /// A demand switch reloads: requests queue through its Draining and Loading (same model).
     switching: AtomicBool,
+    /// The engine holds requests, running or waiting ([`EngineHandle::working`]).
+    working: AtomicBool,
     /// Knob, revert and A/B messages not yet handled (bounded, 9.8).
     pending_knobs: AtomicUsize,
     /// Admission refusals, every one (`EngineSample.tot_rejected`).
@@ -1439,7 +1482,102 @@ pub struct EngineHandle {
 }
 
 /// Loads the GGUF at `opts.model` and starts the engine; returns once it is Ready or failed.
-pub fn start(mut opts: EngineOptions) -> Result<EngineHandle, LoadError> {
+pub fn start(opts: EngineOptions) -> Result<EngineHandle, LoadError> {
+    // The machine's memory before any model, for a plan now or later ([`cold_pages`]).
+    let _ = behind_room(0);
+    // Adaptive mode does its best: a model its plan's budget cannot hold takes what its smallest load
+    // needs, then, but on a small Mac, loads under the roomier plan, then without a budget, and says so.
+    let mut opts = opts;
+    opts.budget_first = Arc::default();
+    let (small, mut lacked) = (small_mac(opts.device >= 0), u64::MAX);
+    opts.adaptive = runs_as(opts.adaptive, small);
+    loop {
+        let plan = opts.adaptive;
+        match start_once(opts.clone()) {
+            Err(LoadError::DoesNotFit { need, have })
+                if plan.is_some() && next_try(&mut opts, &mut lacked, small, (need, have)) =>
+            {
+                eprintln!(
+                    "larch: adaptive mode: {} does not fit its {plan:?} plan ({need} > {have} bytes): trying {:?}",
+                    opts.model.display(),
+                    opts.adaptive
+                );
+            }
+            started => return started,
+        }
+    }
+}
+
+/// Sets `opts` for the load after one under its plan that needed `need` bytes and had `have`; false where there
+/// is none. On a `small` Mac ([`small_mac`]) that is the same plan with more, until what it lacks (`lacked`, the
+/// last time) no longer gets less: the GPU's own limit. More room than that would only come from main memory.
+fn next_try(
+    opts: &mut EngineOptions,
+    lacked: &mut u64,
+    small: bool,
+    (need, have): (u64, u64),
+) -> bool {
+    let behind = opts.adaptive == Some(MemoryPlan::Behind);
+    if small && behind {
+        let lacks = need.saturating_sub(have);
+        if lacks >= std::mem::replace(lacked, lacks) {
+            return false;
+        }
+        opts.budget_more += shortfall(need, have);
+    } else if behind && opts.budget_more == 0 {
+        opts.budget_more = shortfall(need, have);
+    } else {
+        (opts.adaptive, opts.budget_more) = (roomier(opts.adaptive), 0);
+    }
+    true
+}
+
+/// The most memory a small Mac has ([`small_mac`]).
+pub(crate) const SMALL_MAC: u64 = 16 << 30;
+
+/// Whether the GPU (`gpu`: not the CPU reference) is that of a Mac with 16 GB of memory or less. There a large model
+/// and the other apps' own pages would not both fit under the front plan, and without a plan a mixture of experts
+/// larger than the GPU goes to main memory, so neither runs ([`runs_as`]).
+// shortcut: reasoned from the 24 GB M5's readings; raise it if an 18 GB Mac shows the same.
+pub fn small_mac(gpu: bool) -> bool {
+    gpu && cfg!(target_os = "macos") && larch_sys::total_memory().is_some_and(|m| m <= SMALL_MAC)
+}
+
+/// The plan that runs where `plan` is asked for: behind in place of front on a `small` Mac ([`small_mac`]).
+pub fn runs_as(plan: Option<MemoryPlan>, small: bool) -> Option<MemoryPlan> {
+    match plan {
+        Some(MemoryPlan::Front) if small => Some(MemoryPlan::Behind),
+        plan => plan,
+    }
+}
+
+/// What a load that needed `need` bytes and had `have` asks for beyond its budget, and a little: the
+/// next one holds some MB more than the load that measured it (12 on m13, 21 Dec 2026).
+pub(crate) fn shortfall(need: u64, have: u64) -> u64 {
+    need.saturating_sub(have) + (128 << 20)
+}
+
+/// `e` with the bytes the load held past its budget (`DeviceProps::over`), which its `have` and `need`
+/// leave out: the free memory they are made from stops at 0.
+pub(crate) fn past_budget(e: LoadError, over: u64) -> LoadError {
+    match e {
+        LoadError::DoesNotFit { need, have } => LoadError::DoesNotFit {
+            need: need + over,
+            have,
+        },
+        e => e,
+    }
+}
+
+/// The plan with more room than `plan`: in front after behind, then none.
+pub(crate) fn roomier(plan: Option<MemoryPlan>) -> Option<MemoryPlan> {
+    match plan {
+        Some(MemoryPlan::Behind) => Some(MemoryPlan::Front),
+        _ => None,
+    }
+}
+
+fn start_once(mut opts: EngineOptions) -> Result<EngineHandle, LoadError> {
     // An explicit drafter wins, the same file too (`auto_drafter` reads that as a last choice).
     // With the guessing chats left to the load, memory decides it as an automatic one's.
     if opts.drafter.is_some() {
@@ -1475,12 +1613,350 @@ pub fn start(mut opts: EngineOptions) -> Result<EngineHandle, LoadError> {
 /// `prefill_chunk_tokens` for a mixture-of-experts model (see [`start`]).
 const MOE_PREFILL_CHUNK: f64 = 2048.0;
 
+/// A dense model's prompt steps on a Mac behind other apps ([`MemoryPlan::Behind`]), in place of
+/// `prefill_chunk_tokens`' default: short enough that those apps' frames keep their pace. m1 coding on the
+/// 24 GB M5 drew 92 % of the browser's frames at 512 (21 Dec 2026), and 115 a second at 128 as at 64. Ten turns
+/// took 44.3 s at 128, as without adaptive mode, and 61.6 at 64 (22 Dec). An MoE keeps its chunk: with the store a
+/// 64-token chunk read the cold experts 32 times as often, and m13's 7,411-token prompt took 70 s.
+pub(crate) const BEHIND_DENSE_CHUNK: usize = 128;
+
+/// Why a memory plan is refused on Windows and Linux, where nothing reads what the other apps hold.
+pub const MAC_ONLY: &str = "adaptive mode works on a Mac only for now";
+
+/// Adaptive mode's plans ([`EngineOptions::adaptive`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryPlan {
+    /// All that the other apps' wired and compressed memory leave, with no reserve of its own (the fit's
+    /// margin stays); their own pages may be compressed or swapped meanwhile. For a model too big for
+    /// [`Self::Behind`], or asked for by hand: the app does not ask, since who came back waited for their apps.
+    /// A Mac with 16 GB or less runs [`Self::Behind`] in its place ([`runs_as`]).
+    Front,
+    /// The app's, whoever is at the machine: the other apps' memory, anonymous pages too, is left to them,
+    /// and [`BEHIND_RESERVE`] besides ([`adaptive_budget`]).
+    Behind,
+}
+
+impl MemoryPlan {
+    /// `front` or `behind`, as `POST /api/memory-plan` and `/api/status` name it.
+    pub fn name(self) -> &'static str {
+        match self {
+            MemoryPlan::Front => "front",
+            MemoryPlan::Behind => "behind",
+        }
+    }
+}
+
+/// What a load was held to ([`EngineHandle::memory`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MemoryStatus {
+    /// The plan the load runs: None outside adaptive mode, and where the plan asked for did not
+    /// fit and the load went on without a budget.
+    pub plan: Option<MemoryPlan>,
+    /// The bytes the plan let the engine hold; None without a plan or where the machine's memory
+    /// cannot be read.
+    pub budget: Option<u64>,
+    /// The share of the routed experts the SSD expert store keeps in memory; None without it.
+    pub store_share: Option<f64>,
+    /// The bytes the engine held on the device after the load, under a plan ([`behind_room`]).
+    pub held: u64,
+    /// The context is shorter than the plan makes it where there is room, so that more memory helps a
+    /// model without the store too.
+    pub cut: bool,
+    /// The budget is more than the plan's own, for the model's smallest load needed it: the engine
+    /// cannot get smaller.
+    pub least: bool,
+}
+
+/// What [`MemoryPlan::Behind`] leaves free besides the other apps' memory: 1 GiB, and half of one for
+/// the engine's own memory outside the GPU's, which the budget does not hold (0.4 GB with m13). On the
+/// 24 GB M5 (20 to 22 Dec 2026) another app's 4 GB read took 25 to 172 ms where wired, anonymous and
+/// compressed memory came to 21.9 to 22.2 GB, and 5 to 11 s at 22.5.
+// shortcut: one Mac's reading; calibrate with a sweep on Macs with other amounts of memory.
+pub const BEHIND_RESERVE: u64 = 3 << 29;
+
+/// The bytes adaptive mode's `plan` lets the engine hold of a machine whose memory reads `m`, the
+/// engine itself holding `held` bytes of device allocations. Those are wired while in use, but macOS
+/// unwires an idle engine's buffers within seconds and may then compress them (m13's 16 GB read as
+/// 12 GB compressed, 21 Dec 2026). A mapped model's weights then count nowhere, as file-backed pages
+/// do: only the engine's own part (`SystemMemory::own`) comes off. macOS wires or unwires it whole.
+///
+/// Behind leaves the other apps all of their memory at its full size, but for `cold` bytes
+/// ([`cold_pages`]): their compressed size would say they need less the harder Larch squeezes them, and
+/// Larch would never give anything back.
+pub fn adaptive_budget(m: larch_sys::SystemMemory, held: u64, plan: MemoryPlan, cold: u64) -> u64 {
+    // shortcut: with `held` or more wired, the engine is taken to be; other apps that wire that much
+    // (a game's GPU memory) hide an unwired engine's weights again: read each buffer's state then.
+    let wired = m.wired >= held;
+    let (theirs, reserve) = match plan {
+        // Unwired, the engine's own pages may be among the compressed ones, not the wired.
+        MemoryPlan::Front if wired => ((m.wired + m.compressed).saturating_sub(held), 0),
+        MemoryPlan::Front => (m.wired + m.compressed.saturating_sub(m.own), 0),
+        MemoryPlan::Behind => {
+            let own = match wired {
+                true => held + m.resident,
+                false => m.own,
+            };
+            let all = (m.wired + m.anonymous + m.squeezed).saturating_sub(own);
+            // The reserve holds half a GiB of the engine's own memory outside the GPU's; more is less
+            // for the GPU's.
+            let more = m.resident.saturating_sub(BEHIND_RESERVE / 3);
+            (all.saturating_sub(cold), BEHIND_RESERVE + more)
+        }
+    };
+    (m.total.saturating_sub(theirs)).saturating_sub(reserve)
+}
+
+/// The least [`cold_pages`] since the last [`behind_settle`].
+static COLD: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// What the behind plan lets the engine hold past the counts, and at most ([`behind_learned`]).
+static PAST: AtomicU64 = AtomicU64::new(0);
+static MOST: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The part of the other apps' memory that macOS had compressed out of the way before Larch squeezed
+/// them, which nobody missed: the least seen, so what Larch pushes there does not join it before
+/// [`behind_settle`] says so, and what its apps take back or free leaves it. The first reading is
+/// taken before any model loads ([`start`]).
+fn cold_pages(least: &AtomicU64, m: &larch_sys::SystemMemory) -> u64 {
+    let now = m.squeezed.saturating_sub(m.compressed);
+    least.fetch_min(now, Ordering::Relaxed).min(now)
+}
+
+/// The machine as [`MemoryPlan::Behind`] sees it ([`behind_room`]), in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BehindRoom {
+    /// What the plan would let the engine hold now.
+    pub budget: u64,
+    /// How much more the engine can take with a quarter of the machine's memory still neither wired nor
+    /// compressed. The other apps need that to work in, macOS keeps a third of it for files, and it
+    /// writes to swap once it is under two thirds of the compressed part. Memory is full while the
+    /// engine works: a byte it takes pushes out two of theirs, which keep half their size.
+    pub reach: u64,
+    /// The same with nobody at the machine: down to an eighth, and short of where macOS starts to write to
+    /// swap. The other apps' memory then waits compressed, and a 4 GB app has it back within a second (24 GB
+    /// M5, 22 Dec 2026).
+    pub reach_away: u64,
+    /// The other apps' memory at its full size, the compressed part too.
+    pub theirs: u64,
+    /// What programs took back from the compressor and swap since the machine started
+    /// ([`larch_sys::SystemMemory::returned`]).
+    pub returned: u64,
+    /// What the compressor took from them since then.
+    pub pushed_out: u64,
+}
+
+/// [`BehindRoom::reach_away`] of a machine with `loose` bytes neither wired nor compressed. Taking x leaves
+/// `loose` - 2x, which must stay over two thirds of `compressed` + x: 8x < 3 `loose` - 2 `compressed`. The
+/// count of `loose` read about 1 GiB more than the pages macOS goes by (22 Dec 2026).
+fn away_reach(total: u64, loose: u64, compressed: u64) -> u64 {
+    let least = loose.saturating_sub(total / 8) / 2;
+    let swaps = (3 * loose.saturating_sub(1 << 30)).saturating_sub(2 * compressed) / 8;
+    least.min(swaps)
+}
+
+/// What [`MemoryPlan::Behind`] would let an engine that holds `held` bytes hold now, None where the
+/// machine's memory cannot be read or LARCH_ADAPTIVE_BUDGET fixes the bytes: nothing is to be followed then.
+/// It asks the engine nothing, so an app may read it at any time.
+pub fn behind_room(held: u64) -> Option<BehindRoom> {
+    if fixed_budget().is_some() {
+        return None;
+    }
+    let m = larch_sys::system_memory()?;
+    let loose = m.total.saturating_sub(m.wired + m.compressed);
+    Some(BehindRoom {
+        budget: behind_budget(m, held),
+        reach: loose.saturating_sub(m.total / 4) / 2,
+        reach_away: away_reach(m.total, loose, m.compressed),
+        theirs: (m.wired + m.anonymous + m.squeezed).saturating_sub(held + m.resident),
+        returned: m.returned,
+        pushed_out: m.pushed_out,
+    })
+}
+
+/// Counts what the other apps have in the compressor now as memory nobody misses ([`cold_pages`]), `most`
+/// bytes more than before at most: for an app that saw them take none of it back while the engine worked.
+pub fn behind_settle(most: u64) {
+    if let Some(m) = larch_sys::system_memory() {
+        settle(&COLD, &m, most);
+    }
+}
+
+fn settle(cold: &AtomicU64, m: &larch_sys::SystemMemory, most: u64) {
+    let now = m.squeezed.saturating_sub(m.compressed);
+    let was = cold_pages(cold, m);
+    cold.store(now.min(was.saturating_add(most)), Ordering::Relaxed);
+}
+
+/// Has the behind plan let the engine hold `past` bytes more than the counts say, and `most` at most, in
+/// place of the last call's: the counts cannot show what the other apps do not use, or miss. macOS
+/// squeezes an idle app's pages only once something asks for them. And memory is full while the engine
+/// works, so each page they take back pushes out another of theirs, and the sum stays the same (m13 at
+/// half its experts, 22 Dec 2026: 93 GB taken back in five minutes, the budget as before).
+pub fn behind_learned(past: u64, most: u64) {
+    PAST.store(past, Ordering::Relaxed);
+    MOST.store(most, Ordering::Relaxed);
+}
+
+/// [`MemoryPlan::Behind`]'s [`adaptive_budget`] with what the process learned of the other apps.
+fn behind_budget(m: larch_sys::SystemMemory, held: u64) -> u64 {
+    adaptive_budget(m, held, MemoryPlan::Behind, cold_pages(&COLD, &m))
+        .saturating_add(PAST.load(Ordering::Relaxed))
+        .min(MOST.load(Ordering::Relaxed))
+}
+
+/// `plan`'s budget for `dev` from the machine's memory now, None without a plan or where the memory
+/// cannot be read. LARCH_ADAPTIVE_BUDGET fixes the bytes of any plan. Read it while the engine's
+/// buffers are still allocated: macOS keeps freed GPU memory wired for a second or two (24 GB M5,
+/// 20 Dec 2026), which would count as the other apps'.
+pub(crate) fn plan_budget(dev: &Device, plan: Option<MemoryPlan>) -> Option<u64> {
+    let plan = plan?;
+    let fixed = fixed_budget();
+    let held = dev.held().ok()?;
+    #[cfg(test)]
+    if let Some(bytes) = FAKE_BUDGET.get() {
+        return Some(bytes);
+    }
+    let m = larch_sys::system_memory()?;
+    let budget = fixed.unwrap_or_else(|| match plan {
+        MemoryPlan::Behind => behind_budget(m, held),
+        MemoryPlan::Front => adaptive_budget(m, held, plan, 0),
+    });
+    eprintln!(
+        "larch: adaptive mode ({plan:?}): the engine may hold {:.1} of {:.1} GB (the machine: {:.1} wired, {:.1} anonymous, {:.1} compressed from {:.1}; the engine holds {:.1})",
+        gb(budget),
+        gb(m.total),
+        gb(m.wired),
+        gb(m.anonymous),
+        gb(m.compressed),
+        gb(m.squeezed),
+        gb(held)
+    );
+    Some(budget)
+}
+
+/// The bytes LARCH_ADAPTIVE_BUDGET fixes for any plan.
+fn fixed_budget() -> Option<u64> {
+    std::env::var("LARCH_ADAPTIVE_BUDGET").ok()?.parse().ok()
+}
+
+/// The other apps' own memory at its full size, with an engine that holds `held` bytes; None where it cannot be
+/// read, or where a plan's budget is fixed and does not follow it.
+pub(crate) fn taken(held: u64) -> Option<u64> {
+    #[cfg(test)]
+    if FAKE_BUDGET.get().is_some() {
+        return None;
+    }
+    if fixed_budget().is_some() {
+        return None;
+    }
+    larch_sys::system_memory().map(|m| taken_of(&m, held))
+}
+
+/// An engine at rest is unwired, and its buffers count as anonymous ([`adaptive_budget`]).
+fn taken_of(m: &larch_sys::SystemMemory, held: u64) -> u64 {
+    let own = if m.wired >= held { m.resident } else { m.own };
+    (m.anonymous + m.squeezed).saturating_sub(own)
+}
+
+/// [`plan_budget`]'s `budget` for a smaller engine, read as the other apps had `was` ([`taken`]), once the old
+/// engine's memory is free and the app that wanted it has what it takes, or will have [`AHEAD`] from now: an
+/// engine loaded to the size read while that app still grew would push it out as it loads, and load again. An
+/// app's 6 GB came in 1.3 to 1.8 s, or at a pace of its own (24 GB M5, 25 Dec 2026).
+pub(crate) fn settled_budget(budget: u64, was: u64) -> u64 {
+    let settled = settle_to(budget, was, || {
+        std::thread::sleep(SETTLE_LOOK);
+        taken(0)
+    });
+    if settled < budget {
+        eprintln!(
+            "larch: adaptive mode: {:.1} GB of it for an app that grows: {:.1} GB",
+            gb(budget - settled),
+            gb(settled)
+        );
+    }
+    settled
+}
+
+/// How often [`settled_budget`] looks, how often at most, and after how many looks in a row that moved less than
+/// [`SETTLED`] it has seen enough. The freed memory itself may count as anonymous at first.
+const SETTLE_LOOK: std::time::Duration = std::time::Duration::from_millis(100);
+const SETTLE_LOOKS: usize = 15;
+const STEADY: usize = 2;
+const SETTLED: u64 = 128 << 20;
+
+/// An app that grew by [`GROWS`] in each of those looks, or still does as they run out, is left what it takes in
+/// [`AHEAD`] times as long, 4 s, and [`AHEAD_MOST`] at most. What it then does not take the engine has back with
+/// its next growth, where that is enough for one.
+const AHEAD: i64 = 40;
+const GROWS: i64 = 20 << 20;
+const AHEAD_MOST: i64 = 4 << 30;
+
+fn settle_to(budget: u64, was: u64, mut look: impl FnMut() -> Option<u64>) -> u64 {
+    let (mut last, mut steady, mut pace) = (was, 0, 0);
+    for i in 0..SETTLE_LOOKS {
+        let Some(now) = look() else { return budget };
+        let step = now as i64 - std::mem::replace(&mut last, now) as i64;
+        // The first look's step holds what the old engine left of its own.
+        (steady, pace) = match i > 0 && step.unsigned_abs() < SETTLED {
+            true if steady > 0 => (steady + 1, step.min(pace)),
+            true => (1, step),
+            false => (0, step),
+        };
+        if steady == STEADY {
+            break;
+        }
+    }
+    let ahead = match pace >= GROWS {
+        true => pace.saturating_mul(AHEAD).min(AHEAD_MOST) as u64,
+        false => 0,
+    };
+    budget.saturating_sub(last.saturating_sub(was) + ahead)
+}
+
+/// Holds `dev` to the budget `opts`' plan has from the machine's memory now ([`plan_budget`]), or lifts it. A
+/// second try ([`EngineOptions::budget_more`]) gets what the first read and what it missed.
+pub(crate) fn hold_to_plan(dev: &Device, opts: &mut EngineOptions) {
+    let more = std::mem::take(&mut opts.budget_more);
+    dev.set_memory_budget(None);
+    // What the other GPU apps hold, before this process's first model does: once adaptive mode ends,
+    // the GPU may still count the model that has just gone.
+    if let Ok(props) = device_props(dev)
+        && props.backend == larch_kernels::Backend::Metal
+    {
+        fit::other_gpu_bytes(&props);
+    }
+    let budget = match opts.budget_first.get() {
+        Some(first) if more > 0 => Some(first + more),
+        _ => plan_budget(dev, opts.adaptive),
+    };
+    if let Some(b) = budget {
+        opts.budget_first.get_or_init(|| b);
+    }
+    dev.set_memory_budget(budget);
+}
+
+fn gb(bytes: u64) -> f64 {
+    bytes as f64 / f64::from(1u32 << 30)
+}
+
 /// `prefill_chunk_tokens` for Inkling 2, whose scratch is about 440 KiB a row (m15) and whose window
 /// ring grows with the step's rows (1,024 + rows positions a chat). Grouped experts read each expert
 /// once a chunk, so a longer chunk costs less a row: m16 on a 24 GB M5 Pro prefills 351 tok/s at 128,
 /// 424-429 at 256 and 429-431 at 384 (pp 512; pp 2,048: 317-324, 386-390, 409-411; 29 Nov). 256
 /// keeps a 24,576-token chat on that Mac (ring 215 MB, scratch about 120 MB); 384 doesn't fit it.
 const INKLING_PREFILL_CHUNK: f64 = 256.0;
+
+#[cfg(test)]
+thread_local! {
+    /// A plan's budget in place of the machine's, for a plan that does not fit.
+    static FAKE_BUDGET: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Fails the next header read, as a file that goes between a switch's check of it and the load.
+    static FAIL_HEADER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 #[cfg(test)]
 type FakeProps = std::rc::Rc<dyn Fn(DeviceProps) -> DeviceProps>;
@@ -1518,6 +1994,10 @@ fn device_props(dev: &Device) -> Result<DeviceProps, larch_kernels::KError> {
 }
 
 fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadError> {
+    #[cfg(test)]
+    if FAIL_HEADER.take() {
+        return Err(LoadError::Io);
+    }
     // An automatic drafter: this loader plans with it, and the plain one (no drafter, the same
     // readings) loads wherever the drafter would cost a chat.
     let with;
@@ -1610,6 +2090,12 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     // automatic drafter has seats for ([`fit::plan_guessing`] picks), else the count.
     let auto_seats = opts.guess_auto() && plain.is_some();
     let guess_seqs = match auto_seats {
+        // Qwen 4 beside the other apps, one: each guessing chat takes memory from its experts, with its own
+        // MTP block a cache of the whole context, and eight took m18 0.9 GB, for no speed at eight chats
+        // (22 Dec 2026).
+        true if opts.adaptive == Some(MemoryPlan::Behind) && c.arch == larch_model::Arch::Qwen4 => {
+            1
+        }
         true => guess::DRAFT_SEATS as u32,
         false => opts.guess_seqs(),
     };
@@ -1673,16 +2159,20 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
     // other models once a static split counts its in-place rows.
     let env = cache_env();
     // The SSD expert store: its share (LARCH_EXPERT_STORE; unset, Qwen 4 on Metal's default),
-    // read-ahead (LARCH_STORE_AHEAD=1) and the device check (on unless LARCH_STORE_CHECK=0; it
-    // turns read-ahead off).
+    // read-ahead by the next layer's router (LARCH_STORE_AHEAD; unset, with the device check) and the
+    // device check (on unless LARCH_STORE_CHECK=0).
     let store_ask = store_share(store_env().as_deref());
-    let store_ahead = std::env::var("LARCH_STORE_AHEAD").is_ok_and(|v| v == "1");
+    let store_ahead = std::env::var("LARCH_STORE_AHEAD").ok().map(|v| v == "1");
+    // LARCH_STORE_GUESS=0 turns the reads of what earlier tokens like this one picked off, for A/B runs
+    // (without any guessed read: LARCH_STORE_AHEAD=0 too).
+    let store_guess = std::env::var("LARCH_STORE_GUESS").map_or(true, |v| v != "0");
     let store_check = !std::env::var("LARCH_STORE_CHECK").is_ok_and(|v| v == "0");
     let kv_want = opts.kv_dtype;
     // The most context a seat's chat can reach: the one this load plans, or for a context left to
     // the load or a projector's (both grow past `opts.max_context` after the weights are placed,
     // `Loaded::load`), any, so a seat keeps the full price ([`fit::seat_blocks`]).
-    let floored = opts.context_floor.is_some();
+    let context_floor = opts.context_floor;
+    let floored = context_floor.is_some();
     let grows = floored || opts.mmproj.is_some();
     let load = Box::new(move |dev: &Device, s: &Stream, rows| {
         let before = device_props(dev).map_err(|e| LoadError::Backend(e.code()))?;
@@ -1702,7 +2192,14 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         // The page store's buffers beside the pool, as `Loaded::load`'s fit adds them to its scratch.
         let page_store = fit::page_store_bytes(paging, &c, kv, before.vram_free, max_context);
         // The most state slots a hybrid gets (`Loaded::load` sets it); the plan gives what fits.
-        let cap = seqs.load(Ordering::Relaxed);
+        let seats = seqs.load(Ordering::Relaxed);
+        // One seat plans a second slot, where a chat's state waits for its next turn: with one, m13
+        // computed the whole chat again each turn (0 of 8,587 prompt tokens reused against 8,552 of
+        // 11,313; first token 1,018 against 477 ms, 24 GB M5, 21 Dec 2026).
+        let cap = match c.arch.hybrid() {
+            true => engine::hybrid_slots(seats.max(2), Some(c.arch)),
+            false => seats,
+        };
         // What a load of `rows` rows and `draft_seats` draft caches plans with; without
         // `drafting`, an automatic drafter's plan without it.
         let folds = usize::from(larch_model::checks_fold(before.backend));
@@ -1733,9 +2230,9 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 ..t
             })
         };
-        // `cap` is the startup max_batch_seqs, capped at 8 (DRAFT_SEATS): the engine's seats.
+        // `seats` is the startup max_batch_seqs, capped at 8 (DRAFT_SEATS): the engine's seats.
         // A cell, so a drafter's smaller attempts below re-plan through the same closures.
-        let t = std::cell::Cell::new(terms(rows, guess::draft_seats(cap, guess_seqs), true)?);
+        let t = std::cell::Cell::new(terms(rows, guess::draft_seats(seats, guess_seqs), true)?);
         let graph_seats = graph_seats.load(Ordering::Relaxed);
         // The fewest state slots the plan keeps: more host layers before fewer of them. Only a
         // hybrid's seats cost state; another model's KV floor stays at one seat's.
@@ -1745,7 +2242,9 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         };
         // The slots priced at one context only: a hand-set floor's (they run as asked, queueing on
         // the pool), never an automatic target's, whose every slot past the first keeps a seat's KV.
+        // Nor one seat's second slot: only one chat runs at a time.
         let priced_from = match asked_auto.load(Ordering::Relaxed) {
+            _ if seats <= 1 => cap.max(1),
             true => 1,
             false => floor,
         };
@@ -1782,10 +2281,11 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         // and a hybrid's own scratch and `slots` slots of recurrent state.
         let reserve =
             |slots: u32| plan_reserve(&before, &t.get(), routers, (seats_of(slots), held), slots);
-        // The fewest host layers for `slots` state slots, with the check's `swing` as the check
-        // after the load counts it, so a plan the check refuses is not loaded first.
-        let layers_for = |slots: u32, swing: u64| {
-            let (reserve, bytes) = (reserve(slots) + swing, t.get().bytes);
+        // The fewest host layers for `slots` state slots with `bytes` of the weights on the device
+        // (all of them in `layers_for`), with the check's `swing` as the check after the load
+        // counts it, so a plan the check refuses is not loaded first.
+        let layers_with = |slots: u32, swing: u64, bytes: u64| {
+            let reserve = reserve(slots) + swing;
             let (ctx, f) = (pool_context, fraction);
             fit::host_expert_layers_with_pool(
                 &before,
@@ -1800,6 +2300,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 kv,
             )
         };
+        let layers_for = |slots: u32, swing: u64| layers_with(slots, swing, t.get().bytes);
         // Whether `n` host layers at the floor's slots leave the pool its room, whether or not a
         // layer moved for it: the slots past the floor then keep that room, so a second slot never
         // spends it, and the check after the load keeps it ([`pool_checked`]).
@@ -1861,6 +2362,8 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             (l.scratch, l.graph_slots, l.graph_arena) = (t.scratch, graph_slots, graph_arena);
             (l.rows, l.draft_seats) = (t.rows, t.draft_seats);
             l.weights_on_device = t.bytes.saturating_sub(host_bytes);
+            // The store's own load sets it once it has settled.
+            l.store_share = None;
             l.split = split;
             l.graphs_paid = graphs_paid(planned, seats, count, experts.len());
         };
@@ -1921,9 +2424,9 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                     l.hybrid = t.hybrid_base + u64::from(slots) * t.slot_bytes;
                     l.scratch_slots = scratch;
                 }
-                let free = device_props(dev)
-                    .map_err(|e| (LoadError::Backend(e.code()), 0))?
-                    .vram_free;
+                let now = device_props(dev).map_err(|e| (LoadError::Backend(e.code()), 0))?;
+                let free = now.vram_free;
+                let refused = |r: Refusal| (past_budget(r.0, now.over), r.1);
                 if diagnostics {
                     eprintln!("{tag},{count},{free},{},{slots}", need(slots));
                 }
@@ -1932,7 +2435,8 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 // A slot costs 64 MB on the hybrid MoE target, a layer 381 MB: the most slots
                 // down to `floor` that the freed state covers, then measured again.
                 if free >= need(slots) || !c.arch.hybrid() {
-                    return fits_after_load(m, planned, before.vram_free, free, need(slots));
+                    return fits_after_load(m, planned, before.vram_free, free, need(slots))
+                        .map_err(refused);
                 }
                 // Only a planned GPU load with a layer left to move can trade one for a slot.
                 let keep = planned && !last && before.backend == larch_kernels::Backend::Cuda;
@@ -1941,7 +2445,8 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                     Ok(k) => slots = k,
                     // Short even at the floor: the host layers cover what it leaves.
                     Err(freed) if planned || slots == low => {
-                        return fits_after_load(m, planned, before.vram_free, freed, need(low));
+                        return fits_after_load(m, planned, before.vram_free, freed, need(low))
+                            .map_err(refused);
                     }
                     Err(_) => slots = low,
                 }
@@ -1975,7 +2480,38 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         let store_of = |swing: u64| {
             store_ask.unwrap_or_else(|| {
                 let seats_all = || layers_for(cap.max(1), swing) == 0;
-                store_default(c.arch, before.backend, seats_all)
+                // Adaptive mode: whether the store at `share` seats the load's chats inside the
+                // budget (one share seated one chat but not m13's eight, 21 Dec 2026): those asked
+                // for by hand, else a few ([`PRICED_SEATS`]). A reload plans for the window the last load
+                // grew to: beside two chats, as that load priced its seats at the context it started from.
+                let seats = floor.max(cap.clamp(1, PRICED_SEATS));
+                let start = context_floor.map_or(pool_context, |c| c.min(pool_context));
+                let seats_fit = |share: f64| {
+                    moe.is_some_and(|m| {
+                        let resident =
+                            store_resident(&routed_layers(&header, &c), m, share, None, None);
+                        let left = store_split(&header, &resident, m.experts).0;
+                        let bytes = t.get().bytes.saturating_sub(left) + SHARE_MARGIN;
+                        let fits = |slots: u32, context: u32| {
+                            let reserve = reserve(slots) + swing;
+                            fit::host_expert_layers_with_pool(
+                                &before,
+                                bytes,
+                                &host_plan,
+                                &c,
+                                context,
+                                fraction,
+                                reserve,
+                                slots,
+                                pool.get(),
+                                kv,
+                            ) == 0
+                        };
+                        fits(seats, start) && fits(floor.max(seats.min(2)), pool_context)
+                    })
+                };
+                let budgeted = before.budget.is_some();
+                store_default(c.arch, before.backend, budgeted, seats_all, seats_fit)
             })
         };
         // An automatic drafter: the whole-layer plans with it at each count of guessing chats
@@ -1985,6 +2521,9 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         if plain_checks.is_some() {
             let top = t.get();
             let swing = load_check_need(before.backend, hybrid_moe, false, 0);
+            // The store's share with the drafter: under a budget they share the memory.
+            let share = store_of(swing).filter(|_| moe.is_some() && forced.is_none());
+            let drafts = drafts_beside(share, before.budget.is_some(), mtp);
             // Where the load at the terms in `t` takes the store, the expert bytes it leaves in the
             // file. A store's load moves no layer and leaves those in the file, so its plans count
             // neither, as its slots do below. Priced as whole layers (every expert on the device)
@@ -1992,7 +2531,8 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             // load never moves, and never kept it (MT1, 13 Dec).
             let stored = || match (moe, store_of(swing), forced) {
                 (Some(m), Some(share), None) => {
-                    let resident = store_resident(&routed_layers(&header, &c), m, share, None);
+                    let resident =
+                        store_resident(&routed_layers(&header, &c), m, share, None, None);
                     Some(store_split(&header, &resident, m.experts).0)
                 }
                 _ => None,
@@ -2063,7 +2603,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
             let without = chats(terms(top.rows, top.draft_seats as usize, false)?);
             let ctx = max_context.min(c.ctx_train);
             let one = ctx.div_ceil(sched::BLOCK_TOKENS as u32);
-            let full = cap.max(1).saturating_mul(one);
+            let full = seats.max(1).saturating_mul(one);
             let target = match without {
                 Some(w) => {
                     let (half, context) = (fit::drafter_kv_half(), fit::drafter_kv_context());
@@ -2079,7 +2619,7 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 && forced.is_none()
                 && without.is_some_and(|w| w.host_layers > 0);
             let switch = auto_seats && !seat_switch;
-            let (plan, with) = match without {
+            let (plan, with) = match without.filter(|_| drafts) {
                 Some(without) => {
                     let counts: Vec<u32> = match auto_seats {
                         true => (1..=top.draft_seats).rev().collect(),
@@ -2142,8 +2682,8 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
         // ponytail: the startup terms (rows, draft seats) are still priced as whole layers, every
         // expert on the device; an automatic drafter's plan prices the store's load (`stored`).
         let store = store_of(load_check_need(before.backend, hybrid_moe, false, 0));
-        if let (Some(m), Some(share), None) = (moe, store, forced) {
-            let attempt = || -> Result<Box<dyn Model>, LoadError> {
+        if let (Some(m), Some(mut share), None) = (moe, store, forced) {
+            let attempt = |share: f64| -> Result<Box<dyn Model>, LoadError> {
                 // The profile beside the model (or a shipped one), which the store also records
                 // into.
                 let base = Histogram::for_load(&header, &c, m, &hist_path, len)
@@ -2151,7 +2691,12 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 let counts = base.as_ref().filter(|h| plan_from(Some(h)).is_some());
                 let profiled = counts.is_some();
                 let routed = routed_layers(&header, &c);
-                let resident = store_resident(&routed, m, share, counts.map(|h| &h.counts[..]));
+                let bytes = expert_bytes(&header, &routed, m.experts);
+                // The chats, or a check step's rows.
+                let rows = cap.max(MAX_GUESSES + 1) as usize;
+                let uneven = before.budget.is_some().then_some((rows, &bytes[..]));
+                let counts = counts.map(|h| &h.counts[..]);
+                let resident = store_resident(&routed, m, share, counts, uneven);
                 // The split layers' experts: those the store leaves in the file, and all of them.
                 let (left, split) = store_split(&header, &resident, m.experts);
                 let plan = ExpertPlan {
@@ -2182,7 +2727,6 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                         )
                     }
                 }?;
-                loaded.set_store_ahead(store_ahead);
                 // Without the check the store steps on the host, as before.
                 let checked = store_check && {
                     let on = loaded.set_store_check(dev, true);
@@ -2193,6 +2737,11 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                     }
                     on.is_ok()
                 };
+                // Where the store steps on the host, a read-ahead lost more than it saved. Only under a budget,
+                // whose small share misses most, unless asked for.
+                let budgeted = before.budget.is_some();
+                let store_ahead = store_ahead.unwrap_or(checked && budgeted);
+                loaded.set_store_ahead(store_ahead);
                 // The store counts its own picks into the profile beside the model, so the next
                 // load keeps the experts this one picked most (the expert cache records only host
                 // layers).
@@ -2200,6 +2749,8 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                 if let Err(e) = loaded.record_store_routes(hist_path.clone(), base) {
                     eprintln!("larch_expert_store_profile,{e:?}");
                 }
+                // Under a budget, whose small share misses most; it weighs picks by the profile set above.
+                loaded.set_store_guess(store_guess && checked && budgeted);
                 // On the device: the weights less the split layers' experts, and the store buffer.
                 placed(
                     split.saturating_sub(loaded.store_bytes()),
@@ -2218,23 +2769,50 @@ fn model_loader(opts: &EngineOptions) -> Result<(Loader, Option<Weights>), LoadE
                     );
                 }
                 let tag = "larch_expert_store_load";
-                settle(loaded, tag, 0, true, planned, false, slots)
-                    .map(|m| Box::new(m) as Box<dyn Model>)
-                    .map_err(|r| r.0)
+                let settled =
+                    settle(loaded, tag, 0, true, planned, false, slots).map_err(|r| r.0)?;
+                ledger.lock().expect("load ledger").store_share = Some(share);
+                Ok(Box::new(settled) as Box<dyn Model>)
             };
-            match attempt() {
-                // The store's memory is free again: the loads below check what is left. A default
-                // store gives way on any failure (its reader, link or profile too): nobody asked
-                // for it, and the loads below fail on their own where the fault is not the store's.
-                Err(LoadError::DoesNotFit { need, have }) if store_ask.is_none() => {
-                    eprintln!("larch: the expert store does not fit ({need} > {have} bytes)");
-                    tried = true;
+            loop {
+                match attempt(share) {
+                    // The store's memory is free again: the loads below check what is left. A
+                    // default store gives way on any failure (its reader, link or profile too):
+                    // nobody asked for it, and the loads below fail on their own where the fault
+                    // is not the store's. Under a budget a share that does not fit first tries the
+                    // next smaller one: the loads below put experts in host memory, which the
+                    // budget does not hold (m13 at eight chats swapped 1.6 GB so, 21 Dec 2026).
+                    Err(LoadError::DoesNotFit { need, have }) if store_ask.is_none() => {
+                        eprintln!(
+                            "larch: the expert store at {share} does not fit ({need} > {have} bytes)"
+                        );
+                        let smaller = ADAPTIVE_SHARES.into_iter().find(|&s| s < share);
+                        match smaller {
+                            // Not beside an automatic drafter: the load without one takes over.
+                            Some(s)
+                                if plain_checks.is_some() && !drafts_beside(Some(s), true, mtp) =>
+                            {
+                                return Err(LoadError::DoesNotFit { need, have });
+                            }
+                            Some(s) if before.budget.is_some() => share = s,
+                            None if before.budget.is_some() => {
+                                return Err(LoadError::DoesNotFit { need, have });
+                            }
+                            _ => {
+                                tried = true;
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) if store_ask.is_none() => {
+                        eprintln!(
+                            "larch: the expert store did not load ({e:?}): loading without it"
+                        );
+                        tried = true;
+                        break;
+                    }
+                    got => return got,
                 }
-                Err(e) if store_ask.is_none() => {
-                    eprintln!("larch: the expert store did not load ({e:?}): loading without it");
-                    tried = true;
-                }
-                got => return got,
             }
         }
         if let (Some(m), Some(hist)) = (moe, plan_from(start.as_ref())) {
@@ -2551,45 +3129,244 @@ fn store_share(v: Option<&str>) -> Option<Option<f64>> {
 // one that seats every chat is measured.
 const STORE_DEFAULT_SHARE: f64 = 0.8;
 
+/// Adaptive mode's store shares, largest first: the default's, down to the least measured. On the
+/// 24 GB M5 with 4 GB held by another app (20-21 Dec 2026), each 0.2 of m18's share was about
+/// 1.8 GB of memory and 0.4 kept that app's reads at their pace with m13 (42.9 tok/s against 75.3
+/// without the store); m18 at 0.2 ran 28.3 tok/s and still slowed them.
+const ADAPTIVE_SHARES: [f64; 16] = [
+    0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5, 0.45, 0.4, 0.35, 0.3, 0.25, 0.2,
+];
+
+/// The chats whose recurrent state the choice of a share keeps room for where nobody set the seats: more start as
+/// memory allows. Room for all 16 of m18's was 1 GB, of which its load used three slots and gave the rest to the KV
+/// pool; with room for four, its experts and its drafter fit together beside an app that used 4 GB (24 GB M5,
+/// 22 Dec 2026: 53 against 48 tok/s in the same budget).
+const PRICED_SEATS: u32 = 4;
+
+/// What the choice of a share leaves unused of the budget: the check after the load found the store
+/// up to 320 MB short of what the plan had counted (21 Dec 2026), and a share that does not fit costs
+/// the switch another load.
+const SHARE_MARGIN: u64 = 350 << 20;
+
 /// The store a load of `arch` on `backend` takes where LARCH_EXPERT_STORE is unset: none where
 /// `seats_all` (the whole model on the device seats every chat), whose store would only cost the
-/// 1-chat loss above.
+/// 1-chat loss above. Under a memory budget (`budgeted`, adaptive mode) any MoE on Metal takes it,
+/// the trade being the budget's, at the largest of [`ADAPTIVE_SHARES`] that `seats_fit` says seats
+/// the load's chats, else the least.
 fn store_default(
     arch: larch_model::Arch,
     backend: larch_kernels::Backend,
+    budgeted: bool,
     seats_all: impl FnOnce() -> bool,
+    seats_fit: impl Fn(f64) -> bool,
 ) -> Option<f64> {
-    let on = arch == larch_model::Arch::Qwen4 && backend == larch_kernels::Backend::Metal;
-    (on && !seats_all()).then_some(STORE_DEFAULT_SHARE)
+    let metal = backend == larch_kernels::Backend::Metal;
+    if !metal || !(budgeted || arch == larch_model::Arch::Qwen4) || seats_all() {
+        return None;
+    }
+    if !budgeted {
+        return Some(STORE_DEFAULT_SHARE);
+    }
+    let least = ADAPTIVE_SHARES[ADAPTIVE_SHARES.len() - 1];
+    Some(
+        ADAPTIVE_SHARES
+            .into_iter()
+            .find(|&s| seats_fit(s))
+            .unwrap_or(least),
+    )
+}
+
+/// The least pace, in bytes a second, of a disk that experts are read from while a model answers. A
+/// prompt's step reads most of the experts that are not in memory: some 8 GB for a 35B model at a
+/// small share. The disk inside a Mac is faster than this, most on a cable or a network slower.
+// shortcut: reasoned, not measured on such a disk; LARCH_STORE_PACE sets it for whoever measures one
+#[cfg(target_os = "macos")]
+const STORE_PACE: f64 = 1e9;
+
+/// Whether the model at `path` lies on another disk than the user's home, and that one reads slower
+/// than [`STORE_PACE`]: the median of nine reads of an expert or two, past macOS's file cache. The
+/// home's own disk is never slow, whatever else it is busy with. A disk found slow stays so. Always false on a
+/// small Mac ([`small_mac`]): without a plan the experts would fill main memory there, so it answers slowly instead.
+#[cfg(target_os = "macos")]
+pub fn slow_disk(path: &std::path::Path) -> bool {
+    if small_mac(true) {
+        return false;
+    }
+    use std::os::unix::fs::MetadataExt;
+    static SLOW: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+    const READ: usize = 4 << 20;
+    let least = std::env::var("LARCH_STORE_PACE").ok();
+    let least = least.and_then(|v| v.parse().ok()).unwrap_or(STORE_PACE);
+    let slow = || -> std::io::Result<bool> {
+        let first = std::fs::File::open(path)?;
+        let about = first.metadata()?;
+        let mut slow = SLOW.lock().unwrap_or_else(|e| e.into_inner());
+        if slow.contains(&about.dev()) {
+            return Ok(true);
+        }
+        let home = std::env::var_os("HOME").unwrap_or_else(|| "/".into());
+        if std::fs::metadata(home)?.dev() == about.dev() {
+            return Ok(false);
+        }
+        // A split model's first part may hold no weights: the reads go across all of them.
+        let Ok((file, _)) = ModelFile::open(path) else {
+            return Ok(false);
+        };
+        if file.len() < 10 * READ as u64 {
+            return Ok(false);
+        }
+        file.skip_page_cache()?;
+        // shortcut: what macOS still caches of a split model's other parts reads fast; map each once
+        // somebody keeps one on such a disk
+        let cached = larch_kernels::Mmap::map(&first).ok();
+        let mut piece = vec![0u8; READ];
+        let mut paces = Vec::new();
+        for n in 0..9 {
+            let at = file.len() / 10 * n;
+            if let Some(m) = &cached {
+                m.evict(at..at + READ as u64);
+            }
+            let began = std::time::Instant::now();
+            (file.read_exact_at(at, &mut piece)).map_err(|_| std::io::ErrorKind::Other)?;
+            paces.push(READ as f64 / began.elapsed().as_secs_f64());
+        }
+        paces.sort_by(f64::total_cmp);
+        if paces[4] < least {
+            slow.push(about.dev());
+        }
+        Ok(paces[4] < least)
+    };
+    // A disk that cannot be read fails the load itself, which says so.
+    slow().unwrap_or(false)
+}
+
+/// The store is a Mac's ([`store_default`]).
+#[cfg(not(target_os = "macos"))]
+pub fn slow_disk(_: &std::path::Path) -> bool {
+    false
+}
+
+/// Whether an automatic drafter loads beside a store that keeps `share` of the experts (None: no store). Under a
+/// memory budget (`budgeted`) its memory is the experts', and each token it guesses picks experts of its own, so
+/// with few in memory a guess waits for the SSD more often than it saves a step. The model's own block (`mtp`), one
+/// chat on m18 (24 GB M5, 22 Dec 2026, the same budget with and without it): 37 against 45 tok/s where the store
+/// kept 0.4 beside it, 51 against 47 at 0.45, 57 against 48 at 0.5, 55 against 51 at 0.6; eight chats 92 against
+/// 107 at 0.45. A draft model is smaller and guesses better: on q36 (24 Dec) 39 against 31 at 0.2, 48 against 38 at
+/// 0.3, 66 against 50 at 0.4, 77 against 57 at 0.5; eight chats 66 against 66 at 0.3 and 115 against 94 at 0.5.
+fn drafts_beside(share: Option<f64>, budgeted: bool, mtp: bool) -> bool {
+    !budgeted || !mtp || share.is_none_or(|s| s >= 0.45)
 }
 
 /// The store's kept experts per layer: every one of a layer without routed experts (`routed[i]`
 /// false), else `share` of them, at least the routed count, the most picked by `counts` (a
 /// profile's, layer-major) first, ties and a layer without counts by number; each list ascending.
-fn store_resident(routed: &[bool], m: MoeCfg, share: f64, counts: Option<&[u64]>) -> Vec<Vec<u32>> {
+/// With `uneven` (the rows a step may run on the slots, and each layer's bytes an expert) and counts,
+/// the same memory goes where the profile's picks are spread most ([`uneven_slots`]).
+fn store_resident(
+    routed: &[bool],
+    m: MoeCfg,
+    share: f64,
+    counts: Option<&[u64]>,
+    uneven: Option<(usize, &[u64])>,
+) -> Vec<Vec<u32>> {
     let e = m.experts;
     let keep = ((share * f64::from(e)).ceil() as u32).clamp(m.used.min(e), e) as usize;
-    (routed.iter().enumerate())
+    let of = |i: usize| counts.and_then(|c| c.get(i * e as usize..(i + 1) * e as usize));
+    let orders: Vec<Vec<u32>> = (routed.iter().enumerate())
         .map(|(i, &r)| {
             let mut order: Vec<u32> = (0..e).collect();
-            if !r {
-                return order;
-            }
-            let at = i * e as usize;
-            if let Some(c) = counts.and_then(|c| c.get(at..at + e as usize)) {
+            if let Some(c) = of(i).filter(|_| r) {
                 order.sort_by_key(|&x| std::cmp::Reverse(c[x as usize])); // stable: ties by number
             }
-            order.truncate(keep);
-            order.sort_unstable();
+            order
+        })
+        .collect();
+    let mut slots = vec![keep; routed.len()];
+    if let Some((rows, bytes)) = uneven.filter(|_| counts.is_some() && keep < e as usize) {
+        // As many rows as the even split holds, or a step of them would leave the slots.
+        let used = m.used.max(1) as usize;
+        let least = used * rows.min(keep / used);
+        uneven_slots(&mut slots, routed, least, bytes, |i, j| {
+            // Past its last expert a layer takes no more.
+            let Some(&x) = orders[i].get(j) else {
+                return -1.0;
+            };
+            let c = of(i).unwrap_or_default();
+            // The profile's file is untrusted: its counts may not fit a sum.
+            let all = c.iter().fold(0u64, |a, &n| a.saturating_add(n));
+            c.get(x as usize)
+                .map_or(0.0, |&n| n as f64 / all.max(1) as f64)
+        });
+    }
+    (orders.into_iter().zip(routed).zip(slots))
+        .map(|((mut order, &r), n)| {
+            if r {
+                order.truncate(n);
+                order.sort_unstable();
+            }
             order
         })
         .collect()
+}
+
+/// Splits the slots of a store whose `routed` layers all have the same number (`slots`) by need, in the
+/// same memory: each keeps seven eighths, and at least `least`; the rest go one at a time to the layer
+/// whose next expert, its `n`-th most picked, has the largest `share(layer, n)` of that layer's picks for
+/// its `bytes`, the layer with the fewest on a tie. One layer's worth stays out: the temporary area,
+/// which holds the most experts a layer leaves in the file, grows by as much. On m13 the first three
+/// layers spread their picks far more than the others: with 0.7 of its experts 0.8 % of a chat's picks
+/// missed so, against 1.5 % (simulated on a trace, 22 Dec 2026).
+fn uneven_slots(
+    slots: &mut [usize],
+    routed: &[bool],
+    least: usize,
+    bytes: &[u64],
+    share: impl Fn(usize, usize) -> f64,
+) {
+    let layers: Vec<usize> = (0..slots.len()).filter(|&i| routed[i]).collect();
+    let most = layers.iter().map(|&i| bytes[i]).max().unwrap_or(0);
+    let Some(&first) = layers.first().filter(|_| most > 0) else {
+        return;
+    };
+    let give = (slots[first] / 8).min(slots[first].saturating_sub(least)) as u64;
+    let mut left = 0;
+    for &i in &layers {
+        slots[i] -= give as usize;
+        left += give * bytes[i];
+    }
+    left = left.saturating_sub(give * most);
+    let gain = |i: usize, n: usize| share(i, n) / bytes[i].max(1) as f64;
+    let mut next: Vec<f64> = layers.iter().map(|&i| gain(i, slots[i])).collect();
+    while let Some(to) = (0..layers.len())
+        .filter(|&a| next[a] >= 0.0 && bytes[layers[a]] <= left)
+        .max_by(|&a, &b| {
+            let fewer = slots[layers[b]].cmp(&slots[layers[a]]);
+            next[a].total_cmp(&next[b]).then(fewer).then(b.cmp(&a))
+        })
+    {
+        let i = layers[to];
+        slots[i] += 1;
+        left -= bytes[i];
+        next[to] = gain(i, slots[i]);
+    }
 }
 
 /// Whether each of the trunk's layers has routed experts: the layers a store may split.
 fn routed_layers(header: &Gguf, c: &ModelConfig) -> Vec<bool> {
     (0..c.n_layers)
         .map(|i| (header.tensor(&format!("blk.{i}.ffn_gate_exps.weight"))).is_some())
+        .collect()
+}
+
+/// One routed expert's bytes in each layer, 0 in a layer without: a file may keep some layers' experts
+/// in a larger type.
+fn expert_bytes(header: &Gguf, routed: &[bool], experts: u32) -> Vec<u64> {
+    let of = |i: usize, p| header.tensor(&format!("blk.{i}.ffn_{p}_exps.weight"));
+    (routed.iter().enumerate())
+        .map(|(i, &r)| {
+            let all = ["gate", "up", "down"].map(|p| of(i, p).filter(|_| r).map_or(0, |t| t.bytes));
+            all.iter().sum::<u64>() / u64::from(experts.max(1))
+        })
         .collect()
 }
 
@@ -2905,9 +3682,14 @@ impl DocTerms {
 /// HIP, an MoE that is not hybrid), the plan keeps no more host layers than `base_host_layers`,
 /// the load outside the plan's: each layer more reads the whole document's experts on the CPU (a
 /// 77-page paper took 40 minutes to read on an M5, 21 Nov), so a longer one is read by section.
+/// `stored`: that load leaves experts in the file (the SSD store, under a budget): those give way to a
+/// document down to the store's least share, as they do to a longer context in the reload, but not to
+/// seats nobody asked for.
+#[allow(clippy::too_many_arguments)] // what the engine knows of its load, and the question
 fn document_plan(
     t: &DocTerms,
     before: &DeviceProps,
+    stored: bool,
     (rows, graphs, held): (u32, bool, bool),
     max_seats: u32,
     base_host_layers: u32,
@@ -2961,6 +3743,18 @@ fn document_plan(
     };
     let host_plan = plan_experts(&weights.experts, 0);
     let bytes = terms(0, fit::DOC_SLOTS)?.bytes;
+    let max_seats = match stored {
+        true => max_seats.min(PRICED_SEATS),
+        false => max_seats,
+    };
+    let bytes = match moe.filter(|_| stored) {
+        Some(m) => {
+            let least = ADAPTIVE_SHARES[ADAPTIVE_SHARES.len() - 1];
+            let resident = store_resident(&routed_layers(header, c), m, least, None, None);
+            bytes.saturating_sub(store_split(header, &resident, m.experts).0) + SHARE_MARGIN
+        }
+        None => bytes,
+    };
     // The check after the load keeps the pool's room ([`pool_checked`]), moving a layer more where
     // the device reads less free than planned. ponytail: a load with every layer on the host may
     // still lose its pool; cap the plan too if a CUDA documents reload logs that (`streams=0`).
@@ -3537,6 +4331,11 @@ impl EngineHandle {
         self.shared.info.read().expect("model info").host_layers
     }
 
+    /// Adaptive mode's plan, budget and store share, as the loaded model's load took them.
+    pub fn memory(&self) -> MemoryStatus {
+        self.shared.info.read().expect("model info").memory
+    }
+
     /// Sequences of recurrent state the loaded model holds, 0 for a model without recurrent
     /// layers: such a model reuses KV across requests only through a kept session, never the
     /// prefix cache.
@@ -3625,6 +4424,26 @@ impl EngineHandle {
         self.enqueue_reload(change, Some(load))
     }
 
+    /// Reloads the model under `plan`'s memory budget as it is now (None leaves adaptive mode) and
+    /// returns once it serves. No answer under way is lost: they go across with their KV and go on
+    /// from the same token. Requests sent meanwhile queue, and one longer than the new window is refused. A plan the
+    /// model cannot load under gives way to the one it runs. A newer call replaces one still waiting,
+    /// which returns Cancelled. `sent` runs once the call has its place among the others, before the wait.
+    pub fn set_memory_plan(
+        &self,
+        plan: Option<MemoryPlan>,
+        sent: impl FnOnce(),
+    ) -> Result<(), EngineError> {
+        let (tx, rx) = sync_channel(1);
+        self.tx
+            .send(Msg::Plan(plan, tx))
+            .map_err(|_| EngineError::NotReady(HealthState::Failed))?;
+        sent();
+        self.shared
+            .receive(&rx, None)
+            .unwrap_or_else(|_| Err(EngineError::NotReady(self.health().state)))
+    }
+
     fn enqueue_reload(
         &self,
         change: ReloadChange,
@@ -3632,7 +4451,17 @@ impl EngineHandle {
     ) -> Result<(), EngineError> {
         let (tx, rx) = sync_channel(1);
         {
-            let mut health = self.shared.health.lock().unwrap_or_else(|e| e.into_inner());
+            let lock = || self.shared.health.lock().unwrap_or_else(|e| e.into_inner());
+            let mut health = lock();
+            // One of the engine's own switches refuses no one: this reload follows it.
+            while health.state != HealthState::Ready
+                && health.state != HealthState::Failed
+                && self.shared.switching.load(Ordering::Acquire)
+            {
+                drop(health);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                health = lock();
+            }
             if health.state != HealthState::Ready {
                 return Err(EngineError::NotReady(health.state));
             }
@@ -3891,6 +4720,19 @@ impl EngineHandle {
         let (tx, rx) = sync_channel(1);
         self.tx.send(Msg::PrefixStats(tx)).ok()?;
         self.shared.receive(&rx, None).ok()
+    }
+
+    /// Whether the engine has requests, running or waiting, as its last turn found them.
+    pub fn working(&self) -> bool {
+        self.shared.working.load(Ordering::Relaxed)
+    }
+
+    /// Brings the loaded model's device memory back if the engine is idle, so the next request
+    /// does not wait for it: macOS unwires an idle engine's buffers after about 2 s, and other apps
+    /// may then take their pages. It answers at once, runs no request and gives no output; an
+    /// engine at work needs none and ignores it.
+    pub fn warm(&self) {
+        let _ = self.tx.send(Msg::Warm);
     }
 
     /// `n_kv` of the session's parked sequence, 0 if none (D14).
@@ -4196,15 +5038,229 @@ mod tests {
         }
     }
 
+    /// With nobody there Larch takes the 2 GB tried on 22 Dec 2026 (24 GB, 7.5 loose, 2 compressed), nothing
+    /// below an eighth, and stops where macOS would begin to swap: two thirds of what is compressed then.
+    #[test]
+    fn work_with_nobody_there_stays_out_of_swap() {
+        let gb = |x: f64| (x * f64::from(1 << 30)) as u64;
+        let more = |loose, compressed| super::away_reach(gb(24.0), gb(loose), gb(compressed));
+        assert_eq!(more(7.5, 2.0) / (3 << 29), 1, "a try's worth");
+        assert_eq!(more(3.0, 0.0), 0);
+        for (loose, compressed) in [(6.2, 3.8), (7.5, 3.5), (9.0, 5.0), (12.0, 1.0)] {
+            let x = more(loose, compressed) as f64 / f64::from(1 << 30);
+            assert!(loose - 2.0 * x >= 3.0 - 1e-6, "{loose} {compressed}: {x}");
+            let left = (loose - 1.0 - 2.0 * x) * 1.5;
+            assert!(
+                x == 0.0 || left >= compressed + x - 1e-6,
+                "{loose} {compressed}: {x}"
+            );
+        }
+    }
+
+    /// Behind, the other apps keep their wired, anonymous and compressed memory and the reserve;
+    /// in front only their wired and compressed, with no reserve; the engine's own pages are not
+    /// theirs, wired or not.
+    #[test]
+    fn the_adaptive_budget_leaves_the_other_apps_theirs() {
+        use super::{BEHIND_RESERVE, MemoryPlan::*, adaptive_budget};
+        const G: u64 = 1 << 30;
+        // The compressed pages at their compressed size, as nothing was squeezed since.
+        let budget = |m: larch_sys::SystemMemory, held, plan| {
+            let cold = m.squeezed - m.compressed;
+            adaptive_budget(m, held, plan, cold)
+        };
+        let m = larch_sys::SystemMemory {
+            total: 24 * G,
+            wired: 3 * G,
+            anonymous: 9 * G,
+            compressed: G,
+            squeezed: 4 * G,
+            ..Default::default()
+        };
+        assert_eq!(budget(m, 0, Behind), 11 * G - BEHIND_RESERVE);
+        assert_eq!(budget(m, 0, Front), 20 * G);
+        // 2 GB of the wired pages are the engine's own: 2 GB more for it.
+        assert_eq!(budget(m, 2 * G, Behind), 13 * G - BEHIND_RESERVE);
+        let full = larch_sys::SystemMemory {
+            anonymous: 30 * G,
+            ..m
+        };
+        assert_eq!(budget(full, 0, Behind), 0);
+        // Its own memory outside the GPU's is not theirs either, and past half a GB not the GPU's.
+        let parked = larch_sys::SystemMemory {
+            wired: 5 * G,
+            anonymous: 11 * G,
+            resident: 2 * G,
+            ..m
+        };
+        let less = 3 * G / 2 + BEHIND_RESERVE;
+        assert_eq!(budget(parked, 2 * G, Behind), 11 * G - less);
+        // An idle engine's 12 GB, unwired and compressed by macOS, are still its own.
+        let idle = larch_sys::SystemMemory {
+            wired: 2 * G,
+            anonymous: 7 * G,
+            compressed: 12 * G,
+            squeezed: 12 * G,
+            own: 12 * G,
+            ..m
+        };
+        assert_eq!(budget(idle, 12 * G, Front), 22 * G);
+        assert_eq!(budget(idle, 12 * G, Behind), 15 * G - BEHIND_RESERVE);
+        // Unwired, a mapped model's 5 GB of weights are in no count: only the other 11 come off.
+        let mapped = larch_sys::SystemMemory {
+            wired: 2 * G,
+            anonymous: 13 * G,
+            own: 11 * G,
+            ..m
+        };
+        assert_eq!(budget(mapped, 16 * G, Behind), 19 * G - BEHIND_RESERVE);
+        assert_eq!(budget(mapped, 16 * G, Front), 22 * G);
+    }
+
+    /// A smaller engine leaves room for what the app took after its size was read and, where it goes on, will
+    /// take; it does not mistake its own freed memory for an app's, and never gets larger.
+    #[test]
+    fn a_smaller_engine_waits_for_the_app_that_grows() {
+        use super::{SETTLE_LOOKS, settle_to};
+        const G: u64 = 1 << 30;
+        let run = |reads: &[u64]| {
+            let mut looks = 0;
+            let got = settle_to(16 * G, 13 * G, || {
+                looks += 1;
+                reads.get(looks - 1).map(|r| r * G / 100)
+            });
+            (got / (G / 10), looks)
+        };
+        assert_eq!(run(&[1310, 1310, 1311, 0]), (158, 3), "still");
+        let at_once = [1460, 1600, 1660, 1670, 1670, 1670];
+        assert_eq!(
+            run(&at_once),
+            (123, 5),
+            "6 GB at once, the last 0.1 in a look of their own"
+        );
+        // 1 GB a second: the 0.3 GB so far, and 4 more.
+        assert_eq!(run(&[1310, 1320, 1330]), (117, 3), "it goes on");
+        let freed = [2500, 1310, 1300, 1300, 1300];
+        assert_eq!(run(&freed), (160, 4), "the freed memory");
+        assert_eq!(run(&[1000, 1000, 1000, 1000]), (160, 3), "an app that went");
+        assert_eq!(run(&[]), (160, 1), "no reading");
+        let mut now = 13 * G;
+        let ever = settle_to(16 * G, 13 * G, || {
+            now += G / 5;
+            Some(now)
+        });
+        assert_eq!(
+            ever,
+            12 * G - SETTLE_LOOKS as u64 * (G / 5),
+            "2 GB a second"
+        );
+    }
+
+    /// The engine's buffers are not an app's, wired or, at rest, not.
+    #[test]
+    fn an_engine_at_rest_is_not_an_app_that_grew() {
+        const G: u64 = 1 << 30;
+        let works = larch_sys::SystemMemory {
+            wired: 14 * G,
+            anonymous: 3 * G,
+            squeezed: 2 * G,
+            own: 13 * G,
+            resident: G,
+            ..Default::default()
+        };
+        let rests = larch_sys::SystemMemory {
+            wired: 2 * G,
+            anonymous: 10 * G,
+            squeezed: 7 * G,
+            ..works
+        };
+        let gone = larch_sys::SystemMemory {
+            own: G,
+            wired: 2 * G,
+            ..works
+        };
+        let taken = [(&works, 12 * G), (&rests, 12 * G), (&gone, 0)];
+        assert_eq!(taken.map(|(m, held)| super::taken_of(m, held)), [4 * G; 3]);
+    }
+
+    /// Readings on the 24 GB M5 (21 Dec 2026), in tenths of a GB: m13 whole takes 8.7
+    /// from the other apps, whose memory counts for less the more it is compressed. Behind still
+    /// leaves them what they had; what they take or free since moves it by as much. Apps that quit
+    /// take their cold pages with them, so that the next ones' memory counts whole.
+    #[test]
+    fn behind_leaves_the_apps_what_larch_squeezed_out_of_them() {
+        use super::{BEHIND_RESERVE, MemoryPlan::Behind, adaptive_budget, cold_pages};
+        const D: u64 = (1 << 30) / 10;
+        let read = |[wired, anonymous, compressed, squeezed]: [u64; 4]| larch_sys::SystemMemory {
+            total: 240 * D,
+            wired: wired * D,
+            anonymous: anonymous * D,
+            compressed: compressed * D,
+            squeezed: squeezed * D,
+            // As m13's process reads while it runs; before the load, next to nothing.
+            resident: if wired > 24 { 5 * D } else { 0 },
+            ..Default::default()
+        };
+        let least = std::sync::atomic::AtomicU64::new(u64::MAX);
+        let budget = |now, held| {
+            let m = read(now);
+            adaptive_budget(m, held * D, Behind, cold_pages(&least, &m))
+        };
+        let start = budget([24, 62, 6, 91], 0);
+        assert_eq!(start, 148 * D - BEHIND_RESERVE);
+        let near = |got: u64, want: u64| {
+            assert!(got.abs_diff(want) <= 8 * D, "{} {}", got / D, want / D);
+        };
+        near(budget([192, 9, 23, 148], 168), start);
+        near(budget([105, 73, 7, 91], 81), start);
+        near(budget([192, 9, 23, 198], 168), start - 50 * D);
+        near(budget([105, 43, 7, 91], 81), start + 30 * D);
+        // The owners of 80 of the 85 cold pages quit, then others take as much and use it.
+        near(budget([105, 73, 6, 11], 81), start);
+        near(budget([192, 9, 23, 155], 168), start - 80 * D);
+        // 60 more squeezed out by the load are theirs until that is settled, then Larch's but for the
+        // 25 they take up compressed.
+        least.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(budget([24, 62, 6, 91], 0), start);
+        let loaded = read([105, 13, 31, 151]);
+        near(budget([105, 13, 31, 151], 81), start);
+        super::settle(&least, &loaded, 20 * D);
+        near(budget([105, 13, 31, 151], 81), start + 20 * D);
+        super::settle(&least, &loaded, u64::MAX);
+        near(budget([105, 13, 31, 151], 81), start + 35 * D);
+    }
+
+    /// What a refused load lacked counts what it held past its budget.
+    #[test]
+    fn a_shortfall_counts_what_was_held_past_the_budget() {
+        let e = super::LoadError::DoesNotFit {
+            need: 1300,
+            have: 0,
+        };
+        let e = super::past_budget(e, 2000);
+        let super::LoadError::DoesNotFit { need, have } = e else {
+            panic!("{e:?}");
+        };
+        assert_eq!(super::shortfall(need, have), 3300 + (128 << 20));
+    }
+
     /// Unset, only Qwen 4 on Metal loads with the store, and only where whole layers cannot seat
-    /// every chat.
+    /// every chat; under a budget any MoE on Metal does, at the largest share that seats a chat.
     #[test]
     fn only_qwen4_on_metal_takes_the_store_by_default() {
         use larch_kernels::Backend::{Cpu, Cuda, Metal};
         use larch_model::Arch::{Qwen3Moe, Qwen4, Qwen35Moe};
-        assert_eq!(super::store_default(Qwen4, Metal, || false), Some(0.8));
+        let any = |_| true;
+        assert_eq!(
+            super::store_default(Qwen4, Metal, false, || false, any),
+            Some(0.8)
+        );
         // Room for every chat with every expert on the device: no store.
-        assert_eq!(super::store_default(Qwen4, Metal, || true), None);
+        assert_eq!(
+            super::store_default(Qwen4, Metal, false, || true, any),
+            None
+        );
+        assert_eq!(super::store_default(Qwen4, Metal, true, || true, any), None);
         for (arch, backend) in [
             (Qwen35Moe, Metal),
             (Qwen3Moe, Metal),
@@ -4212,11 +5268,105 @@ mod tests {
             (Qwen4, Cpu),
         ] {
             assert_eq!(
-                super::store_default(arch, backend, || false),
+                super::store_default(arch, backend, false, || false, any),
                 None,
                 "{arch:?} on {backend:?}"
             );
         }
+        for arch in [Qwen35Moe, Qwen3Moe, Qwen4] {
+            let at = |most: f64| super::store_default(arch, Metal, true, || false, |s| s <= most);
+            assert_eq!(at(1.0), Some(0.95), "{arch:?}");
+            assert_eq!(at(0.47), Some(0.45), "{arch:?}");
+            assert_eq!(at(0.0), Some(0.2), "{arch:?}: the least share");
+            let cuda = super::store_default(arch, Cuda, true, || false, any);
+            assert_eq!(cuda, None, "{arch:?}");
+        }
+    }
+
+    /// A plan's second try gets the budget the first one read and what that load missed: the machine now counts the
+    /// refused load's memory as the other apps'.
+    #[test]
+    fn a_second_try_keeps_the_first_reading() {
+        let dev = larch_kernels::Device::open(larch_kernels::CPU).unwrap();
+        let mut opts = super::EngineOptions::new("model".into(), larch_kernels::CPU);
+        opts.adaptive = Some(super::MemoryPlan::Behind);
+        let held = |opts: &mut super::EngineOptions, now| {
+            super::FAKE_BUDGET.set(Some(now));
+            super::hold_to_plan(&dev, opts);
+            dev.props().unwrap().budget
+        };
+        assert_eq!(held(&mut opts, 6 << 30), Some(6 << 30));
+        opts.budget_more = 2 << 30;
+        assert_eq!(held(&mut opts.clone(), 1 << 30), Some(8 << 30));
+        // The roomier plan after it reads for itself.
+        opts.budget_more = 0;
+        opts.adaptive = Some(super::MemoryPlan::Front);
+        assert_eq!(held(&mut opts, 9 << 30), Some(9 << 30));
+        super::FAKE_BUDGET.set(None);
+    }
+
+    /// A small Mac runs behind for front, and a load there that does not fit its plan gets what it lacked, again until
+    /// that helps no more: never the front plan or none. Another machine goes on to both.
+    #[test]
+    fn a_small_mac_never_loads_past_its_plan() {
+        use super::MemoryPlan::{Behind, Front};
+        let plans = |small| [None, Some(Behind), Some(Front)].map(|p| super::runs_as(p, small));
+        assert_eq!(plans(true), [None, Some(Behind), Some(Behind)]);
+        assert_eq!(plans(false), [None, Some(Behind), Some(Front)]);
+        assert!(
+            !super::small_mac(false),
+            "the CPU reference is no Mac's GPU"
+        );
+
+        let mut opts = super::EngineOptions::new("model".into(), larch_kernels::CPU);
+        opts.adaptive = Some(Behind);
+        let (first, mut lacked) = (opts.clone(), u64::MAX);
+        let mut next = |opts: &mut super::EngineOptions, small, need: u64| {
+            super::next_try(opts, &mut lacked, small, (need << 30, 4 << 30))
+        };
+        let less = |gib: u64| (gib << 30) + (128 << 20);
+        assert!(next(&mut opts, true, 10));
+        assert_eq!((opts.adaptive, opts.budget_more), (Some(Behind), less(6)));
+        assert!(next(&mut opts, true, 5));
+        assert_eq!(opts.budget_more, less(6) + less(1));
+        assert!(!next(&mut opts, true, 5), "more budget did not help");
+        assert_eq!(opts.adaptive, Some(Behind));
+
+        let mut opts = first;
+        assert!(next(&mut opts, false, 10));
+        assert_eq!((opts.adaptive, opts.budget_more), (Some(Behind), less(6)));
+        assert!(next(&mut opts, false, 10));
+        assert_eq!((opts.adaptive, opts.budget_more), (Some(Front), 0));
+        assert!(next(&mut opts, false, 10));
+        assert_eq!(opts.adaptive, None);
+    }
+
+    /// A file on the home folder's own disk is never on a slow one: the disk may just be busy. Nor is
+    /// one that is not there: the load says so itself.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_homes_own_disk_is_never_slow() {
+        use std::os::unix::fs::MetadataExt;
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert!(!super::slow_disk(&home.join("no such model.gguf")));
+        let here = std::env::current_exe().unwrap();
+        let disk = |p: &std::path::Path| std::fs::metadata(p).unwrap().dev();
+        assert!(disk(&here) != disk(&home) || !super::slow_disk(&here));
+    }
+
+    /// An automatic drafter gives way to the store's experts under a memory budget where too few of them
+    /// fit beside it, and only there.
+    #[test]
+    fn a_drafter_gives_way_where_few_experts_fit() {
+        let few = [0.2, 0.35, 0.4].map(|s| super::drafts_beside(Some(s), true, true));
+        let enough = [0.45, 0.6, 0.95].map(|s| super::drafts_beside(Some(s), true, true));
+        assert_eq!((few, enough), ([false; 3], [true; 3]));
+        assert!(super::drafts_beside(Some(0.2), false, true), "no budget");
+        assert!(super::drafts_beside(None, true, true), "no store");
+        assert!(
+            super::drafts_beside(Some(0.2), true, false),
+            "a draft model"
+        );
     }
 
     /// The store keeps a layer's most picked experts, at least the routed count, ascending; a
@@ -4233,14 +5383,64 @@ mod tests {
         let mut counts = vec![0u64; 3 * 8];
         counts[..8].copy_from_slice(&[0, 7, 3, 0, 0, 9, 7, 1]);
         let routed = [true, true, false];
-        let kept = store_resident(&routed, m, 0.5, Some(&counts));
+        let kept = store_resident(&routed, m, 0.5, Some(&counts), None);
         assert_eq!(kept[0], [1, 2, 5, 6]);
         assert_eq!(kept[1], [0, 1, 2, 3]);
         assert_eq!(kept[2], (0..8).collect::<Vec<u32>>());
         // At least the routed count, at most every expert; no profile keeps by number.
-        assert_eq!(store_resident(&routed, m, 0.01, None)[0], [0, 1]);
-        assert_eq!(store_resident(&routed, m, 1.0, Some(&counts))[0].len(), 8);
-        assert_eq!(store_resident(&routed, m, 0.3, Some(&counts))[0], [1, 5, 6]);
+        let first = |share, counts| store_resident(&routed, m, share, counts, None).remove(0);
+        assert_eq!(first(0.01, None), [0, 1]);
+        assert_eq!(first(1.0, Some(&counts[..])).len(), 8);
+        assert_eq!(first(0.3, Some(&counts[..])), [1, 5, 6]);
+    }
+
+    /// Uneven slots: a layer that spreads its picks takes what the others need least, within the even
+    /// split's memory: one layer's give less, which the temporary area takes. Without counts the split
+    /// stays even, and no layer gives up a row the even split holds.
+    #[test]
+    fn the_expert_store_gives_slots_where_the_picks_are_spread() {
+        let m = larch_model::MoeCfg {
+            experts: 16,
+            used: 2,
+            ffn: 4,
+        };
+        let routed = [true, false, true, true];
+        let split = |counts: Option<&[u64]>, share, rows, bytes: [u64; 4]| -> Vec<usize> {
+            let uneven = Some((rows, &bytes[..]));
+            let kept = super::store_resident(&routed, m, share, counts, uneven);
+            kept.iter().map(Vec::len).collect()
+        };
+        let same = [10, 0, 10, 10];
+        // Layers 0 and 3 pick two experts nearly always, layer 2 any.
+        let mut counts = [1u64; 4 * 16];
+        for i in [0, 3] {
+            counts[i * 16 + 4] = 900;
+            counts[i * 16 + 9] = 900;
+        }
+        assert_eq!(split(Some(&counts), 0.5, 3, same), [7, 16, 9, 7]);
+        assert_eq!(split(Some(&[0; 4 * 16]), 0.5, 3, same), [8, 16, 8, 7]);
+        assert_eq!(split(None, 0.5, 3, same), [8, 16, 8, 8]);
+        assert_eq!(split(Some(&counts), 0.5, 4, same), [8, 16, 8, 8], "4 rows");
+        assert_eq!(
+            split(Some(&counts), 0.5, 9, same),
+            [8, 16, 8, 8],
+            "all 4 it holds"
+        );
+        // Layer 2's experts are twice as large: two of the others' give make one, less the temporary
+        // area's.
+        assert_eq!(split(Some(&counts), 0.5, 3, [10, 0, 20, 10]), [7, 16, 8, 7]);
+        let uneven = Some((3, &same[..]));
+        let kept = super::store_resident(&routed, m, 0.5, Some(&counts), uneven);
+        assert!(kept[0].contains(&4) && kept[0].contains(&9), "{kept:?}");
+        // A crafted profile's counts past a u64's sum still read as picks on two experts.
+        let mut huge = counts;
+        huge[4] = u64::MAX;
+        huge[9] = u64::MAX;
+        assert_eq!(split(Some(&huge), 0.5, 3, same), [7, 16, 9, 7]);
+        // No layer keeps more than its experts.
+        counts[2 * 16..3 * 16].fill(1_000_000);
+        assert_eq!(split(Some(&counts), 0.9, 3, same), [14, 16, 16, 14]);
+        assert_eq!(split(Some(&counts), 0.95, 3, same), [16; 4]);
     }
 
     /// The shipped profiles parse as their model's histograms (the hybrid MoE target: 40 layers of

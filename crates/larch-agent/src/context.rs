@@ -22,6 +22,76 @@ const MARK: &str = "[agent]";
 /// answered from memory with wrong figures (Mac, 24 Nov). `run::SUMMARY_TOKENS` bounds it.
 pub(crate) const SUMMARY_PROMPT: &str = "[agent] Summarize this conversation in at most 400 tokens: what the user wants, what was done, and what is still open. Keep the facts that later questions may need: the names of the documents or pages read, and their key numbers, names, dates and page numbers, as they gave them.";
 
+/// What was said in `history` as text, for a chat that is longer than the context and is read part
+/// by part beside its session: who said it, the calls and what they returned, and its images as
+/// their `note`s.
+pub(crate) fn script(history: &[ChatMessage], note: impl Fn(&str) -> Option<String>) -> String {
+    let mut text = String::new();
+    for m in history {
+        let who = match m.role {
+            Role::System => continue,
+            Role::User => "User",
+            Role::Assistant => "Assistant",
+            Role::Tool => "Tool result",
+        };
+        text += &format!("{who}: {}\n", m.content.trim());
+        for c in &m.tool_calls {
+            text += &format!("[calls {} with {}]\n", c.name, c.arguments);
+        }
+        for r in &m.images {
+            text += &format!(
+                "[image: {}]\n",
+                note(r).as_deref().unwrap_or("not described")
+            );
+        }
+        text.push('\n');
+    }
+    text
+}
+
+/// The next part of a chat's `text` ([`script`]) that takes at most `room` tokens: to the end of a
+/// line where one ends in its second half.
+pub(crate) fn part<'t>(text: &'t str, room: usize, count: Count) -> &'t str {
+    // Few texts have more than eight bytes a token, and a search through all of a long chat is slow.
+    let mut end = text.len().min(8 * room);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let part = fit(&text[..end], room, count);
+    match part.rfind('\n') {
+        Some(i) if part.len() < text.len() && i >= part.len() / 2 => &part[..=i],
+        _ => part,
+    }
+}
+
+/// The request beside a chat for the summary of its next `part`; `before` sums up those before it.
+pub(crate) fn part_request(before: &str, part: &str) -> String {
+    let before = match before {
+        "" => String::new(),
+        s => format!(
+            "A conversation began as summarized here:\n\n{s}\n\nThis is how it went on.\n\n"
+        ),
+    };
+    let both = match before.is_empty() {
+        true => "",
+        false => " Sum up its beginning and how it went on together.",
+    };
+    format!("{before}<conversation>\n{part}\n</conversation>\n\n{SUMMARY_PROMPT}{both}")
+}
+
+/// What `history` takes in a prompt, its images aside: its texts, its calls, and the marks around
+/// each.
+pub(crate) fn prompt_tokens(history: &[ChatMessage], count: Count) -> usize {
+    /// The most that the templates write around a message or a call.
+    const MARKS: usize = 24;
+    let calls = history.iter().flat_map(|m| &m.tool_calls);
+    tokens(history.iter(), count)
+        + calls
+            .map(|c| count(&c.name) + count(&c.arguments.to_string()) + MARKS)
+            .sum::<usize>()
+        + MARKS * history.len()
+}
+
 /// Counts a text's tokens: the engine's tokenizer (`Larch::token_ids`), so the thresholds hold
 /// for any vocabulary, not four bytes a token.
 pub(crate) type Count<'a> = &'a dyn Fn(&str) -> usize;
@@ -60,6 +130,33 @@ fn tokens<'a>(messages: impl Iterator<Item = &'a ChatMessage>, count: Count) -> 
 /// A user's turn, not a message the loop wrote: what a chat's turn count counts.
 pub fn is_turn(m: &ChatMessage) -> bool {
     m.role == Role::User && !m.content.starts_with(MARK)
+}
+
+/// What was said in a chat, as its reader sees it, from its transcript's `parts`
+/// ([`larch::chat::Transcript::parts`]): also what the context holds only a summary of, and without
+/// the exchanges in which the agent wrote that summary for itself. A part that ends in the request
+/// for one was summed up; after any other the user reset the chat, which begins anew.
+pub fn shown(parts: Vec<Vec<ChatMessage>>) -> Vec<ChatMessage> {
+    // Which of the agent's own exchanges the messages are in, if any.
+    let (mut chat, mut own) = (Vec::new(), None);
+    for part in parts {
+        if own.take() != Some(SUMMARIZE) {
+            chat.clear();
+        }
+        for m in part {
+            let starts = |s: &&str| m.role == Role::User && m.content.starts_with(*s);
+            // The loop's other notes, such as a retry's, belong to the exchange they are in.
+            if let Some(s) = [SUMMARIZE, SUMMARY].into_iter().find(starts) {
+                own = Some(s);
+            } else if is_turn(&m) {
+                own = None;
+            }
+            if own.is_none() && m.role != Role::System {
+                chat.push(m);
+            }
+        }
+    }
+    chat
 }
 
 /// The user's turns in a chat whose context is `history`: those in it, and those its summary
@@ -217,6 +314,8 @@ pub(crate) fn summary_says(m: &ChatMessage, note: &str) -> bool {
 }
 
 const SUMMARY: &str = "[agent] The conversation so far, summarized.";
+/// How [`SUMMARY_PROMPT`] begins.
+const SUMMARIZE: &str = "[agent] Summarize this conversation";
 /// What comes before the count of turns a summary sums up, in its first message.
 const TURNS_SUMMED: &str = " Turns summed up here: ";
 
@@ -700,6 +799,97 @@ mod tests {
             0,
             &byte
         ));
+    }
+
+    /// The reader sees the whole chat across two compactions, and none of the agent's own words; a
+    /// reset that the user asked for begins it anew, also where the next answer is still to come.
+    #[test]
+    fn a_reader_sees_what_the_summaries_sum_up() {
+        let say = |role, text: &str| ChatMessage {
+            role,
+            content: text.into(),
+            ..ChatMessage::default()
+        };
+        let ask = |text: &str| {
+            let answer = say(Role::Assistant, &format!("re: {text}"));
+            [say(Role::User, text), answer]
+        };
+        let summary = || super::summary_exchange("c1", "A summary.", 2, false, false);
+        let summed = |texts: &[&str]| -> Vec<ChatMessage> {
+            let asked = texts.iter().flat_map(|t| ask(t));
+            asked.chain(ask(super::SUMMARY_PROMPT)).collect()
+        };
+        let texts = |parts| -> Vec<String> {
+            let shown = super::shown(parts).into_iter();
+            shown.map(|m| m.content).collect()
+        };
+        let parts = vec![
+            summed(&["one", "two"]),
+            [summary().to_vec(), summed(&["three"])].concat(),
+            [summary().to_vec(), ask("four").to_vec()].concat(),
+        ];
+        let whole = ["one", "two", "three", "four"].map(|t| [t.to_owned(), format!("re: {t}")]);
+        assert_eq!(texts(parts.clone()), whole.concat());
+        // Nothing after the reset yet: the summary's own record never got written.
+        let cut = [&parts[..1], &[Vec::new()]].concat();
+        assert_eq!(texts(cut), whole[..2].concat());
+        // A summary that took the loop's one retry.
+        let mut retried = parts.clone();
+        retried[0].extend(ask("[agent] Your last reply ran out of space."));
+        assert_eq!(texts(retried), whole.concat());
+        // The user's own reset where nothing was said since the summary.
+        let reset = vec![summed(&["one"]), summary().to_vec(), ask("five").to_vec()];
+        assert_eq!(texts(reset), ["five", "re: five"]);
+        let reset = [parts, vec![Vec::new(), ask("five").to_vec()]].concat();
+        assert_eq!(texts(reset.clone()), ["five", "re: five"]);
+        assert!(texts(reset[..4].to_vec()).is_empty());
+    }
+
+    /// A long chat's parts hold all that was said, in order and none past the room, each to the end
+    /// of a line where one is near, else through a line of any length and any letters.
+    #[test]
+    fn a_long_chat_is_read_in_parts_that_leave_nothing_out() {
+        let count = |s: &str| s.chars().filter(|c| !c.is_whitespace()).count();
+        let m = |role, content: String| ChatMessage {
+            role,
+            content,
+            ..ChatMessage::default()
+        };
+        let mut asked = m(Role::User, "What is on these?".into());
+        asked.images = vec!["a".into(), "b".into()];
+        let mut calls = m(Role::Assistant, String::new());
+        calls.tool_calls = vec![ToolCall {
+            name: "read_file".into(),
+            arguments: json!({"path": "notes.md"}),
+            id: "1".into(),
+        }];
+        let history = [
+            m(Role::System, "Rules.".into()),
+            asked,
+            calls,
+            m(Role::Tool, "ä line of the file\n".repeat(40)),
+            m(Role::Assistant, "ü".repeat(700)),
+        ];
+        let note = |r: &str| (r == "a").then(|| "a red barn".into());
+        let text = super::script(&history, note);
+        assert!(!text.contains("Rules."));
+        for said in [
+            "User: What is on these?\n[image: a red barn]\n[image: not described]\n",
+            "[calls read_file with {\"path\":\"notes.md\"}]",
+            "Tool result: ä line",
+        ] {
+            assert!(text.contains(said), "{said}: {text}");
+        }
+        let (mut rest, mut parts) = (&text[..], Vec::new());
+        while !rest.is_empty() {
+            let part = super::part(rest, 200, &count);
+            assert!(!part.is_empty() && count(part) <= 200);
+            parts.push(part);
+            rest = &rest[part.len()..];
+        }
+        assert_eq!(parts.concat(), text);
+        assert!(parts[0].ends_with("of the file\n"), "{}", parts[0]);
+        assert!(parts.len() >= 7, "{}", parts.len());
     }
 
     #[test]

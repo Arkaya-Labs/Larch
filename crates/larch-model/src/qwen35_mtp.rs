@@ -40,13 +40,21 @@ pub struct MtpCache {
     v: Buffer,
     /// f32 `[1, hc d]`.
     h: Buffer,
+    /// Where in its sequence the context begins ([`Self::begin`]); the block counts from there.
+    from: u32,
     len: u32,
 }
 
 impl MtpCache {
-    /// Positions observed so far: the next observed position, and the anchor's.
+    /// The next observed position, and the anchor's: every one before it, or before it from where
+    /// the context began, is observed.
     pub fn len(&self) -> u32 {
-        self.len
+        self.from + self.len
+    }
+
+    /// Where in its sequence the context begins.
+    pub fn began(&self) -> u32 {
+        self.from
     }
 
     /// No position observed yet.
@@ -60,7 +68,15 @@ impl MtpCache {
     // history, and any chat whose template re-renders earlier turns (think blocks dropped). Keep
     // one hidden state per position if multi-turn chats show in the hit rate.
     pub fn truncate(&mut self, len: u32) {
-        self.len = self.len.min(len);
+        match len.checked_sub(self.from) {
+            Some(n) => self.len = self.len.min(n),
+            None => self.begin(0),
+        }
+    }
+
+    /// Empties it for a sequence already at position `from`: the block attends to what follows only.
+    pub fn begin(&mut self, from: u32) {
+        (self.from, self.len) = (from, 0);
     }
 }
 
@@ -337,6 +353,7 @@ impl MtpDrafter {
             k: Buffer::alloc(dev, bytes)?,
             v: Buffer::alloc(dev, bytes)?,
             h: Buffer::alloc(dev, 4 * self.w as u64)?,
+            from: 0,
             len: 0,
         })
     }
@@ -800,6 +817,17 @@ mod tests {
             la.iter().all(|x| x.is_finite()) && la.iter().any(|&x| x != 0.0),
             "{arch:?}"
         );
+        // Begun in the middle of a sequence it counts from there, and guesses as from position 0.
+        let mut c = dr.cache(&t, &s).unwrap();
+        c.begin(20);
+        dr.observe(&t, &s, &mut c, 4, 0..4, &toks).unwrap();
+        assert_eq!(c.len(), 24);
+        assert_eq!(dr.propose(&t, &s, &c, 23, &[], 2).unwrap(), ga, "{arch:?}");
+        assert_eq!(dr.last_logits(&s).unwrap(), la, "{arch:?}");
+        c.truncate(22);
+        assert_eq!(c.len(), 22);
+        c.truncate(9);
+        assert_eq!((c.len(), c.is_empty()), (0, true), "cut before it began");
     }
 
     /// Qwen 4's drafter allocates what the fit reserves for it, and its guesses run: the block's

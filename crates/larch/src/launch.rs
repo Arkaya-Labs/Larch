@@ -53,6 +53,9 @@ pub struct Options {
     /// Requested context for a new server; above 32,768, retry smaller windows on memory refusal.
     #[arg(long, value_parser = clap::value_parser!(u32).range(512..=1048576))]
     pub context: Option<u32>,
+    /// For a new server on a Mac: `larch serve --adaptive`, so your other apps stay fast while the agent works.
+    #[arg(long)]
+    pub adaptive: bool,
     /// Arguments passed to the agent, after `--`.
     #[arg(last = true)]
     pub args: Vec<OsString>,
@@ -70,9 +73,9 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
     let key = env::var("LARCH_API_KEY").ok().filter(|k| !k.is_empty());
     let mut started = None;
     let running = served(opts.port, key.as_deref(), PROBE_TIMEOUT, err)?;
-    if running.is_some() && (opts.seats.is_some() || opts.context.is_some()) {
+    if running.is_some() && (opts.seats.is_some() || opts.context.is_some() || opts.adaptive) {
         bail!(
-            "a server is already running on port {}: stop it or use another port to change seats or context",
+            "a server is already running on port {}: stop it or use another port to change seats, context or adaptive mode",
             opts.port
         );
     }
@@ -103,7 +106,7 @@ pub fn run(opts: Options, err: &mut impl Write) -> Result<i32> {
         (None, Some(model)) => {
             // Before the load, which can take minutes.
             ensure!(on_path(&opts.agent), "{}", not_on_path(&opts.agent));
-            started = Some(start(model, opts.port, opts.seats, opts.context, err)?);
+            started = Some(start(model, &opts, err)?);
             served(opts.port, key.as_deref(), PROBE_TIMEOUT, err)?
                 .context("larch serve started but its /v1/models lists no model")?
         }
@@ -248,22 +251,19 @@ fn timed_out(e: &io::Error) -> bool {
     )
 }
 
-fn server_command(
-    exe: &Path,
-    model: &Path,
-    port: u16,
-    seats: Option<u32>,
-    context: Option<u32>,
-) -> Command {
+fn server_command(exe: &Path, model: &Path, opts: &Options) -> Command {
     let mut cmd = Command::new(exe);
     cmd.arg("serve")
         .arg("-m")
         .arg(model)
-        .args(["--port", &port.to_string()]);
-    if let Some(seats) = seats {
+        .args(["--port", &opts.port.to_string()]);
+    if opts.adaptive {
+        cmd.arg("--adaptive");
+    }
+    if let Some(seats) = opts.seats {
         cmd.args(["--seats", &seats.to_string()]);
     }
-    if let Some(context) = context {
+    if let Some(context) = opts.context {
         cmd.arg("--set")
             .arg(format!("max_context={context}"))
             .arg("--fit-context");
@@ -298,13 +298,8 @@ impl Started {
 
 /// Starts `larch serve -m model` on `port` and waits until it is ready, with its stderr on ours
 /// until then and in a log file after, where it does not draw over the agent's screen.
-fn start(
-    model: &Path,
-    port: u16,
-    seats: Option<u32>,
-    context: Option<u32>,
-    err: &mut impl Write,
-) -> Result<Started> {
+fn start(model: &Path, opts: &Options, err: &mut impl Write) -> Result<Started> {
+    let port = opts.port;
     let guard = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     writeln!(
         err,
@@ -317,7 +312,7 @@ fn start(
     fs::create_dir_all(&logs)?;
     let log_path = logs.join(format!("serve-{port}.log"));
     let log = File::create(&log_path).with_context(|| log_path.display().to_string())?;
-    let mut serve = server_command(&env::current_exe()?, model, port, seats, context);
+    let mut serve = server_command(&env::current_exe()?, model, opts);
     serve
         .env(ADDR_VAR, guard.local_addr()?.to_string())
         .stdin(Stdio::null())
@@ -724,26 +719,24 @@ mod tests {
 
     #[test]
     fn server_commands_leave_default_seats_to_serve_and_pass_explicit_overrides() {
-        let command = |seats, context| {
-            server_command(
-                Path::new("larch"),
-                Path::new("model.gguf"),
-                8080,
+        let command = |seats, context, adaptive| {
+            let opts = Options {
+                agent: "claude".into(),
+                model: None,
+                port: 8080,
                 seats,
                 context,
-            )
+                adaptive,
+                args: Vec::new(),
+            };
+            server_command(Path::new("larch"), Path::new("model.gguf"), &opts)
         };
         for context in [None, Some(8_192), Some(32_768), Some(262_144)] {
-            let cmd = command(None, context);
-            assert!(!cmd.get_args().any(|a| a == "--seats"));
+            let cmd = command(None, context, false);
+            assert!(!cmd.get_args().any(|a| a == "--seats" || a == "--adaptive"));
         }
-        let cmd = server_command(
-            Path::new("larch"),
-            Path::new("model.gguf"),
-            8080,
-            Some(1),
-            Some(262_144),
-        );
+        assert!((command(None, None, true).get_args()).any(|a| a == "--adaptive"));
+        let cmd = command(Some(1), Some(262_144), false);
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
         assert_eq!(
             args,
@@ -937,7 +930,14 @@ mod tests {
         assert!(!left.exists());
         assert!(held.exists() && new.exists() && other.exists());
         drop(lock);
-        remove_left(&dir);
+        // A program that another test starts right now shares the lock until it runs.
+        for _ in 0..100 {
+            remove_left(&dir);
+            if !held.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         assert!(!held.exists());
         fs::remove_dir_all(&dir).unwrap();
     }

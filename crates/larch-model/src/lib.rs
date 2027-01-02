@@ -560,6 +560,12 @@ pub trait Model: Send {
         Ok(())
     }
 
+    /// Lets go of the weights before the model itself goes, after the last forward pass and what that left to
+    /// compute: only the sequences' state is read from then on. Nothing for a model that does not know how.
+    fn free_weights(&mut self, _s: &Stream) -> Result<(), KError> {
+        Ok(())
+    }
+
     /// The host step before each forward pass, eager or a replay's first piece: the token
     /// embedding of the step's `ids` (every row, in row order, as `StepBatch::token_ids`) into the
     /// pass's input, for a model that gathers it in host memory, which a capture leaves out. The

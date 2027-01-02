@@ -3101,6 +3101,224 @@ fn a_full_chat_summarizes_resets_and_goes_on_without_asking_to_remember() {
     assert_eq!(fake.unsaid(), 0);
 }
 
+/// The options of a chat without tools (whose list alone would fill a small context in the tiny
+/// vocabulary) that is saved in `saved`'s data folder.
+fn without_tools(saved: &Fake) -> AgentOptions {
+    AgentOptions {
+        arch: "gemma3".into(),
+        ..saved.opts()
+    }
+}
+
+/// A chat of `turns` as a time with a longer context left it, and its ID.
+fn long_chat(turns: &[String]) -> (Fake, String) {
+    let saved = Fake::new(32768);
+    let mut agent = Agent::new(&saved.larch, without_tools(&saved)).unwrap();
+    for (n, turn) in turns.iter().enumerate() {
+        saved.say(&format!("Noted {n}."));
+        events(agent.turn(turn).unwrap());
+    }
+    let id = agent.chat_id().to_owned();
+    drop(agent);
+    (saved, id)
+}
+
+/// What the requests beside a chat gave the model to read: the parts between their marks.
+fn parts_read(fed: &str) -> Vec<&str> {
+    let parts = fed.split("<conversation>\n").skip(1);
+    parts
+        .map(|p| p.split_once("\n</conversation>").expect("a whole part").0)
+        .collect()
+}
+
+/// The parts `long_chat`'s chat of `turns` is read in at a context of `now`: how many answers a
+/// test has to script before the turn's own.
+fn parts_of(turns: &[String], now: u32) -> usize {
+    let (saved_in, id) = long_chat(turns);
+    let probe = Fake::new(now);
+    let mut agent = Agent::open(&probe.larch, &id, without_tools(&saved_in)).unwrap();
+    events(agent.turn("hi").unwrap());
+    parts_read(&probe.fed()).len()
+}
+
+/// A chat longer than the context (one from a time with a longer one) is summed up part by part, so
+/// what the engine would drop for room is in the summary too: many exchanges, one that is longer
+/// alone, and that one between short ones. Its file gets the one summary, and its reader sees all.
+#[test]
+fn a_chat_longer_than_the_context_is_summed_up_in_parts() {
+    let story = |of: &str, n| {
+        format!("a story about the {of} ")
+            .repeat(n)
+            .trim()
+            .to_owned()
+    };
+    let trees = ["ash", "birch", "cedar", "elm", "fir"].map(|tree| story(tree, 90));
+    let chats = [
+        trees.to_vec(),
+        vec![story("oak", 450)],
+        vec!["Good day.".into(), story("oak", 450), "Which tree?".into()],
+    ];
+    for turns in chats {
+        let parts = parts_of(&turns, 4096);
+        assert!(parts > 2, "{parts}");
+        let (saved_in, id) = long_chat(&turns);
+        let told = saved(&saved_in, &id);
+        let small = Fake::new(4096);
+        let mut agent = Agent::open(&small.larch, &id, without_tools(&saved_in)).unwrap();
+        for n in 1..=parts {
+            small.say(&format!("Up to part {n}."));
+        }
+        small.say("Hi.");
+        let got = events(agent.turn("hi").unwrap());
+        assert_eq!((text(&got).as_str(), small.unsaid()), ("Hi.", 0), "{got:?}");
+        let mut said: Vec<&str> = (got.iter())
+            .filter_map(|e| match e {
+                AgentEvent::Notice(t) if t.contains("summarized") => Some(t.as_str()),
+                AgentEvent::Progress(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        // A part that did not fit after all is cut shorter and asked for again.
+        said.dedup();
+        assert!(said[0].ends_with("first, part by part"), "{said:?}");
+        assert_eq!(said[1], "Summarizing older messages, 0% done");
+        assert_eq!(said.len(), 1 + parts, "{said:?}");
+        // Every word is read once, in order, and each request holds the summary of what was before.
+        let fed = small.fed();
+        let all: String = (told[1..].iter())
+            .map(|m| match m.role {
+                Role::User => format!("User: {}\n\n", m.content),
+                _ => format!("Assistant: {}\n\n", m.content),
+            })
+            .collect();
+        assert_eq!(parts_read(&fed).concat(), all);
+        for n in 1..parts {
+            let before = format!("summarized here:\n\nUp to part {n}.\n");
+            assert!(fed.contains(&before), "{before} {fed}");
+        }
+        // The chat goes on from the last summary, which counts every turn before it.
+        let history = agent.history();
+        assert_eq!(history.len(), 5);
+        let summed = format!("Turns summed up here: {}.", turns.len());
+        assert!(
+            history[1].content.contains(&summed),
+            "{}",
+            history[1].content
+        );
+        assert_eq!(history[2].content, format!("Up to part {parts}."));
+        drop(agent);
+        assert_eq!(saved(&saved_in, &id)[1..], history[1..]);
+        let path = saved_in.data().join(format!("chat/{id}.jsonl"));
+        let shown = larch_agent::shown(Transcript::parts(&path).unwrap());
+        let shown: Vec<&str> = shown.iter().map(|m| m.content.as_str()).collect();
+        let told: Vec<&str> = told[1..].iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(shown, [&told[..], &["hi", "Hi."]].concat());
+    }
+}
+
+/// A part the model says nothing of, or only thinks about, loses no other: the summary holds what
+/// came before it and after it, and a notice says so. With no part summed up the chat goes on as
+/// the engine cuts it.
+#[test]
+fn a_part_that_is_not_summed_up_loses_no_other() {
+    let turns = ["ash", "birch", "cedar", "elm", "fir"]
+        .map(|tree| format!("a story about the {tree} ").repeat(90));
+    let parts = parts_of(&turns, 4096);
+    for (nothing, all) in [("", false), ("<think> Hm", false), ("", true)] {
+        let (saved_in, id) = long_chat(&turns);
+        let small = Fake::new(4096);
+        let mut agent = Agent::open(&small.larch, &id, without_tools(&saved_in)).unwrap();
+        for n in 1..=parts {
+            let said = format!("Up to part {n}.");
+            small.say(if all || n == 2 { nothing } else { &said });
+        }
+        small.say("Hi.");
+        let got = events(agent.turn("hi").unwrap());
+        assert_eq!((text(&got).as_str(), small.unsaid()), ("Hi.", 0), "{got:?}");
+        let lost = |e: &&AgentEvent| matches!(e, AgentEvent::Notice(t) if t.contains("could not"));
+        let missed = if all { parts } else { 1 };
+        assert_eq!(got.iter().filter(lost).count(), missed, "{got:?}");
+        if !all {
+            let first = small
+                .fed()
+                .matches("summarized here:\n\nUp to part 1.")
+                .count();
+            assert_eq!(first, 2);
+            assert_eq!(agent.history()[2].content, format!("Up to part {parts}."));
+        }
+    }
+}
+
+/// A stop while a chat is summed up, in its own session or beside it, as it begins, as the model
+/// reads and as it writes: the chat and its file are as they were, with the message that waited and
+/// an empty answer, as a stop before any answer's first word leaves them; the next turn goes on.
+#[test]
+fn a_stop_during_a_summary_keeps_the_chat_and_the_message() {
+    let story = |n| "a long story about the sea ".repeat(n);
+    for (turns, now) in [(vec![story(200)], 6400), (vec![story(150); 3], 4096)] {
+        for seen in [None, Some(0), Some(12)] {
+            let (saved_in, id) = long_chat(&turns);
+            let small = Fake::new(now);
+            let mut agent = Agent::open(&small.larch, &id, without_tools(&saved_in)).unwrap();
+            let opened = agent.history();
+            small.say("The first part, cut short by a stop before it is all there.");
+            let mut turn = agent.turn("hi").unwrap();
+            let begun = |e: &AgentEvent| matches!(e, AgentEvent::Notice(t) if t.contains("first"));
+            assert!(turn.by_ref().any(|e| begun(&e)));
+            if let Some(n) = seen {
+                let tick = |e: &AgentEvent| matches!(e, AgentEvent::Text(t) if t.is_empty());
+                assert!(turn.by_ref().filter(tick).nth(n).is_some());
+            }
+            drop(turn);
+            small.unscript();
+            small.settle();
+            let stopped = agent.history();
+            assert_eq!(stopped[..opened.len()], opened[..], "{seen:?}");
+            let [asked, cut] = &stopped[opened.len()..] else {
+                panic!("{seen:?}: {stopped:?}")
+            };
+            assert_eq!((asked.content.as_str(), cut.content.as_str()), ("hi", ""));
+            assert!(cut.truncated);
+            // Its file says the same, and the chat opened from it is summed up at the next turn.
+            drop(agent);
+            assert_eq!(saved(&saved_in, &id)[1..], stopped[1..], "{seen:?}");
+            let mut agent = Agent::open(&small.larch, &id, without_tools(&saved_in)).unwrap();
+            for _ in 0..12 {
+                small.say("All.");
+            }
+            let got = events(agent.turn("hi again").unwrap());
+            assert_eq!(text(&got), "All.", "{got:?}");
+            assert_eq!(agent.history()[2].content, "All.");
+            small.unscript();
+        }
+    }
+}
+
+/// A summary that fails, here in a context too short for any part of the chat, keeps the chat and the
+/// message that waited for it, once, as a stop does.
+#[test]
+fn a_summary_that_fails_keeps_the_chat_and_the_message() {
+    let (saved_in, id) = long_chat(&["a long story about the sea ".repeat(200)]);
+    // A summary's own room is 512 tokens, so none is left for a part.
+    let small = Fake::new(512);
+    let mut agent = Agent::open(&small.larch, &id, without_tools(&saved_in)).unwrap();
+    let opened = agent.history();
+    let got = events(agent.turn("hi").unwrap());
+    assert!(
+        matches!(got.last(), Some(AgentEvent::Notice(t)) if t.contains("too short to summarize")),
+        "{got:?}"
+    );
+    let kept = agent.history();
+    assert_eq!(kept[..opened.len()], opened[..]);
+    let [asked, cut] = &kept[opened.len()..] else {
+        panic!("{kept:?}")
+    };
+    assert_eq!((asked.content.as_str(), cut.content.as_str()), ("hi", ""));
+    assert!(cut.truncated);
+    drop(agent);
+    assert_eq!(saved(&saved_in, &id)[1..], kept[1..]);
+}
+
 /// A `write_file` that writes `tea.txt` and then fails, or breaks the audit log as it returns:
 /// a file where the log folder was.
 struct ScriptedWrite {

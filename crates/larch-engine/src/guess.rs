@@ -94,6 +94,12 @@ pub trait Drafter {
         false
     }
 
+    /// Whether request `id`'s draft context began past its first token ([`Draft::begin`]): the text
+    /// before that it cannot copy, so the scheduler's own drafter goes first where it can.
+    fn began_late(&self, _id: u64) -> bool {
+        false
+    }
+
     /// Request `id`, which may have proposed under `ns`, ended having generated `output`.
     fn ended(&mut self, _id: u64, _ns: Namespace, _output: &[u32]) {}
 }
@@ -143,8 +149,8 @@ pub(crate) const DRAFT_SEATS: usize = 8;
 /// the scheduler's drafter, so one chat pays for one cache.
 // ponytail: a seat goes to the first sequence that starts while one is free (or takes the oldest
 // parked one), so of several chats only the first guesses with the drafter when it later decodes
-// alone; hand the seat to the sole decoder (its cache refilled from the prompt) if a bench shows
-// that case.
+// alone, but where a chat may begin at any position ([`Draft::rejoin`]); hand the seat to the sole
+// decoder (its cache refilled from the prompt) elsewhere too if a bench shows that case.
 pub(crate) fn draft_seats(max_batch_seqs: u32, chats: u32) -> usize {
     (max_batch_seqs.min(chats) as usize).clamp(1, DRAFT_SEATS)
 }
@@ -152,10 +158,12 @@ pub(crate) fn draft_seats(max_batch_seqs: u32, chats: u32) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Seat {
     Free,
-    /// Request `id`'s cache, parking under `session` (0: none) when it ends.
+    /// Request `id`'s cache, parking under `session` (0: none) when it ends; a `background` one's
+    /// may go to a chat a person waits on ([`Draft::seat_to_begin`]).
     Live {
         id: u64,
         session: u64,
+        background: bool,
     },
     /// A session's last turn, from engine time `at`: its next turn takes it over.
     Parked {
@@ -188,13 +196,15 @@ enum Kind {
 /// sequences' context. Every position a sequence commits (its prompt chunks, decode rows and a
 /// check's kept rows) goes through [`Draft::observe`] from the step's taps, so a cache holds
 /// exactly its sequence's KV positions; a sequence whose step starts past its cache (a prefix it
-/// did not compute here) drops it and guesses with the scheduler's drafter until it ends.
+/// did not compute here) drops it and guesses with the scheduler's drafter until it ends, or
+/// begins a new one there ([`Draft::rejoin`]).
 pub(crate) struct Draft {
     kind: Kind,
     seats: Vec<Seat>,
-    /// The tokens each seat's cache holds, one a position: a request with no seat whose prompt
-    /// starts with a free or parked seat's (a prefix-cache hit of a session-less chat's next
-    /// turn) takes that seat over ([`Draft::sync`]).
+    /// The tokens up to the end of each seat's cache, one a position, those before its context
+    /// began ([`Self::begin`]) too: a request with no seat whose prompt starts with a free or
+    /// parked seat's (a prefix-cache hit of a session-less chat's next turn) takes that seat over
+    /// ([`Draft::sync`]).
     held: Vec<Vec<u32>>,
     /// The draft contexts of sessions whose parked seat another chat took, by session: the
     /// session's next turn puts its context back into a seat ([`Draft::sync`]) instead of guessing
@@ -212,6 +222,9 @@ pub(crate) struct Draft {
     rings: Vec<Buffer>,
     /// Contexts that left a seat so far, kept or not: `saved`'s order.
     evictions: u64,
+    /// A chat without a context begins one at the position it is at ([`Self::begin`]): under
+    /// adaptive mode and after it, as a change of size drops every seat.
+    pub(crate) rejoin: bool,
 }
 
 /// A session's draft context off its seat ([`Draft::saved`]): its cache's positions and context
@@ -282,11 +295,12 @@ pub(crate) fn draft_swap_bytes() -> u64 {
 /// One request's committed rows of a step, for [`Draft::observe`]: batch rows `rows`, from
 /// position `start`, of its tokens `seq` (the MTP block reads them). A draft tree's kept branch
 /// skips rows: row `rows[0] + t` holds the token at `start + t`, and the branch's rows go to the
-/// positions from `start` on. `untapped`: the step ran without the drafter's taps, so the request
-/// loses its seat.
+/// positions from `start` on. `background`: nobody waits on it. `untapped`: the step ran without the
+/// drafter's taps, so the request loses its seat.
 pub(crate) struct Fed<'a> {
     pub(crate) id: u64,
     pub(crate) session: u64,
+    pub(crate) background: bool,
     pub(crate) start: usize,
     pub(crate) rows: Vec<u32>,
     pub(crate) seq: &'a [u32],
@@ -355,6 +369,7 @@ impl Draft {
             device_swap: draft_swap_device(dev)?,
             rings: Vec::new(),
             evictions: 0,
+            rejoin: false,
         })
     }
 
@@ -377,6 +392,7 @@ impl Draft {
             device_swap: false,
             rings: Vec::new(),
             evictions: 0,
+            rejoin: false,
         })
     }
 
@@ -429,7 +445,7 @@ impl Draft {
         })
     }
 
-    /// Positions seat `i`'s cache holds.
+    /// The position seat `i`'s cache ends at: as many as it holds, where its context began at 0.
     fn len(&self, i: usize) -> u32 {
         match &self.kind {
             Kind::Dflash { caches, .. } => caches[i].len(),
@@ -437,23 +453,26 @@ impl Draft {
         }
     }
 
+    /// The position seat `i`'s context began at ([`Self::begin`]).
+    fn began(&self, i: usize) -> u32 {
+        match &self.kind {
+            Kind::Dflash { caches, .. } => caches[i].began(),
+            Kind::Mtp { caches, .. } => caches[i].began(),
+        }
+    }
+
     fn seat(&self, id: u64) -> Option<usize> {
         (self.seats.iter()).position(|s| matches!(*s, Seat::Live { id: i, .. } if i == id))
     }
 
-    /// Request `id`'s seat, its cache cut back to `start`, the first position its step feeds; a
+    /// Request `f.id`'s seat, its cache cut back to `f.start`, the first position its step feeds; a
     /// new seat at position 0, its session's parked one, a free or parked seat holding the
-    /// request's first `start` tokens (`seq`, its tokens), or its session's saved context put back
-    /// into a free or parked seat ([`Self::swap_in`]), else none. A seat parked by another session
-    /// that it takes keeps that session's context first ([`Self::evict`]).
-    fn sync(
-        &mut self,
-        s: &Stream,
-        id: u64,
-        session: u64,
-        start: u32,
-        seq: &[u32],
-    ) -> Result<Option<usize>, KError> {
+    /// request's first `start` tokens (`f.seq`, its tokens), or its session's saved context put back
+    /// into a free or parked seat ([`Self::swap_in`]), else none, or one that begins there
+    /// ([`Self::rejoin`]). A seat parked by another session that it takes keeps that session's
+    /// context first ([`Self::evict`]).
+    fn sync(&mut self, s: &Stream, f: &Fed<'_>) -> Result<Option<usize>, KError> {
+        let (id, session, start, seq) = (f.id, f.session, f.start as u32, f.seq);
         let at = match self.seat(id) {
             Some(i) => i,
             None => {
@@ -475,6 +494,7 @@ impl Draft {
                         .then(|| {
                             (0..self.seats.len()).find(|&i| {
                                 !matches!(self.seats[i], Seat::Live { .. })
+                                    && self.began(i) < start
                                     && self.held[i].starts_with(prefix)
                             })
                         })
@@ -496,12 +516,23 @@ impl Draft {
                         }
                         i
                     }
-                    None => match self.swap_in(s, session, prefix)? {
+                    None => match self.swap_in(s, session, prefix, f.background)? {
                         Some(i) => i,
-                        None => return Ok(None),
+                        None => match self.seat_to_begin(f.background) {
+                            Some(i) => {
+                                self.evict(s, i)?;
+                                self.begin(i, start, seq);
+                                i
+                            }
+                            None => return Ok(None),
+                        },
                     },
                 };
-                self.seats[i] = Seat::Live { id, session };
+                self.seats[i] = Seat::Live {
+                    id,
+                    session,
+                    background: f.background,
+                };
                 i
             }
         };
@@ -512,11 +543,42 @@ impl Draft {
         }
         let len = self.len(at);
         self.held[at].truncate(len as usize);
-        if len < start {
+        if len < start && !self.begin(at, start, seq) {
             self.seats[at] = Seat::Free;
             return Ok(None);
         }
         Ok(Some(at))
+    }
+
+    /// Begins seat `i`'s context at position `start` of the sequence `seq`, where [`Self::rejoin`]
+    /// asks it; else false. The drafter then attends to what follows only, but the target's hidden
+    /// states it reads have the whole sequence behind them.
+    fn begin(&mut self, i: usize, start: u32, seq: &[u32]) -> bool {
+        if !self.rejoin {
+            return false;
+        }
+        match &mut self.kind {
+            Kind::Dflash { caches, .. } => caches[i].begin(start),
+            Kind::Mtp { caches, .. } => caches[i].begin(start),
+        }
+        self.held[i] = seq[..(start as usize).min(seq.len())].to_vec();
+        true
+    }
+
+    /// The seat a chat without a context may begin one in ([`Self::rejoin`]): a free one, the one
+    /// parked longest or, for a chat a person waits on, a background request's.
+    fn seat_to_begin(&self, background: bool) -> Option<usize> {
+        let yields = |s: &Seat| {
+            matches!(
+                *s,
+                Seat::Live {
+                    background: true,
+                    ..
+                }
+            )
+        };
+        let theirs = || self.seats.iter().position(yields).filter(|_| !background);
+        self.free().or_else(theirs).filter(|_| self.rejoin)
     }
 
     /// A free seat, else the one parked longest.
@@ -599,8 +661,8 @@ impl Draft {
         Ok(())
     }
 
-    /// Session `session`'s saved context ([`Self::evict`]) put back into a free seat or the one
-    /// parked longest (whose session's context [`Self::evict`] keeps), where it holds the turn's
+    /// Session `session`'s saved context ([`Self::evict`]) put back into a free seat, the one parked
+    /// longest (whose session's context [`Self::evict`] keeps) or one [`Self::seat_to_begin`], where it holds the turn's
     /// first tokens `prefix`; its K and V rebuild at the seat's next observe
     /// ([`DraftCache::restore`]). None without one, or with every seat live (it stays saved).
     fn swap_in(
@@ -608,6 +670,7 @@ impl Draft {
         s: &Stream,
         session: u64,
         prefix: &[u32],
+        background: bool,
     ) -> Result<Option<usize>, KError> {
         if session == 0 {
             return Ok(None);
@@ -622,7 +685,8 @@ impl Draft {
             }
             return Ok(None);
         }
-        let Some(i) = self.free() else {
+        let seat = self.free().or_else(|| self.seat_to_begin(background));
+        let Some(i) = seat else {
             self.saved.insert(session, saved);
             return Ok(None);
         };
@@ -673,6 +737,12 @@ impl Draft {
         // Each request's seat, its rows and their tokens, in order; a seat a second time (one
         // request's rows twice in a step) runs the seats before it first.
         let mut seated: Vec<(usize, &[u32], Vec<u32>)> = Vec::with_capacity(fed.len());
+        // The chats a person waits on first: one may take a background request's seat, which must
+        // not hold that one's rows of this step then.
+        let mut fed: Vec<&Fed<'_>> = fed.iter().collect();
+        if self.rejoin {
+            fed.sort_by_key(|f| f.background);
+        }
         for f in fed {
             if f.untapped {
                 if let Some(i) = self.seat(f.id) {
@@ -685,7 +755,7 @@ impl Draft {
                 self.feed(s, model, n, &seated)?;
                 seated.clear();
             }
-            let Some(i) = self.sync(s, f.id, f.session, f.start as u32, f.seq)? else {
+            let Some(i) = self.sync(s, f)? else {
                 continue;
             };
             let first = f.rows.first().copied().unwrap_or(0);
@@ -747,7 +817,7 @@ impl Draft {
     /// replacing an older park of it.
     pub(crate) fn finished(&mut self, gone: impl Fn(u64) -> bool, now: u64) {
         for i in 0..self.seats.len() {
-            let Seat::Live { id, session } = self.seats[i] else {
+            let Seat::Live { id, session, .. } = self.seats[i] else {
                 continue;
             };
             if !gone(id) {
@@ -771,6 +841,12 @@ impl Draft {
     #[cfg(test)]
     pub(crate) fn seats(&self) -> usize {
         self.seats.len()
+    }
+
+    /// Keeps one seat (tests).
+    #[cfg(test)]
+    pub(crate) fn one_seat(&mut self) {
+        self.seats.truncate(1);
     }
 
     /// Each seated request and the positions its cache holds (tests).
@@ -806,6 +882,12 @@ impl Draft {
         self.live().into_iter().map(guess).collect()
     }
 
+    /// The sessions whose contexts are saved (tests).
+    #[cfg(test)]
+    pub(crate) fn kept(&self) -> Vec<u64> {
+        self.saved.keys().copied().collect()
+    }
+
     /// The sessions whose contexts are saved off their seats, with their bytes (tests).
     #[cfg(test)]
     pub(crate) fn swapped(&self) -> Vec<(u64, u64)> {
@@ -826,11 +908,12 @@ impl Draft {
     }
 }
 
-/// One step's [`Drafter`]: the load's drafter for a request whose cache holds every position but
-/// the last token's, else nothing, and the scheduler's own drafter proposes. The load's drafter
-/// reads the whole context, quoted text included, so it is not combined with that drafter on one
-/// sequence: picking between two proposals needs a confidence neither gives, and a second check
-/// costs a step (Stage 5's adaptive length).
+/// One step's [`Drafter`]: the load's drafter for a request whose cache ends right before its last
+/// token, else nothing, and the scheduler's own drafter proposes. The load's drafter reads the
+/// whole context, quoted text included (one that began past position 0 only what follows:
+/// [`Draft::begin`]), so it is not combined with that drafter on one sequence: picking between two
+/// proposals needs a confidence neither gives, and a second check costs a step (Stage 5's adaptive
+/// length).
 pub(crate) struct DraftStep<'a> {
     pub(crate) draft: &'a Draft,
     pub(crate) s: &'a Stream,
@@ -843,8 +926,8 @@ pub(crate) struct DraftStep<'a> {
 }
 
 impl DraftStep<'_> {
-    /// Request `id`'s seat when its cache holds every one of `tokens` but the last, which it
-    /// drafts from.
+    /// Request `id`'s seat when its cache ends right before the last of `tokens`, which it drafts
+    /// from.
     fn drafting(&self, id: u64, tokens: &[u32]) -> Option<usize> {
         let dr = self.draft;
         let seated = dr
@@ -954,6 +1037,10 @@ impl Drafter for DraftStep<'_> {
 
     fn pass_per_guess(&self) -> bool {
         matches!(self.draft.kind, Kind::Mtp { .. })
+    }
+
+    fn began_late(&self, id: u64) -> bool {
+        (self.draft.seat(id)).is_some_and(|i| self.draft.began(i) > 0)
     }
 
     fn propose_scored(

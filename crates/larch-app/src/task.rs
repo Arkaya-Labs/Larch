@@ -638,6 +638,15 @@ mod tests {
         other.join().unwrap().unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// A plan's short first load does not hold the tasks to it once the window grows; without a plan
+    /// the window stays what it loaded with.
+    #[test]
+    fn tasks_take_the_context_a_memory_plan_grows_to() {
+        assert_eq!(step_context(17_408, true), 32_768);
+        assert_eq!(step_context(47_104, true), 47_104);
+        assert_eq!(step_context(8_192, false), 8_192);
+    }
 }
 
 /// How long the hosted service has to answer once started, and to end once asked to.
@@ -681,6 +690,7 @@ impl Hosted {
                         larch::knob::spec("max_context").map_err(|e| e.to_string())?;
                     let context =
                         larch.knobs().effective().values[max_context.id as usize] as usize;
+                    let context = step_context(context, larch.memory_plan().asked.is_some());
                     let seats = larch_agent::runtime::inference::SeatAdmission::of(&larch);
                     let params = step_params(context);
                     // One model step at a time: the service runs its steps on one worker.
@@ -776,6 +786,16 @@ impl Drop for Hosted {
     fn drop(&mut self) {
         // The app is going: a service that does not end in time is left to the process's exit.
         let _ = self.stop();
+    }
+}
+
+/// The context the task service starts with on a model loaded with `window` tokens. In adaptive mode
+/// (`planned`) a first load may hold fewer than the 32,768 it grows to later: the service takes those,
+/// and each step is held to the window there is then (`window_now` in larch-agent).
+fn step_context(window: usize, planned: bool) -> usize {
+    match planned {
+        true => window.max(32_768),
+        false => window,
     }
 }
 

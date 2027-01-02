@@ -207,7 +207,11 @@ impl Workers {
             larch::api::Class::Background => {
                 (self.at_once()).min(seats.capacity().saturating_sub(1).max(1))
             }
-            larch::api::Class::Foreground => self.at_once(),
+            // Under a memory plan the engine computes few at once: more would only wait in it, and
+            // show as working.
+            larch::api::Class::Foreground => {
+                (self.at_once()).min(larch.plan_chats().unwrap_or(usize::MAX))
+            }
         };
         seats.group(class, want)
     }
@@ -275,7 +279,6 @@ impl Workers {
         let from = number(tasks.len());
         tell(from, tasks, 0..prompts.len(), |_| HelperState::Queued);
         let seats = SeatAdmission::of(larch);
-        let most = self.group(larch, p.class);
         let blocks = first_blocks(larch, system, prompts, p);
         if self.prefix_cache && !system.is_empty() && !prompts.is_empty() {
             // An engine that fails it fails the sessions too, and they say so. `stop` cancels it
@@ -308,6 +311,8 @@ impl Workers {
         // its answer ends when the review bench shows idle slots
         while answers.len() < prompts.len() {
             let done = answers.len();
+            // Read again: a memory plan may have changed how many run at once.
+            let most = self.group(larch, p.class);
             // A group sized by what the engine's pool has free beside the requests running (the
             // chat's turn, other groups): a foreground group never waits for it, and a background
             // one waits for its blocks (`take_sized`), so it counts the whole pool.

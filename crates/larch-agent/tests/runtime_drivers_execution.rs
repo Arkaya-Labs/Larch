@@ -487,6 +487,11 @@ fn fake_larch() -> larch::Larch {
 /// The fake answers each prompt's last token + 1 where a grammar allows it, else the first token
 /// it allows: a judge's packet ends in `}`, so it says FAIL, and a `template` ending in `O` says PASS.
 fn fake_larch_with(template: &str) -> larch::Larch {
+    fake_engine(template).1
+}
+
+/// `fake_larch_with`, and its engine, which a test reloads.
+fn fake_engine(template: &str) -> (larch_engine::EngineHandle, larch::Larch) {
     use larch_engine::{EngineOptions, start_with};
     use larch_kernels::CPU;
     use larch_model::{ChatTemplate, FakeModel, Tokenizer, gguf::Gguf, tiny};
@@ -499,7 +504,8 @@ fn fake_larch_with(template: &str) -> larch::Larch {
         Box::new(|_, _, _| Ok(Box::new(FakeModel::new(512)))),
     )
     .unwrap();
-    larch::Larch::from_engine(engine, tokenizer, template)
+    let larch = larch::Larch::from_engine(engine.clone(), tokenizer, template);
+    (engine, larch)
 }
 
 #[test]
@@ -1307,4 +1313,315 @@ fn a_check_waiting_for_a_seat_ends_when_its_run_is_cancelled() {
             "the cancelled run's check kept its place"
         );
     });
+}
+
+/// Renders only the user's text, so a step on the slow CPU reads a few hundred tokens.
+const USER_ONLY: &str =
+    "{% for m in messages %}{% if m.role == 'user' %}{{ m.content }}{% endif %}{% endfor %}";
+
+/// Tiny real weights in a file, which a memory-plan switch reads again; one token per byte.
+fn tiny_larch(dir: &std::path::Path) -> larch::Larch {
+    use larch_model::gguf::{Gguf, Value, write};
+    use larch_model::{Arch, tiny};
+    let bytes = tiny::gguf(Arch::Llama, 3);
+    let g = Gguf::parse(&bytes).unwrap();
+    let tensors: Vec<_> = (g.tensors.iter())
+        .map(|t| {
+            let at = (g.data_offset + t.offset) as usize;
+            let data = bytes[at..at + t.bytes as usize].to_vec();
+            (t.name.clone(), t.dims.clone(), t.ggml_type, data)
+        })
+        .collect();
+    let mut kv: Vec<_> = (g.kv.into_iter())
+        .filter(|(k, _)| k != "llama.context_length")
+        .collect();
+    let tokens = (0..256).map(|b| Value::Str(format!("<0x{b:02X}>")));
+    let tokenizer = [
+        ("model", Value::Str("llama".into())),
+        ("tokens", Value::Arr(tokens.collect())),
+        ("token_type", Value::Arr(vec![Value::I32(6); 256])),
+        ("bos_token_id", Value::U32(97)),
+        ("eos_token_id", Value::U32(255)),
+        ("add_bos_token", Value::Bool(false)),
+        ("add_space_prefix", Value::Bool(false)),
+    ];
+    kv.extend(tokenizer.map(|(k, v)| (format!("tokenizer.ggml.{k}"), v)));
+    kv.push(("llama.context_length".into(), Value::U32(4096)));
+    let template = Value::Str(USER_ONLY.into());
+    kv.push(("tokenizer.chat_template".into(), template));
+    let path = dir.join("tiny.gguf");
+    std::fs::write(&path, write(&kv, &tensors)).unwrap();
+    larch::Larch::load(larch::LoadOptions::new(path, larch_kernels::CPU)).unwrap()
+}
+
+/// A job on `larch` whose steps write `letters` letters each: runs it to its end on a thread, and
+/// gives its actor and that thread.
+fn job(
+    larch: &larch::Larch,
+    db: &std::path::Path,
+    letters: u32,
+) -> (ActorHandle, std::thread::JoinHandle<()>) {
+    let actor = ActorHandle::start(db, 8).unwrap();
+    let state = RunState::new("run".into(), definition(false)).unwrap();
+    actor.create("create".into(), state).unwrap();
+    let params = larch::GenParams {
+        max_tokens: letters + 8,
+        temperature: Some(0.0),
+        class: larch_engine::Class::Background,
+        grammar: Some(larch::api::Grammar {
+            trigger: None,
+            pattern: format!("[a-z]{{{letters}}}"),
+        }),
+        ..Default::default()
+    };
+    let seats = larch_agent::runtime::inference::SeatAdmission::new(1).unwrap();
+    let mut registry = ActivityRegistry::new();
+    let (a, l) = (actor.clone(), larch.clone());
+    (registry.register_model("model", a, l, seats, params, 4096, 1, Arc::default())).unwrap();
+    let executor = Executor::new(actor.clone(), Arc::new(registry));
+    let step = |id: &str| {
+        let payload = json!({ "instruction": id });
+        let kind = "model".into();
+        (id.to_owned(), ActivityDescriptor { kind, payload })
+    };
+    let plan = ExecutionPlan {
+        graph_revision: 0,
+        activities: [step("first"), step("second")].into(),
+    };
+    executor.install_plan("run", plan).unwrap();
+    let runs = actor.clone();
+    let worker = std::thread::spawn(move || {
+        use larch_task::types::RunStatus::{Ready, Running};
+        while matches!(
+            runs.get("run".into()).unwrap().unwrap().status,
+            Ready | Running
+        ) {
+            executor.tick("run").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+    (actor, worker)
+}
+
+/// A job's steps go across each memory-plan switch mid-answer, so ten switches change nothing in its
+/// result and no step runs twice; chats sent meanwhile are answered, one of them with a thinking
+/// budget, whose answer goes on as a second request.
+#[test]
+fn a_job_survives_ten_switches_and_a_chat() {
+    use larch::MemoryPlan::{Behind, Front};
+    use larch_task::types::RunStatus;
+    let dir = tempfile::tempdir().unwrap();
+    let larch = tiny_larch(dir.path());
+    let state = |actor: &ActorHandle| actor.get("run".into()).unwrap().unwrap();
+    let (actor, worker) = job(&larch, &dir.path().join("calm.sqlite"), LETTERS);
+    worker.join().unwrap();
+    let calm = state(&actor);
+    assert_eq!(calm.status, RunStatus::Succeeded, "{:?}", calm.result);
+    assert_eq!(calm.last_epoch, 2);
+
+    let (actor, worker) = job(&larch, &dir.path().join("switched.sqlite"), LETTERS);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let generating = || {
+        while !larch.working() {
+            assert!(std::time::Instant::now() < deadline, "{:?}", state(&actor));
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    generating();
+    let epoch = state(&actor).last_epoch;
+    let params = larch::GenParams {
+        max_tokens: 4,
+        ..Default::default()
+    };
+    let chat = larch.session(Default::default()).send("hello", params);
+    assert!(chat.unwrap().count() > 0);
+    let beside = state(&actor);
+    assert_eq!(beside.status, RunStatus::Running);
+    assert_eq!(beside.last_epoch, epoch, "the same attempt");
+    let chats = std::thread::scope(|scope| {
+        let chats = scope.spawn(|| {
+            let mut answered = 0;
+            while !state(&actor).status.terminal() {
+                let params = larch::GenParams {
+                    max_tokens: 60,
+                    thinking: Some(true),
+                    thinking_budget: Some(20),
+                    ..Default::default()
+                };
+                let mut session = larch.session(Default::default());
+                for event in session.send("hello", params).unwrap() {
+                    let failed = matches!(event, larch::TextEvent::Error(_));
+                    assert!(!failed, "{event:?}");
+                }
+                answered += 1;
+            }
+            answered
+        });
+        for plan in [Behind, Front].into_iter().cycle().take(10) {
+            generating();
+            larch.set_memory_plan(Some(plan)).unwrap();
+        }
+        chats.join().unwrap()
+    });
+    worker.join().unwrap();
+    let switched = state(&actor);
+    assert_eq!(switched.status, RunStatus::Succeeded);
+    assert_eq!(switched.node_results, calm.node_results);
+    assert_eq!(switched.last_epoch, 2, "no step ran twice");
+    assert!(chats > 0);
+}
+
+/// Long enough that a switch finds a step at work.
+const LETTERS: u32 = 700;
+
+/// A context that shrinks while a step waits for its seat does not stop the run: the step, sized for
+/// the longer one, runs again in the one there is.
+#[test]
+fn a_step_whose_context_shrank_while_it_waited_runs_again() {
+    use larch_agent::runtime::inference::{Admission, SeatAdmission};
+    use larch_task::types::RunStatus;
+    use std::{sync::atomic::AtomicBool, time::Duration};
+    let (engine, larch) = fake_engine("{{ messages[-1].content }}");
+    let window = larch.deployment().ctx_max;
+    assert_eq!(window, 4096);
+    let actor = ActorHandle::start(":memory:", 8).unwrap();
+    let mut def = definition(false);
+    def.initial_graph = Some(Graph {
+        nodes: vec![graph().nodes.remove(0)],
+    });
+    actor
+        .create("create".into(), RunState::new("run".into(), def).unwrap())
+        .unwrap();
+    let seats = SeatAdmission::new(1).unwrap();
+    let params = larch::GenParams {
+        max_tokens: 3000,
+        temperature: Some(0.0),
+        grammar: Some(larch::api::Grammar {
+            trigger: None,
+            pattern: "ok".into(),
+        }),
+        ..Default::default()
+    };
+    let mut registry = ActivityRegistry::new();
+    // A step asks for its tools once it has read the window, before it takes a seat.
+    let (asks, asked) = std::sync::mpsc::channel();
+    let tools = Arc::new(move || {
+        let _ = asks.send(());
+        Vec::new()
+    });
+    let context = larch_agent::tool::ToolCtx {
+        allowed: Vec::new(),
+        data_dir: Default::default(),
+        source: String::new(),
+    };
+    registry.offer_step_tools(tools, context).unwrap();
+    registry
+        .register_model(
+            "model",
+            actor.clone(),
+            larch.clone(),
+            seats.clone(),
+            params,
+            window as usize,
+            1,
+            Arc::default(),
+        )
+        .unwrap();
+    let executor = Executor::new(actor.clone(), Arc::new(registry));
+    let step = ActivityDescriptor {
+        kind: "model".into(),
+        payload: json!({"instruction": "say ok"}),
+    };
+    let plan = ExecutionPlan {
+        graph_revision: 0,
+        activities: BTreeMap::from([("first".into(), step)]),
+    };
+    executor.install_plan("run", plan).unwrap();
+    let state = || actor.get("run".into()).unwrap().unwrap();
+    std::thread::scope(|s| {
+        // Held in here, so a failure below frees the seat and the step's thread ends.
+        let held = seats.acquire("other", 1, &AtomicBool::new(false)).unwrap();
+        s.spawn(|| {
+            while matches!(state().status, RunStatus::Ready | RunStatus::Running) {
+                executor.tick("run").unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        // The step has read the window, and waits for the seat.
+        asked.recv_timeout(Duration::from_secs(60)).unwrap();
+        let shorter = larch_engine::ReloadChange {
+            max_context: Some(1024),
+            ..Default::default()
+        };
+        let load = Box::new(|_: &_, _: &_, _| {
+            Ok(Box::new(larch_model::FakeModel::new(512)) as Box<dyn larch_model::Model>)
+        });
+        engine.reload_with(shorter, load).unwrap();
+        assert_eq!(larch.deployment().ctx_max, 1024);
+        drop(held);
+    });
+    let state = state();
+    assert_eq!(state.status, RunStatus::Succeeded, "{:?}", state.result);
+    assert_eq!(state.last_epoch, 2, "the step ran a second time");
+}
+
+/// A plan whose context shrank while it waited for a seat asks for an answer the new one holds.
+#[test]
+fn a_plan_whose_context_shrank_while_it_waited_is_still_asked_for() {
+    use larch_agent::runtime::inference::{Admission, SeatAdmission};
+    use larch_agent::runtime::planner::{InitialPlanner, LarchPlanner};
+    use larch_task::types::RunStatus;
+    use std::{sync::atomic::AtomicBool, time::Duration};
+    let (engine, larch) = fake_engine("{{ messages[-1].content }}");
+    assert_eq!(larch.deployment().ctx_max, 4096);
+    let actor = ActorHandle::start(":memory:", 8).unwrap();
+    actor
+        .create(
+            "create".into(),
+            RunState::new("run".into(), definition(true)).unwrap(),
+        )
+        .unwrap();
+    let seats = SeatAdmission::new(1).unwrap();
+    let planner = LarchPlanner {
+        larch: larch.clone(),
+        seats: seats.clone(),
+        params: larch::GenParams {
+            max_tokens: 2048,
+            temperature: Some(0.0),
+            ..Default::default()
+        },
+        context_tokens: 4096,
+        capacity: 1,
+        max_nodes: 2,
+        allowed_kinds: ["model".to_string()].into(),
+        step_tools: Arc::new(Vec::new),
+        stop: Arc::default(),
+    };
+    let planned = std::thread::scope(|s| {
+        // Held in here, so a failure below frees the seat and the planner's thread ends.
+        let held = seats.acquire("other", 1, &AtomicBool::new(false)).unwrap();
+        let planning = s.spawn(|| planner.plan(&actor, "run"));
+        // The attempt starts once the window was read; then it waits for the seat.
+        while actor.get("run".into()).unwrap().unwrap().status == RunStatus::Ready {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let shorter = larch_engine::ReloadChange {
+            max_context: Some(1024),
+            ..Default::default()
+        };
+        let load = Box::new(|_: &_, _: &_, _| {
+            Ok(Box::new(larch_model::FakeModel::new(512)) as Box<dyn larch_model::Model>)
+        });
+        engine.reload_with(shorter, load).unwrap();
+        assert_eq!(larch.deployment().ctx_max, 1024);
+        drop(held);
+        planning.join().unwrap()
+    });
+    // The fake model's plan may be cut or not parse; the engine must have taken the request.
+    assert!(
+        !planned
+            .as_ref()
+            .is_err_and(|e| e.contains("model inference failed")),
+        "{planned:?}"
+    );
 }

@@ -49,6 +49,7 @@ actions!(
         Dismiss,
         FocusComposer,
         ToggleSidePanel,
+        ToggleAdaptive,
         SaveFile,
         Quit
     ]
@@ -76,6 +77,7 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new(&k("M-."), StopReply, Some("Ecl")),
         KeyBinding::new(&k("M-l"), FocusComposer, Some("Ecl")),
         KeyBinding::new(&k("M-alt-b"), ToggleSidePanel, Some("Ecl")),
+        KeyBinding::new(&k("M-alt-a"), ToggleAdaptive, Some("Ecl")),
         KeyBinding::new(&k("M-s"), SaveFile, Some("Ecl")),
         KeyBinding::new("escape", Dismiss, Some("Ecl")),
         // App-wide, so it quits wherever the focus is.
@@ -94,6 +96,11 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("M-6", "Dashboard"),
     ("M-,", "Settings"),
     ("M-Alt-B", "Show or hide a chat's side panel (Advanced)"),
+    #[cfg(target_os = "macos")]
+    (
+        "M-Alt-A",
+        "Adaptive mode on or off: Larch uses only the memory your other apps do not need",
+    ),
     ("M-s", "Save the file you are editing beside a chat"),
     ("Tab … Enter", "Dashboard: go to a figure, show its sources"),
     ("M-q", "Quit"),
@@ -788,6 +795,8 @@ pub struct Ecl {
     /// until dismissed, in place of the offer.
     pub update_failed: bool,
     pub os_dark: bool,
+    /// The window has the system's focus.
+    active: bool,
     pub os_reduce: bool,
     /// The page column's width in `u` units, as of this frame. gpui has no media queries: a
     /// narrow window (down to its 880 px minimum) drops the chat's side panel and grid columns.
@@ -822,6 +831,8 @@ pub struct Ecl {
     pub fact_in: Entity<TextInput>,
     pub edit_in: Entity<TextInput>,
     pub name_in: Entity<TextInput>,
+    /// The apps the user has open for calls, by name with commas between them.
+    pub calls_in: Entity<TextInput>,
     pub port_in: Entity<TextInput>,
     pub mcp_in: Entity<TextInput>,
     pub knob_in: Entity<TextInput>,
@@ -1027,6 +1038,7 @@ impl Ecl {
         let edit_in = field(cx, "", false);
         let rename_in = field(cx, "Chat name", false);
         let name_in = field(cx, "Your name", false);
+        let calls_in = field(cx, "FaceTime, zoom.us", false);
         let port_in = field(cx, "8080", false);
         let mcp_in = field(cx, "8090", false);
         let knob_in = field(cx, "", false);
@@ -1067,6 +1079,7 @@ impl Ecl {
                     s.save_name(cx)
                 }
             }),
+            cx.subscribe(&calls_in, |s, _, _: &Submitted, cx| s.save_call_apps(cx)),
             cx.subscribe(&knob_in, |s, _, _: &Submitted, cx| s.set_knob(cx)),
             cx.subscribe_in(&task_done, window, |_, input, _: &Submitted, w, cx| {
                 input.update(cx, |i, cx| {
@@ -1080,9 +1093,15 @@ impl Ecl {
                 );
                 cx.notify();
             }),
-            // Another program may have saved the file open beside the chat meanwhile.
+            // Another program may have saved the file open beside the chat meanwhile. Adaptive mode
+            // follows the window's focus.
             cx.observe_window_activation(window, |s, w, cx| {
-                if w.is_window_active() {
+                let active = w.is_window_active();
+                s.active = active;
+                if let Some(core) = &s.core {
+                    core.set_focused(active);
+                }
+                if active {
                     s.refresh_file(cx);
                 }
             }),
@@ -1134,6 +1153,7 @@ impl Ecl {
             task_editing: None,
             data,
             prefs,
+            active: true,
             os_dark: matches!(
                 window.appearance(),
                 WindowAppearance::Dark | WindowAppearance::VibrantDark
@@ -1168,6 +1188,7 @@ impl Ecl {
                 hf_token_hub: None,
                 hf_token_env: false,
                 search_key: None,
+                adaptive: Default::default(),
             },
             models: Vec::new(),
             chats: Vec::new(),
@@ -1191,6 +1212,7 @@ impl Ecl {
             renaming: None,
             chats_rev: 0,
             name_in,
+            calls_in,
             port_in,
             mcp_in,
             knob_in,
@@ -1719,12 +1741,22 @@ impl Ecl {
         let rev = self.chats_rev;
         self.try_call(
             cx,
-            |c| Ok((c.app_state(), c.list_models()?, c.list_chats()?)),
+            // The state last: the lists can take seconds, and an older state landing after them
+            // would undo what adaptive mode's events said meanwhile.
+            |c| {
+                let (models, chats) = (c.list_models()?, c.list_chats()?);
+                Ok((c.app_state(), models, chats))
+            },
             move |s, (st, models, chats), cx| {
                 let loaded = st.model.is_some() && st.model != s.st.model;
                 if st.health == Health::Failed {
                     s.failed
                         .get_or_insert_with(|| "The GPU stopped responding.".into());
+                }
+                // The apps for calls follow what is saved, unless they are being typed in.
+                if s.calls_in.read(cx).text == s.st.adaptive.call_apps.join(", ") {
+                    let calls = st.adaptive.call_apps.join(", ");
+                    s.calls_in.update(cx, |i, cx| i.set_text(&calls, cx));
                 }
                 s.st = st;
                 s.models = models;
@@ -1978,6 +2010,7 @@ impl Ecl {
             // A server connected, failed, signed in or was turned off.
             Event::Mcp(_) => self.mcp_refresh(cx),
             Event::Dashboard(e) => crate::dashboard::on_refresh(self, e, cx),
+            Event::Adaptive(a) => self.st.adaptive = a,
         }
         cx.notify();
     }
@@ -2060,6 +2093,9 @@ impl Ecl {
                 }
                 self.sun.set(Mood::Done);
                 self.reload_chats(cx);
+                if finish != "cancelled" {
+                    self.ended_behind(&id, "Larch is done");
+                }
                 self.check_cites(id, cx);
                 if std::mem::take(&mut self.tok_s_dirty) {
                     self.save_prefs();
@@ -2073,6 +2109,7 @@ impl Ecl {
                 t.stop_open();
                 t.docs.ended();
                 t.items.push(Item::Error(message));
+                self.ended_behind(&id, "Larch stopped");
             }
             ChatEvent::ToolCall { name, args } => {
                 t.progress = None;
@@ -2176,6 +2213,16 @@ impl Ecl {
         }
     }
 
+    /// Chat `id`'s turn ended, well or not, while the person is in another app: a notification, so
+    /// they need not come back to look.
+    fn ended_behind(&self, id: &str, title: &str) {
+        if self.active {
+            return;
+        }
+        let chat = (self.chats.iter().find(|c| c.id == id)).map_or("Chat", |c| c.title.as_str());
+        self.notify_os(title, chat);
+    }
+
     /// An ask arrived: the OS notification and the chime, as Settings > Assistant says.
     fn needs_you(&mut self, q: &str) {
         self.notify_os("Larch needs you", q);
@@ -2252,7 +2299,8 @@ impl Ecl {
                 _ => &[][..],
             })
             .filter_map(|p| match p {
-                Pic::Saved(r) if !self.pics.contains_key(r) => Some(r.clone()),
+                // One that failed is read again: another chat may still have its file.
+                Pic::Saved(r) if !matches!(self.pics.get(r), Some(Some(_))) => Some(r.clone()),
                 _ => None,
             })
             .collect();
@@ -2982,6 +3030,21 @@ impl Ecl {
         self.save_prefs();
         self.say("Saved.");
         cx.notify();
+    }
+
+    /// Saves the apps for calls as typed, and shows them as they were saved.
+    fn save_call_apps(&mut self, cx: &mut Context<Self>) {
+        let typed = self.calls_in.read(cx).text.clone();
+        self.call(
+            cx,
+            move |c| c.set_call_apps(&typed),
+            |s, a, cx| {
+                let calls = a.call_apps.join(", ");
+                s.calls_in.update(cx, |i, cx| i.set_text(&calls, cx));
+                s.st.adaptive = a;
+                s.say("Saved.");
+            },
+        );
     }
 
     fn set_knob(&mut self, cx: &mut Context<Self>) {
@@ -5551,7 +5614,16 @@ impl Ecl {
                         .text_size(u(13.))
                         .text_color(fade(ink, 0.7))
                         .child(pop("Nothing needs you right now.".into())),
-                );
+                )
+                .when(self.st.adaptive.on, |d| {
+                    let line = format!("Adaptive mode: {}", self.st.adaptive.line());
+                    d.child(
+                        div()
+                            .text_size(u(13.))
+                            .text_color(fade(ink, 0.7))
+                            .child(pop(line)),
+                    )
+                });
         } else {
             let Need {
                 id,
@@ -7178,7 +7250,16 @@ impl Ecl {
                     .border_l_2()
                     .border_color(th.gold)
                     .bg(fade(th.gold, 0.10))
-                    .child(self.sel.styled((i, 0, 0), n.clone())),
+                    .child(self.sel.styled((i, 0, 0), n.clone()))
+                    // How far what it speaks of is: a long chat's summary shows no step.
+                    .when(last && t.progress.is_some(), |d| {
+                        d.child(
+                            div().text_color(th2.ink3).child(
+                                self.sel
+                                    .styled((i, 1, 0), t.progress.clone().unwrap_or_default()),
+                            ),
+                        )
+                    }),
                 Item::Error(e) => div()
                     .text_size(u(13.5))
                     .text_color(th.lose)
@@ -7395,6 +7476,32 @@ impl Ecl {
             && self.prefs.side_panel
             && self.room >= SIDE_PANEL_ROOM
             && self.file.want.is_none()
+    }
+
+    /// Turns adaptive mode on or off (M-Alt-A and Settings), and says what that does.
+    pub(crate) fn toggle_adaptive(&mut self, cx: &mut Context<Self>) {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let on = !self.st.adaptive.on;
+        self.call(
+            cx,
+            move |c| c.set_adaptive(on),
+            move |s, a, cx| {
+                s.st.adaptive = a;
+                // Whether a model fits depends on it.
+                s.refresh(cx);
+                if s.hf.searched {
+                    s.hf_forget();
+                    s.hf_search(cx);
+                }
+                s.say(if on {
+                    "Adaptive mode is on. Larch uses only the memory your other apps do not need. Turn it off for full speed at any time."
+                } else {
+                    "Adaptive mode is off. Larch keeps its memory while you use other apps."
+                });
+            },
+        );
     }
 
     /// Shows or hides the Advanced side panel, as its button, Settings and M-Alt-B do.
@@ -8218,6 +8325,7 @@ impl Render for Ecl {
             &self.edit_in,
             &self.rename_in,
             &self.name_in,
+            &self.calls_in,
             &self.port_in,
             &self.mcp_in,
             &self.knob_in,
@@ -8440,6 +8548,7 @@ impl Render for Ecl {
             .on_action(cx.listener(|s, _: &GoSettings, _, cx| s.go(Page::Settings, cx)))
             .on_action(cx.listener(|s, _: &StopReply, _, cx| s.stop_reply(cx)))
             .on_action(cx.listener(|s, _: &ToggleSidePanel, _, cx| s.toggle_side_panel(cx)))
+            .on_action(cx.listener(|s, _: &ToggleAdaptive, _, cx| s.toggle_adaptive(cx)))
             .on_action(
                 cx.listener(|s, _: &FocusComposer, w, cx| w.focus(&s.composer.focus_handle(cx))),
             )

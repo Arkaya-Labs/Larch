@@ -406,6 +406,26 @@ pub struct DeviceProps {
     pub driver_version: u32,
     pub runtime_version: u32,
     pub flags: u32,
+    /// The memory budget `vram_free` was held to ([`Device::set_memory_budget`]), None where the
+    /// device reports its own.
+    pub budget: Option<u64>,
+    /// The bytes the process holds past its budget, which `vram_free` (0 then) cannot show.
+    pub over: u64,
+}
+
+/// `props` with `vram_free` held to `budget` bytes (0: none) less what the process holds: the
+/// working set less what is free of it, which is the process's allocations on Metal and zero
+/// elsewhere (`recommended_working_set` is `vram_free` there).
+fn budgeted(mut props: DeviceProps, budget: u64) -> DeviceProps {
+    if budget != 0 {
+        let held = props
+            .recommended_working_set
+            .saturating_sub(props.vram_free);
+        props.vram_free = props.vram_free.min(budget.saturating_sub(held));
+        props.over = held.saturating_sub(budget);
+        props.budget = Some(budget);
+    }
+    props
 }
 
 impl DeviceProps {
@@ -423,6 +443,8 @@ struct RawDevice {
     // ponytail: kept until the device closes (one GGUF per process, a reload is a restart, 9.11);
     // release a map at a stream sync if a process ever swaps models in place.
     maps: Mutex<Vec<Arc<Map>>>,
+    /// [`Device::set_memory_budget`]'s bytes, 0 for none.
+    budget: AtomicU64,
 }
 
 // SAFETY: every backend's device is safe to use from several threads (Metal and CUDA devices are
@@ -471,6 +493,7 @@ impl Device {
             raw,
             cpu: ordinal < 0,
             maps: Mutex::default(),
+            budget: AtomicU64::new(0),
         })))
     }
 
@@ -483,6 +506,20 @@ impl Device {
 
     /// Current properties (`vram_free` changes as memory is allocated).
     pub fn props(&self) -> Result<DeviceProps, KError> {
+        Ok(budgeted(
+            self.raw_props()?,
+            self.0.budget.load(Ordering::Relaxed),
+        ))
+    }
+
+    /// The bytes this process holds on the device, whatever its budget: its allocations on Metal, zero
+    /// elsewhere (`recommended_working_set` is `vram_free` there).
+    pub fn held(&self) -> Result<u64, KError> {
+        let p = self.raw_props()?;
+        Ok(p.recommended_working_set.saturating_sub(p.vram_free))
+    }
+
+    fn raw_props(&self) -> Result<DeviceProps, KError> {
         // SAFETY: larch_device_props is plain old data; all zeros is a valid value.
         let mut p: sys::larch_device_props = unsafe { std::mem::zeroed() };
         // SAFETY: the device is open and `p` is a valid out pointer.
@@ -506,7 +543,18 @@ impl Device {
             driver_version: p.driver_version,
             runtime_version: p.runtime_version,
             flags: p.flags,
+            budget: None,
+            over: 0,
         })
+    }
+
+    /// Holds what this process may take of the device to `bytes` from now on, or lets it take what
+    /// the device reports again (None): [`Self::props`]'s `vram_free` becomes at most `bytes` less
+    /// what the process already holds there, so every plan made from it (weights, KV pool,
+    /// scratch) stays inside. Adaptive mode sets it from the other apps' memory.
+    pub fn set_memory_budget(&self, bytes: Option<u64>) {
+        let bytes = bytes.map_or(0, |b| b.max(1));
+        self.0.budget.store(bytes, Ordering::Relaxed);
     }
 
     fn raw(&self) -> *mut sys::larch_device {
@@ -957,6 +1005,31 @@ impl Mmap {
             }
         }
         #[cfg(not(unix))]
+        let _ = range;
+    }
+
+    /// Lets the OS's file cache go of the whole pages of `range` (macOS `msync` MS_INVALIDATE), for bytes just copied
+    /// into memory of the caller's own: macOS keeps such pages and compresses the other apps' memory in their place.
+    /// `F_NOCACHE` reads do not do it: they leave pages an earlier reader cached. A page `range` ends inside stays,
+    /// for the range that starts there. A hint: a later read takes the bytes from the disk. Nothing elsewhere.
+    pub fn evict(&self, range: Range<u64>) {
+        #[cfg(target_os = "macos")]
+        {
+            let m = &self.0;
+            let (a, b) = (range.start / m.page, range.end.min(m.len) / m.page);
+            if a < b {
+                // SAFETY: whole pages inside the live read-only mapping. MS_SYNC writes any page another process
+                // changed before it goes, so no byte is lost; the pages stay mapped and fault in from the file.
+                unsafe {
+                    libc::msync(
+                        m.ptr.add((a * m.page) as usize).cast(),
+                        ((b - a) * m.page) as usize,
+                        libc::MS_SYNC | libc::MS_INVALIDATE,
+                    );
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         let _ = range;
     }
 }
@@ -1900,6 +1973,26 @@ impl ConvState<'_> {
 /// (wrap_host's) themselves.
 #[cfg(test)]
 mod tests {
+    /// The budget holds `vram_free` to itself less what the process holds (Metal's working set
+    /// less its free part), never raises it, and a CPU device's budget applies whole.
+    #[test]
+    fn a_budget_holds_free_memory() {
+        let dev = super::Device::open(super::CPU).unwrap();
+        let free = dev.props().unwrap().vram_free;
+        assert_eq!(dev.props().unwrap().budget, None);
+        dev.set_memory_budget(Some(1 << 30));
+        let p = dev.props().unwrap();
+        assert_eq!((p.vram_free, p.budget), (free.min(1 << 30), Some(1 << 30)));
+        dev.set_memory_budget(None);
+        assert_eq!(dev.props().unwrap().budget, None);
+        let mut p = dev.props().unwrap();
+        (p.recommended_working_set, p.vram_free) = (18 << 30, 10 << 30);
+        assert_eq!(super::budgeted(p.clone(), 12 << 30).vram_free, 4 << 30);
+        assert_eq!(super::budgeted(p.clone(), 30 << 30).vram_free, 10 << 30);
+        let past = super::budgeted(p, 4 << 30);
+        assert_eq!((past.vram_free, past.over), (0, 4 << 30));
+    }
+
     /// ops::store_link mirrors larch.h's store link: a 32-byte header, then 24-byte copies.
     #[test]
     fn the_store_link_is_larch_h() {
@@ -1936,6 +2029,35 @@ mod tests {
         map.prefetch(&ranges);
         map.random(0..map.bytes());
         map.random(0..map.bytes() + 1);
+        drop(map);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Evicted pages leave the file cache, those of a page the range ends inside do not, and the file reads the same.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn evict_frees_the_whole_pages_of_a_range() {
+        let path = std::env::temp_dir().join(format!("larch-evict-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..1 << 20).map(|i: u32| (i / 7) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        file.sync_all().unwrap();
+        let map = Mmap::map(&file).unwrap();
+        let page = map.0.page;
+        let held = || {
+            let mut v = vec![0 as libc::c_char; ((1 << 20) / page) as usize];
+            // SAFETY: the live mapping's whole pages, and one byte of `v` for each.
+            let r = unsafe { libc::mincore(map.0.ptr.cast(), 1 << 20, v.as_mut_ptr()) };
+            assert_eq!(r, 0);
+            v.iter().filter(|&&p| p & 1 != 0).count() as u64
+        };
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(held(), (1 << 20) / page, "read through the cache");
+        map.evict(0..4 * page + 5);
+        assert_eq!(held(), (1 << 20) / page - 4);
+        map.evict(4 * page..u64::MAX);
+        assert_eq!(held(), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
         drop(map);
         std::fs::remove_file(&path).unwrap();
     }

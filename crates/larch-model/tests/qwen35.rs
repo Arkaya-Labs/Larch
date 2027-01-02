@@ -618,7 +618,7 @@ fn store_plan(resident: &[&[u32]]) -> ExpertPlan {
 /// and a decode row beside a chunk, without read-ahead, with it (layer 1's guessed experts read
 /// during layer 0, and a long chunk's layer 1 experts in the file), and with the device check (the
 /// route on the device, which asks the answering thread for a missing expert) beside a long
-/// chunk's read-ahead. Each layer keeps 2 or 3 of its 4 experts. On the optimized CPU
+/// chunk's read-ahead, also with layer 1's experts guessed during layer 0. Each layer keeps 2 or 3 of its 4 experts. On the optimized CPU
 /// device the decode steps are bit for bit too; its prompts are not, since its `mmvq_id_mixed` sums
 /// cold pairs in double (larch.h promises `mmvq_id`'s bytes on the reference and CUDA only).
 #[test]
@@ -660,6 +660,7 @@ fn the_expert_store_runs_as_the_whole_load() {
                 (false, false, false),
                 (true, false, true),
                 (false, true, true),
+                (true, true, true),
             ];
             for (resident, (ahead, check, chunk)) in
                 kept.into_iter().flat_map(|r| modes.map(|m| (r, m)))
@@ -683,6 +684,41 @@ fn the_expert_store_runs_as_the_whole_load() {
                 assert_eq!(st.asks > 0, check, "{what}: {st:?}");
                 assert!(st.asks <= st.reads, "{what}: {st:?}");
             }
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
+/// The device check with the reads of what the next layers likely miss gives the whole load's logits,
+/// bit for bit, over a long decode with a prompt in it, and answers some asks with them.
+#[test]
+fn guessed_reads_change_nothing() {
+    for arch in [Arch::Qwen3Moe, Arch::Qwen35Moe, Arch::Qwen4] {
+        let path = model_file(arch, &format!("store-guess-{arch:?}"));
+        let dev = Device::open(CPU).unwrap();
+        let run = |mut r: Run| {
+            let mut got = r.sequence(0, &tokens(150, 2), 0);
+            got.extend(r.sequence(1, &tokens(20, 1), 7));
+            got.extend(r.sequence(0, &tokens(60, 3), 0));
+            r.model.step_status().unwrap();
+            (got, r.model.store_stats())
+        };
+        let (want, _) = run(Run::new(&path, &dev, 2));
+        // By the most alike earlier token, by the next layer's router, and by both.
+        for (alike, router) in [(true, false), (false, true), (true, true)] {
+            let mut stored = Run::cached(&path, &dev, 2, &store_plan(&[&[0, 1], &[3, 2]]));
+            stored.model.set_store_ahead(router);
+            stored.model.set_store_check(&dev, true).unwrap();
+            stored.model.set_store_guess(alike);
+            let (got, stats) = run(stored);
+            let what = format!("{arch:?} with guesses, alike {alike}, router {router}");
+            same(&got, &want, &what);
+            let st = stats.expect("a store");
+            assert!(
+                st.ahead_used > 0 && st.ahead_reads >= st.ahead_used,
+                "{what}: {st:?}"
+            );
+            assert!(st.ahead_used <= st.reads, "{what}: {st:?}");
         }
         std::fs::remove_file(&path).unwrap();
     }
@@ -2481,6 +2517,31 @@ fn a_prompt_chunk_after_its_own_check_runs_its_fold_first() {
     for (slot, (x, y)) in split.1.iter().zip(&mixed.1).enumerate() {
         assert!(x == y, "slot {slot}'s state differs");
     }
+}
+
+/// The weights go before the model (`Model::free_weights`, a plan switch in the middle of an answer): the
+/// check's late fold runs first, and every slot's state then reads as with the weights there.
+#[test]
+fn the_state_outlives_the_weights() {
+    let path = model_file(Arch::Qwen35Moe, "free-weights");
+    let dev = Device::open(CPU).unwrap();
+    let [with, without] = [false, true].map(|free| {
+        let mut run = mixed_run(&path, &dev);
+        run.sequence(0, &tokens(10, 81), 10);
+        run.model.begin_check(&run.s, 0, 5).unwrap();
+        run.check = true;
+        run.step(&[Part::prefill(0, 10, &tokens(5, 84))]);
+        run.check = false;
+        run.model.end_check(&run.s, 0, 3).unwrap();
+        run.model.settle_checks(&run.s).unwrap();
+        if free {
+            run.model.free_weights(&run.s).unwrap();
+        }
+        [0, 1].map(|slot| run.model.state_bytes(&run.s, slot).unwrap())
+    });
+    std::fs::remove_file(&path).unwrap();
+    assert!(with == without, "a slot's state differs");
+    assert!(with[0].iter().any(|&b| b != 0));
 }
 
 /// How far a device's logits for some rows sit from a reference's, per part of a step's rows: each row's largest

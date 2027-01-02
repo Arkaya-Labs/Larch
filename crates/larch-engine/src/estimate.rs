@@ -93,8 +93,15 @@ pub fn fit_estimate(
     opts: &EngineOptions,
     machine: &Machine,
 ) -> Result<FitEstimate, LoadError> {
+    let mut props = machine.props.clone();
+    // Adaptive mode starts from what the other apps leave, and goes up to all of the GPU for a model that
+    // needs it: whether that holds the model is the question here.
+    if opts.adaptive.is_some() && props.backend == Backend::Metal {
+        props.budget = Some(props.vram_total);
+    }
+    let small = machine.ram.is_some_and(|ram| ram <= crate::SMALL_MAC);
     fit::with_others(machine.others, || {
-        Plan::of(header, len, one_file, opts, &machine.props)?.run()
+        Plan::of(header, len, one_file, opts, &props)?.run(small)
     })
 }
 
@@ -231,7 +238,7 @@ impl<'a> Plan<'a> {
         };
         let rows = seqs_cap + chunk;
         let kv = kv_dtype(opts.kv_dtype, &c, before.backend);
-        let max_context = opts.max_context;
+        let max_context = (opts.max_context).min(fit::most_context(before, &weights.experts));
         let spec = Transformer::page_spec_of(header, &c, sched::BLOCK_TOKENS as u32)?;
         let paging = engine::pages_on(spec, before.backend, kv, false);
         let maps = one_file && header.data_offset.is_multiple_of(32);
@@ -298,8 +305,9 @@ impl<'a> Plan<'a> {
     }
 
     /// The placement `model_loader` picks, in its order: the SSD expert store where the load takes
-    /// one, no host layer at the startup chunk or the smaller one, then the fewest host layers.
-    fn run(&self) -> Result<FitEstimate, LoadError> {
+    /// one, no host layer at the startup chunk or the smaller one, then the fewest host layers. On a
+    /// `small` Mac under a budget nothing comes after the store ([`crate::small_mac`]).
+    fn run(&self, small: bool) -> Result<FitEstimate, LoadError> {
         if let Some(b) = self.inkling {
             return self.inkling(b).map_err(|r| r.0);
         }
@@ -310,13 +318,35 @@ impl<'a> Plan<'a> {
         let asked = crate::store_share(crate::store_env().as_deref());
         let share = asked.unwrap_or_else(|| {
             let seats_all = || self.layers_for(&first, self.cap.max(1)) == 0;
-            crate::store_default(self.c.arch, self.before.backend, seats_all)
+            let budgeted = self.before.budget.is_some();
+            // The loader's rule: a few chats' seats, with its margin.
+            let routed = crate::routed_layers(self.header, &self.c);
+            let seats = self.cap.clamp(1, crate::PRICED_SEATS);
+            let fits = |s| {
+                self.moe.is_some_and(|m| {
+                    let resident = crate::store_resident(&routed, m, s, None, None);
+                    let left = crate::store_split(self.header, &resident, m.experts).0;
+                    let bytes = first.bytes.saturating_sub(left) + crate::SHARE_MARGIN;
+                    self.layers_for(&RowTerms { bytes, ..first }, seats) == 0
+                })
+            };
+            crate::store_default(self.c.arch, self.before.backend, budgeted, seats_all, fits)
         });
-        if let (Some(m), Some(share)) = (self.moe, share) {
-            match self.store(&first, m, share) {
-                // A default store that does not fit gives way to whole layers.
-                Err((LoadError::DoesNotFit { .. }, _)) if asked.is_none() => {}
-                got => return got.map_err(|r| r.0),
+        if let (Some(m), Some(mut share)) = (self.moe, share) {
+            let budgeted = self.before.budget.is_some();
+            loop {
+                let got = self.store(&first, m, share);
+                if asked.is_some() || !matches!(got, Err((LoadError::DoesNotFit { .. }, _))) {
+                    return got.map_err(|r| r.0);
+                }
+                // A default store that does not fit gives way to whole layers, under a budget after the
+                // smaller shares, as in the loader: a split file's margin is more than the choice counts.
+                let smaller = crate::ADAPTIVE_SHARES.into_iter().find(|&s| s < share);
+                match smaller {
+                    Some(s) if budgeted => share = s,
+                    None if budgeted && small => return got.map_err(|r| r.0),
+                    _ => break,
+                }
             }
         }
         let small = (!self.chunk_set)
@@ -485,7 +515,7 @@ impl<'a> Plan<'a> {
     /// file as they are picked.
     fn store(&self, t: &RowTerms, m: MoeCfg, share: f64) -> Result<FitEstimate, Refusal> {
         let routed = crate::routed_layers(self.header, &self.c);
-        let resident = crate::store_resident(&routed, m, share, None);
+        let resident = crate::store_resident(&routed, m, share, None, None);
         let (left, split) = crate::store_split(self.header, &resident, m.experts);
         let slots = self.slots_with(t, 0, t.bytes.saturating_sub(left));
         self.settle(
@@ -1057,6 +1087,33 @@ mod tests {
         near(e.weights_bytes, 14_328_058_368, 2);
         near(e.kv_bytes, 5429 * 425_984, 5);
         assert!(e.max_seqs_fit >= 4, "{e:?}");
+    }
+
+    /// With adaptive mode a 16 GB Mac holds m18 with a part of its experts, the others on the SSD. Without it they would
+    /// go to main memory, which holds less than that, and a GPU under the smallest load is refused with it too.
+    #[test]
+    fn adaptive_mode_fits_m18_on_a_16_gb_mac() {
+        let (g, len) = big(Arch::Qwen4);
+        let fit = |adaptive, vram: u64, one_file| {
+            let mut opts = options(std::path::Path::new("35b.gguf"), PLAIN);
+            opts.adaptive = adaptive;
+            let mut mac = machine(card(Backend::Metal, vram, vram));
+            mac.ram = Some(16 << 30);
+            let e = fit_estimate(&g, len, one_file, &opts, &mac)?;
+            mac.holds(&e).map(|()| e)
+        };
+        let (behind, gpu) = (Some(crate::MemoryPlan::Behind), 11_453_246_122);
+        // A split file is copied, not mapped, which takes a larger margin and so a smaller share.
+        for one_file in [true, false] {
+            let e = fit(behind, gpu, one_file).unwrap();
+            assert!(e.host_layers == 0 && e.ssd_bytes > 0, "{one_file}: {e:?}");
+        }
+        for refused in [fit(None, gpu, true), fit(behind, 6 << 30, true)] {
+            assert!(
+                matches!(refused, Err(LoadError::DoesNotFit { .. })),
+                "{refused:?}"
+            );
+        }
     }
 
     /// m16's header at its real sizes, and near its file's bytes: the published config's widths, and

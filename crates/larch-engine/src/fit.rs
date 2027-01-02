@@ -207,13 +207,29 @@ fn kv_block_charge_with(backend: Backend, c: &ModelConfig, kv: DType, in_place: 
 /// On Metal, when other processes hold more of the GPU budget than a desktop does
 /// ([`DESKTOP_GPU`]), it is at least what they hold ([`other_gpu_bytes`]).
 pub(crate) fn headroom(before: &DeviceProps, c: &ModelConfig, mapped: bool) -> u64 {
-    let tuned = tuned_headroom(before, c, mapped);
-    if before.backend != Backend::Metal {
-        return tuned;
+    let mut margin = tuned_headroom(before, c, mapped);
+    if before.backend == Backend::Metal {
+        let others = other_gpu_bytes(before);
+        if others > DESKTOP_GPU {
+            margin = margin.max(others);
+        }
     }
-    match other_gpu_bytes(before) {
-        others if others > DESKTOP_GPU => tuned.max(others),
-        _ => tuned,
+    // What a memory budget (adaptive mode) leaves the OS and the other apps counts towards it, and is
+    // more but where the budget is nearly all there is, as the smallest load of a big dense model asks
+    // for: that is refused as it is without a budget. The least is the mapped MoE's, for the front plan
+    // has no other reserve.
+    match before.budget {
+        Some(b) => {
+            // All that the others hold: on a 16 GB Mac the least (0.46 GB) is under a desktop's use.
+            let others = match before.backend {
+                Backend::Metal => other_gpu_bytes(before),
+                _ => 0,
+            };
+            (margin.max(others))
+                .saturating_sub(before.vram_total.saturating_sub(b))
+                .max(before.vram_total / 25)
+        }
+        None => margin,
     }
 }
 
@@ -235,7 +251,7 @@ const DESKTOP_GPU: u64 = 1 << 30;
 // ponytail: a load later in a long-lived process (the app's model switch) keeps the first reading,
 // and an app that starts on the GPU after the load is not seen; restart serve, or reopen the app,
 // after starting one. Reading per load needs the reading carried with the load's `before`.
-fn other_gpu_bytes(before: &DeviceProps) -> u64 {
+pub(crate) fn other_gpu_bytes(before: &DeviceProps) -> u64 {
     if let Some(others) = OTHERS.get() {
         return others;
     }
@@ -1064,6 +1080,13 @@ pub(crate) const DOC_SLOTS: u32 = 2;
 /// for the plan uses it too, so the reload and the fit cannot disagree.
 pub const DOC_POOL_FRACTION: f32 = 0.95;
 
+/// The tokens a dense model's pool holds under a memory budget (adaptive mode), beside a full context that is
+/// longer: one chat gains nothing from more room, and parked chats go to a file. Beside m1 with room for 88,000
+/// tokens an app that took 3 GB at once stopped another for 5.0 and 4.0 s, and with room for 27,000 not at all.
+/// Four coding agents whose chats together filled it two and a half times took 4 % longer (24 GB M5 Pro, 23 Dec
+/// 2026).
+const BUDGET_TOKENS: u64 = 32_768;
+
 /// The largest `max_context` a load takes: the knob's maximum, or the model's trained context.
 pub(crate) fn context_cap(c: &ModelConfig) -> u32 {
     let most = larch_records::knob_spec(larch_records::knob_id::MAX_CONTEXT)
@@ -1074,12 +1097,30 @@ pub(crate) fn context_cap(c: &ModelConfig) -> u32 {
 
 /// The most context a load grows to when the caller leaves it to the load
 /// ([`crate::EngineOptions::context_floor`]): [`context_cap`], and at most
-/// [`DISCRETE_GROWN_CONTEXT`] on CUDA and HIP.
-pub(crate) fn grown_context(c: &ModelConfig, backend: Backend) -> u32 {
+/// [`DISCRETE_GROWN_CONTEXT`] on CUDA and HIP and under a memory budget (`budgeted`, adaptive
+/// mode), where the KV of a longer context is memory the other apps lose: m18 at one seat grew to
+/// 131,072 tokens on the 24 GB M5 and wired 19.3 GB (20 Dec 2026).
+pub(crate) fn grown_context(c: &ModelConfig, backend: Backend, budgeted: bool) -> u32 {
     match backend {
+        _ if budgeted => context_cap(c).min(plan_context()),
         Backend::Cuda | Backend::Hip => context_cap(c).min(DISCRETE_GROWN_CONTEXT),
         _ => context_cap(c),
     }
+}
+
+/// The most context a load grows to by itself under a memory budget.
+fn plan_context() -> u32 {
+    #[cfg(test)]
+    if let Some(most) = FAKE_PLAN_CONTEXT.get() {
+        return most;
+    }
+    DISCRETE_GROWN_CONTEXT
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Stands in for the context a plan grows to, for a model whose own is shorter.
+    pub(crate) static FAKE_PLAN_CONTEXT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// The most context a CUDA or HIP load grows to by itself. Their decode attention (`attend` in
@@ -1090,6 +1131,17 @@ pub(crate) fn grown_context(c: &ModelConfig, backend: Backend) -> u32 {
 // ponytail: lift once `attend` keeps 512-token splits past 64 of them and a 5070 Ti A/B at the
 // wider window shows no decode loss against this one.
 pub(crate) const DISCRETE_GROWN_CONTEXT: u32 = 32_768;
+
+/// The most context any load of a model with these routed `experts` (bytes a layer) takes on `p`, whoever asks: where
+/// a Mac's GPU cannot hold even the experts (m18 on a 16 GB Mac, 14.8 of 11.5 GB), a longer one takes its memory from
+/// them and from the other apps. 32,768 tokens of m18 cost 1 GB, and 65,536 twice that.
+pub(crate) fn most_context(p: &DeviceProps, experts: &[u64]) -> u32 {
+    let all = experts.iter().fold(0u64, |a, &b| a.saturating_add(b));
+    match p.backend == Backend::Metal && all > p.vram_total {
+        true => DISCRETE_GROWN_CONTEXT,
+        false => u32::MAX,
+    }
+}
 
 /// The most context the documents plan takes: [`context_cap`], at most [`DOC_CONTEXT_MAX`].
 fn document_cap(c: &ModelConfig) -> u32 {
@@ -1139,7 +1191,7 @@ pub(crate) fn document_fit(
             .is_some_and(|n| most_host_layers.is_none_or(|most| n <= most))
     };
     // The steps up to the largest context the plan takes, which the last of them is.
-    let top = document_cap(c);
+    let top = document_cap(c).min(most_context(before, experts));
     let steps =
         (1..=top.div_ceil(crate::DOC_CONTEXT_STEP)).map(|k| (k * crate::DOC_CONTEXT_STEP).min(top));
     let max_tokens = (steps.rev().find(|&ctx| fits(ctx, DOC_SLOTS)))
@@ -1289,8 +1341,19 @@ pub(crate) fn fit_seats(
     let usable = (free.saturating_sub(fixed) as f64 * f64::from(kv_pool_fraction)) as u64;
     let charge = kv_block_charge(before.backend, c, kv);
     let mut blocks = (usable / charge).min(u64::from(u32::MAX));
-    if before.backend == Backend::Cpu {
-        blocks = blocks.min(per_ctx * u64::from(max_seqs));
+    // Host RAM on the CPU reference, and a budget's memory (adaptive mode) that other apps keep:
+    // blocks past what the seats fill would only take it from them. On the 24 GB M5 (21 Dec 2026)
+    // m1 at one seat wired 8.4 GB against 15.3 without the cap, at the same tok/s.
+    if before.backend == Backend::Cpu || before.budget.is_some() {
+        let moe = c.arch == Arch::Qwen3Moe || c.arch.hybrid_moe() || c.arch == Arch::Inkling2Loop;
+        let seats = per_ctx * u64::from(max_seqs);
+        // A longer context, a document's or one set by hand, leaves the other chats as much beside it.
+        let most = BUDGET_TOKENS / BLOCK_TOKENS as u64;
+        let most = most + if per_ctx > most { per_ctx } else { 0 };
+        blocks = blocks.min(match before.budget {
+            Some(_) if !moe => seats.min(most),
+            _ => seats,
+        });
     }
     if blocks < per_pool {
         return Err(LoadError::DoesNotFit {
@@ -1364,6 +1427,8 @@ mod tests {
             driver_version: 0,
             runtime_version: 0,
             flags,
+            budget: None,
+            over: 0,
         }
     }
 
@@ -1869,6 +1934,47 @@ mod tests {
         );
     }
 
+    /// Under a budget (adaptive mode) a dense model's Metal pool holds what its seats' contexts fill, up to
+    /// [`super::BUDGET_TOKENS`], and beside a longer context as many; without one it takes its share of what is free.
+    #[test]
+    fn a_budget_caps_the_pool_at_its_seats() {
+        let c = m8b();
+        let plan = |budget: Option<u64>, seats: u32, context: u32| {
+            let mut card = card(Backend::Metal, 16 << 30, DeviceProps::CAP_UNIFIED);
+            card.budget = budget;
+            fit(
+                &card,
+                12 << 30,
+                &c,
+                context,
+                0.85,
+                0,
+                seats,
+                false,
+                false,
+                false,
+                0,
+                0,
+                DType::F16,
+            )
+            .unwrap()
+        };
+        let blocks = |tokens: u32| tokens / super::BLOCK_TOKENS as u32;
+        for (seats, context, tokens) in [
+            (1, 8192, 8192),
+            (2, 8192, 16_384),
+            (8, 8192, 32_768),
+            (8, 32_768, 32_768),
+            (1, 40_960, 40_960),
+            (8, 40_960, 73_728),
+        ] {
+            // Less than the card has, as a budget is.
+            let kv = plan(Some(6 << 30), seats, context).kv_blocks;
+            assert_eq!(kv, blocks(tokens), "{seats} {context}");
+        }
+        assert!(plan(None, 8, 8192).kv_blocks > blocks(65_536));
+    }
+
     /// A hybrid's KV block holds only its attention layers: a quarter of the layers, a quarter of
     /// the bytes, and four times the full contexts in the same memory.
     #[test]
@@ -1928,6 +2034,22 @@ mod tests {
         assert_eq!(super::headroom(&own, &moe, true), tuned);
         GPU_IN_USE.set(3 << 30);
         assert_eq!(super::headroom(&own, &moe, true), 2 << 30);
+        // What a memory budget leaves them counts towards it. Near all of the memory it leaves too little,
+        // and a dense model then needs the rest of its fifth, as without a budget.
+        let dense = m8b();
+        let under = |budget: u64, c| {
+            let mut p = metal.clone();
+            p.budget = Some(budget << 20);
+            super::headroom(&p, c, true)
+        };
+        assert_eq!([under(5 << 10, &moe), under(5 << 10, &dense)], [tuned; 2]);
+        assert_eq!(under(7680, &moe), (3 << 30) - (512 << 20));
+        GPU_IN_USE.set(0);
+        assert_eq!([under(5 << 10, &dense), under(7680, &moe)], [tuned; 2]);
+        assert_eq!(under(7680, &dense), (8 << 30) / 5 - (512 << 20));
+        // With the whole GPU for a budget, a desktop's own use counts too: the tuned least is under it.
+        GPU_IN_USE.set(966 << 20);
+        assert_eq!(under(8 << 10, &moe), 966 << 20);
         // The weights get that much less room, as the plan beside the other app must.
         let room = || super::weights_room(&metal, &moe, (4096, 0.85, 1), 0, true, DType::F16);
         GPU_IN_USE.set(0);
@@ -2602,10 +2724,32 @@ mod tests {
             (Backend::Metal, 262_144),
             (Backend::Cpu, 262_144),
         ] {
-            assert_eq!(grown_context(&c, backend), want, "{backend:?}");
+            assert_eq!(grown_context(&c, backend, false), want, "{backend:?}");
+            assert_eq!(
+                grown_context(&c, backend, true),
+                32_768,
+                "{backend:?}, budgeted"
+            );
         }
         c.ctx_train = 16_384;
-        assert_eq!(grown_context(&c, Backend::Cuda), 16_384);
+        assert_eq!(grown_context(&c, Backend::Cuda, false), 16_384);
+        assert_eq!(grown_context(&c, Backend::Metal, true), 16_384);
+    }
+
+    /// Where a Mac's GPU holds less than the routed experts no load goes past 32,768 tokens, whoever asked: m18 (40
+    /// layers, 14.8 GB of experts) on a 16 GB Mac, not on a 24 GB one, nor a dense model, nor on another backend.
+    #[test]
+    fn a_context_stops_at_32k_where_the_gpu_cannot_hold_the_experts() {
+        let most = |backend, total, experts: &[u64]| {
+            let mut p = card(backend, total, 0);
+            p.vram_total = total;
+            super::most_context(&p, experts)
+        };
+        let m18 = [368_900_000; 40];
+        assert_eq!(most(Backend::Metal, 11_453_246_122, &m18), 32_768);
+        assert_eq!(most(Backend::Metal, 19_069_665_280, &m18), u32::MAX);
+        assert_eq!(most(Backend::Metal, 11_453_246_122, &[]), u32::MAX);
+        assert_eq!(most(Backend::Cuda, 11_453_246_122, &m18), u32::MAX);
     }
 
     /// Where host experts prefill on the CPU, a document the plan could only hold with more host

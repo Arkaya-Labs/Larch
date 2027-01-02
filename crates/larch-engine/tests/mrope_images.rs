@@ -367,6 +367,54 @@ fn grid_positions_of(
     let _ = std::fs::remove_file(&mmproj);
 }
 
+/// A model that guesses with its own MTP block reads an image: the block embeds tokens, which an
+/// image's rows have none of, so they go to it as token 0. The answer is the one
+/// without guesses. Before, the step that fed the image stopped the engine.
+#[test]
+fn an_image_beside_the_models_own_drafter() {
+    for arch in [Arch::Qwen35Moe, Arch::Qwen4] {
+        let (model, mmproj) = files_of(arch);
+        std::fs::write(&model, tiny::gguf_mtp(arch, 5)).unwrap();
+        let answer = |drafter: Option<&str>| {
+            let mut o = EngineOptions::new(model.clone(), CPU);
+            o.mmproj = Some(mmproj.clone());
+            o.drafter = drafter.map(Into::into);
+            o.max_context = 512;
+            o.kv_pool_fraction = 0.3;
+            let e = start(o).unwrap();
+            let v = e.vision().expect("a projector");
+            let image = palette();
+            let (w, h) = (image.width(), image.height());
+            let mut prompt = text(10, 1);
+            let at = prompt.len() as u32;
+            prompt.extend(image_tokens(image.digest(), v.tokens_for(w, h)));
+            prompt.extend(text(6, 2));
+            let mut r = Request::new(prompt, 12);
+            r.images = vec![ImageSpan {
+                at,
+                rows: v.tokens_for(w, h),
+                tile_rows: v.unit_rows(w, h),
+                image: image.clone(),
+                pixels: Some(Arc::new(v.cut(&image.decode().unwrap()))),
+            }];
+            let ids: Vec<u32> = (e.submit(r).unwrap().events.iter())
+                .filter_map(|ev| match ev {
+                    EngineEvent::Token { id, .. } => Some(id),
+                    EngineEvent::Error(e) => panic!("{arch:?} {drafter:?}: {e:?}"),
+                    _ => None,
+                })
+                .collect();
+            e.shutdown();
+            ids
+        };
+        let plain = answer(None);
+        assert_eq!(plain.len(), 12);
+        assert_eq!(answer(Some("mtp")), plain, "{arch:?}");
+        let _ = std::fs::remove_file(&model);
+        let _ = std::fs::remove_file(&mmproj);
+    }
+}
+
 /// Beside another chat, a Qwen image encodes a slice of its layers a step (the other chat keeps
 /// decoding), and the image chat's first prediction is the one it makes alone.
 #[test]

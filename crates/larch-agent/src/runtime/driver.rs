@@ -9,11 +9,18 @@ const STEP_TIMED_OUT: &str = "the step ran past its 10-minute time limit";
 const STEP_ATTEMPTS: u32 = 3;
 
 /// A model step's answer once its watcher is done: a cancel wins over the answer; the time limit
-/// fails only an answer it stopped, so one that finished as the limit passed is kept.
-fn step_verdict<T>(answer: Result<T, String>, cancelled: bool, late: bool) -> Result<T, String> {
+/// fails only an answer it stopped, so one that finished as the limit passed is kept. A failure in a
+/// context that `shrank` under the step runs again, and one that lasts shows itself then.
+fn step_verdict<T>(
+    answer: Result<T, String>,
+    cancelled: bool,
+    late: bool,
+    shrank: bool,
+) -> Result<T, String> {
     match answer {
         _ if cancelled => Err("cancelled".into()),
         Err(_) if late => Err(STEP_TIMED_OUT.into()),
+        Err(_) if shrank => Err(STEP_SHRANK.into()),
         answer => answer,
     }
 }
@@ -47,6 +54,20 @@ pub struct ActivityRegistry {
 /// or why not.
 type Judge =
     dyn Fn(&larch_task::types::RunState, &str, &AtomicBool) -> Result<String, String> + Send + Sync;
+/// The context and `params` of a request sent now by a service that started with `context` tokens: a
+/// memory plan's first load holds the window to fewer, of which half stay for the prompt.
+pub(super) fn window_now(
+    larch: &larch::Larch,
+    context: usize,
+    params: &larch::GenParams,
+) -> (usize, larch::GenParams) {
+    let (window, mut params) = (larch.deployment().ctx_max as usize, params.clone());
+    if window >= context {
+        return (context, params);
+    }
+    params.max_tokens = params.max_tokens.min((window as u32 / 2).max(1));
+    (window, params)
+}
 /// A run's acceptance checks: the journal its helpers cite, and the judge.
 struct Checks {
     actor: larch_task::runtime::ActorHandle,
@@ -979,6 +1000,7 @@ impl ActivityRegistry {
                         .into(),
                 );
             }
+            let (context_tokens, params) = window_now(&larch, context_tokens, &params);
             let mut definition = state.definition.clone();
             definition.acceptance = vec![criterion.into()];
             let system = dated(JUDGE_SYSTEM);
@@ -1053,6 +1075,7 @@ impl ActivityRegistry {
         let family = crate::parse::family_for(larch.deployment().arch.as_str(), None);
         let step_limit = self.step_limit;
         self.register(kind, move |request| {
+            let (context_tokens, params) = window_now(&larch, context_tokens, &params);
             if stop.load(Ordering::Acquire) { return Err("cancelled".into()); }
             if request.cancellation.is_cancelled() { return Err("cancelled".into()); }
             let state = actor.get(request.run_id.clone())?.ok_or("unknown run")?;
@@ -1174,9 +1197,13 @@ impl ActivityRegistry {
                 }
             }
             let cancelled = stop.load(Ordering::Acquire) || request.cancellation.is_cancelled();
-            let answer = step_verdict(answer, cancelled, timed_out.load(Ordering::Acquire))?;
+            let shrank = (larch.deployment().ctx_max as usize) < context_tokens;
+            let answer = step_verdict(answer, cancelled, timed_out.load(Ordering::Acquire), shrank)?;
             if matches!(answer.finish, larch::Finish::Length) {
-                return Err(format!("the answer reached its {}-token limit before it finished", params.max_tokens));
+                return Err(match shrank {
+                    true => STEP_SHRANK.into(),
+                    false => format!("the answer reached its {}-token limit before it finished", params.max_tokens),
+                });
             }
             if answer.text.trim().is_empty() {
                 return Err(redrawn(STEP_BLANK, &params));
@@ -1258,8 +1285,17 @@ const STEP_BLANK: &str = "the model gave no answer";
 /// The failure of a step whose tool call still did not read after it was told so once: the markup
 /// itself was saved as the step's result, and sent on in a later step's write.
 const STEP_BAD_CALL: &str = "the step answered with a tool call that does not read";
+/// The failure of a step whose context a memory plan made shorter than the one it was sized for,
+/// while it waited for a seat or ran a tool: it runs again, sized for the new one.
+const STEP_SHRANK: &str = "the model's context became shorter while the step ran";
 /// The failures of a model step that another draw may mend, so it runs again (`retry_delay`).
-const STEP_REDRAWN: [&str; 4] = [STEP_TIMED_OUT, STEP_ECHOED, STEP_BLANK, STEP_BAD_CALL];
+const STEP_REDRAWN: [&str; 5] = [
+    STEP_TIMED_OUT,
+    STEP_ECHOED,
+    STEP_BLANK,
+    STEP_BAD_CALL,
+    STEP_SHRANK,
+];
 /// `reason`, one of `STEP_REDRAWN`, as a step sampled with `params` reports it: at temperature 0
 /// it is final, as the same prompt draws the same answer.
 fn redrawn(reason: &str, params: &larch::GenParams) -> String {
@@ -2886,22 +2922,49 @@ mod tests {
         larch::Larch::from_engine(engine, tokenizer, template)
     }
 
+    /// A window that shrank since the service started leaves a step half of it for its prompt; one that
+    /// did not changes nothing.
+    #[test]
+    fn a_step_follows_a_window_that_shrank() {
+        let larch = fake_larch();
+        let window = larch.deployment().ctx_max as usize;
+        let params = larch::GenParams {
+            max_tokens: window as u32 * 2,
+            ..Default::default()
+        };
+        let (context, now) = window_now(&larch, window * 4, &params);
+        assert_eq!((context, now.max_tokens as usize), (window, window / 2));
+        let (context, now) = window_now(&larch, window, &params);
+        assert_eq!((context, now.max_tokens), (window, params.max_tokens));
+    }
+
     #[test]
     fn the_time_limit_fails_only_a_step_it_stopped() {
-        let stopped = Err::<&str, _>("cancelled".to_string());
+        let stopped = || Err::<&str, _>("cancelled".to_string());
         assert_eq!(
-            step_verdict(stopped, false, true),
+            step_verdict(stopped(), false, true, false),
             Err(STEP_TIMED_OUT.into())
         );
         // The answer finished as the watcher saw the limit pass: it is kept, not run again.
-        assert_eq!(step_verdict(Ok("answer"), false, true), Ok("answer"));
+        assert_eq!(step_verdict(Ok("answer"), false, true, false), Ok("answer"));
         assert_eq!(
-            step_verdict(Ok("answer"), true, true),
+            step_verdict(Ok("answer"), true, true, false),
             Err("cancelled".into())
         );
+        let busy = || Err::<&str, _>("busy".to_string());
         assert_eq!(
-            step_verdict(Err::<&str, _>("busy".into()), false, false),
+            step_verdict(busy(), false, false, false),
             Err("busy".into())
+        );
+        // A context that shrank fails only a step that failed, and never hides a cancel.
+        assert_eq!(
+            step_verdict(busy(), false, false, true),
+            Err(STEP_SHRANK.into())
+        );
+        assert_eq!(step_verdict(Ok("answer"), false, false, true), Ok("answer"));
+        assert_eq!(
+            step_verdict(busy(), true, false, true),
+            Err("cancelled".into())
         );
     }
 
