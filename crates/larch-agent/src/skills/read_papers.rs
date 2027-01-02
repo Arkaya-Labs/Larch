@@ -922,6 +922,8 @@ pub fn unmapped_fonts(bytes: &[u8]) -> Result<Vec<Vec<String>>, String> {
     // The parser panics on some malformed files, as in `pdf_text`.
     std::panic::catch_unwind(read)
         .unwrap_or_else(|_| Err("the PDF's fonts could not be read".into()))
+}
+
 /// The most widths `list_widths` writes for a file: four fonts that hold every character code.
 const LISTED_WIDTHS: usize = 4 << 16;
 
