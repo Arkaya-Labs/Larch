@@ -34,12 +34,20 @@ use super::{
 };
 use crate::folio::source;
 
-/// The environment variable that turns the labels on: `1`.
+/// The environment variable that turns the labels on: `1`, or a folder of lines named on an
+/// earlier run (`saved`).
 pub const ENV: &str = "LARCH_CHART_LABELS";
 
-/// Whether the reader's marks are named by a vision model: `LARCH_CHART_LABELS=1`.
+/// Whether the reader's marks are named: `LARCH_CHART_LABELS` is `1` or a folder.
 pub fn on() -> bool {
-    env::var(ENV).is_ok_and(|v| v == "1")
+    env::var_os(ENV).is_some_and(|v| v == "1" || Path::new(&v).is_dir())
+}
+
+/// The folder `LARCH_CHART_LABELS` names, when it names one: each paper's chart lines as an
+/// earlier run named them (`chart_lines`), in `<paper>.txt`, for a test run to reuse (`use_saved`)
+/// with one model in memory at a time, one environment variable being all its runner passes.
+pub fn saved() -> Option<PathBuf> {
+    env::var_os(ENV).map(PathBuf::from).filter(|p| p.is_dir())
 }
 
 /// Where the reader writes the pictures of the paper whose bytes hash to `sha256`.

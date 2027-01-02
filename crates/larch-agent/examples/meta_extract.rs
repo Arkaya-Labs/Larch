@@ -83,7 +83,7 @@
 //! prompt is written, so `--prompts-only --vision <url>` shows the named lines without a reading.
 //! The named chart lines of each paper are written to `<out>/chart-lines/`. With
 //! `--chart-lines <dir>`, a paper whose file `<dir>/<paper>.txt` is there takes those lines
-//! instead (`LARCH_CHART_LINES=<dir>` does the same), with no vision turn: the marks can be named on one server (llama-server with the
+//! instead (`LARCH_CHART_LABELS=<dir>` does the same), with no vision turn: the marks can be named on one server (llama-server with the
 //! projector) and the papers read on another (`larch serve`), with one model in memory at a time.
 
 use std::{
@@ -880,8 +880,8 @@ fn main() -> anyhow::Result<()> {
     let mut thinking = 0u32;
     let mut serve = None::<String>;
     let (mut mmproj, mut vision) = (None::<PathBuf>, None::<String>);
-    // `LARCH_CHART_LINES` as `--chart-lines`, for runners that pass only environment variables.
-    let mut saved_lines = std::env::var_os("LARCH_CHART_LINES").map(PathBuf::from);
+    // `LARCH_CHART_LABELS=<dir>` as `--chart-lines <dir>`, for runners that pass one variable.
+    let mut saved_lines = chart_labels::saved();
     let mut seed = 1u64;
     let mut tables = false;
     let mut prompts_only = false;
