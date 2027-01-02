@@ -65,9 +65,9 @@ pub struct Config {
     pub mcp_allow: Vec<PathBuf>,
     /// Sessions ask-docs runs at once, one of them kept free for the chat.
     pub max_workers: usize,
-    /// Parts whose pages ask-docs reads, and chunks web-answer gives its workers, one each.
+    /// Parts whose pages ask-docs reads, and web-answer from pages too long to read whole.
     pub docs_workers: usize,
-    /// Tokens of a chunk's page a web-answer worker reads on each side of it; 0 is the chunk alone.
+    /// Read and no longer used: a research worker's card has no text around it to add.
     pub docs_window: u32,
     /// Whether a chat's documents always go to ask_docs (`docs_route = "large"`) instead of by
     /// their size and the device (`"auto"`): a bench switch, so a picking A/B reads every row the

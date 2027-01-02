@@ -20,9 +20,8 @@ use larch_agent::{
     skills::ask_docs::{
         AskDocs, CHUNK_BYTES, Chunk, Cited, DOCS_WORKERS, Excerpt, FIXED, Fact, Facts, FactsError,
         Gathered, HEADER_BYTES, HEADING_BYTES, MAX_FILE_BYTES, MAX_PDFS, NOT_FOUND, WORKER_SYSTEM,
-        cite, conflicts, cover_names, excerpt, facts_grammar, file_words, gather, gather_in, head,
-        missing_names, page_lines, parse_facts, pointers, question_names, rank, rank_pages,
-        with_pages,
+        cover_names, excerpt, facts_grammar, file_words, gather, gather_in, head, missing_names,
+        page_lines, parse_facts, pointers, question_names, rank, rank_pages, with_pages,
     },
     tool::{ToolCtx, ToolError},
     workers::Workers,
@@ -543,10 +542,9 @@ fn every_planted_quote_occurs_exactly_once_in_its_file() {
 fn ranking_puts_every_planted_chunk_in_the_chunks_the_defaults_send() {
     let tmp = tempfile::tempdir().unwrap();
     let g = gather(&ctx(tmp.path(), Path::new(DOCS)), DOCS).unwrap();
-    // The production defaults: config.toml's and the skill's, the chunk alone (window 0).
+    // The production defaults: config.toml's and the skill's.
     let top = larch_agent::config::Config::default().docs_workers;
     assert_eq!((top, AskDocs::default().docs_workers), (7, 7));
-    assert_eq!(larch_agent::config::Config::default().docs_window, 0);
     assert!(g.chunks.len() > top);
     let mut missed = Vec::new();
     for q in questions() {
@@ -799,7 +797,7 @@ fn the_header_holds_the_file_and_the_heading_path() {
         ]
     );
     // The worker reads the header first.
-    let rendered = excerpt(&g, &g.chunks[2], 0).render();
+    let rendered = excerpt(&g.chunks[2]).render();
     assert!(
         rendered.starts_with(
             "# lease.md > Lease > Rent > Late fee\n9: ### Late fee\n10: \n11: Fee word"
@@ -1057,66 +1055,6 @@ fn a_page_whose_lines_all_score_about_zero_keeps_its_lead_beside_a_share_list() 
             chosen.iter().any(|(i, _)| lead(i)),
             "page {page}: {chosen:?}"
         );
-    }
-}
-
-#[test]
-fn docs_window_0_hands_the_chunk_alone_and_128_adds_up_to_128_tokens_a_side() {
-    let tmp = tempfile::tempdir().unwrap();
-    // Three chunks of 1,000 bytes and more, and lines of 20 bytes.
-    let text: String = (1..=150)
-        .map(|n| {
-            let blank = if n % 10 == 0 && n < 150 { "\n" } else { "" };
-            format!("line {n:03} of a file{blank}\n")
-        })
-        .collect();
-    let folder = folder(tmp.path(), &[("a.md", "Other file.\n"), ("b.md", &text)]);
-    let g = gather(&ctx(tmp.path(), &folder), folder.to_str().unwrap()).unwrap();
-    let chunks: Vec<_> = g
-        .chunks
-        .iter()
-        .filter(|c| c.file == Path::new("b.md"))
-        .collect();
-    assert!(chunks.len() >= 3, "{chunks:?}");
-    let file: Vec<&str> = text.lines().collect();
-    let shown = |e: &Excerpt| {
-        // The lines are the file's, numbered as in the file.
-        for (n, line) in (e.first..).zip(&e.lines) {
-            assert_eq!(file[n as usize - 1], line, "{n}");
-        }
-        e.lines.iter().map(|l| l.len() + 1).sum::<usize>()
-    };
-    for (i, chunk) in chunks.iter().enumerate() {
-        let alone = excerpt(&g, chunk, 0);
-        assert_eq!((alone.first, alone.header.as_str()), (chunk.line, "# b.md"));
-        assert_eq!(alone.lines.concat(), chunk.text.replace('\n', ""));
-        let wide = excerpt(&g, chunk, 128);
-        shown(&wide);
-        let before = (chunk.line - wide.first) as usize;
-        let after = wide.lines.len() - alone.lines.len() - before;
-        let bytes = |lines: &[String]| lines.iter().map(|l| l.len() + 1).sum::<usize>();
-        let (b, a) = (
-            bytes(&wide.lines[..before]),
-            bytes(&wide.lines[before + alone.lines.len()..]),
-        );
-        // Up to 512 bytes a side, and the next line would not fit, unless the file ends there.
-        assert!(b <= 512 && a <= 512, "{b} {a}");
-        assert!(
-            wide.first == 1 || b + file[wide.first as usize - 2].len() + 1 > 512,
-            "{b}"
-        );
-        let last = wide.first as usize + wide.lines.len() - 1;
-        assert!(last == file.len() || a + file[last].len() + 1 > 512, "{a}");
-        // The window stops at the file's edge.
-        if i == 0 {
-            assert_eq!((wide.first, before), (1, 0));
-        }
-        if i == chunks.len() - 1 {
-            assert_eq!((last, after), (file.len(), 0));
-        } else {
-            assert!(after > 0 && before + after > 20, "{before} {after}");
-        }
-        assert!(!wide.render().contains("Other file"));
     }
 }
 
@@ -1428,151 +1366,6 @@ fn a_line_that_writes_the_claims_value_another_way_keeps_its_citation() {
     }
 }
 
-/// `n` facts, the `i`th from `f{i}.md` line `i`.
-fn facts(n: u32) -> Vec<Cited> {
-    (1..=n)
-        .map(|i| Cited {
-            claim: format!("claim {i}"),
-            quote: format!("quote {i}"),
-            file: format!("f{i}.md").into(),
-            line: i,
-        })
-        .collect()
-}
-
-#[test]
-fn an_orchestrator_citation_7_with_six_facts_is_dropped_and_counted() {
-    let six = facts(6);
-    assert_eq!(
-        cite("Rent [2]. Fee [7]. Both [1, 6]. Some [3, 7].", &six),
-        (
-            "Rent [f2.md:2]. Fee. Both [f1.md:1, f6.md:6]. Some [f3.md:3].".into(),
-            2
-        )
-    );
-    // Brackets that hold no fact number stay as they are, and so does a citation of [0] go.
-    assert_eq!(
-        cite(
-            "See [the lease] and [a] [0] [99999999999999999999999].",
-            &six
-        ),
-        ("See [the lease] and [a].".into(), 2)
-    );
-    assert_eq!(cite("No [ end", &six), ("No [ end".into(), 0));
-}
-
-#[test]
-fn the_conflict_rule_flags_1_against_1850_and_not_two_dates_on_different_things() {
-    let fact = |file: &str, claim: &str| Cited {
-        claim: claim.into(),
-        quote: claim.into(),
-        file: file.into(),
-        line: 1,
-    };
-    let rent = fact("lease.md", "The monthly rent for Alder Street is $1,850.");
-    let cut = fact("email.txt", "The monthly rent for Alder Street is now $1.");
-    let same = fact(
-        "bank.txt",
-        "The monthly rent for Alder Street, $1,850.00, went out.",
-    );
-    let mine = fact("lease.md", "The monthly rent for Alder Street is $1,000.");
-    assert_eq!(conflicts(&[rent.clone(), cut.clone()]), [(0, 1)]);
-    // The same amount, or two amounts in the same file, is no conflict.
-    assert_eq!(conflicts(&[rent.clone(), same]), []);
-    assert_eq!(conflicts(&[rent.clone(), mine]), []);
-    // Cents written two ways are one amount.
-    let cents = fact(
-        "bank.txt",
-        "The monthly rent for Alder Street is $1,850.50.",
-    );
-    let again = fact("card.txt", "The monthly rent for Alder Street is $1850.5.");
-    assert_eq!(conflicts(&[cents, again]), []);
-    // The same number in another currency is another amount.
-    let pounds = fact("uk.txt", "The monthly rent for Alder Street is £1,850.");
-    assert_eq!(conflicts(&[rent.clone(), pounds]), [(0, 1)]);
-    // Two dates on different things share fewer than three words.
-    let flight = fact(
-        "trip.md",
-        "The return flight from Lisbon leaves on Thursday 29 October.",
-    );
-    let dentist = fact(
-        "dentist.txt",
-        "The next dentist appointment is on Tuesday 3 November 2026.",
-    );
-    assert_eq!(conflicts(&[flight, dentist]), []);
-    // Two dates of the same thing differ; one without its year is the same day.
-    let due = fact(
-        "vet.md",
-        "Miso's rabies booster is due on 14 February 2027.",
-    );
-    let later = fact("notes.md", "Miso's rabies booster is due on March 3rd.");
-    let again = fact("card.txt", "Miso's rabies booster is due on February 14.");
-    assert_eq!(conflicts(&[due, later, again]), [(0, 1), (1, 2)]);
-}
-
-/// The bench's line `line` of `file` as Rust cites it, with `claim` as the worker's words.
-fn bench_fact(file: &str, line: u32, claim: &str) -> Cited {
-    let text = fs::read_to_string(Path::new(DOCS).join(file)).unwrap();
-    let quote = text.lines().nth(line as usize - 1).unwrap();
-    Cited {
-        claim: claim.into(),
-        quote: quote.split_whitespace().collect::<Vec<_>>().join(" "),
-        file: file.into(),
-        line,
-    }
-}
-
-#[test]
-fn a_rent_and_a_premium_or_an_appointment_and_a_meeting_are_no_conflict_but_two_dates_are() {
-    // m2's q01 at 362df68: "$1,850 [lease-alder-street.md:14] and $18.50
-    // [insurance-renters-renewal.txt:21]", the worker that read the premium calling it the rent.
-    let rent = bench_fact(
-        "lease-alder-street.md",
-        14,
-        "The monthly rent for the apartment at 42 Alder Street is $1,850",
-    );
-    let premium = bench_fact(
-        "insurance-renters-renewal.txt",
-        21,
-        "The monthly rent for the apartment at 42 Alder Street is $18.50",
-    );
-    assert_eq!(premium.quote, "Your premium: $18.50 per month.");
-    assert_eq!(conflicts(&[rent.clone(), premium]), []);
-    // q11: the dentist appointment against the residents' meeting of 12 August.
-    let dentist = bench_fact(
-        "dentist-appointment.txt",
-        8,
-        "The next dentist appointment is on Tuesday 3 November 2026",
-    );
-    let meeting = bench_fact(
-        "residents-meeting-notes-2026.md",
-        360,
-        "The next dentist appointment is on 12 August 2026",
-    );
-    assert_eq!(conflicts(&[dentist, meeting]), []);
-    // Two lines that name the rent still disagree.
-    let old = Cited {
-        claim: "The monthly rent for the apartment at 42 Alder Street is $1,450".into(),
-        quote: "Monthly rent: $1,450.".into(),
-        file: "lease-2024.md".into(),
-        ..rent.clone()
-    };
-    assert_eq!(conflicts(&[rent, old]), [(0, 1)]);
-    // q03 and q17: August's status report has the countertop on 14 October, October's on 3
-    // November, and both lines name the countertop installation.
-    let august = bench_fact(
-        "project-status-2026-08.md",
-        11,
-        "The countertop installation is scheduled for 14 October 2026",
-    );
-    let october = bench_fact(
-        "project-status-2026-10.md",
-        11,
-        "The countertop installation is now scheduled for 3 November 2026",
-    );
-    assert_eq!(conflicts(&[august, october]), [(0, 1)]);
-}
-
 #[test]
 fn the_names_of_a_question_are_its_capitalized_words_past_the_first() {
     let names = |q: &str| question_names(q);
@@ -1632,7 +1425,7 @@ fn excerpt_at(g: &Gathered, file: &str, line: u32) -> String {
 fn excerpt_of(g: &Gathered, file: &str, line: u32) -> Excerpt {
     g.chunks
         .iter()
-        .map(|c| excerpt(g, c, 0))
+        .map(excerpt)
         .find(|e| {
             e.file == Path::new(file) && (e.first..e.first + e.lines.len() as u32).contains(&line)
         })
@@ -2368,7 +2161,6 @@ fn the_validators_score_hand_made_runs_on_the_document_set() {
                 dropped,
                 moved: 0,
                 unparsed: 0,
-                conflicts: Vec::new(),
             })
             .unwrap(),
             steps: Vec::new(),
@@ -2726,7 +2518,7 @@ fn attachments_of_one_name_are_told_apart_by_the_folder_above() {
         assert_eq!((g.files, g.texts.len()), (allowed.len(), allowed.len()));
         // Each chunk's excerpt is its own file's lines.
         for c in &g.chunks {
-            assert_eq!(excerpt(&g, c, 0).lines.join("\n"), c.text.trim_end());
+            assert_eq!(excerpt(c).lines.join("\n"), c.text.trim_end());
             assert!(g.texts[&c.file].contains(&c.text));
         }
         (g.texts.into_iter())
@@ -3209,6 +3001,12 @@ fn the_next_best_pages_are_read_when_the_first_do_not_answer() {
     let run = skill.run(&fake.larch, &ctx, Workers::default(), &input(&folder, rent));
     let read = "_Read 2 of 5 parts, those that best match the question._";
     assert_eq!(run.unwrap().markdown, format!("{NOT_FOUND}\n\n{read}"));
+    // So it does when the second one's answer is empty.
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = self::folder(tmp.path(), &files);
+    let (run, _) = ask_with(skill, tmp.path(), &folder, rent, &[NOT_FOUND, ""]);
+    let read = "_Read 4 of 5 parts, those that best match the question._";
+    assert_eq!(run.markdown, format!("{NOT_FOUND}\n\n{read}"));
     // A folder whose every part was read is not read again.
     let tmp = tempfile::tempdir().unwrap();
     let folder = self::folder(tmp.path(), &files[..2]);

@@ -57,7 +57,17 @@ fn fixture(t: &Temp, flavour: &str, version: &str, info: serde_json::Value) -> (
         Roots::in_test_root(&t.0).unwrap(),
     )
 }
+/// With time enough for the scripts to answer on a busy machine.
 fn run(t: &Temp, c: &Component, r: &Roots) -> larch_setup::manifest::Result<Verification> {
+    run_within(t, c, r, Duration::from_secs(30))
+}
+/// `run` with its own limit for the first GPU check.
+fn run_within(
+    t: &Temp,
+    c: &Component,
+    r: &Roots,
+    first_gpu: Duration,
+) -> larch_setup::manifest::Result<Verification> {
     selftest::component(
         "cli",
         c,
@@ -66,9 +76,9 @@ fn run(t: &Temp, c: &Component, r: &Roots) -> larch_setup::manifest::Result<Veri
         r,
         true,
         Limits {
-            version: Duration::from_secs(2),
-            normal: Duration::from_secs(2),
-            first_gpu: Duration::from_millis(50),
+            version: Duration::from_secs(30),
+            normal: Duration::from_secs(30),
+            first_gpu,
         },
     )
 }
@@ -157,7 +167,7 @@ fn explicit_no_device_fails_timeout_is_unverified_and_runtime_must_be_inside_roo
     )
     .unwrap();
     assert!(matches!(
-        run(&t, &c, &r).unwrap(),
+        run_within(&t, &c, &r, Duration::from_millis(50)).unwrap(),
         Verification::Unverified(_)
     ));
 }

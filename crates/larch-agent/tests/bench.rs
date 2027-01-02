@@ -3127,17 +3127,12 @@ fn a_turn_row_counts_a_withdrawn_reply_and_scores_the_call_after_it() {
         "who won the F1 race in Austin?",
         Some("web_answer"),
     );
-    // A paced engine runs at most one pass after the cancel; it takes the newline the grammar
-    // lets a forced call start with, or the forced step does.
-    fake.pace(Duration::from_millis(20));
-    fake.say_tokens(&fake.tokenizer.encode("I can't access the internet.", false));
-    fake.say_tokens(&fake.tokenizer.encode("\n", false));
+    fake.say_until_stopped("I can't access the internet.");
     fake.say(&spaced(
         "web_answer",
         json!({"question": "the last F1 race"}),
     ));
     let report = turns(&fake, vec![row]);
-    fake.pace(Duration::ZERO);
     let r = &report.rows[0];
     assert_eq!(r.error, None);
     assert!(r.withdrawn, "{r:?}");

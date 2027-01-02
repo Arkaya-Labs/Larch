@@ -28,6 +28,9 @@ Fixes for 0.1.5, and:
   best, read in one go. Several readers used to pull facts out of short parts first, and often missed
   an answer that was there. The line under an answer that said two files give different values is gone.
 - Stop ends a turn at once while a linked page still loads. It waited up to 10 seconds for a site that did not answer.
+- A web answer that is not in the first part of its pages is looked for in the rest of them before Larch says
+  that the pages do not answer. A note says when those pages never write a name the question gives.
+- The note that a number is not in the pages an answer cites shows only when no part of those pages has it.
 - It reads Word files (`.docx`), attached or in a folder.
 - Where `pdftotext` is not installed, some PDFs read with spaces inside words and numbers, "1 14%" for "114%". They read
   right now; one that Larch read before does once its file changes.

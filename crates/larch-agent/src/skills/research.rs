@@ -1129,7 +1129,6 @@ impl Research {
         &self,
         larch: &Larch,
         ctx: &ToolCtx,
-        workers: Workers,
         id: &str,
         question: &str,
         stop: &AtomicBool,
@@ -1198,12 +1197,12 @@ impl Research {
         let (_, markdown, _, line, _) = web.answer_pages(
             larch,
             ctx,
-            workers,
             question,
-            question,
+            None,
             &run::today(),
             &pages,
             None,
+            false,
             &mut log,
             stop,
         )?;
@@ -2778,12 +2777,7 @@ fn checked(
 ) -> Result<(Vec<Evidence>, Vec<Unverified>), SkillError> {
     let start = Instant::now();
     let cited: Vec<&Cited> = used.iter().map(|&n| &ledger[n - 1].cited).collect();
-    // A reader's card has a score's lines joined (`fetch::scores_joined`), the saved copy has not.
-    let shows = |text: &str, quote: &str| {
-        web_answer::in_a_line(text, quote)
-            || web_answer::in_a_line(&fetch::scores_joined(text), quote)
-    };
-    let why = web_answer::recheck(&ctx.data_dir, pages, &cited, shows);
+    let why = web_answer::recheck(&ctx.data_dir, pages, &cited, web_answer::in_a_line);
     let detail = json!({"checked": cited.len(), "failed": why.keys().collect::<Vec<_>>()});
     log.write(ask_docs::step("recheck", ms(start), Some(detail)))?;
     let (mut sources, mut unverified) = (Vec::new(), Vec::new());
@@ -3165,7 +3159,7 @@ fn best_pages(
 ) -> Result<Vec<(PathBuf, Page)>, SkillError> {
     // Chunked as web-answer's `gathered` chunks the pages answer_pages reads.
     let chunks: Vec<Chunk> = (pages.iter())
-        .flat_map(|(key, p)| ask_docs::split(key, &p.text))
+        .flat_map(|(key, p)| ask_docs::split(key, &web_answer::as_read(&p.text)))
         .collect();
     let ranked = ask_docs::rank_pages(&chunks, question, top).map_err(SkillError::Index)?;
     let of = |c: &Chunk| pages.iter().position(|(key, _)| *key == c.file);
@@ -3344,7 +3338,7 @@ impl crate::tool::Tool for ResearchTool {
             .as_str()
             .and_then(|r| saved_id(&ctx.data_dir, r));
         let ran = match saved {
-            Some(id) => skill.follow_up(larch, ctx, *workers, &id, question, &self.stop),
+            Some(id) => skill.follow_up(larch, ctx, &id, question, &self.stop),
             None if self.plan_only => {
                 let mut log = Log::new(ctx, NAME);
                 // Shown at once: the planner's turn takes seconds.
