@@ -15,6 +15,7 @@ use larch::{EngineError, Finish};
 use larch_agent::{
     audit::{AuditEvent, EventKind},
     bench::{self, CitedQuote, Docs, Question, docs_metrics},
+    config::Thinking,
     skill::{Skill, SkillError, SkillInput, SkillRun},
     skills::ask_docs::{
         AskDocs, CHUNK_BYTES, Chunk, Cited, DOCS_WORKERS, Excerpt, FIXED, Fact, Facts, FactsError,
@@ -1921,9 +1922,13 @@ fn an_answer_on_a_chats_documents_that_fails_their_check_is_written_once_more() 
     let shown = "The rent is $1,540 a month [p. 1].";
     assert!(run.markdown.starts_with(shown), "{}", run.markdown);
     assert!(!events.iter().any(|e| e.step.as_deref() == Some("check")));
-    // An empty one leaves the first, and so does one that gives up: it cites nothing, so the check
-    // has nothing to find in it.
-    for no_better in [" ", "The documents do not show it."] {
+    // An empty one leaves the first, and so does one that gives up: it cites nothing, or a page for
+    // what the page does not show, so the check has nothing to find in it.
+    for no_better in [
+        " ",
+        "The documents do not show it.",
+        "The documents do not show it [1].",
+    ] {
         let (run, ..) = ran(&[ANSWER, no_better]);
         assert!(run.markdown.contains("$1,450"), "{}", run.markdown);
     }
@@ -2050,6 +2055,22 @@ fn a_run_reads_whole_pages_and_cites_the_line_that_says_it() {
     let note = fs::read_to_string(notes[0].as_ref().unwrap().path()).unwrap();
     assert_eq!(note.lines().count(), 1, "{note}");
     assert!(note.contains("ask-docs") && note.contains(rent), "{note}");
+}
+
+/// A paper's own numbered references are not the sources' numbers, which stand alone at the start of
+/// a line.
+#[test]
+fn a_documents_own_bracketed_numbers_are_marked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paper = "Rent is rising [2].\n\n[1] A. Writer. On rent.\n[2] B. Author. On homes.\n";
+    let folder = folder(tmp.path(), &[("a.md", paper), ("zoo.md", "Opens at 9.\n")]);
+    let skill = AskDocs::default();
+    let rent = "Is the rent rising?";
+    let (run, fed) = ask_with(skill, tmp.path(), &folder, rent, &["Yes, rising [1]."]);
+    assert_eq!(run.answer, "Yes, rising [a.md:1].");
+    let sources = "[1] a.md\nRent is rising [2].\n\\[1] A. Writer. On rent.\n\\[2] B. Author. On \
+                   homes.\n\n[2] zoo.md\n";
+    assert!(fed.contains(sources), "{fed}");
 }
 
 /// The parts read are logged best first, with their scores and none of their text.
@@ -2206,7 +2227,6 @@ fn an_engine_error_fails_the_run_and_is_logged() {
     assert!(error.contains("4096"), "{log:?}");
 }
 
-/// The pages read leave room for the reply in a small context: the best is read, and fewer beside it.
 /// The lines around two parts of one file can overlap: the model reads each once.
 #[test]
 fn lines_around_two_parts_of_a_file_are_read_once() {
@@ -2236,6 +2256,45 @@ fn lines_around_two_parts_of_a_file_are_read_once() {
     }
 }
 
+/// A page that does not fit the room is read around its part, and the question is answered: a page of
+/// figures has a token for each digit. A longer answer's limit (config.toml's `answer_max_tokens`)
+/// takes its room from the pages too.
+#[test]
+fn a_page_longer_than_the_room_is_read_around_its_part() {
+    let figures = |n: usize| format!("Row {n}: {}\n", "48 15 16 23 42 ".repeat(4));
+    let rows = |r: std::ops::Range<usize>| r.map(figures).collect::<String>();
+    let text = format!(
+        "{}The harbor toll is 27 crowns.\n{}",
+        rows(0..80),
+        rows(80..160)
+    );
+    for (context, answer_max_tokens) in [(4096, 0), (8192, 4096)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = folder(tmp.path(), &[("tolls.md", &text)]);
+        let fake = common::Fake::uncached(context);
+        fake.say("27 crowns [1].");
+        let skill = AskDocs {
+            thinking: Thinking {
+                answer_max_tokens,
+                ..Thinking::default()
+            },
+            ..AskDocs::default()
+        };
+        let run = skill.run(
+            &fake.larch,
+            &ctx(tmp.path(), &folder),
+            Workers::default(),
+            &input(&folder, "What is the harbor toll?"),
+        );
+        let run = run.expect("an answer");
+        assert_eq!(run.answer, "27 crowns [tolls.md:81].");
+        let fed = fake.fed();
+        assert!(fed.contains("Row 79:") && fed.contains("Row 80:"), "{fed}");
+        assert!(!fed.contains("Row 0:"), "{context}: {fed}");
+    }
+}
+
+/// The pages read leave room for the reply in a small context: the best is read, and fewer beside it.
 #[test]
 fn fewer_pages_are_read_in_a_small_context() {
     let tmp = tempfile::tempdir().unwrap();
@@ -3124,6 +3183,32 @@ fn the_next_best_pages_are_read_when_the_first_do_not_answer() {
     let (run, _) = ask_with(skill, tmp.path(), &folder, rent, &[NOT_FOUND; 2]);
     let read = "_Read 4 of 5 parts, those that best match the question._";
     assert_eq!(run.markdown, format!("{NOT_FOUND}\n\n{read}"));
+    // A refusal in other words, or with a citation, is one too, and the next pages are read.
+    for refusal in [
+        "The sources do not answer this question.",
+        "Unfortunately, the documents do not answer this question. They only say \"rent\".",
+        "**The documents do not answer this question.**",
+        "The sources do not answer this question [1][2].",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = self::folder(tmp.path(), &files);
+        let (run, _) = ask_with(skill, tmp.path(), &folder, rent, &[refusal, answer]);
+        assert_eq!(run.markdown, CITED, "{refusal}");
+    }
+    // The second read fails: the first one's answer stands, and its parts alone count as read.
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = self::folder(tmp.path(), &files);
+    let template = format!(
+        "{{% if '[1] c.md' in messages[-1].content %}}\
+         {{{{ raise_exception('the second read fails') }}}}{{% endif %}}{}",
+        include_str!("../../larch-model/tests/data/llama31.jinja")
+    );
+    let fake = common::Fake::with_template(32768, &template);
+    fake.say(NOT_FOUND);
+    let ctx = ctx(tmp.path(), &folder);
+    let run = skill.run(&fake.larch, &ctx, Workers::default(), &input(&folder, rent));
+    let read = "_Read 2 of 5 parts, those that best match the question._";
+    assert_eq!(run.unwrap().markdown, format!("{NOT_FOUND}\n\n{read}"));
     // A folder whose every part was read is not read again.
     let tmp = tempfile::tempdir().unwrap();
     let folder = self::folder(tmp.path(), &files[..2]);

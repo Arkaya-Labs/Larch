@@ -1960,17 +1960,21 @@ fn a_retry_that_is_worse_or_fails_leaves_the_first_answer() {
     let (_tower, found) = site(&[(TOWER, MD, TOWER_PAGE)]);
     let fake = Fake::new(32768);
     let first = "The tower is \"212 metres tall\" [1] and \"painted a bright shade of green\" [1].";
-    fake.say(first);
-    fake.say(
+    // The last has no quote to be wrong, and cites the page only for what it does not show.
+    for worse in [
         "It is \"painted a very bright green\" [1] and \"the tallest tower in all the land\" [1].",
-    );
-    let run = read(&fake, tmp.path(), &found, TOWER_QUESTION);
-    assert_eq!(run.answer, first);
-    assert_eq!(
-        notes(&run.markdown),
-        ["_A quote could not be found on page [1]._"]
-    );
-    assert_eq!(fake.unsaid(), 0);
+        "The pages do not show it [1].",
+    ] {
+        fake.say(first);
+        fake.say(worse);
+        let run = read(&fake, tmp.path(), &found, TOWER_QUESTION);
+        assert_eq!(run.answer, first);
+        assert_eq!(
+            notes(&run.markdown),
+            ["_A quote could not be found on page [1]._"]
+        );
+        assert_eq!(fake.unsaid(), 0);
+    }
     let tmp = tempfile::tempdir().unwrap();
     let fake = Fake::with_template(
         32768,

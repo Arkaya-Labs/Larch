@@ -3252,6 +3252,7 @@ fn before(
             stop,
             read: Default::default(),
             docs: Vec::new(),
+            progress: None,
         }),
         name => {
             let found = (builtin.get(name)).filter(|t| t.spec().permission == Permission::Read);

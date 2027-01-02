@@ -3961,12 +3961,16 @@ fn refuses_word_for_word(question: &str) {
     let replies = [not_found, "You are welcome."];
     let got = ask_cabin(&fake, &mut agent, question, &replies);
     let refusal = format!("{not_found}{}", folder_line(&fake));
-    assert_eq!(names(&got), ["call", "result", "text", "done"], "{got:?}");
+    assert_eq!(
+        names(&got),
+        ["call", "progress", "result", "text", "done"],
+        "{got:?}"
+    );
     assert_eq!(text(&got), refusal);
     assert!(matches!(got.last(), Some(AgentEvent::Done(_))), "{got:?}");
     assert_eq!(agent.source(), AnswerSource::Refused);
     assert_eq!(
-        got[1],
+        got[2],
         AgentEvent::ToolResult {
             name: "ask_docs".into(),
             // The folder line is no part of the answer the summary shows.
@@ -4012,24 +4016,24 @@ fn an_ask_docs_refusal_goes_back_to_the_model_which_answers_the_turn() {
     assert_eq!(
         names(&got),
         [
-            "call", "result", "notice", "notice", "notice", "text", "done"
+            "call", "progress", "result", "notice", "notice", "notice", "text", "done"
         ],
         "{got:?}"
     );
     // The big file is named plainly, then counted.
     assert!(
-        matches!(&got[2], AgentEvent::Notice(n) if n.contains("big.md was over 1 MB")),
+        matches!(&got[3], AgentEvent::Notice(n) if n.contains("big.md was over 1 MB")),
         "{got:?}"
     );
     assert!(
-        matches!(&got[3], AgentEvent::Notice(n) if n.contains("1 file was not read")),
+        matches!(&got[4], AgentEvent::Notice(n) if n.contains("1 file was not read")),
         "{got:?}"
     );
     // On a line of its own, which renders no Markdown: without the underscores (Mac, 14 Dec).
     let folder = folder_line(&fake);
     let folder = folder.trim_start().trim_matches('_');
     assert!(
-        matches!(&got[4], AgentEvent::Notice(n) if n == folder),
+        matches!(&got[5], AgentEvent::Notice(n) if n == folder),
         "{got:?}"
     );
     assert_eq!(text(&got), answer);
@@ -4108,20 +4112,35 @@ fn a_question_that_names_no_file_goes_back_to_the_model() {
 /// may not fill it in.
 #[test]
 fn a_withheld_answer_is_not_handed_back_to_the_model() {
-    let fake = Fake::new(32768);
-    let mut agent = fake.agent();
-    let question = "what is the gate code at the Glenmoor cabin?";
-    let replies = ["The gate code is 4417 [1].", "Unsaid."];
-    let got = ask_cabin(&fake, &mut agent, question, &replies);
-    let shown = text(&got);
     let refusal = larch_agent::skills::ask_docs::NOT_FOUND;
-    assert!(shown.starts_with(refusal), "{got:?}");
-    let note = larch_agent::skills::ask_docs::WITHHELD;
-    assert!(shown.contains(note), "{got:?}");
-    assert_eq!(
-        fake.unsaid(),
-        fake.tokenizer.encode("Unsaid.", false).len() + 1
-    );
+    let code = "The gate code is 4417 [1].";
+    // The note alone; beside nine that match nothing, so there are no next pages to read; and beside
+    // nine that match less, whose pages are read next and do not answer either.
+    for (others, replies) in [
+        (None, vec![code]),
+        (Some("Nothing to see."), vec![code]),
+        (Some("The gate is green."), vec![code, refusal]),
+    ] {
+        let fake = Fake::new(32768);
+        let mut agent = fake.agent();
+        for n in 0..others.map_or(0, |_| 9) {
+            let text = format!("{}\n", others.unwrap_or_default());
+            fs::write(fake.files().join(format!("{n}.md")), text).unwrap();
+        }
+        let question = "what is the gate code at the Glenmoor cabin?";
+        let got = ask_cabin(
+            &fake,
+            &mut agent,
+            question,
+            &[&replies[..], &["Unsaid."]].concat(),
+        );
+        let shown = text(&got);
+        assert!(shown.starts_with(refusal), "{got:?}");
+        let note = larch_agent::skills::ask_docs::WITHHELD;
+        assert_eq!(shown.matches(note).count(), 1, "{others:?}: {got:?}");
+        let left = fake.unsaid_text();
+        assert!(left.starts_with("Unsaid."), "{others:?}: {left}: {got:?}");
+    }
 }
 
 #[test]
@@ -4190,7 +4209,13 @@ fn ask_docs_shows_its_cited_answer_with_file_and_line() {
     let question = "what is the gate code at the cabin?";
     let replies = ["The gate code is 4417 [1].", "Relayed."];
     let got = ask_cabin(&fake, &mut agent, question, &replies);
-    assert_eq!(names(&got), ["call", "result", "text", "done"], "{got:?}");
+    assert_eq!(
+        names(&got),
+        ["call", "progress", "result", "text", "done"],
+        "{got:?}"
+    );
+    // The files whose pages it reads, until the answer.
+    assert_eq!(got[1], AgentEvent::Progress("Reading cabin.md".into()));
     let answer = format!("The gate code is 4417 [cabin.md:3].{}", folder_line(&fake));
     assert_eq!(text(&got), answer);
     // No model step ran after the result: the next reply is still unsaid.
@@ -4484,6 +4509,8 @@ fn a_turn_dropped_while_ask_docs_reads_cancels_it_and_ends_stopped() {
     // caller's chance to stop it.
     fake.pace(Duration::from_millis(20));
     let start = fake.unsaid();
+    let reading = AgentEvent::Progress("Reading cabin.md".into());
+    assert_eq!(next(&mut turn), Some(reading));
     while fake.unsaid() + 2 >= start {
         assert_eq!(turn.next(), Some(AgentEvent::Text(String::new())));
     }
@@ -5676,7 +5703,11 @@ fn a_folder_attached_mid_chat_is_read_by_the_next_question_about_the_files() {
     fake.say(&spaced("ask_docs", json!({ "question": question })));
     fake.say("The gate code is 4417 [1].");
     let got = events(agent.turn(question).unwrap());
-    assert_eq!(names(&got), ["call", "result", "text", "done"], "{got:?}");
+    assert_eq!(
+        names(&got),
+        ["call", "progress", "result", "text", "done"],
+        "{got:?}"
+    );
     assert_eq!(
         text(&got),
         format!("The gate code is 4417 [cabin.md:3].{}", folder_line(&fake))
@@ -5722,7 +5753,11 @@ fn after_a_read_a_general_question_goes_back_to_the_model_and_one_about_the_file
     let mut agent = fake.agent();
     let replies = ["It is 4417 [1]."];
     let got = ask_cabin(&fake, &mut agent, "the gate code?", &replies);
-    assert_eq!(names(&got), ["call", "result", "text", "done"], "{got:?}");
+    assert_eq!(
+        names(&got),
+        ["call", "progress", "result", "text", "done"],
+        "{got:?}"
+    );
     // A general question on the same folder is still the model's to answer.
     let question = "a recipe for chicken stew?";
     let not_found = larch_agent::skills::ask_docs::NOT_FOUND;
@@ -5735,7 +5770,11 @@ fn after_a_read_a_general_question_goes_back_to_the_model_and_one_about_the_file
     fake.say(not_found);
     fake.say("A model step would say this.");
     let got = events(agent.turn(question).unwrap());
-    assert_eq!(names(&got), ["call", "result", "text", "done"], "{got:?}");
+    assert_eq!(
+        names(&got),
+        ["call", "progress", "result", "text", "done"],
+        "{got:?}"
+    );
     assert_eq!(
         text(&got),
         format!(
@@ -7275,18 +7314,24 @@ fn a_retry_fits_after_documents_that_fill_the_context() {
 /// the check did not find.
 #[test]
 fn a_retry_that_cites_nothing_leaves_the_sentence_and_says_what_was_not_found() {
-    let fake = Fake::new(32768);
-    let mut agent = fake.agent();
-    agent.pin_documents(Some(pinned_docs())).unwrap();
-    let wrong = "Rent is $1,500 a month [p. 1].";
-    fake.say(wrong);
-    fake.say("The documents do not show it. Please ask the landlord. They will know.");
-    let got = events(agent.turn("What is the rent?").unwrap());
-    assert_eq!(text(&got), wrong, "{got:?}");
-    let note = "Larch could not find 1,500 on the page the answer cites.";
-    assert!(got.contains(&AgentEvent::Notice(note.into())), "{got:?}");
-    assert_eq!(agent.history()[2].content, wrong);
-    assert_eq!(fake.unsaid(), 0);
+    for gives_up in [
+        "The documents do not show it. Please ask the landlord. They will know.",
+        // It cites a page for what the page does not show.
+        "The documents do not show it [p. 1]. Please ask the landlord. They will know.",
+    ] {
+        let fake = Fake::new(32768);
+        let mut agent = fake.agent();
+        agent.pin_documents(Some(pinned_docs())).unwrap();
+        let wrong = "Rent is $1,500 a month [p. 1].";
+        fake.say(wrong);
+        fake.say(gives_up);
+        let got = events(agent.turn("What is the rent?").unwrap());
+        assert_eq!(text(&got), wrong, "{got:?}");
+        let note = "Larch could not find 1,500 on the page the answer cites.";
+        assert!(got.contains(&AgentEvent::Notice(note.into())), "{got:?}");
+        assert_eq!(agent.history()[2].content, wrong);
+        assert_eq!(fake.unsaid(), 0);
+    }
 }
 
 /// A retry that writes nothing leaves the answer that was written, not an empty reply.

@@ -648,8 +648,15 @@ fn check(doc: &Document, text: &Text, ex: &Excerpt, reported: Reported) -> Resul
         let nearest = due_lines.iter().map(|k| k.abs_diff(n)).min();
         let near = (due_lines.into_iter()).filter(|k| Some(k.abs_diff(n)) == nearest);
         due = iter::once(n).chain(near).find_map(find);
-        // Only a bill and a renewal are read by it: any other entry stays, without the date.
-        if due.is_none() && matches!(reported.kind, Kind::BillDue | Kind::Renewal) {
+        // Money that came in, or went out the day it was "due", has no due date: the entry stays,
+        // without it. A payment due on another day may be a bill with a day worked out ("within 14
+        // days"), which is not spent yet.
+        let stays = match reported.kind {
+            Kind::Income => true,
+            Kind::Charge | Kind::Subscription => said == date,
+            Kind::BillDue | Kind::Renewal => false,
+        };
+        if due.is_none() && !stays {
             return Err(format!(
                 "the due date {said} is not on line {n} or on the due line nearest it"
             ));

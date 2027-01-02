@@ -141,35 +141,37 @@ pub fn pieces(
         "" => row.question.clone(),
         search => format!("{}\n{search}", row.question),
     };
-    // Every part on the pages of `parts`.
-    let on_pages = |parts: &[usize]| -> Vec<usize> {
-        let pages: Vec<_> = (parts.iter())
-            .map(|&i| (&g.chunks[i].file, ask_docs::page_span(&g, &g.chunks[i])))
+    // The pages of `parts`, and every part on them.
+    type Pages<'a> = Vec<(&'a Path, usize, usize)>;
+    let on_pages = |parts: &[usize]| -> (Pages, Vec<usize>) {
+        let pages: Pages = (parts.iter())
+            .map(|&i| {
+                let (a, z) = ask_docs::page_span(&g, &g.chunks[i]);
+                (g.chunks[i].file.as_path(), a, z)
+            })
             .collect();
-        let read = |c: &ask_docs::Chunk| {
-            (pages.iter()).any(|&(f, (a, z))| *f == c.file && (a..z).contains(&c.start))
-        };
-        (0..g.chunks.len())
-            .filter(|&i| read(&g.chunks[i]))
-            .collect()
+        let on = (0..g.chunks.len())
+            .filter(|&i| ask_docs::whole_in(&pages, &g.chunks[i]))
+            .collect();
+        (pages, on)
     };
     let first: Vec<usize> = ask_docs::rank_docs(&g.chunks, &ranked_by, top)
         .map(|c| ask_docs::cover_names(&g.chunks, c, &ranked_by, top))?
         .into_iter()
         .map(|(i, _)| i)
         .collect();
-    let first = on_pages(&first);
+    let (pages, first) = on_pages(&first);
     let second: Vec<usize> = (ask_docs::rank_docs(&g.chunks, &ranked_by, top + first.len())?)
         .into_iter()
         .map(|(i, _)| i)
         .filter(|i| !first.contains(i))
         .take(top)
         .collect();
-    let second = on_pages(&second);
+    let both = [pages.clone(), on_pages(&second).0].concat();
     let all = ask_docs::rank_all(&g.chunks, &ranked_by)?;
     let mut unfound = Vec::new();
-    // Per gold passage: the parts it is on.
-    let mut on: Vec<Vec<usize>> = Vec::new();
+    // Per gold passage: its file and bytes, and the parts it is on.
+    let (mut at, mut on) = (Vec::new(), Vec::<Vec<usize>>::new());
     for gold in row.gold.iter().flatten() {
         let Some(text) = &gold.text else { continue };
         let name = (files.get(&gold.doc))
@@ -187,16 +189,19 @@ pub fn pieces(
                 .map(|(i, _)| i)
                 .collect(),
         );
+        at.push((name, a, z));
     }
-    let read = |set: &[usize]| {
-        let held = |parts: &Vec<usize>| parts.iter().all(|i| set.contains(i));
+    // Every byte of the passage, which may run on from one page into the next.
+    let read = |pages: &Pages| {
+        let held = |(file, a, z): &(PathBuf, usize, usize)| {
+            (*a..*z).all(|b| (pages.iter()).any(|(f, x, y)| f == file && (*x..*y).contains(&b)))
+        };
         match row.need {
-            _ if on.is_empty() => false,
-            Need::All => unfound.is_empty() && on.iter().all(held),
-            Need::Any => on.iter().any(held),
+            _ if at.is_empty() => false,
+            Need::All => unfound.is_empty() && at.iter().all(held),
+            Need::Any => at.iter().any(held),
         }
     };
-    let both: Vec<usize> = first.iter().chain(&second).copied().collect();
     let place = |parts: &Vec<usize>| -> Option<usize> {
         (parts.iter())
             .map(|i| all.iter().position(|a| a == i).map(|p| p + 1))
@@ -217,7 +222,7 @@ pub fn pieces(
     Ok(Piece {
         id: row.id.clone(),
         parts: g.chunks.len(),
-        first: read(&first),
+        first: read(&pages),
         second: read(&both),
         rank,
         unfound,
