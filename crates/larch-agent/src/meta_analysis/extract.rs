@@ -816,8 +816,14 @@ pub fn ci_level(row: &Row) -> Option<f64> {
     }
 }
 
-/// The spread type a page's words name, when they name exactly one of SD, SE and LSD.
+/// The spread type a page's words name, when they name exactly one of SD, SE and LSD, or none of
+/// them and a confidence interval by its level or in words ("95% CI", "confidence limits"): a
+/// half-width named SE on a page of "mean ± 95% CI" passed with no flag (PR 118 review, finding
+/// 8). A bare "CI" is no name, as a crop paper's "chlorophyll index (CI)" is none.
 fn page_names(text: &str) -> Option<SpreadType> {
+    static CONFIDENCE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\bconfidence (?:intervals?|limits?)\b").expect("a valid pattern")
+    });
     let named = [
         (SpreadType::Sd, SAYS_SD.is_match(text)),
         (SpreadType::Se, SAYS_SE.is_match(text)),
@@ -826,6 +832,9 @@ fn page_names(text: &str) -> Option<SpreadType> {
     let mut said = named.iter().filter(|(_, yes)| *yes).map(|(t, _)| *t);
     match (said.next(), said.next()) {
         (Some(t), None) => Some(t),
+        (None, _) if !ci_levels(text).is_empty() || CONFIDENCE.is_match(text) => {
+            Some(SpreadType::Ci)
+        }
         _ => None,
     }
 }
@@ -2122,6 +2131,50 @@ mod tests {
         );
         // A row from before the keys were asked for reads as each arm's mean at no named time.
         assert!(readings_differ(&row(), &at("harvest", Measure::Mean)).is_empty());
+    }
+
+    /// A page that names only a confidence interval names its spreads, so a spread called SE or
+    /// SD there is flagged (PR 118 review, finding 8); a page that names an SD too, or a "CI" with
+    /// no level, names none by its interval.
+    #[test]
+    fn a_page_of_intervals_names_its_spreads() {
+        assert_eq!(
+            page_names("Values are means \u{b1} 95% CI."),
+            Some(SpreadType::Ci)
+        );
+        assert_eq!(
+            page_names("with 90 % confidence limits"),
+            Some(SpreadType::Ci)
+        );
+        assert_eq!(
+            page_names("Means \u{b1} SD; 95% CI of the difference"),
+            Some(SpreadType::Sd)
+        );
+        assert_eq!(page_names("chlorophyll index (CI) at flowering"), None);
+        let text =
+            "Table 2. Grain yield. Values are means \u{b1} 95% CI.\nKelpak 5.42 \u{b1} 0.31\n";
+        let d = Doc {
+            index: 0,
+            name: "trial.pdf".into(),
+            sha256: String::new(),
+            rep: Rep::Pdf,
+            pages: vec![Page {
+                start: 0,
+                end: text.len(),
+                label: None,
+            }],
+            text: text.into(),
+        };
+        let r = Row {
+            treatment_spread: c("0.31", 1, "Kelpak 5.42 \u{b1} 0.31"),
+            control_spread: None,
+            ..row()
+        };
+        assert!(check_row(&r, &d, &[]).contains(&Problem::SpreadNamed {
+            said: SpreadType::Se,
+            page_says: SpreadType::Ci,
+            page: 1,
+        }));
     }
 
     /// Code checks a value's sign, and which arm its quote names (PR 118 review, finding 9):
