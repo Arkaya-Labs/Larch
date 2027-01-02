@@ -637,6 +637,7 @@ impl Registry {
             stop: Default::default(),
             read: Default::default(),
             docs: Vec::new(),
+            progress: None,
         }));
         tools.push(Box::new(crate::skills::web_answer::WebTool {
             engine: None,

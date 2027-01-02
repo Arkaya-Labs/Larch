@@ -36,7 +36,7 @@ use crate::{
 /// The version of what decides which entries a text gives: this module's prompt and checks, and
 /// the sums and dates they read. Raise it when a change to them would drop, keep or read an entry
 /// otherwise: the store then reads the sources read before it again (`SourceRecord::checks`).
-pub const CHECKS: u32 = 1;
+pub const CHECKS: u32 = 2;
 
 /// Every worker's system prompt. The excerpt is the worker's prompt, as ask-docs renders it
 /// (`Excerpt::render`): its file and section, then each line after its number.
@@ -271,13 +271,10 @@ const HEAD_LINES: usize = 3;
 /// as read. Each entry of a list is checked (`check`): one that fails a check, or repeats an id
 /// already kept, is dropped and counted in `Coverage::dropped` with why.
 pub fn entries(workers: &(impl Extract + ?Sized), documents: &[Document]) -> Extracted {
-    // The excerpt of a chunk with no file in the empty `Gathered` is the chunk's own lines.
-    let none = &Gathered::default();
     let chunks: Vec<(usize, Excerpt)> = (documents.iter().enumerate())
         .flat_map(|(i, d)| {
             let cut = ask_docs::split(&named(&d.origin), &d.text);
-            cut.into_iter()
-                .map(move |c| (i, ask_docs::excerpt(none, &c, 0)))
+            cut.into_iter().map(move |c| (i, ask_docs::excerpt(&c)))
         })
         .collect();
     let texts: Vec<Text> = documents.iter().map(Text::of).collect();
@@ -524,7 +521,8 @@ enum Wrong {
 /// - The due date is on its line, or on the nearest of the lines read that show a date and say it
 ///   is due (`DUE_WORDS`): a bill writes it beside or below its amount, and another bill's, or the
 ///   day it was issued, is not. Without a year it is the first such day after the date
-///   (`due_year`).
+///   (`due_year`). A bill and a renewal are dropped without theirs; any other entry, which needs
+///   none, is kept with no due date.
 fn check(doc: &Document, text: &Text, ex: &Excerpt, reported: Reported) -> Result<Entry, String> {
     let (first, last) = shows(ex);
     let n = reported.line;
@@ -647,7 +645,15 @@ fn check(doc: &Document, text: &Text, ex: &Excerpt, reported: Reported) -> Resul
         let nearest = due_lines.iter().map(|k| k.abs_diff(n)).min();
         let near = (due_lines.into_iter()).filter(|k| Some(k.abs_diff(n)) == nearest);
         due = iter::once(n).chain(near).find_map(find);
-        if due.is_none() {
+        // Money that came in, or went out the day it was "due", has no due date: the entry stays,
+        // without it. A payment due on another day may be a bill with a day worked out ("within 14
+        // days"), which is not spent yet.
+        let stays = match reported.kind {
+            Kind::Income => true,
+            Kind::Charge | Kind::Subscription => said == date,
+            Kind::BillDue | Kind::Renewal => false,
+        };
+        if due.is_none() && !stays {
             return Err(format!(
                 "the due date {said} is not on line {n} or on the due line nearest it"
             ));

@@ -1,6 +1,6 @@
 //! Citations in a reader's answer and the check of each quote against the span it cites.
 
-use std::{cell::OnceCell, sync::LazyLock};
+use std::{borrow::Cow, cell::OnceCell, sync::LazyLock};
 
 use regex::{Captures, Match, Regex};
 
@@ -505,6 +505,23 @@ pub fn not_found(
 /// Whether `text` cites a place.
 pub(crate) fn cites(text: &str) -> bool {
     CITE.is_match(text)
+}
+
+/// `text` without what only says that the documents, pages or sources do not show or answer it, up
+/// to the next comma, each with its citations: what a retry still answers. A model told to take its
+/// numbers from the page or say that the documents do not show it writes "The documents do not show
+/// it [1]." too, which backs nothing.
+pub(crate) fn answers(text: &str) -> Cow<'_, str> {
+    static GIVES_UP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?xi) [^.,;!?\n\[\]]* \b(?:documents?|files?|pages?|sources?)(?:\s+\w+)?
+            \s+(?:do|does)(?:\s+not|n['\u{2019}]t)
+            \s+(?:answer|contain|give|mention|provide|say|show|specify|state)\b
+            [^.,;!?\n\[\]]* [.!?]? (?:\s*\[[^\]\n]*\])*",
+        )
+        .expect("a valid pattern")
+    });
+    GIVES_UP.replace_all(text, "")
 }
 
 /// The end of the part of `text`, an answer as it streams, whose sentences are whole: each
@@ -1352,6 +1369,35 @@ mod tests {
 
     fn notes(answer: &str, docs: &[Doc]) -> Vec<String> {
         check(answer, docs, &[]).notes
+    }
+
+    /// What only says that the documents do not show it backs nothing, its citation with it; what
+    /// the answer does say keeps its own.
+    #[test]
+    fn a_sentence_that_gives_up_cites_nothing() {
+        for gone in [
+            "The documents do not show it [p. 1].",
+            "Unfortunately, the sources do not answer this question [1, 2].",
+            "**The documents do not show the rent. [p. 1]**",
+            "The pages don\u{2019}t give it [1][2].",
+            "The cited page does not say so [B, p. 3].",
+        ] {
+            assert!(
+                !answers(gone).contains(['[', ']']),
+                "{gone}: {}",
+                answers(gone)
+            );
+        }
+        for kept in [
+            "The rent is $1,850 [p. 1].",
+            "The rent is $1,850 [p. 1], though the documents do not show the fee.",
+            "The documents do not show the fee, but the rent is $1,850 [p. 1].",
+            "The sources do not give the fee. The rent is $1,850 [p. 1].",
+            "The study does not show a benefit [p. 1].",
+        ] {
+            assert!(cites(&answers(kept)), "{kept}: {}", answers(kept));
+        }
+        assert_eq!(answers("It is so [1]."), "It is so [1].");
     }
 
     /// True quotes the answer writes its own way still match their page: a lower-case first

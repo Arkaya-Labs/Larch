@@ -605,24 +605,13 @@ fn bench_reads_the_document_questions_first_and_asks_them_last() {
             &["--docs", "docs", "--docs-workers", "0"][..],
             "--docs-workers",
         ),
-        (
-            &["--docs", "docs", "--docs-window", "4294967296"][..],
-            "--docs-window",
-        ),
     ] {
         let out = bench(dir.path(), &json, flags);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "{stderr}");
         assert!(stderr.contains(says), "{stderr}");
     }
-    let flags = [
-        "--docs",
-        "docs",
-        "--docs-workers",
-        "14",
-        "--docs-window",
-        "128",
-    ];
+    let flags = ["--docs", "docs", "--docs-workers", "14"];
     let out = bench(dir.path(), &json, &flags);
     let stderr = String::from_utf8_lossy(&out.stderr);
     // The long prompt errors, as in the run without documents.
@@ -634,15 +623,12 @@ fn bench_reads_the_document_questions_first_and_asks_them_last() {
         last_prompt.is_some() && question.is_some() && last_prompt < question,
         "{stderr}"
     );
-    // The tiny model's noise is no list of facts, so the answer says the documents do not answer.
     let report: Report = serde_json::from_str(&fs::read_to_string(&json).unwrap()).unwrap();
-    // The switches the docs ran with are in the report.
-    assert_eq!(
-        (report.docs_workers, report.docs_window),
-        (Some(14), Some(128))
-    );
+    // The switch the docs ran with is in the report.
+    assert_eq!(report.docs_workers, Some(14));
     let docs = report.docs.unwrap();
-    assert_eq!(docs.abstain_rate, Some(1.0), "{stderr}");
+    // The tiny model's noise is no "not found".
+    assert_eq!(docs.abstain_rate, Some(0.0), "{stderr}");
     assert!(docs.errors.is_empty(), "{stderr}");
 }
 
@@ -805,58 +791,6 @@ fn ask_docs_takes_its_folders_from_config_toml() {
 }
 
 #[test]
-fn ask_docs_runs_config_tomls_worker_cap_and_logs_replies_only_when_asked() {
-    let dir = data_dir(TEMPLATE);
-    fs::create_dir_all(dir.path().join("docs")).unwrap();
-    for (name, text) in [
-        ("lease.md", "The rent is $1,450.\n"),
-        ("bank.md", "The rent went out on the 1st.\n"),
-        ("notes.md", "Ask about the rent.\n"),
-    ] {
-        fs::write(dir.path().join("docs").join(name), text).unwrap();
-    }
-    // Two sessions in all, one kept free for the chat: the workers go one at a time.
-    config(dir.path(), "max_workers = 2\n");
-    let args = [
-        "run",
-        "ask-docs",
-        "--allow",
-        "docs",
-        "--folder",
-        "docs",
-        "--question",
-        "What is the rent?",
-    ];
-    let out = agent_with(
-        dir.path(),
-        &args,
-        "",
-        &[("LARCH_AGENT_LOG_REPLIES", "1")],
-        "tiny",
-        true,
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{stderr}");
-    // The run prints each audit line to stderr, as it logs it.
-    let steps: Vec<serde_json::Value> = stderr
-        .lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect();
-    let detail = |step: &str| {
-        let event = steps.iter().find(|e| e["step"] == step);
-        event.unwrap_or_else(|| panic!("{stderr}"))["detail"].clone()
-    };
-    assert_eq!(detail("workers")["workers"], 3, "{stderr}");
-    assert_eq!(detail("workers")["at_once"], 1, "{stderr}");
-    // Asked for, each worker's reply is in the log beside its hash.
-    let worker = detail("worker");
-    assert!(
-        worker["reply"].is_string() && worker["reply_sha256"].is_string(),
-        "{worker}"
-    );
-}
-
-#[test]
 fn ask_docs_fails_on_a_config_toml_key_it_does_not_know() {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir_all(dir.path().join("docs")).unwrap();
@@ -916,7 +850,7 @@ fn ask_docs_checks_its_folder_before_it_loads_the_model() {
 
 #[test]
 fn a_failed_ask_docs_names_the_audit_log() {
-    // A question past the context with the reply's tokens fails the workers step, which the
+    // A question past the context with the reply's tokens fails the answer's turn, which the
     // audit log keeps. Past the model's own 16,384 tokens, the most a grown window takes.
     let dir = data_dir(&long_question(TEMPLATE));
     fs::create_dir_all(dir.path().join("docs")).unwrap();
@@ -932,7 +866,7 @@ fn a_failed_ask_docs_names_the_audit_log() {
         .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
         .collect();
     assert!(
-        logged.contains("\"step\":\"workers\"") && logged.contains("limit"),
+        logged.contains("\"step\":\"answer\"") && logged.contains("limit"),
         "{logged}"
     );
 }

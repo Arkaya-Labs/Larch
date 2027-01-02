@@ -32,6 +32,7 @@ struct Script {
     cfg: ModelConfig,
     tokens: Arc<Mutex<VecDeque<u32>>>,
     eos: u32,
+    newline: u32,
     /// `<think>` and `</think>`.
     tags: [u32; 2],
     fed: Arc<Mutex<Vec<u32>>>,
@@ -55,6 +56,10 @@ struct Script {
 
 /// Tokens of a KV block, as the engine's scheduler cuts them.
 const BLOCK_TOKENS: i32 = 16;
+
+/// In the script, no token: the reply goes on in newlines until the next prompt is read
+/// (`Fake::say_until_stopped`).
+const UNTIL_STOPPED: u32 = u32::MAX;
 
 impl Script {
     /// Whether the batch row `r` ends an anchor's prompt: its sequence's tokens up to its position,
@@ -187,6 +192,13 @@ impl Model for Script {
             if self.is_anchor(&batch, r as usize) {
                 row[self.eos as usize] = 100.0;
                 continue;
+            }
+            if tokens.front() == Some(&UNTIL_STOPPED) {
+                if (r as usize) < batch.decode_rows {
+                    row[self.newline as usize] = 100.0;
+                    continue;
+                }
+                tokens.pop_front();
             }
             // An unscripted step ends at once, so a test that scripts too little fails on text.
             let next = tokens.pop_front().unwrap_or(self.eos);
@@ -356,7 +368,8 @@ impl Fake {
         let template = ChatTemplate::from_gguf(&g, &tokenizer).unwrap();
         let pieces = (0..tokenizer_size(&g))
             .map(|id| tokenizer.decode_piece(id).to_vec())
-            .collect();
+            .collect::<Vec<_>>();
+        let newline = pieces.iter().position(|p| p == b"\n").unwrap() as u32;
         let mut cfg = FakeModel::new(tokenizer_size(&g)).config().clone();
         // The session takes several calls in one turn by the architecture.
         if matches!(g.kv.get("general.architecture"), Some(Value::Str(a)) if a == "qwen3") {
@@ -368,6 +381,7 @@ impl Fake {
             cfg,
             tokens: tokens.clone(),
             eos: tokenizer.eos().unwrap(),
+            newline,
             tags: ["<think>", "</think>"].map(|t| tokenizer.encode(t, false)[0]),
             fed: Arc::clone(&fed),
             stall: Arc::clone(&stall),
@@ -414,6 +428,15 @@ impl Fake {
         self.say_tokens(&ids);
     }
 
+    /// Scripts a reply that the agent is to stop at the end of `text`: it goes on in newlines for
+    /// as long as its step runs. What is scripted after it waits for the next prompt, so a stop
+    /// that the engine sees some passes late, as on a busy machine, loses none of it.
+    pub fn say_until_stopped(&self, text: &str) {
+        let mut ids = self.tokenizer.encode(text, false);
+        ids.push(UNTIL_STOPPED);
+        self.say_tokens(&ids);
+    }
+
     /// Scripts tokens as they are.
     pub fn say_tokens(&self, ids: &[u32]) {
         self.tokens.lock().unwrap().extend(ids);
@@ -451,7 +474,8 @@ impl Fake {
 
     /// The scripted tokens the model never said, as text.
     pub fn unsaid_text(&self) -> String {
-        let left: Vec<u32> = self.tokens.lock().unwrap().iter().copied().collect();
+        let mut left: Vec<u32> = self.tokens.lock().unwrap().iter().copied().collect();
+        left.retain(|&t| t != UNTIL_STOPPED);
         self.text_of(&left)
     }
 

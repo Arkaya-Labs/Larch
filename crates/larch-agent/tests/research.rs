@@ -3,6 +3,8 @@
 //! round with nothing new, a later round's ranking, the planner's prompt (ledger only, folded
 //! past K), a quote its page no longer shows, the sections' batch, the chat tool and the CLI.
 
+mod common;
+
 use std::{
     collections::{BTreeMap, HashSet},
     io::{BufRead, BufReader, Write},
@@ -18,15 +20,15 @@ use std::{
 
 use larch::{EngineError, Larch};
 use larch_agent::{
-    audit::AuditEvent,
+    audit::{AuditEvent, EventKind},
     skill::{SkillError, SkillRun, TypedResult},
     skills::{
-        ask_docs::{Cited, WORKER_SYSTEM},
+        ask_docs::{AskDocs, Cited, LOG_REPLIES, WORKER_SYSTEM},
         research::{
             self, Effort, Evidence, Observation, Plan, Planned, Research, Section, State, outline,
             planner_prompt, saved_id,
         },
-        web_answer::MAX_PAGES,
+        web_answer::{MAX_PAGES, NOT_FOUND},
     },
     tool::{ARGS_TOKENS, Permission, Registry, Tool, ToolCtx, ToolError, ToolSpec},
     web::fetch::{self, Seen},
@@ -39,6 +41,8 @@ use larch_model::{
     gguf::{Gguf, Value as GgufValue, write},
 };
 use serde_json::{Value, json};
+
+use common::Fake;
 
 /// The height is on line 5; line 7 is never a fact, so it must never reach the planner.
 const TOWER_PAGE: &str = "# Harbor Tower\n\nThe Harbor Tower is an office tower in Port Ellis.\n\n\
@@ -116,13 +120,12 @@ const NOT_JSON: &str = "Let me think about the plan first.";
 const BLANK_SECTION: &str = " ";
 /// The answer to a question about a saved report, from its sources.
 const FOLLOW_UP: &str = "It is 212 metres tall [1].";
+/// The same, when the ferry's page stands before the tower's.
+const FOLLOW_UP_SECOND: &str = "It is 212 metres tall [2].";
 const TOWER_AT_LENGTH: &str =
     "The Harbor Tower is 212 metres tall [1]. No page gives the year it opened.";
-/// Line 5 of a saved report is its first section's text.
-const REPORT_FACTS: &str =
-    r#"[{"line": 5, "claim": "The Tower section ends: no page gives the year it opened"}]"#;
-/// The answer to a question about a saved report itself; fact 3 is the report's, after its two
-/// sources' facts.
+/// The answer to a question about a saved report itself: the report is the third page, after its
+/// two sources.
 const LAST_SENTENCE: &str = "It ends: \"No page gives the year it opened.\" [3]";
 /// Round 1's query in other words and case, then the ferry's.
 const AGAIN_REWORDED: &str = r#"{"queries": ["Height: harbor TOWER", "larkspur ferry sunday"]}"#;
@@ -264,7 +267,7 @@ fn scripted_in(max_context: Option<u32>, slow: Vec<(u32, Duration)>) -> Larch {
         BLANK_SECTION,
         FOLLOW_UP,
         TOWER_AT_LENGTH,
-        REPORT_FACTS,
+        NOT_FOUND,
         LAST_SENTENCE,
         AGAIN_REWORDED,
         GROWN_DONE,
@@ -295,6 +298,7 @@ fn scripted_in(max_context: Option<u32>, slow: Vec<(u32, Duration)>) -> Larch {
         LONG_DONE,
         PIERS_SECTION,
         DUES_SECTION,
+        FOLLOW_UP_SECOND,
     ];
     let mut tokens: Vec<_> = (0..256)
         .map(|b| GgufValue::Str(format!("<0x{b:02X}>")))
@@ -325,8 +329,7 @@ fn scripted_in(max_context: Option<u32>, slow: Vec<(u32, Duration)>) -> Larch {
     let template = format!(
         "{{%- if tools is defined %}}{{{{ raise_exception('a session with tools') }}}}\
          {{%- elif messages[0].content.startswith({worker}) -%}}\
-         {{%- if '## Sources' in messages[1].content %}}<cue14>\
-         {{%- elif 'Torque none' in messages[1].content %}}<cue24>\
+         {{%- if 'Torque none' in messages[1].content %}}<cue24>\
          {{%- elif '212 metres' in messages[1].content %}}<cue2>\
          {{%- elif 'Sundays:' in messages[1].content %}}<cue3>\
          {{%- elif 'LONGPAGE' in messages[1].content %}}<cue41>\
@@ -401,7 +404,9 @@ fn scripted_in(max_context: Option<u32>, slow: Vec<(u32, Duration)>) -> Larch {
          {{%- elif {uncited} in messages[1].content %}}<cue27>\
          {{%- elif {joined} in messages[1].content %}}<cue19>{{% else %}}<cue10>{{% endif -%}}\
          {{%- elif messages[0].content.startswith('Answer the user') -%}}\
-         {{%- if 'last sentence' in messages[1].content %}}<cue15>{{% else %}}<cue12>{{% endif -%}}\
+         {{%- if 'last sentence' in messages[1].content %}}<cue15>\
+         {{%- elif '212 metres' in messages[1].content and 'Sundays:' in messages[1].content %}}<cue45>\
+         {{%- elif '212 metres' in messages[1].content %}}<cue12>{{% else %}}<cue14>{{% endif -%}}\
          {{%- else %}}{{{{ raise_exception('unexpected prompt: ' ~ messages[0].content) }}}}\
          {{%- endif -%}}",
         worker = q(WORKER_SYSTEM),
@@ -725,6 +730,276 @@ fn two_rounds_then_the_planner_stops_and_each_section_cites_its_own_facts() {
     assert_eq!(run.facts, serde_json::to_value(&result).unwrap());
 }
 
+/// A reader's reply that is no list.
+const PROSE: &str = "The tower is 212 metres tall.";
+/// The tower's height, and a fact on a line its page does not have.
+const HEIGHT: &str =
+    r#"[{"line": 5, "claim": "The tower is 212 metres tall"}, {"line": 99, "claim": "MISSING"}]"#;
+
+/// A one-round report on the `pages` its one search finds, on `fake`'s engine: the plan, then a
+/// reader a page, one at a time, whose replies no grammar holds to a list.
+fn read_on(
+    fake: &Fake,
+    tmp: &Path,
+    pages: &[(&'static str, &'static str)],
+) -> (Server, Result<SkillRun, SkillError>) {
+    let server = Server::start(pages);
+    let found = pages.iter().map(|p| server.url(p.0)).collect();
+    let mut tools = Registry::builtin();
+    let search = [("harbor tower height".to_string(), found)];
+    tools.replace(Box::new(Search(search.into_iter().collect(), false)));
+    let skill = Research {
+        rounds: 1,
+        docs: AskDocs {
+            facts_grammar: false,
+            ..AskDocs::default()
+        },
+        ..Research::default()
+    };
+    let one = Workers {
+        max_workers: 1,
+        prefix_cache: false,
+    };
+    let run = skill.run_with(
+        &fake.larch,
+        &ctx(tmp),
+        one,
+        BOTH,
+        &tools,
+        Seen::default(),
+        &AtomicBool::default(),
+    );
+    (server, run.map(|(_, run)| run))
+}
+
+/// The details of `run`'s events `name`.
+fn details(events: &[AuditEvent], name: &str) -> Vec<Value> {
+    (events.iter())
+        .filter(|e| e.step.as_deref() == Some(name))
+        .map(|e| e.detail.clone().unwrap_or_default())
+        .collect()
+}
+
+/// Each audit event of the data folder, in order.
+fn logged(tmp: &Path) -> Vec<AuditEvent> {
+    let dir = tmp.join("data/agent/log");
+    let mut files: Vec<_> = (std::fs::read_dir(dir).unwrap())
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    (files.iter())
+        .flat_map(|f| {
+            (std::fs::read_to_string(f).unwrap().lines())
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// The steps of the reading in `events`: from the ranking to the line check.
+fn reading_steps(events: &[AuditEvent]) -> Vec<&str> {
+    (events.iter())
+        .filter_map(|e| e.step.as_deref())
+        .skip_while(|s| *s != "rank")
+        .take_while(|s| *s != "outline")
+        .collect()
+}
+
+/// A reader's list is checked against the lines it read, and a reply that is no list is sent back
+/// once: the report cites the fact that passed, and the log has each turn, not its reply, which
+/// quotes the page.
+#[test]
+fn a_readers_list_is_checked_against_its_lines_after_one_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = Fake::uncached(32768);
+    for reply in [PLAN, PROSE, HEIGHT, OUTLINE, TOWER_SECTION] {
+        fake.say(reply);
+    }
+    let (server, run) = read_on(&fake, tmp.path(), &[("/tower", TOWER_PAGE)]);
+    let run = run.unwrap();
+    assert_eq!(fake.unsaid(), 0);
+    let (file, url) = (server.url("/tower"), server.url("/tower"));
+    let file = file.trim_start_matches("http://");
+    assert!(
+        run.markdown.contains(&format!(
+            "[1] {url}, \"It is 212 metres tall and has 48 floors.\""
+        )),
+        "{}",
+        run.markdown
+    );
+    assert_eq!(
+        reading_steps(&run.steps),
+        ["rank", "worker", "retry", "workers", "verify"]
+    );
+    // The quote is line 5 as Rust copied it; line 99 is on no page.
+    let cited = Cited {
+        claim: "The tower is 212 metres tall".into(),
+        quote: "It is 212 metres tall and has 48 floors.".into(),
+        file: file.into(),
+        line: 5,
+    };
+    assert_eq!(
+        details(&run.steps, "verify"),
+        [json!({"cited": [cited], "dropped": 1, "moved": 0, "unparsed": 0})]
+    );
+    assert_eq!(details(&run.steps, "workers")[0]["retried"], 1);
+    // The two turns share a session; the error the reader was sent back is on the first.
+    let (first, retry) = (steps(&run, "worker")[0], steps(&run, "retry")[0]);
+    assert_eq!(first.session, retry.session);
+    let told = first.error.as_deref().unwrap_or_default();
+    assert!(told.starts_with("[agent] ") && told.contains("JSON list"));
+    assert_eq!(retry.error, None);
+    for (e, reply) in [(first, PROSE), (retry, HEIGHT)] {
+        assert!(
+            e.prompt_tokens > Some(0) && e.generated_tokens > Some(0) && e.ttft_ms.is_some(),
+            "{e:?}"
+        );
+        let hash = larch::bench::hex(&larch::bench::sha256(reply.as_bytes()));
+        assert_eq!(
+            e.detail,
+            Some(
+                json!({"file": file, "line": 1, "lines": [1, 7], "reply_bytes": reply.len(),
+                         "reply_sha256": hash})
+            )
+        );
+    }
+    // The log holds the same events.
+    let at = |events: &[AuditEvent]| -> Vec<(EventKind, Option<String>, u64, Option<String>)> {
+        (events.iter())
+            .map(|e| (e.kind, e.step.clone(), e.session, e.error.clone()))
+            .collect()
+    };
+    assert_eq!(at(&logged(tmp.path())), at(&run.steps));
+}
+
+/// The audit log holds a reader's whole reply, which quotes the page, only with the switch set. The
+/// switch is the process's, so the test runs itself again with it.
+#[test]
+fn a_reader_logs_its_reply_only_when_asked() {
+    let asked = std::env::var_os(LOG_REPLIES).is_some_and(|v| v == "1");
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = Fake::uncached(32768);
+    [PLAN, NOTHING].iter().for_each(|r| fake.say(r));
+    let (_server, run) = read_on(&fake, tmp.path(), &[("/tower", TOWER_PAGE)]);
+    drop(run);
+    let reader = details(&logged(tmp.path()), "worker").remove(0);
+    assert!(reader["reply_sha256"].is_string(), "{reader}");
+    if asked {
+        assert_eq!(reader["reply"], NOTHING);
+        return;
+    }
+    assert!(reader["reply"].is_null(), "{reader}");
+    let again = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_reader_logs_its_reply_only_when_asked"])
+        .env(LOG_REPLIES, "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&again.stdout);
+    assert!(
+        again.status.success() && said.contains("1 passed"),
+        "{said}"
+    );
+}
+
+#[test]
+fn brackets_alone_are_nothing_found_and_a_lone_bracket_gets_one_retry() {
+    let read = |replies: &[&str]| {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = Fake::uncached(32768);
+        fake.say(PLAN);
+        replies.iter().for_each(|reply| fake.say(reply));
+        let (_server, run) = read_on(&fake, tmp.path(), &[("/tower", TOWER_PAGE)]);
+        assert_eq!(fake.unsaid(), 0);
+        drop(run);
+        let log = logged(tmp.path());
+        let verify = details(&log, "verify").remove(0);
+        assert_eq!(verify["cited"], json!([]));
+        let turns: Vec<(String, Option<String>)> = (log.into_iter())
+            .filter(|e| matches!(e.step.as_deref(), Some("worker" | "retry")))
+            .map(|e| (e.step.unwrap(), e.error))
+            .collect();
+        (turns, verify["unparsed"].clone())
+    };
+    // "[]" at once: no retry, and no fact.
+    assert_eq!(read(&["[]"]), (vec![("worker".to_owned(), None)], json!(0)));
+    // "[" is an error the reader is told of, once; its "[]" then counts.
+    let (turns, unparsed) = read(&["[", "[]"]);
+    assert_eq!((turns.len(), unparsed), (2, json!(0)), "{turns:?}");
+    let told = turns[0].1.as_deref().unwrap();
+    assert!(told.contains("JSON list"), "{told}");
+    assert_eq!(turns[1], ("retry".to_owned(), None));
+    // No list after the retry either: a page without one, not one that says nothing.
+    let (turns, unparsed) = read(&[PROSE, PROSE]);
+    assert_eq!((turns.len(), unparsed), (2, json!(1)), "{turns:?}");
+}
+
+#[test]
+fn a_fact_cited_at_the_line_with_its_amount_is_counted_as_moved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = Fake::uncached(32768);
+    fake.say(PLAN);
+    // The reader names line 1 for the rent on line 2.
+    fake.say(r#"[{"line": 1, "claim": "The monthly rent at Alder Street is $1,850"}]"#);
+    fake.say(OUTLINE);
+    fake.say(TOWER_SECTION);
+    let page = "Alder Street lease.\nMonthly rent: $1,850.\n";
+    let (_server, run) = read_on(&fake, tmp.path(), &[("/tower", page)]);
+    let verify = details(&run.unwrap().steps, "verify").remove(0);
+    let cited = &verify["cited"][0];
+    assert_eq!(
+        (&cited["line"], &cited["quote"]),
+        (&json!(2), &json!("Monthly rent: $1,850."))
+    );
+    assert_eq!(
+        (&verify["moved"], &verify["dropped"]),
+        (&json!(1), &json!(0))
+    );
+}
+
+/// A Fake whose template puts `first` before a prompt that sends a reader its error back.
+fn on_retry(context: u32, first: &str) -> Fake {
+    let template = format!(
+        "{{% if '[agent] Your reply' in messages[-1].content %}}{first}{{% endif %}}{}",
+        include_str!("../../larch-model/tests/data/llama31.jinja")
+    );
+    Fake::with_template(context, &template)
+}
+
+#[test]
+fn a_reader_whose_retry_fails_has_its_first_turn_logged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = on_retry(32768, "{{ raise_exception('the retry fails') }}");
+    fake.say(PLAN);
+    fake.say(PROSE);
+    let (_server, got) = read_on(&fake, tmp.path(), &[("/tower", TOWER_PAGE)]);
+    assert!(
+        matches!(got, Err(SkillError::Engine(EngineError::InvalidRequest(_)))),
+        "{got:?}"
+    );
+    let log = logged(tmp.path());
+    let steps = reading_steps(&log);
+    assert!(steps.ends_with(&["rank", "worker", "workers"]), "{steps:?}");
+    let workers = log.iter().find(|e| e.step.as_deref() == Some("workers"));
+    assert!(workers.is_some_and(|e| e.error.is_some()), "{log:?}");
+}
+
+#[test]
+fn a_retry_that_lost_its_excerpt_counts_as_no_list() {
+    // The retry does not fit beside the excerpt and the first reply, so it fails (it would be
+    // about nothing without them): a reader without a list, not one that found nothing.
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = on_retry(8192, "{% for i in range(9000) %}floors {% endfor %}");
+    fake.say(PLAN);
+    fake.say(PROSE);
+    let (_server, run) = read_on(&fake, tmp.path(), &[("/tower", TOWER_PAGE)]);
+    drop(run);
+    let log = logged(tmp.path());
+    assert_eq!(details(&log, "verify")[0]["unparsed"], 1, "{log:?}");
+    let retry = log.iter().find(|e| e.step.as_deref() == Some("retry"));
+    let error = retry.and_then(|e| e.error.as_deref()).unwrap_or_default();
+    assert!(error.contains("excerpt"), "{retry:?}");
+}
+
 /// Each page's reader is a helper the chat shows, named by its site, before the section writers:
 /// in a user's demo (16 Nov) a run's first minutes read 8 pages with no helper on screen.
 #[test]
@@ -824,7 +1099,7 @@ fn a_saved_report_leaves_its_outline_and_a_question_about_it_reads_its_sources_a
     assert!(long.len() < 310 && long.ends_with("very …"), "{long}");
 
     let answer = skill
-        .follow_up(&larch, &ctx, workers, id, "How tall is the tower?", &stop)
+        .follow_up(&larch, &ctx, id, "How tall is the tower?", &stop)
         .unwrap();
     assert!(answer.starts_with(FOLLOW_UP), "{answer}");
     // It names the report it read, so a report its title words picked wrongly shows.
@@ -840,7 +1115,7 @@ fn a_saved_report_leaves_its_outline_and_a_question_about_it_reads_its_sources_a
     // Read from the saved copies: nothing was fetched again.
     assert_eq!((server.hits("/tower"), server.hits("/ferry")), (1, 1));
     // The id names a file: only one of ours.
-    let wrong = skill.follow_up(&larch, &ctx, workers, "../../x", "?", &stop);
+    let wrong = skill.follow_up(&larch, &ctx, "../../x", "?", &stop);
     assert!(
         matches!(wrong, Err(SkillError::Tool(ToolError::Invalid(_)))),
         "{wrong:?}"
@@ -873,7 +1148,7 @@ fn a_question_about_a_saved_report_itself_is_answered_from_its_own_text() {
         .unwrap()
         .trim_end_matches("._");
     let question = "What is the last sentence of the report's Tower section?";
-    let answer = (skill.follow_up(&larch, &ctx, WORKERS, id, question, &stop)).unwrap();
+    let answer = (skill.follow_up(&larch, &ctx, id, question, &stop)).unwrap();
     assert!(
         answer.contains(&format!(
             "[1] {AT_LENGTH}, report {id}, \"{TOWER_AT_LENGTH}\""
@@ -960,7 +1235,7 @@ fn a_follow_up_ranks_every_page_the_run_read_so_an_uncited_one_can_answer() {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(format!("{id}.json")), saved.to_string()).unwrap();
     };
-    let ask = || two().follow_up(&larch, &ctx, WORKERS, id, "How tall is the tower?", &stop);
+    let ask = || two().follow_up(&larch, &ctx, id, "How tall is the tower?", &stop);
     let request = "Report on the rose gardens";
     // A report saved before it kept the pages it read still loads, and reads its cited pages.
     save(json!({"request": request, "report": report}));

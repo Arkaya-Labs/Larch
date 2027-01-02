@@ -369,7 +369,7 @@ pub fn store_url(
         return Err(SkillError::Engine(EngineError::Cancelled));
     }
     let mut seen = fetch::Seen::default();
-    let page = (fetch::fetch_documents(&[url], data, &mut seen, true)
+    let page = (fetch::fetch_documents(&[url], data, &mut seen, true, stop)
         .into_iter()
         .next())
     .expect("one URL, one result")
@@ -1124,7 +1124,7 @@ mod tests {
     }
 
     /// A scan read at attach is a scan to every reader after it: ask_docs, which reads by parts a set
-    /// too long to hold, and read_papers search the text of its pictures, on the pages they are on.
+    /// too long to hold, read_papers and read_file have the text of its pictures, on the pages they are on.
     /// Forgotten with the file, that text is gone.
     #[test]
     fn a_scan_read_at_attach_is_read_by_parts_with_its_pictures_text() {
@@ -1150,14 +1150,23 @@ mod tests {
             (g.texts.into_values().collect::<String>(), g.pages)
         };
         let paper = || source::text(&ctx.data_dir, &scan, &stop, None).unwrap();
+        let file = || {
+            let args = serde_json::json!({"path": scan.to_str().unwrap()});
+            let (lines, _) = crate::tools::files::read_window(&args, &ctx).unwrap();
+            lines.concat()
+        };
         // Before it is read: its text layer alone, which every reader keeps in the cache.
         assert!(!parts().0.contains(warranty) && !paper().text.contains(warranty));
+        assert!(!file().contains(warranty));
         prepare(&ctx, "c", &stop, &|_| {}).unwrap();
         let (text, pages) = parts();
         assert!(text.contains(warranty), "{text}");
         assert_eq!(pages.into_values().next().unwrap().len(), 3);
         let read = paper();
         assert!(read.ocr && read.text.contains(warranty), "{}", read.text);
+        // read_file too: a model that opened the file after them would else answer that it says
+        // nothing of the page.
+        assert!(file().contains(warranty), "{}", file());
         // The dashboard's figures come from text layers alone.
         let folder = dir.path().to_str().unwrap();
         let ctx_dir = ToolCtx {

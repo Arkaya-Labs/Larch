@@ -302,7 +302,7 @@ enum Cmd {
         /// none.
         #[arg(long, default_value_t = config::Thinking::default().answer_max_tokens)]
         answer_max_tokens: u32,
-        /// Chunks each document question gives its workers, as config.toml's `docs_workers`.
+        /// Parts whose pages each document question reads, as config.toml's `docs_workers`.
         #[arg(
             long,
             requires = "docs",
@@ -310,10 +310,6 @@ enum Cmd {
             value_parser = clap::value_parser!(u64).range(1..=i64::MAX as u64)
         )]
         docs_workers: u64,
-        /// Tokens of a chunk's file a docs worker reads on each side of it, as config.toml's
-        /// `docs_window`: 0 is the chunk alone.
-        #[arg(long, requires = "docs", default_value_t = AskDocs::default().docs_window)]
-        docs_window: u32,
         /// The replay set (bench/agent/replay), run in place of the other sections: each web
         /// question that names its saved search and pages (`pages`, a folder under the set)
         /// answered by `--reader` on them, nothing searched or fetched, then scored. The shipped
@@ -479,12 +475,9 @@ enum Cmd {
         /// The folder holding the documents' files.
         #[arg(long)]
         cache: PathBuf,
-        /// Parts per read, as config.toml's `docs_workers`.
+        /// Parts per read, each with its page, as config.toml's `docs_workers`.
         #[arg(long, default_value_t = larch_agent::skills::ask_docs::DOCS_WORKERS)]
         parts: usize,
-        /// Tokens around each part, as config.toml's `docs_window`.
-        #[arg(long, default_value_t = 0)]
-        window: u32,
         /// Where the report goes.
         #[arg(long)]
         json: Option<PathBuf>,
@@ -999,7 +992,6 @@ fn catalogue(
         family,
         thinking: config.thinking,
         docs_workers: config.docs_workers,
-        docs_window: config.docs_window,
         facts_grammar: config.tool_grammar,
     };
     let papers = read_papers::Papers {
@@ -1809,7 +1801,6 @@ fn run() -> Result<ExitCode> {
             thinking_budget,
             answer_max_tokens,
             docs_workers,
-            docs_window,
             replay,
             reader,
             live,
@@ -1978,7 +1969,6 @@ fn run() -> Result<ExitCode> {
             }
             if let Some(set) = &mut inputs.docs {
                 set.workers = usize::try_from(docs_workers)?;
-                set.window = docs_window;
             }
             if quick {
                 inputs = inputs.quick();
@@ -2021,14 +2011,14 @@ fn run() -> Result<ExitCode> {
                 }),
                 docs: inputs.docs.as_ref().map(|_| bench::Docs::default()),
                 docs_workers: inputs.docs.as_ref().map(|s| s.workers),
-                docs_window: inputs.docs.as_ref().map(|s| s.window),
+                docs_window: None,
                 memory: inputs.memory.as_ref().map(|_| bench::Memory::default()),
                 replay: (replay.as_ref())
                     .filter(|_| !live)
-                    .map(|set| set.section(&readers, workers, thinking)),
+                    .map(|set| set.section(&readers, workers)),
                 live: (replay.as_ref())
                     .filter(|_| live)
-                    .map(|set| set.section(&readers, workers, thinking)),
+                    .map(|set| set.section(&readers, workers)),
                 everyday: everyday.as_ref().map(|set| bench::Everyday {
                     questions: set.file.clone(),
                     live,
@@ -2487,12 +2477,10 @@ fn run() -> Result<ExitCode> {
             questions,
             cache,
             parts,
-            window,
             json,
         } => {
             use larch_agent::bench::doc_checks;
-            let reading = doc_checks::Reading { parts, window };
-            let report = doc_checks::run(&docs, &questions, &cache, reading)?;
+            let report = doc_checks::run(&docs, &questions, &cache, parts)?;
             print!("{}", doc_checks::table(&report));
             if let Some(json) = json {
                 fs::write(&json, serde_json::to_string_pretty(&report)?)
@@ -2651,7 +2639,6 @@ fn run() -> Result<ExitCode> {
                 family,
                 thinking: config.thinking,
                 docs_workers: config.docs_workers,
-                docs_window: config.docs_window,
                 facts_grammar: config.tool_grammar,
             };
             let run = skill.run(&larch, &ctx, workers, &input).with_context(|| {
@@ -2694,7 +2681,6 @@ fn run() -> Result<ExitCode> {
                     family: parse::family_for(&arch, config.tool_format.as_deref()),
                     thinking: config.thinking,
                     docs_workers: config.docs_workers,
-                    docs_window: config.docs_window,
                     facts_grammar: config.tool_grammar,
                 },
                 knows_until: larch_agent::knows_until(&arch),
@@ -2979,7 +2965,6 @@ fn web_answer(
         family: parse::family_for(&arch, config.tool_format.as_deref()),
         thinking: config.thinking,
         docs_workers: config.docs_workers,
-        docs_window: config.docs_window,
         facts_grammar: config.tool_grammar,
     };
     // It reads no folder: the audit log and the daily notes are its only files.

@@ -321,7 +321,7 @@ fn titled(title: &str, url: &str) -> String {
 
 /// `text` with a backslash before each line that starts like a card header (`[n]`), so a page's
 /// own line cannot pass for the start of another card.
-fn defused(text: &str) -> String {
+pub(crate) fn defused(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
         let n = (line.strip_prefix('[').and_then(|l| l.split_once(']'))).map_or("", |(n, _)| n);
