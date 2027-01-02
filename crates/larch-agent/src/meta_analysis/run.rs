@@ -960,7 +960,12 @@ pub fn two_readings(paper: &Paper, first: &[Row], second: &[Row]) -> (Vec<Row>, 
                 Some(j) => {
                     out.extend(readings_differ(read, &second[*j]));
                     if by_values {
-                        out.extend(names_differ(read, &second[*j]));
+                        // A dose told apart by its number is flagged once.
+                        for p in names_differ(read, &second[*j]) {
+                            if !out.contains(&p) {
+                                out.push(p);
+                            }
+                        }
                     }
                 }
                 None => out.push(Problem::OneReading),

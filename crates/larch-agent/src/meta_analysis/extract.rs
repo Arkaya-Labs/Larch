@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use super::{
     Printed,
     checks::{PCheck, PrintedArm, ReportedP, SD_RATIO, Spread, TTest, check_arms_p, sd_ratio_flag},
+    units::YieldUnit,
 };
 use crate::folio::{
     Doc,
@@ -1502,15 +1503,59 @@ pub fn readings_differ(row: &Row, other: &Row) -> Vec<Problem> {
             other: serde_json::to_string(&measure(other)).unwrap_or_default(),
         });
     }
+    // Another week ("week 12" and "week 24"), dose ("200 mg" and "400 mg") or unit names another
+    // comparison, or the same numbers read from another place (PR 118 review, finding 10).
     if let (Some(a), Some(b)) = (&row.time_point, &other.time_point)
-        && alike(a, b) < 0.5
+        && (alike(a, b) < 0.5 || numbers_differ(a, b))
     {
         out.push(Problem::ReadingsDiffer {
             field: "time_point",
             other: format!("\"{b}\""),
         });
     }
+    if let (Some(a), Some(b)) = (&row.unit, &other.unit)
+        && !same_unit(a, b)
+    {
+        out.push(Problem::ReadingsDiffer {
+            field: "unit",
+            other: format!("\"{b}\""),
+        });
+    }
+    for (field, a, b) in [
+        ("treatment", &row.treatment, &other.treatment),
+        ("control", &row.control, &other.control),
+    ] {
+        if numbers_differ(a, b) {
+            out.push(Problem::ReadingsDiffer {
+                field,
+                other: format!("\"{b}\""),
+            });
+        }
+    }
     out
+}
+
+/// Whether two units as printed name one unit: the same yield unit (`YieldUnit`: "t ha-1" and
+/// "Mg/ha"), or the same text once spaces and case are set aside and "x-1" is read as "/x"
+/// ("g plant-1" and "g/plant").
+fn same_unit(a: &str, b: &str) -> bool {
+    if let (Some(x), Some(y)) = (YieldUnit::parse(a, None), YieldUnit::parse(b, None)) {
+        return x == y;
+    }
+    let plain = |s: &str| -> String {
+        (s.split_whitespace())
+            .map(|w| {
+                let w = (w.to_lowercase())
+                    .replace(['\u{207b}', '\u{2212}'], "-")
+                    .replace('\u{b9}', "1");
+                match w.strip_suffix("-1") {
+                    Some(stem) if !stem.is_empty() => format!("/{stem}"),
+                    _ => w,
+                }
+            })
+            .collect()
+    };
+    plain(a) == plain(b)
 }
 
 /// A problem's check and the field it is on, if any: two problems with the same key are the same
@@ -2003,6 +2048,43 @@ mod tests {
         );
         // A row from before the keys were asked for reads as each arm's mean at no named time.
         assert!(readings_differ(&row(), &at("harvest", Measure::Mean)).is_empty());
+    }
+
+    /// Two readings of one comparison that name another dose, week or unit are flagged, even
+    /// when their numbers agree (PR 118 review, finding 10): "200 mg, week 12, t/ha" and "400 mg,
+    /// week 24, kg/plot" gave no flag. One unit written two ways, or one week, gives none.
+    #[test]
+    fn readings_that_name_another_dose_week_or_unit_are_flagged() {
+        let with = |dose: &str, week: &str, unit: &str| Row {
+            treatment: format!("Kelpak {dose}"),
+            time_point: Some(week.into()),
+            unit: Some(unit.into()),
+            ..row()
+        };
+        let fields = |a: &Row, b: &Row| -> Vec<&'static str> {
+            (readings_differ(a, b).iter())
+                .map(|p| match p {
+                    Problem::ReadingsDiffer { field, .. } => *field,
+                    _ => "",
+                })
+                .collect()
+        };
+        let a = with("200 mg", "week 12", "t/ha");
+        assert!(fields(&a, &with("200 mg", "at week 12", "t ha-1")).is_empty());
+        assert!(fields(&a, &with("200 mg", "week 12", "Mg ha\u{207b}\u{b9}")).is_empty());
+        let g = with("", "", "g plant-1");
+        assert!(fields(&g, &with("", "", "g / plant")).is_empty());
+        assert_eq!(fields(&g, &with("", "", "g pot-1")), ["unit"]);
+        assert_eq!(
+            fields(&a, &with("400 mg", "week 24", "kg/plot")),
+            ["time_point", "unit", "treatment"]
+        );
+        let on = |control: &str| Row {
+            control: control.into(),
+            ..a.clone()
+        };
+        assert_eq!(fields(&on("Control 0 N"), &on("Control 60 N")), ["control"]);
+        assert!(fields(&on("Control"), &on("Control 60 N")).is_empty());
     }
 
     /// Rows saved before the row named its time point and measure still read.
