@@ -902,16 +902,22 @@ impl Mmap {
     pub fn prefetch(&self, ranges: &[Range<u64>]) {
         let m = &self.0;
         let runs = page_runs(ranges, m.len, m.page);
+        // Linux reads one readahead window of a call and drops the rest, so a call asks for no more
+        // than the smallest usual window, 128 KiB.
+        #[cfg(unix)]
+        let step = ((128 << 10) / m.page).max(1);
         #[cfg(unix)]
         for (a, b) in runs {
-            // SAFETY: whole pages inside the live read-only mapping (each range lies in the file,
-            // which the map spans rounded up to pages); WILLNEED only schedules reads of them.
-            unsafe {
-                libc::madvise(
-                    m.ptr.add((a * m.page) as usize).cast(),
-                    ((b - a) * m.page) as usize,
-                    libc::MADV_WILLNEED,
-                );
+            for a in (a..b).step_by(step as usize) {
+                // SAFETY: whole pages inside the live read-only mapping (each range lies in the file,
+                // which the map spans rounded up to pages); WILLNEED only schedules reads of them.
+                unsafe {
+                    libc::madvise(
+                        m.ptr.add((a * m.page) as usize).cast(),
+                        (step.min(b - a) * m.page) as usize,
+                        libc::MADV_WILLNEED,
+                    );
+                }
             }
         }
         #[cfg(windows)]

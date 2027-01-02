@@ -796,13 +796,15 @@ fn held_at(held: &[(u64, u64, u64)], start: u64, bytes: u64) -> Option<u64> {
     (end.0 + end.1 >= start + bytes).then_some(held[i].2)
 }
 
-/// The copy time from which a step that streams `bytes` is too slow to be worth it: 1.5 GB/s, where
-/// memory gives 8 or more and a file whose pages the OS keeps dropping gave 0.3 on an RX 6700S
-/// beside 16 GB of RAM. The 50 ms keep small models' steps, all overhead, out of it.
-// ponytail: one rate and no way back before the next load; a rate per prompt length, retried when
-// memory frees up, if a machine at the edge of its memory loses prompt speed to this.
-fn slow_copy_ns(bytes: u64) -> u64 {
-    (bytes as f64 / 1.5) as u64 + 50_000_000
+/// The prompt rows from which a step whose copies took `ns` for `bytes` beats the CPU, which takes
+/// 1.1 ms a row for each GB of experts (Qwen 4 35B-A3B at 3 bits on a Ryzen 9 6900HS: 11 ms for 10 GB).
+/// From memory that is some 150 to 200 rows; from an SSD, whose reads come back at each step where
+/// memory does not hold the experts, more than most prompts have. The 50 ms are a step's overhead.
+// ponytail: one CPU's rate, and a pool whose last two copies were that slow streams only longer
+// steps until the next load; time the CPU's own steps if another machine's crossover is far off.
+fn rows_worth(ns: u64, bytes: u64) -> u32 {
+    let cpu_row_ns = bytes as f64 * 1.1e-3;
+    (ns.saturating_sub(50_000_000) as f64 / cpu_row_ns).ceil() as u32
 }
 
 /// A slot on its way to the copy thread, to be filled with one expert tensor: from the file map's
@@ -846,12 +848,12 @@ struct StreamPool {
     queued: usize,
     /// A failed step may have left readers of a slot queued on the compute stream.
     dirty: bool,
-    /// A copy ran out of memory, or two steps in a row took [`Self::slow_ns`] to copy: the steps
-    /// take the CPU path from then on.
+    /// A copy ran out of memory: the steps take the CPU path from then on.
     disabled: bool,
-    /// The copy time at which a step counts as slow ([`slow_copy_ns`]), and whether the last one was.
-    slow_ns: u64,
-    slow: bool,
+    /// The bytes a step copies, and the prompt rows from which the last two steps' copies were worth
+    /// it ([`rows_worth`]), 0 where the host source holds the experts. A step streams from the smaller.
+    bytes: u64,
+    worth: [u32; 2],
     /// Tests: after this many `take`s, the next copy fails with this error.
     #[cfg(test)]
     fail: Option<(u32, KError)>,
@@ -882,7 +884,7 @@ impl StreamPool {
         } = plan;
         let (src, held) = src.map_or((None, Vec::new()), |(c, at)| (Some(c), at));
         let slots = idle.len();
-        let slow_ns = slow_copy_ns(layers.iter().flatten().map(|p| p.1).sum());
+        let bytes = layers.iter().flatten().map(|p| p.1).sum();
         let copy = Stream::new(s.device())?;
         let (tx, jobs) = channel::<CopyJob>();
         let (done, rx) = channel();
@@ -896,7 +898,12 @@ impl StreamPool {
                     let copied = match (&src, j.held) {
                         (Some(src), Some(at)) => copy.upload_from(&j.slot, 0, src, at..at + bytes),
                         _ => match &map {
-                            Some(map) => copy.upload_map(&j.slot, 0, map, file..file + bytes),
+                            // A map the CPU's experts read at random gets no readahead from Linux,
+                            // and the copy would then read the disk a page at a time.
+                            Some(map) => {
+                                map.prefetch(std::slice::from_ref(&(file..file + bytes)));
+                                copy.upload_map(&j.slot, 0, map, file..file + bytes)
+                            }
                             None => Err(KError::Unsupported),
                         },
                     }
@@ -922,8 +929,8 @@ impl StreamPool {
             queued: 0,
             dirty: false,
             disabled: false,
-            slow_ns,
-            slow: false,
+            bytes,
+            worth: [0; 2],
             #[cfg(test)]
             fail: None,
             steps: 0,
@@ -974,6 +981,11 @@ impl StreamPool {
         (self.rows, self.copy_ns, self.wait_ns) = (rows, 0, 0);
         self.steps += 1;
         (0..(self.layers.len() * 3).min(self.slots)).try_for_each(|i| self.send(i))
+    }
+
+    /// Whether a step of `rows` prompt rows is worth streaming, as far as the last copies tell.
+    fn takes(&self, rows: u32) -> bool {
+        !self.disabled && rows >= self.worth[0].min(self.worth[1])
     }
 
     /// The next tensor's slot once its copy is done; `None` when the pool is off: a copy out
@@ -1043,15 +1055,9 @@ impl StreamPool {
                 self.wait_ns as f64 / 1e6
             );
         }
-        // Two in a row, as a load's first step may find the file not read yet.
-        let slow = self.copy_ns >= self.slow_ns;
-        if slow && self.slow {
-            self.disabled = true;
-            eprintln!(
-                "larch: prompts no longer stream the CPU's experts to the GPU: the last two copies read them from the disk"
-            );
+        if self.held.is_empty() {
+            self.worth = [self.worth[1], rows_worth(self.copy_ns, self.bytes)];
         }
-        self.slow = slow;
         Ok(())
     }
 }
@@ -6060,7 +6066,9 @@ impl Transformer {
         let adapters = self.adapters.iter().any(Option::is_some);
         self.streaming = streams_step(
             self.stream_rows,
-            self.stream.as_ref().is_some_and(|p| !p.borrow().disabled),
+            self.stream
+                .as_ref()
+                .is_some_and(|p| p.borrow().takes(b.prefill_rows)),
             b.prefill_rows,
             b.check,
             s.capturing(),
@@ -7703,6 +7711,14 @@ mod tests {
         assert_eq!(held_at(&held, 350, 20), None, "past the last");
     }
 
+    /// 10 GB from memory, from an SSD read ahead, and from one read a page at a time.
+    #[test]
+    fn slow_copies_need_longer_prompts() {
+        let rows = |ms: u64| rows_worth(ms * 1_000_000, 10_000_000_000);
+        assert_eq!([rows(40), rows(1_700), rows(4_450)], [0, 150, 400]);
+        assert!(rows(65_000) > 5_000);
+    }
+
     /// Five layers through one and two tensor slots, twice; failure leaves the pool usable. With
     /// a host source, a tensor with a place there comes from it, the others from the map.
     #[test]
@@ -7788,17 +7804,15 @@ mod tests {
             check(0, &slot);
             pool.finish(0, slot, Ok(())).unwrap();
             assert_eq!(pool.steps, 4);
-            // Two slow steps in a row turn the pool off; one between fast ones does not.
-            for (slow, off) in [(true, false), (false, false), (true, false), (true, true)] {
-                pool.slow_ns = if slow { 0 } else { u64::MAX };
-                pool.begin(&s, 1).unwrap();
-                for l in 0..layers.len() * 3 {
-                    let slot = pool.take().unwrap().unwrap();
-                    pool.finish(l, slot, Ok(())).unwrap();
-                }
-                assert_eq!(pool.disabled, off, "{slots} slots");
+            // Tiny copies are all overhead, so they never raise the rows a step needs; one slow step
+            // (a file not read yet) does not either, two in a row do.
+            assert_eq!(pool.worth, [0; 2]);
+            for (worth, takes) in [([0, 400], true), ([400, 300], false), ([300, 0], true)] {
+                pool.worth = worth;
+                assert_eq!((pool.takes(299), pool.takes(300)), (takes, true));
             }
-            assert!(pool.take().unwrap().is_none());
+            pool.disabled = true;
+            assert!(!pool.takes(512));
         }
     }
 
