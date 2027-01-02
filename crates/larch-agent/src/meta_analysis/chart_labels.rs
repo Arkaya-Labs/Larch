@@ -63,6 +63,11 @@ pub struct Charts {
 /// arm took up to 334 s a chart within 12,000 (1 Jan 2027).
 pub const MAX_TOKENS: u32 = 12_000;
 
+/// The most marks a picture may have for the model to name them one by one. A picture with more
+/// is not a bar chart the reader read well (pd05's page 15 map gave 643 marks, cloud, 2 Jan 2027),
+/// and its answer would not fit `MAX_TOKENS`; the smoke test's charts had at most 40.
+pub const MAX_MARKS: usize = 80;
+
 /// One vision turn: a prompt and its PNG pictures in, the reply's text (thinking left out) out.
 pub type See<'a> = dyn FnMut(&str, &[Vec<u8>]) -> Result<String, String> + 'a;
 
@@ -114,6 +119,14 @@ pub fn label(paper: &mut Paper, see: &mut See, stop: &AtomicBool) -> Vec<String>
     for pic in &charts.pictures {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             break;
+        }
+        if pic.marks.len() > MAX_MARKS {
+            notes.push(format!(
+                "chart {} keeps the reader's names: {} marks, more than {MAX_MARKS}",
+                pic.picture,
+                pic.marks.len()
+            ));
+            continue;
         }
         let answer = (std::fs::read(&pic.chart).and_then(|a| Ok((a, std::fs::read(&pic.marked)?))))
             .map_err(|e| format!("its pictures: {e}"))
