@@ -24,9 +24,9 @@ On Linux the installer picks the AMD build by itself for the RX 6800 and 6900 (`
 `gfx1101`, `gfx1102`) and the RX 9000 series (`gfx1200`, `gfx1201`), and brings the ROCm libraries it needs. For any other
 AMD card, and for every AMD card on Windows, it installs the CPU build; [build from source](build.md) to use the GPU.
 
-The AMD build runs Llama, Mistral, Qwen 2.5 and Qwen 3 models. It refuses Qwen 3.5, Qwen 3.6, Qwen 4 and Inkling 2, and files that hold Q3_K,
-Q2_K, IQ or NVFP4 tensors. The installer's catalog doesn't know this yet: of its models, only Qwen3 1.7B runs on an
-AMD GPU.
+The AMD build runs Llama, Mistral, Qwen 2.5 and Qwen 3 models. It refuses Qwen 3.5, Qwen 3.6, Qwen 4 and Inkling 2, and files
+that hold NVFP4 tensors. Like the NVIDIA build, it takes Q2_K for a mixture-of-experts model's experts only. The installer's
+catalog doesn't know this yet: of its models, only Qwen3 1.7B runs on an AMD GPU.
 
 ## Measured speeds
 

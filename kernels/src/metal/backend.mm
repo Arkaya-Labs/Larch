@@ -5128,7 +5128,9 @@ static const vv_ops table = {
     // (moe_planes; UNSUPPORTED without LARCH_METAL_EXPERT_PLANES's), mmvq, quant_gemm, dequant and its gemm and the
     // fused entries' projections on the dense ones (LARCH_METAL_DENSE_PLANES), and the others refuse them
     // (native_weights).
-    .no_weights = 1u << LARCH_Q2_K | 1u << LARCH_IQ4_NL | 1u << LARCH_IQ4_XS | 1u << LARCH_IQ3_S,
+    .no_weights = 1u << LARCH_Q2_K | 1u << LARCH_IQ4_NL | 1u << LARCH_IQ4_XS | 1u << LARCH_IQ3_S |
+                   1u << LARCH_IQ3_XXS | 1u << LARCH_IQ2_S | 1u << LARCH_IQ2_XXS | 1u << LARCH_IQ2_XS |
+                   1u << LARCH_IQ1_S | 1u << LARCH_IQ1_M,
     .expert_weights = VV_PLANES,
     .buffer_alloc_link = buffer_alloc_link,
     .mmvq_verify = mmvq_verify,

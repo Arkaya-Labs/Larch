@@ -54,6 +54,29 @@ float dot_q5_k(const uint8_t* w, const float* x, int64_t k);
 float dot_q6_k(const uint8_t* w, const float* x, int64_t k);
 float dot_q8_0(const uint8_t* w, const float* x, int64_t k);
 
+#if defined(LARCH_FAST_IQ)
+// GGML's i-quants, in an ISA file that defines LARCH_FAST_IQ before it includes this one.
+// ponytail: AVX2 only. ARM64 runs the reference's, one thread and one weight at a time, until its file has them.
+float dot_iq4_nl(const uint8_t* w, const float* x, int64_t k);
+float dot_iq4_xs(const uint8_t* w, const float* x, int64_t k);
+float dot_iq3_s(const uint8_t* w, const float* x, int64_t k);
+float dot_iq3_xxs(const uint8_t* w, const float* x, int64_t k);
+float dot_iq2_s(const uint8_t* w, const float* x, int64_t k);
+float dot_iq2_xxs(const uint8_t* w, const float* x, int64_t k);
+float dot_iq2_xs(const uint8_t* w, const float* x, int64_t k);
+float dot_iq1_s(const uint8_t* w, const float* x, int64_t k);
+float dot_iq1_m(const uint8_t* w, const float* x, int64_t k);
+void decode_iq4_nl(const uint8_t* w, int64_t k, float* y);
+void decode_iq4_xs(const uint8_t* w, int64_t k, float* y);
+void decode_iq3_s(const uint8_t* w, int64_t k, float* y);
+void decode_iq3_xxs(const uint8_t* w, int64_t k, float* y);
+void decode_iq2_s(const uint8_t* w, int64_t k, float* y);
+void decode_iq2_xxs(const uint8_t* w, int64_t k, float* y);
+void decode_iq2_xs(const uint8_t* w, int64_t k, float* y);
+void decode_iq1_s(const uint8_t* w, int64_t k, float* y);
+void decode_iq1_m(const uint8_t* w, int64_t k, float* y);
+#endif
+
 using dot_fn = float (*)(const uint8_t*, const float*, int64_t);
 
 // The ISA file's row decoders, as the reference's to_f32 rounds: d sc q - dmin m as a product then a difference,
@@ -73,6 +96,17 @@ decode_fn decode_for(int dtype) {
     case LARCH_Q5_K: return decode_q5_k;
     case LARCH_Q6_K: return decode_q6_k;
     case LARCH_Q8_0: return decode_q8_0;
+#if defined(LARCH_FAST_IQ)
+    case LARCH_IQ4_NL: return decode_iq4_nl;
+    case LARCH_IQ4_XS: return decode_iq4_xs;
+    case LARCH_IQ3_S: return decode_iq3_s;
+    case LARCH_IQ3_XXS: return decode_iq3_xxs;
+    case LARCH_IQ2_S: return decode_iq2_s;
+    case LARCH_IQ2_XXS: return decode_iq2_xxs;
+    case LARCH_IQ2_XS: return decode_iq2_xs;
+    case LARCH_IQ1_S: return decode_iq1_s;
+    case LARCH_IQ1_M: return decode_iq1_m;
+#endif
     default: return nullptr;
   }
 }
@@ -85,6 +119,17 @@ dot_fn dot_for(int dtype) {
     case LARCH_Q5_K: return dot_q5_k;
     case LARCH_Q6_K: return dot_q6_k;
     case LARCH_Q8_0: return dot_q8_0;
+#if defined(LARCH_FAST_IQ)
+    case LARCH_IQ4_NL: return dot_iq4_nl;
+    case LARCH_IQ4_XS: return dot_iq4_xs;
+    case LARCH_IQ3_S: return dot_iq3_s;
+    case LARCH_IQ3_XXS: return dot_iq3_xxs;
+    case LARCH_IQ2_S: return dot_iq2_s;
+    case LARCH_IQ2_XXS: return dot_iq2_xxs;
+    case LARCH_IQ2_XS: return dot_iq2_xs;
+    case LARCH_IQ1_S: return dot_iq1_s;
+    case LARCH_IQ1_M: return dot_iq1_m;
+#endif
     default: return nullptr;
   }
 }

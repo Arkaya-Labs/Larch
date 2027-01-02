@@ -1523,7 +1523,17 @@ impl<'a> Experts<'a> {
         // cold experts in the hot ones' dtype alone: any other call is invalid, not UNSUPPORTED.
         let policy = !matches!(
             self.hot.dtype(),
-            DType::Q2K | DType::Nvfp4 | DType::IQ4NL | DType::IQ4XS | DType::IQ3S
+            DType::Q2K
+                | DType::Nvfp4
+                | DType::IQ4NL
+                | DType::IQ4XS
+                | DType::IQ3S
+                | DType::IQ3XXS
+                | DType::IQ2S
+                | DType::IQ2XXS
+                | DType::IQ2XS
+                | DType::IQ1S
+                | DType::IQ1M
         ) && cold.is_none_or(|(c, _)| c.dtype() == self.hot.dtype());
         if self.i8 && policy && x.shape()[0] >= FUSED_ID_ROWS {
             match ops::mmvq_id_i8(s, &self.hot, cold, x, ids, weights, out) {
@@ -3421,6 +3431,12 @@ impl Transformer {
             DType::IQ4NL,
             DType::IQ4XS,
             DType::IQ3S,
+            DType::IQ3XXS,
+            DType::IQ2S,
+            DType::IQ2XXS,
+            DType::IQ2XS,
+            DType::IQ1S,
+            DType::IQ1M,
         ] {
             let of = |w: &W| w.dtype == dt && !w.side;
             let dense = of(&self.output)

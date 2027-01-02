@@ -152,6 +152,12 @@ static void quant_known_answers() {
       {LARCH_IQ4_NL, 18, {0}, 0x8b4acaac6583c85fu, 0x519a70e66e7b151cu, 0.145771027f, -3.26269531f},
       {LARCH_IQ4_XS, 136, {0}, 0xe28006de61589d5du, 0xab7533bedff64c98u, 0.102242231f, 6.70829773f},
       {LARCH_IQ3_S, 110, {0}, 0x921d9f2bb39f6dc7u, 0xb5644801074e0660u, 3.36676025f, 0.27797699f},
+      {LARCH_IQ3_XXS, 98, {0}, 0x923f1787eb7841d6u, 0x8de24b162ad29097u, 0.0252327919f, -7.73144531f},
+      {LARCH_IQ2_S, 82, {0}, 0xf60a0c11413c68a3u, 0xccb538f217cd7324u, 5.26025391f, -0.00188797712f},
+      {LARCH_IQ2_XXS, 66, {0}, 0xf49ca3f68fb4c716u, 0xf4f01dcc46ef32e6u, -0.581860542f, 0.0024093315f},
+      {LARCH_IQ2_XS, 74, {0}, 0x95c817ba1b59b6d5u, 0x79844358a32455a3u, 0.00211572647f, 0.615119934f},
+      {LARCH_IQ1_S, 50, {0}, 0xf3e5b0837193a8afu, 0xb2f5dff4fd6f7b3du, -1.73419189f, -0.000305101275f},
+      {LARCH_IQ1_M, 56, {}, 0x0013615f29e94302u, 0x7c4b92d12f79aeaeu, 1.6506958f, 0.00159372389f},
   };
   for (const answer& a : answers) {
     std::vector<uint8_t> raw(size_t(2 * 512 / block_of(a.t) * a.bytes));
@@ -160,6 +166,7 @@ static void quant_known_answers() {
     for (size_t blk = 0; blk < raw.size(); blk += size_t(a.bytes)) {
       for (const int o : a.scales) raw[blk + size_t(o) + 1] &= 0x3b;
       for (size_t o = 0; a.t == LARCH_NVFP4 && o < 4; ++o) raw[blk + o] &= 0x3f;  // E4M3 scales below 1
+      if (a.t == LARCH_IQ1_M) raw[blk + 53] &= 0xbf, raw[blk + 55] &= 0x3f;  // d's nibbles, atop the scale words
     }
     const larch_tensor w = tensor(a.t, {2, 512}, raw.data(), raw.size()), ids = i32({2}, {0, 1});
     const larch_tensor y = out(LARCH_F32, {2, 512}), h = out(LARCH_F16, {2, 512});
@@ -194,6 +201,66 @@ static void quant_known_answers() {
   const larch_tensor x17 = f16({17, 512}, random_h(17 * 512)), o17 = out(LARCH_F32, {17, 2});
   BAD(larch_mmvq(st, &w, &x17, nullptr, &o17));
   CHECK(std::strstr(larch_last_error(dev), "16 rows") != nullptr);
+}
+
+// The tables quant_known_answers's random blocks only sample, whole, against gguf-py (quant_answers.py's last
+// lines): each grid point of IQ3_S (512), IQ3_XXS (256), IQ2_S (1024), IQ2_XXS (256), IQ2_XS (512) and
+// IQ1_S (2048) once.
+static void quant_tables() {
+  std::vector<uint8_t> iq3(8 * 110);
+  for (size_t b = 0; b < 8; ++b) {
+    uint8_t* blk = &iq3[110 * b];
+    blk[1] = 0x3c;  // d = 1
+    for (size_t i = 0; i < 64; ++i) blk[2 + i] = uint8_t(64 * b + i);
+    if (b >= 4) std::fill(blk + 66, blk + 74, uint8_t(0xff));
+  }
+  std::vector<uint8_t> xxs3(4 * 98), iq2(32 * 82), xxs2(8 * 66);
+  for (size_t b = 0; b < 4; ++b) {
+    uint8_t* blk = &xxs3[98 * b];
+    blk[1] = 0x3c;
+    for (size_t i = 0; i < 64; ++i) blk[2 + i] = uint8_t(64 * b + i);
+    for (size_t i = 0; i < 32; ++i) blk[66 + i] = uint8_t((32 * b + i) * 37);
+  }
+  for (size_t b = 0; b < 32; ++b) {
+    uint8_t* blk = &iq2[82 * b];
+    blk[1] = 0x3c;
+    for (size_t i = 0; i < 32; ++i) blk[2 + i] = uint8_t(32 * b + i), blk[34 + i] = uint8_t((32 * b + i) * 37);
+    for (size_t i = 0; i < 8; ++i) blk[66 + i] = uint8_t(b / 8 * 0x55), blk[74 + i] = uint8_t(8 * b + i);
+  }
+  for (size_t b = 0; b < 8; ++b) {
+    uint8_t* blk = &xxs2[66 * b];
+    blk[1] = 0x3c;
+    for (size_t i = 0; i < 32; ++i) {
+      const size_t v = 32 * b + i;  // four grid indices, then a sign and scale word, eight times
+      blk[2 + i / 4 * 8 + i % 4] = uint8_t(v), blk[6 + i / 4 * 8 + i % 4] = uint8_t(v * 37);
+    }
+  }
+  std::vector<uint8_t> xs2(16 * 74), s1(64 * 50);
+  const auto put16 = [](uint8_t* p, size_t v) { p[0] = uint8_t(v), p[1] = uint8_t(v >> 8); };
+  for (size_t b = 0; b < 16; ++b) {
+    uint8_t* blk = &xs2[74 * b];
+    blk[1] = 0x3c;
+    for (size_t i = 0; i < 32; ++i) put16(blk + 2 + 2 * i, (32 * b + i) | ((32 * b + i) * 37 & 127) << 9);
+    for (size_t i = 0; i < 8; ++i) blk[66 + i] = uint8_t((8 * b + i) * 37);
+  }
+  for (size_t b = 0; b < 64; ++b) {
+    uint8_t* blk = &s1[50 * b];
+    blk[1] = 0x3c;
+    for (size_t i = 0; i < 32; ++i) blk[2 + i] = uint8_t(32 * b + i);
+    for (size_t i = 0; i < 8; ++i) put16(blk + 34 + 2 * i, b / 8 * 0x249 | ((8 * b + i) & 15) << 12);
+  }
+  const auto table = [](larch_dtype t, int64_t n, const std::vector<uint8_t>& raw) {
+    const larch_tensor w = tensor(t, {1, n}, raw.data(), raw.size()), id = i32({1}, {0}), y = out(LARCH_F32, {1, n});
+    OK(larch_embed(st, &w, &id, &y));
+    const std::vector<float> v = read<float>(y, size_t(n));
+    return fnv(v.data(), 4 * v.size());
+  };
+  CHECK(table(LARCH_IQ3_S, 8 * 256, iq3) == 0x0ae8de7c1f3091e5u);
+  CHECK(table(LARCH_IQ3_XXS, 4 * 256, xxs3) == 0x54268d9aa0be3d42u);
+  CHECK(table(LARCH_IQ2_S, 32 * 256, iq2) == 0xc3d3d6e5ab5d7e49u);
+  CHECK(table(LARCH_IQ2_XXS, 8 * 256, xxs2) == 0xe8e88988d19c4339u);
+  CHECK(table(LARCH_IQ2_XS, 16 * 256, xs2) == 0x4698ddf86d50fa3du);
+  CHECK(table(LARCH_IQ1_S, 64 * 256, s1) == 0xe7806852e99c8be9u);
 }
 
 // By hand: a = [[1, 2], [3, 4]], b_t = [[1, 0], [1, -1], [0.5, 2]], bias = [0.25, 0, -1] and alpha = 2

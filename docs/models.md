@@ -27,14 +27,16 @@ DeepSeek and gpt-oss are not supported yet. If you'd like one added,
 Larch loads tensors in F32, F16, Q8_0, Q6_K, Q5_K, Q5_0, Q4_K, Q4_0, Q3_K and Q2_K, so files sold as
 Q4_K_M, Q5_K_M, Q6_K, Q8_0, Q3_K_M and similar load. Q4_K_M is the format most testing happens on.
 
-IQ4_NL, IQ4_XS and IQ3_S load on NVIDIA GPUs and the CPU backend, so files such as Unsloth's UD-IQ4_XS
-and UD-IQ4_NL run there. Apple and AMD GPUs refuse them for now. AMD GPUs also refuse Q3_K and Q2_K.
+IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M and IQ1_S load on NVIDIA and AMD GPUs and
+the CPU backend, so files such as Unsloth's UD-IQ4_XS and UD-IQ4_NL run there. Apple GPUs refuse them for now.
+Larch takes Q2_K for the experts of a mixture-of-experts model only, and llama.cpp's quantizer stores the token
+embedding of most IQ1 and IQ2 files (and some other tensors) in Q2_K, so many of those files are still refused.
 
 NVFP4 loads on a Mac and the CPU, which is how Inkling 2 Mini's files store their experts. Inkling's
 files also hold a few small BF16 tensors, which load.
 
-Otherwise BF16, Q4_1, Q5_1, the other IQ formats (IQ3_XXS, IQ2 and IQ1) and MXFP4 are not supported. A
-file that uses one of them is refused when it loads, with a message naming the type.
+Otherwise BF16, Q4_1, Q5_1 and MXFP4 are not supported. A file that uses one of them is
+refused when it loads, with a message naming the type.
 
 ## Where to get models
 

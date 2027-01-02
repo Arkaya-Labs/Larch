@@ -120,7 +120,7 @@ pub struct Gguf {
 }
 
 /// GGML type id ↔ larch dtype, for the types the ops take (architecture 6.1).
-const GGML_TYPES: [(u32, DType); 14] = [
+const GGML_TYPES: [(u32, DType); 20] = [
     (0, DType::F32),
     (1, DType::F16),
     (2, DType::Q4_0),
@@ -131,9 +131,15 @@ const GGML_TYPES: [(u32, DType); 14] = [
     (12, DType::Q4K),
     (13, DType::Q5K),
     (14, DType::Q6K),
+    (16, DType::IQ2XXS),
+    (17, DType::IQ2XS),
+    (18, DType::IQ3XXS),
+    (19, DType::IQ1S),
     (20, DType::IQ4NL),
     (21, DType::IQ3S),
+    (22, DType::IQ2S),
     (23, DType::IQ4XS),
+    (29, DType::IQ1M),
     (40, DType::Nvfp4),
 ];
 

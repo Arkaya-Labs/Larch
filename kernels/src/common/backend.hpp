@@ -105,7 +105,8 @@ struct vv_ops {
   uint32_t kv_dtypes = 1u << LARCH_F16;
   // The weight dtypes this backend has no kernels for, refused the same way before its quant ops run.
   uint32_t no_weights = 1u << LARCH_Q3_K | 1u << LARCH_Q2_K | 1u << LARCH_NVFP4 | VV_PLANES | 1u << LARCH_IQ4_NL |
-                        1u << LARCH_IQ4_XS | 1u << LARCH_IQ3_S;
+                        1u << LARCH_IQ4_XS | 1u << LARCH_IQ3_S | 1u << LARCH_IQ3_XXS | 1u << LARCH_IQ2_S |
+                        1u << LARCH_IQ2_XXS | 1u << LARCH_IQ2_XS | 1u << LARCH_IQ1_S | 1u << LARCH_IQ1_M;
   // Of no_weights, the dtypes the routed-expert entries still take (mmvq_id, fused_moe_gate_up, fused_moe_down's
   // down_w): Metal's planes (LARCH_METAL_EXPERT_PLANES), which every other op refuses before it runs.
   uint32_t expert_weights = 0;

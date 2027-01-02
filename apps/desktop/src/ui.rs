@@ -4127,15 +4127,15 @@ const QUANTS: [&str; 10] = [
 ];
 
 /// A file quant, as its name spells it, made of tensor types the engine loads (gguf.rs's
-/// GGML_TYPES): Q2_K, Q4_1, Q5_1, BF16 and the TQ and MXFP4 quants are not, nor the IQ quants but
-/// IQ4_XS and IQ4_NL files off a Mac (CUDA and the CPU have their kernels, Metal none; an IQ3_S file
-/// mixes in IQ3_XXS). Judged by name so the Hub filter and the picker answer before a header
+/// GGML_TYPES): Q2_K, Q4_1, Q5_1, BF16 and the TQ and MXFP4 quants are not, nor the IQ1 and
+/// IQ2 files (some mix in Q2_K, which only routed experts may be), nor on a Mac any IQ file (Metal has no kernels
+/// for them). Judged by name so the Hub filter and the picker answer before a header
 /// arrives; the header then has the last word.
 pub fn loads(quant: &str) -> bool {
     let iq: &[&str] = if cfg!(target_os = "macos") {
         &[]
     } else {
-        &["IQ4_XS", "IQ4_NL"]
+        &["IQ4_XS", "IQ4_NL", "IQ3_S", "IQ3_M", "IQ3_XXS"]
     };
     [
         "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_0", "Q4_0", "Q5_0", "F16", "F32",
@@ -9457,11 +9457,13 @@ mod tests {
         let have = Some((3.5 * logic::GIB) as u64);
         assert_eq!(pick_file(&x, have).unwrap().quant, "Q4_K_XL");
         assert!(
-            !["Q2_K", "IQ3_S", "IQ3_XXS", "BF16", "Q4_1", "MXFP4"]
+            !["Q2_K", "IQ2_M", "IQ1_S", "BF16", "Q4_1", "MXFP4"]
                 .iter()
                 .any(|q| loads(q))
         );
-        assert_eq!(loads("IQ4_XS"), !cfg!(target_os = "macos"));
+        for q in ["IQ4_XS", "IQ3_S", "IQ3_XXS"] {
+            assert_eq!(loads(q), !cfg!(target_os = "macos"));
+        }
         assert_eq!(
             pick_file(&f, Some((9.5 * logic::GIB) as u64))
                 .unwrap()
