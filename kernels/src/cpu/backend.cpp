@@ -151,8 +151,16 @@ static larch_status buffer_alloc_host(larch_device* d, uint64_t bytes, larch_buf
   return st;
 }
 
-static larch_status buffer_wrap_host(larch_device*, void*, uint64_t, larch_buffer**) {
-  return vv_fail(LARCH_ERR_UNSUPPORTED, "buffer_wrap_host: Metal only");
+// The caller's memory read in place, not owned: a GPU's host experts in the model file's map. The reference keeps its
+// own copies.
+static larch_status buffer_wrap_host(larch_device* d, void* host, uint64_t bytes, larch_buffer** out) {
+  if (d->ops == vv_cpu_ops()) return vv_fail(LARCH_ERR_UNSUPPORTED, "buffer_wrap_host: not on the CPU reference");
+  if (!host || !bytes) return vv_fail(LARCH_ERR_INVALID_ARG, "buffer_wrap_host: empty range");
+  auto* b = new buffer{{d->ops, bytes, nullptr}, nullptr};
+  b->host = static_cast<uint8_t*>(host);
+  b->readonly = true;
+  *out = b;
+  return LARCH_OK;
 }
 
 static void buffer_free(larch_buffer* b) { delete static_cast<buffer*>(b); }
@@ -165,6 +173,7 @@ static bool in_range(const larch_buffer* b, uint64_t off, const void* host, uint
 
 static larch_status upload(larch_stream*, larch_buffer* b, uint64_t off, const void* src, uint64_t bytes) {
   if (!in_range(b, off, src, bytes)) return vv_fail(LARCH_ERR_INVALID_ARG, "upload: bad buffer, source or range");
+  if (static_cast<const buffer*>(b)->readonly) return vv_fail(LARCH_ERR_INVALID_ARG, "upload: a read-only wrap");
   if (bytes) std::memcpy(b->host + off, src, size_t(bytes));
   return LARCH_OK;
 }
@@ -180,6 +189,7 @@ static larch_status download(larch_stream*, const larch_buffer* b, uint64_t off,
 static larch_status buffer_copy(larch_stream*, const larch_buffer* src, uint64_t src_off, larch_buffer* dst,
                                 uint64_t dst_off, uint64_t bytes) {
   if (!ours(src) || !ours(dst)) return vv_fail(LARCH_ERR_INVALID_ARG, "buffer_copy: not CPU buffers");
+  if (static_cast<const buffer*>(dst)->readonly) return vv_fail(LARCH_ERR_INVALID_ARG, "buffer_copy: a read-only wrap");
   if (bytes) std::memcpy(dst->host + dst_off, src->host + src_off, size_t(bytes));
   return LARCH_OK;
 }

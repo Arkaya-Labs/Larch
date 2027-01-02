@@ -93,11 +93,41 @@ void run(int32_t ordinal) {
   larch_device_close(dev);
 }
 
+// The CPU device reads a wrap of the caller's memory and refuses to write it; the reference wraps none.
+void wraps() {
+  const auto p = pattern(4096, 4);
+  for (const int32_t ordinal : {-1, -2}) {
+    larch_device* dev = nullptr;
+    larch_stream* s = nullptr;
+    OK(larch_device_open(ordinal, &dev));
+    OK(larch_stream_create(dev, &s));
+    larch_buffer *w = nullptr, *b = nullptr;
+    auto host = p;
+    const larch_status st = larch_buffer_wrap_host(dev, host.data(), host.size(), &w);
+    CHECK(st == (ordinal == -1 ? LARCH_ERR_UNSUPPORTED : LARCH_OK));
+    if (st == LARCH_OK) {
+      OK(larch_buffer_alloc(dev, p.size(), &b));
+      OK(larch_buffer_copy(s, w, 0, b, 0, p.size()));
+      CHECK(read(s, b, 0, p.size()) == p);
+      const uint8_t x = uint8_t(p[0] + 1);
+      OK(larch_upload(s, b, 0, &x, 1));
+      CHECK(larch_upload(s, w, 0, &x, 1) == LARCH_ERR_INVALID_ARG);
+      CHECK(larch_buffer_copy(s, b, 0, w, 0, 1) == LARCH_ERR_INVALID_ARG);
+      CHECK(host == p);
+      larch_buffer_free(w);
+      larch_buffer_free(b);
+    }
+    larch_stream_destroy(s);
+    larch_device_close(dev);
+  }
+}
+
 }  // namespace
 
 int main() {
   run(-1);
   run(-2);
+  wraps();
   int32_t gpus = 0;
   OK(larch_device_count(&gpus));
   if (gpus > 0) run(0);

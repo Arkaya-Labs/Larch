@@ -550,7 +550,7 @@ pub struct Placement {
 }
 
 /// [`Placement::stream_rows`] when `LARCH_PREFILL_STREAM_ROWS` does not set it: streaming beats the
-/// CPU prefill step from about 64 rows.
+/// CPU prefill step from about 64 rows. HIP takes the same figure.
 // ponytail: measured on one RTX 5070 Ti over PCIe at 12 host layers (streamed vs CPU prefill step: 32
 // rows 0.98x, 64 rows 1.53x, 512 rows 2.62x); re-derive on another card or when a sweep moves the crossover.
 pub const PREFILL_STREAM_ROWS: u32 = 64;
@@ -796,6 +796,18 @@ fn held_at(held: &[(u64, u64, u64)], start: u64, bytes: u64) -> Option<u64> {
     (end.0 + end.1 >= start + bytes).then_some(held[i].2)
 }
 
+/// The prompt rows from which a step whose copies took `ns` for `bytes` beats the CPU: a row saves
+/// 0.44 ms for each GB of experts (Qwen 4 35B-A3B at 3 bits, 10.2 GB of them: a prompt row takes some
+/// 10 ms with them on a Ryzen 9 6900HS and 5.5 ms with them on a 6700S). From memory that is some 200
+/// rows; from an SSD, whose reads come back at each step where memory does not hold the experts, more
+/// than most prompts have. The 50 ms are a step's overhead.
+// ponytail: one machine's rate, and a pool whose last two copies were that slow streams only longer
+// steps until the next load; time the CPU's own steps if another machine's crossover is far off.
+fn rows_worth(ns: u64, bytes: u64) -> u32 {
+    let row_ns = bytes as f64 * 0.44e-3;
+    (ns.saturating_sub(50_000_000) as f64 / row_ns).ceil() as u32
+}
+
 /// A slot on its way to the copy thread, to be filled with one expert tensor: from the file map's
 /// bytes `piece`, or from the host experts' weights at `held` where they hold it.
 struct CopyJob {
@@ -804,7 +816,7 @@ struct CopyJob {
     held: Option<u64>,
 }
 
-/// A slot back from the copy thread; `ns` is the copy's wall time when profiling, else 0.
+/// A slot back from the copy thread; `ns` is the copy's wall time.
 struct Copied {
     slot: Buffer,
     ns: u64,
@@ -839,6 +851,11 @@ struct StreamPool {
     dirty: bool,
     /// A copy ran out of memory: the steps take the CPU path from then on.
     disabled: bool,
+    /// The bytes a step copies, and the prompt rows from which the last two steps' copies were worth
+    /// it ([`rows_worth`]; before them, copies from memory at 10 GB/s), 0 where the host source holds
+    /// the experts. A step streams from the smaller.
+    bytes: u64,
+    worth: [u32; 2],
     /// Tests: after this many `take`s, the next copy fails with this error.
     #[cfg(test)]
     fail: Option<(u32, KError)>,
@@ -869,6 +886,12 @@ impl StreamPool {
         } = plan;
         let (src, held) = src.map_or((None, Vec::new()), |(c, at)| (Some(c), at));
         let slots = idle.len();
+        let bytes = layers.iter().flatten().map(|p| p.1).sum();
+        let first = if held.is_empty() {
+            rows_worth(bytes / 10, bytes)
+        } else {
+            0
+        };
         let copy = Stream::new(s.device())?;
         let (tx, jobs) = channel::<CopyJob>();
         let (done, rx) = channel();
@@ -876,18 +899,23 @@ impl StreamPool {
             .name("larch-prefill-copy".into())
             .spawn(move || {
                 for j in jobs {
-                    let t = profile.then(Instant::now);
+                    let t = Instant::now();
                     let (file, bytes) = j.piece;
                     // ponytail: a GGUF truncated or rewritten while serving raises SIGBUS here.
                     let copied = match (&src, j.held) {
                         (Some(src), Some(at)) => copy.upload_from(&j.slot, 0, src, at..at + bytes),
                         _ => match &map {
-                            Some(map) => copy.upload_map(&j.slot, 0, map, file..file + bytes),
+                            // A map the CPU's experts read at random gets no readahead from Linux,
+                            // and the copy would then read the disk a page at a time.
+                            Some(map) => {
+                                map.prefetch(std::slice::from_ref(&(file..file + bytes)));
+                                copy.upload_map(&j.slot, 0, map, file..file + bytes)
+                            }
                             None => Err(KError::Unsupported),
                         },
                     }
                     .and_then(|()| copy.sync());
-                    let ns = t.map_or(0, |t| t.elapsed().as_nanos() as u64);
+                    let ns = t.elapsed().as_nanos() as u64;
                     let back = Copied {
                         slot: j.slot,
                         ns,
@@ -908,6 +936,8 @@ impl StreamPool {
             queued: 0,
             dirty: false,
             disabled: false,
+            bytes,
+            worth: [first; 2],
             #[cfg(test)]
             fail: None,
             steps: 0,
@@ -958,6 +988,11 @@ impl StreamPool {
         (self.rows, self.copy_ns, self.wait_ns) = (rows, 0, 0);
         self.steps += 1;
         (0..(self.layers.len() * 3).min(self.slots)).try_for_each(|i| self.send(i))
+    }
+
+    /// Whether a step of `rows` prompt rows is worth streaming, as far as the last copies tell.
+    fn takes(&self, rows: u32) -> bool {
+        !self.disabled && rows >= self.worth[0].min(self.worth[1])
     }
 
     /// The next tensor's slot once its copy is done; `None` when the pool is off: a copy out
@@ -1015,7 +1050,10 @@ impl StreamPool {
         if tensor + self.slots < self.layers.len() * 3 {
             self.send(tensor + self.slots)?;
         }
-        if self.profile && tensor + 1 == self.layers.len() * 3 {
+        if tensor + 1 < self.layers.len() * 3 {
+            return Ok(());
+        }
+        if self.profile {
             eprintln!(
                 "larch_stream_step,{},{},{},{}",
                 self.rows,
@@ -1023,6 +1061,9 @@ impl StreamPool {
                 self.copy_ns as f64 / 1e6,
                 self.wait_ns as f64 / 1e6
             );
+        }
+        if self.held.is_empty() {
+            self.worth = [self.worth[1], rows_worth(self.copy_ns, self.bytes)];
         }
         Ok(())
     }
@@ -1080,6 +1121,40 @@ pub fn unaligned_weight_uploads() -> u64 {
 thread_local! {
     /// Tests: an upload on any device keeps its host embedding in the file map, as one on Metal does.
     static MAP_ROWS_ON_UPLOAD: Cell<bool> = const { Cell::new(false) };
+    /// Tests: any device's load runs its host experts in the file, as one on HIP does.
+    static HOST_EXPERTS_IN_FILE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether a load leaves its whole host layers' experts in the file, mapped, and runs them there, as
+/// llama.cpp does: on HIP, whose prefill pool copies from the file too ([`StreamPlan::map`]). The
+/// pages are the file's, so with too little memory the kernel drops the experts least used and reads
+/// them again, where a copy (7 GB of the 35B beside an 8 GB card) would swap or fail. CUDA keeps
+/// its page-locked copy. LARCH_HOST_EXPERTS_IN_FILE=0 copies, for measuring.
+fn host_experts_in_file(b: Backend) -> bool {
+    #[cfg(test)]
+    if HOST_EXPERTS_IN_FILE.get() {
+        return true;
+    }
+    b == Backend::Hip && std::env::var("LARCH_HOST_EXPERTS_IN_FILE").as_deref() != Ok("0")
+}
+
+/// The file that holds every one of `host` (data-section offset, bytes), mapped, and what added to
+/// such an offset, wrapping, gives the byte in it. `None` where a split model keeps them in two
+/// parts, the file does not map, or a tensor lies off the 4 bytes the ops' widest element needs (a
+/// `general.alignment` under 4, which a copy undoes).
+fn host_part(f: &gguf::ModelFile, data: u64, host: &[(u64, u64)]) -> Option<(Mmap, u64)> {
+    let (file, at) = f.part(data + host.first()?.0)?;
+    let shift = at.wrapping_sub(host[0].0);
+    let map = Mmap::map(file).ok()?;
+    let here = |&(off, bytes): &(u64, u64)| {
+        f.part(data + off).is_some_and(|(p, at)| {
+            std::ptr::eq(p, file)
+                && at == off.wrapping_add(shift)
+                && at.is_multiple_of(4)
+                && at.checked_add(bytes).is_some_and(|e| e <= map.bytes())
+        })
+    };
+    host.iter().all(here).then_some((map, shift))
 }
 
 /// Whether an upload keeps a host embedding's table in the file map ([`MapRows`]) as a mapped load
@@ -1883,15 +1958,22 @@ impl Transformer {
     }
 
     /// Whether the engine's load keeps the token embedding in host memory and gathers each step's
-    /// rows there, as llama.cpp does: an MoE model on a discrete CUDA device, whose memory is worth
+    /// rows there, as llama.cpp does: an MoE model on a discrete CUDA or HIP device, whose memory is worth
     /// more as experts than as a table a step reads a few rows of, or on Metal, whose map then
     /// leaves the table out of the GPU's working set for the KV pool (218 MB, about 10.7k tokens of
     /// f16 KV, on the hybrid MoE target on a 24 GB M5); unless the head reuses the table.
     pub fn embeds_on_host(props: &DeviceProps, c: &ModelConfig, moe: bool) -> bool {
-        let cuda = props.backend == Backend::Cuda && props.flags & DeviceProps::CAP_UNIFIED == 0;
+        let discrete = matches!(props.backend, Backend::Cuda | Backend::Hip)
+            && props.flags & DeviceProps::CAP_UNIFIED == 0;
         // A planes load ([`planes::wanted`]) must be whole-resident, so it keeps the table on the device.
         let planes = planes::wanted(props, c.arch);
-        moe && !c.tie_embeddings && (cuda || (props.backend == Backend::Metal && !planes))
+        moe && !c.tie_embeddings && (discrete || (props.backend == Backend::Metal && !planes))
+    }
+
+    /// Whether a load on `b` runs its whole host layers' experts from the mapped file, where one
+    /// part of the model holds them all, rather than from a copy in memory.
+    pub fn host_experts_in_file(b: Backend) -> bool {
+        host_experts_in_file(b)
     }
 
     /// What the streaming pool asks of a load of `g` with host layers ([`Model::stream_pool_want`]):
@@ -2419,7 +2501,21 @@ impl Transformer {
         let sum_before = |spans: &[(u64, u64)], off: u64| -> u64 {
             spans.iter().take_while(|r| r.0 < off).map(|r| r.1).sum()
         };
+        // Whole host layers' experts run from the file where the backend asks ([`host_part`]).
+        let host_map =
+            match tables.is_empty() && plan.is_none() && host_experts_in_file(device_backend) {
+                true => host_part(f.get_ref(), g.data_offset, &host),
+                false => None,
+            };
+        if host_map.is_none() && !host.is_empty() && Self::host_experts_in_file(device_backend) {
+            // ponytail: a split model whose host experts lie in two parts copies them all; wrap a
+            // buffer a part when such a file does not fit in memory.
+            eprintln!("larch: the CPU's experts are copied into memory, not run from the file");
+        }
         let place_of = |t: &gguf::TensorInfo| -> Result<u64, LoadError> {
+            if let (Some((_, shift)), true) = (&host_map, host_names.contains(&t.name)) {
+                return Ok(t.offset.wrapping_add(*shift));
+            }
             if host_names.contains(&t.name) {
                 return Ok(sum_before(&host, t.offset));
             }
@@ -2862,7 +2958,7 @@ impl Transformer {
                 // the staging on a 5070 Ti); plain memory where the device has none.
                 // As the pool below asks (no expert-cache plan, no split layer), and for
                 // a static split, whose decode rows read the cold experts in place.
-                let pool = place.stream_rows > 0 && plan.is_none() && !split;
+                let pool = place.stream_rows > 0 && plan.is_none() && !split && host_map.is_none();
                 let pinned = match pool || (split && !dynamic) {
                     false => None,
                     true => match Buffer::alloc_host(s.device(), held) {
@@ -2872,7 +2968,13 @@ impl Transformer {
                     },
                 };
                 Some(HostExperts {
-                    weights: pinned.map_or_else(|| calloc(held), Ok)?,
+                    weights: match (&host_map, pinned) {
+                        (Some((map, _)), _) => {
+                            Buffer::wrap_host(on_cpu()?, map, 0..map.bytes()).map_err(backend)?
+                        }
+                        (None, Some(b)) => b,
+                        (None, None) => calloc(held)?,
+                    },
                     h: cbuf(DType::F16, if split { k * d } else { d })?,
                     route: cbuf(DType::F32, 2 * k)?,
                     gate: cbuf(DType::F16, cols)?,
@@ -2925,7 +3027,7 @@ impl Transformer {
                     host_embd = Some(map_rows(map, off)?);
                 }
                 // The host experts in file order, where `place_of` puts them, read through the map.
-                if let (Some(he), Some(map)) = (&he, &file_map) {
+                if let (Some(he), Some(map), None) = (&he, &file_map, &host_map) {
                     let mut cpu_at = 0;
                     for &(start, bytes) in &host {
                         let at = g.data_offset + start;
@@ -3053,6 +3155,7 @@ impl Transformer {
                                 }
                             }
                         }
+                        (Some(_), ..) if host_map.is_some() => {}
                         (Some(he), ..) => {
                             copy(start, bytes, &he.s, &[(&he.weights, 0)], cpu_at)?;
                             host_at.push((start, bytes, cpu_at));
@@ -3099,16 +3202,26 @@ impl Transformer {
                 }
                 // Every error counts as no map: mmap can only refuse this file here (ENOMEM, map
                 // count, a filesystem without mapping, Unsupported off unix), the upload read it.
-                let map = (f.get_ref().file())
-                    .and_then(|f| Mmap::map(f).ok())
-                    .filter(|m| m.bytes() == len);
+                let map = match &host_map {
+                    // The experts' own part, where the pieces lie `shift` past their data offsets.
+                    Some((map, shift)) => {
+                        for p in layers.iter_mut().flatten() {
+                            p.0 = (p.0 - g.data_offset).wrapping_add(*shift);
+                        }
+                        Some(map.clone())
+                    }
+                    None => (f.get_ref().file())
+                        .and_then(|f| Mmap::map(f).ok())
+                        .filter(|m| m.bytes() == len),
+                };
+                // None is held where the experts stay in the file.
                 let at: Vec<[Option<u64>; 3]> = (layers.iter())
-                    .map(|l| l.map(|p| held_at(&host_at, p.0 - g.data_offset, p.1)))
+                    .map(|l| l.map(|p| held_at(&host_at, p.0.checked_sub(g.data_offset)?, p.1)))
                     .collect();
                 // Without a map, only a host copy that holds every piece streams them.
                 let held = at.iter().flatten().all(Option::is_some);
                 // From here the weights are read-only: the pool's copy thread reads them too.
-                let src = (map.is_some() || held)
+                let src = (host_map.is_none() && (map.is_some() || held))
                     .then(|| host_experts.as_mut().and_then(|h| h.weights.share_host()))
                     .flatten();
                 (map.is_some() || src.is_some()).then(|| StreamPlan {
@@ -6002,7 +6115,9 @@ impl Transformer {
         let adapters = self.adapters.iter().any(Option::is_some);
         self.streaming = streams_step(
             self.stream_rows,
-            self.stream.as_ref().is_some_and(|p| !p.borrow().disabled),
+            self.stream
+                .as_ref()
+                .is_some_and(|p| p.borrow().takes(b.prefill_rows)),
             b.prefill_rows,
             b.check,
             s.capturing(),
@@ -7247,6 +7362,28 @@ mod tests {
         );
     }
 
+    /// A discrete AMD card keeps an MoE's token embedding in host memory, as a discrete NVIDIA one does.
+    #[test]
+    fn a_discrete_gpu_leaves_an_moe_embedding_on_the_host() {
+        let g = Gguf::parse(&tiny::gguf(Arch::Qwen4, 2)).unwrap();
+        let c = ModelConfig::from_gguf(&g).unwrap();
+        let mut p = Device::open(CPU).unwrap().props().unwrap();
+        for (backend, flags, host) in [
+            (Backend::Cuda, 0, true),
+            (Backend::Hip, 0, true),
+            (Backend::Hip, DeviceProps::CAP_UNIFIED, false),
+            (Backend::Cpu, 0, false),
+        ] {
+            (p.backend, p.flags) = (backend, flags);
+            assert_eq!(
+                Transformer::embeds_on_host(&p, &c, true),
+                host,
+                "{backend:?} {flags}"
+            );
+            assert!(!Transformer::embeds_on_host(&p, &c, false));
+        }
+    }
+
     #[test]
     fn a_host_embedding_is_the_device_gather_on_cpu() {
         host_embedding_is_the_device_gather(CPU, false);
@@ -7294,6 +7431,89 @@ mod tests {
         let side: u64 = side_only(&g, &c).map(|t| t.bytes).sum();
         assert_eq!(off, side + table);
         assert_eq!(m.weights.bytes(), bytes.len() as u64 - g.data_offset - off);
+    }
+
+    /// Whole host layers' experts read in place from the file, a split model's part included, are
+    /// the copies' bytes.
+    #[test]
+    fn host_experts_in_the_file_are_the_copies() {
+        let dir = std::env::temp_dir().join(format!("larch-in-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = tiny::gguf(Arch::Qwen4, 2);
+        let whole = dir.join("whole.gguf");
+        std::fs::write(&whole, &bytes).unwrap();
+        for (i, b) in tiny::split(&bytes, 2).iter().enumerate() {
+            std::fs::write(dir.join(format!("m-{:05}-of-00002.gguf", i + 1)), b).unwrap();
+        }
+        let dev = Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let load = |path: &Path, layers: u32, in_file: bool| {
+            HOST_EXPERTS_IN_FILE.set(in_file);
+            let place = Placement {
+                cpu_expert_layers: layers,
+                stream_rows: 0,
+            };
+            let m = Transformer::load_placed(path, &dev, &s, 8, place);
+            HOST_EXPERTS_IN_FILE.set(false);
+            m.unwrap()
+        };
+        let experts = |m: &Transformer, layers: u32| -> Vec<Vec<u8>> {
+            let x = m.host.as_ref().unwrap();
+            let of = |l: &Layer| match l.ffn {
+                Ffn::Moe { gate, up, down, .. } => [gate, up, down],
+                Ffn::Dense { .. } => panic!("a dense layer"),
+            };
+            (m.layers[..layers as usize].iter().flat_map(of))
+                .map(|w| {
+                    let mut got =
+                        vec![0u8; w.dtype.bytes((w.shape[0] * w.shape[1]) as u64) as usize];
+                    x.s.download(&x.weights, w.off, &mut got).unwrap();
+                    got
+                })
+                .collect()
+        };
+        let part = dir.join("m-00001-of-00002.gguf");
+        // The second layer's experts lie in the second part, so a load with both layers copies them.
+        for (path, layers, in_file) in [
+            (&whole, 1, true),
+            (&whole, tiny::LAYERS, true),
+            (&part, 1, true),
+            (&part, tiny::LAYERS, false),
+        ] {
+            let m = load(path, layers, true);
+            let held = m.host.as_ref().unwrap().weights.bytes();
+            let file = std::fs::metadata(path).unwrap().len();
+            assert_eq!(held == file, in_file, "{path:?}, {layers} host layers");
+            let want = experts(&load(&whole, layers, false), layers);
+            assert!(
+                experts(&m, layers) == want,
+                "{path:?}, {layers} host layers"
+            );
+        }
+        // A data section off 4 bytes, which `general.alignment` 1 allows: copied, and the same bytes.
+        let g = Gguf::parse(&bytes).unwrap();
+        let infos: Vec<_> = (g.tensors.iter())
+            .map(|t| (t.name.clone(), t.dims.clone(), t.ggml_type, t.bytes))
+            .collect();
+        let odd = (1..5).find_map(|n| {
+            let mut kv: Vec<_> = g.kv.clone().into_iter().collect();
+            kv.push(("general.alignment".into(), gguf::Value::U32(1)));
+            kv.push(("general.pad".into(), gguf::Value::Str("x".repeat(n))));
+            let mut b = gguf::header(&kv, &infos);
+            b.extend(&bytes[g.data_offset as usize..]);
+            // The header's own end, before the padding that an alignment of 32 would read.
+            let end = Gguf::parse(&b).unwrap().data_offset as usize;
+            b.truncate(end);
+            b.extend(&bytes[g.data_offset as usize..]);
+            (end % 4 == 1).then_some(b)
+        });
+        let path = dir.join("odd.gguf");
+        std::fs::write(&path, odd.expect("a header of each length")).unwrap();
+        let m = load(&path, 1, true);
+        let held = m.host.as_ref().unwrap().weights.bytes();
+        assert_ne!(held, std::fs::metadata(&path).unwrap().len());
+        assert!(experts(&m, 1) == experts(&load(&whole, 1, false), 1));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The float matrices the model reads only as f16 side copies (qwen35moe's routers, the shared
@@ -7540,6 +7760,14 @@ mod tests {
         assert_eq!(held_at(&held, 350, 20), None, "past the last");
     }
 
+    /// 10 GB from memory, from an SSD read ahead, and from one read a page at a time.
+    #[test]
+    fn slow_copies_need_longer_prompts() {
+        let rows = |ms: u64| rows_worth(ms * 1_000_000, 10_000_000_000);
+        assert_eq!([rows(40), rows(930), rows(2_250)], [0, 200, 500]);
+        assert!(rows(65_000) > 5_000);
+    }
+
     /// Five layers through one and two tensor slots, twice; failure leaves the pool usable. With
     /// a host source, a tensor with a place there comes from it, the others from the map.
     #[test]
@@ -7625,6 +7853,15 @@ mod tests {
             check(0, &slot);
             pool.finish(0, slot, Ok(())).unwrap();
             assert_eq!(pool.steps, 4);
+            // Tiny copies are all overhead, so they never raise the rows a step needs; one slow step
+            // (a file not read yet) does not either, two in a row do.
+            assert_eq!(pool.worth, [0; 2]);
+            for (worth, takes) in [([0, 400], true), ([400, 300], false), ([300, 0], true)] {
+                pool.worth = worth;
+                assert_eq!((pool.takes(299), pool.takes(300)), (takes, true));
+            }
+            pool.disabled = true;
+            assert!(!pool.takes(512));
         }
     }
 
@@ -7803,6 +8040,44 @@ mod tests {
             i(&[0], &[1]),
         ];
         Ok([run_step(m, dev, s, &kv, &a, 1)?, b].concat())
+    }
+
+    /// A pool streams host experts left in the file from there, also from a split model's part: the
+    /// bits a pool over the copies gives.
+    #[test]
+    fn a_pool_streams_the_experts_left_in_the_file() {
+        let dir = std::env::temp_dir().join(format!("larch-stream-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = tiny::gguf(Arch::Qwen3Moe, 3);
+        let whole = dir.join("whole.gguf");
+        std::fs::write(&whole, &bytes).unwrap();
+        for (i, b) in tiny::split(&bytes, 2).iter().enumerate() {
+            std::fs::write(dir.join(format!("m-{:05}-of-00002.gguf", i + 1)), b).unwrap();
+        }
+        let dev = Device::open(CPU).unwrap();
+        let s = Stream::new(&dev).unwrap();
+        let run = |path: &Path, in_file: bool| {
+            HOST_EXPERTS_IN_FILE.set(in_file);
+            let place = Placement {
+                cpu_expert_layers: 1,
+                stream_rows: 3,
+            };
+            let m = Transformer::load_placed(path, &dev, &s, 8, place);
+            HOST_EXPERTS_IN_FILE.set(false);
+            let mut m = m.unwrap();
+            let file = std::fs::metadata(path).unwrap().len();
+            let held = m.host.as_ref().unwrap().weights.bytes();
+            assert_eq!(held == file, in_file, "{path:?}");
+            assert!(Model::alloc_stream_pool(&mut m, &s).unwrap());
+            let out = after_prefill(&mut m, &dev, &s, true).unwrap();
+            assert_eq!(m.streamed_steps(), 2, "{path:?}");
+            out
+        };
+        let want = run(&whole, false);
+        assert!(want.iter().any(|&x| x != 0.0));
+        assert_eq!(run(&whole, true), want);
+        assert_eq!(run(&dir.join("m-00001-of-00002.gguf"), true), want);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A step of decode rows beside a prefill chunk past the crossover streams the chunk's host

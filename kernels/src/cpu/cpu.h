@@ -21,6 +21,7 @@ namespace cpu {
 // Its memory is the base's `host`, as a host buffer of another backend's is.
 struct buffer : larch_buffer {
   std::unique_ptr<uint8_t[]> data;
+  bool readonly = false;  // buffer_wrap_host's: the caller's memory may be a read-only file map
 };
 
 // A table of the CPU devices: the reference (-1) or the CPU device (-2).
