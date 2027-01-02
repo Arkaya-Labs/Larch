@@ -5346,6 +5346,9 @@ fn a_meta_analysis_reads_the_papers_attached_one_by_one() {
     assert_eq!(
         progress,
         [
+            // Every paper's pages are read before any model turn (the scan reader runs then).
+            "Reading the pages of paper 1 of 2",
+            "Reading the pages of paper 2 of 2",
             "Paper 1 of 2, a.txt: reading 1 of 2",
             "Paper 1 of 2, a.txt: reading 2 of 2",
             "Paper 2 of 2, b.txt: reading 1 of 2",
@@ -5456,6 +5459,7 @@ fn a_meta_analysis_command_reads_each_paper_twice_and_writes_its_files() {
     assert_eq!(
         progress,
         [
+            "Reading the pages of paper 1 of 1",
             "Paper 1 of 1, trial.txt: reading 1 of 2",
             "Paper 1 of 1, trial.txt: reading 2 of 2"
         ]
