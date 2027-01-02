@@ -624,15 +624,20 @@ fn median(values: impl Iterator<Item = f64>) -> f64 {
     v.get(v.len() / 2).copied().unwrap_or(0.0)
 }
 
-/// `tables`, one per page in page order, each joined onto the one before when it continues it:
-/// the same number of columns, no new caption ("continued" is none), and no header but the one
-/// it repeats.
-pub fn join(tables: Vec<Table>) -> Vec<Table> {
+/// `tables`, each with its page, in reading order, each joined onto the one before when it
+/// continues it across a page break: it is the first table of its page and the one before is the
+/// last of the page before, with the same number of columns, no new caption ("continued" is
+/// none), and no header but the one it repeats. Two tables on one page stay two.
+pub fn join(tables: Vec<(usize, Table)>) -> Vec<Table> {
     let mut out: Vec<Table> = Vec::new();
-    for t in tables {
+    let mut last_page = None;
+    for (page, t) in tables {
+        let turned = last_page.is_some_and(|p: usize| p + 1 == page);
+        last_page = Some(page);
         match (out.last_mut(), t) {
             (Some(Table::Rows(a)), Table::Rows(b))
-                if a.body[0].len() == b.body[0].len()
+                if turned
+                    && a.body[0].len() == b.body[0].len()
                     && (b.caption.iter()).all(|l| l.to_lowercase().contains("continued"))
                     && (b.header.is_empty() || b.header == a.header) =>
             {
@@ -1370,7 +1375,7 @@ mod tests {
             "Table 3. Revenue by region (continued)",
             &[("Greater China", "512", "547"), ("Rest of Asia", "199", "176"), ("Total", "3,046", "2,921")],
         );
-        let joined = join(vec![table(&first), table(&next)]);
+        let joined = join(vec![(1, table(&first)), (2, table(&next))]);
         assert_eq!(joined.len(), 1, "{joined:#?}");
         let want = gold(
             &["2023", "2022"],
@@ -1387,7 +1392,34 @@ mod tests {
         assert_eq!(grid(&joined[0]).header.len(), 1);
         // A new caption starts a new table, whatever its columns.
         let other = revenue_page("Table 4. Headcount by region", &[("Americas", "410", "388"), ("Europe", "120", "97")]);
-        assert_eq!(join(vec![table(&first), table(&other)]).len(), 2);
+        assert_eq!(join(vec![(1, table(&first)), (2, table(&other))]).len(), 2);
+        // Only a page break joins: the same rows a page further on, or on the same page, are
+        // another table.
+        assert_eq!(join(vec![(1, table(&first)), (3, table(&next))]).len(), 2);
+    }
+
+    /// Docling and the caption regions can find several tables on one page: one with no caption
+    /// and no header under another is not its continuation (#117 review).
+    #[test]
+    #[rustfmt::skip]
+    fn two_tables_on_one_page_are_not_joined() {
+        let mut words = set(40.0, 40.0, 9.0, "Table 1. Yield.");
+        words.extend(page(&[
+            (56.0, &[(40.0, "Dose"), (160.0, "Yield"), (240.0, "Protein")]),
+            (70.0, &[(40.0, "N0"), (160.0, "3.9"), (240.0, "10.4")]),
+            (84.0, &[(40.0, "N60"), (160.0, "5.4"), (240.0, "11.2")]),
+        ]));
+        let soil = page(&[
+            (40.0, &[(40.0, "North"), (160.0, "6.1"), (240.0, "1.9")]),
+            (54.0, &[(40.0, "South"), (160.0, "7.0"), (240.0, "1.4")]),
+        ]);
+        let (yield_, soil) = (table(&regions(&words)[0]), table(&soil));
+        assert!(grid(&soil).caption.is_empty() && grid(&soil).header.is_empty());
+        let joined = join(vec![(4, yield_.clone()), (4, soil.clone())]);
+        assert_eq!(joined.len(), 2, "{joined:#?}");
+        assert_eq!(grid(&joined[0]).body.len(), 2);
+        // The same table on the next page is its continuation.
+        assert_eq!(join(vec![(4, yield_), (5, soil)]).len(), 1);
     }
 
     #[test]
@@ -1907,7 +1939,9 @@ mod tests {
         ]));
         let regions = regions(&words);
         assert_eq!(regions.len(), 2, "the rows no caption claims are a table of their own");
-        let tables: Vec<Table> = (super::regions(&before).iter().chain(&regions)).map(|r| table(r)).collect();
+        let tables: Vec<(usize, Table)> = (super::regions(&before).iter().map(|r| (1, table(r))))
+            .chain(regions.iter().map(|r| (2, table(r))))
+            .collect();
         let joined = join(tables);
         assert_eq!(joined.len(), 2);
         let g = grid(&joined[0]);
