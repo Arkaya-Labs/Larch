@@ -1,8 +1,13 @@
 """Read every bar/point chart in a PDF and print text lines a model can quote.
 
-Usage: python -I chart_text.py <paper.pdf> [--json out.json] [--dpi 300] [--pages-json]
+Usage: python -I chart_text.py <paper.pdf> [--json out.json] [--dpi 300] [--pages-json] [--images DIR]
 
 With --pages-json, stdout is one JSON object {"pages": {"3": [line, ...]}} (for Larch).
+With --images DIR too, each picture or drawing it read charts from is written to DIR twice, as printed
+and with the reader's marks numbered on it in red (Set-of-Mark prompting, Yang et al. 2023, arXiv
+2310.11441), and the object also holds "pictures": for each, its files, its caption and the line id of
+each number ("p3.c0.0.m1" for number 1), so a vision model can say what each measured mark is
+(Larch's meta_analysis::chart_labels).
 
 Pictures: each embedded image of a page (bigger than 4% of the page) is read at its own resolution.
 Drawings: a page with many drawn paths is rendered at --dpi and read whole, with the pictures read
@@ -152,7 +157,55 @@ def drawn_paths(page):
     return n
 
 
-def read_paper(pdf_path, dpi=300):
+# Pictures for a vision model: a small one is scaled up so its legend and axis text are readable, a
+# big one down so it costs fewer image tokens (the sizes of the M5 smoke test, 1 Jan 2027).
+MIN_W, MAX_W = 1000, 1400
+
+
+def marked_pictures(arr, charts, out_dir, name):
+    """Write `arr` (RGB) as <name>.png and <name>.marked.png, with each mark of `charts` (the panels
+    read from it) numbered in red just above it, and return the picture's entry for --pages-json.
+    A drawing is cut to its panels' axes with room for the legend below. A label that would sit on an
+    earlier one moves up, so two marks on one bar both show."""
+    marks = [(f"p{c['page']}.c{c['picture']}.{c['panel']}.m{i}", m["px"], m["row"])
+             for c in charts for i, m in enumerate(c["marks"])]
+    x0 = y0 = 0
+    if charts[0]["source"] == "drawing":
+        x0 = max(0, int(min(c["axis"]["label_left"] for c in charts) - 60))
+        y0 = max(0, int(min(c["axis"]["top"] for c in charts) - 120))
+        x1 = min(arr.shape[1], int(max(px for _, px, _ in marks) + 260))
+        y1 = min(arr.shape[0], int(max(c["axis"]["bottom"] for c in charts) + 400))
+        arr = arr[y0:y1, x0:x1]
+    img = np.ascontiguousarray(arr[:, :, ::-1])
+    w = img.shape[1]
+    k = MAX_W / w if w > MAX_W else max(1.0, MIN_W / w)
+    if k != 1:
+        img = cv2.resize(img, (int(w * k), int(img.shape[0] * k)),
+                         interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC)
+    marked = img.copy()
+    fs = max(0.4, img.shape[1] / 1400)
+    placed = []
+    for n, (_, px, row) in enumerate(marks):
+        x, y = int((px - x0) * k), int((row - y0) * k)
+        while any(abs(x - a) < 22 * fs and abs(y - b) < 16 * fs for a, b in placed):
+            y -= int(16 * fs)
+        placed.append((x, y))
+        cv2.line(marked, (x, y - 2), (x, y - int(12 * fs)), (0, 0, 255), 1)
+        t = str(n)
+        (tw, th), _ = cv2.getTextSize(t, cv2.FONT_HERSHEY_SIMPLEX, fs, 1)
+        org = (x - tw // 2, y - int(14 * fs))
+        cv2.rectangle(marked, (org[0] - 1, org[1] - th - 1), (org[0] + tw + 1, org[1] + 2), (255, 255, 255), -1)
+        cv2.putText(marked, t, org, cv2.FONT_HERSHEY_SIMPLEX, fs, (0, 0, 255), 1, cv2.LINE_AA)
+    chart, with_marks = os.path.join(out_dir, f"{name}.png"), os.path.join(out_dir, f"{name}.marked.png")
+    cv2.imwrite(chart, img)
+    cv2.imwrite(with_marks, marked)
+    return {"page": charts[0]["page"], "picture": name, "chart": chart, "marked": with_marks,
+            "caption": charts[0].get("caption"), "marks": [m for m, _, _ in marks]}
+
+
+def read_paper(pdf_path, dpi=300, images=None, pictures=None):
+    """The charts of the PDF at `pdf_path`. With `images`, a folder, each picture or drawing they were
+    read from is written there (`marked_pictures`) and its entry added to the list `pictures`."""
     pdf = pdfium.PdfDocument(pdf_path)
     charts = []
     for pno in range(len(pdf)):
@@ -178,12 +231,15 @@ def read_paper(pdf_path, dpi=300):
             finally:
                 os.unlink(tmp)
             panels = res.get("panels", [res])
+            first = len(charts)
             for pi, p in enumerate(panels):
                 if p.get("refused") or not p.get("marks"):
                     continue
                 box = boxes[k] if kind == "picture" else panel_box(p, page, dpi)
                 charts.append({"page": pno + 1, "source": kind, "picture": k, "panel": pi, "axis": p["axis"], "marks": p["marks"],
                                "caption": figure_caption(box, printed)})
+            if images is not None and len(charts) > first:
+                pictures.append(marked_pictures(arr, charts[first:], images, f"p{pno + 1}.c{k}"))
     return charts
 
 
@@ -218,13 +274,20 @@ def lines(charts):
 if __name__ == "__main__":
     pdf = sys.argv[1]
     dpi = int(sys.argv[sys.argv.index("--dpi") + 1]) if "--dpi" in sys.argv else 300
-    charts = read_paper(pdf, dpi)
+    images = sys.argv[sys.argv.index("--images") + 1] if "--images" in sys.argv else None
+    pictures = []
+    if images:
+        os.makedirs(images, exist_ok=True)
+    charts = read_paper(pdf, dpi, images, pictures)
     if "--json" in sys.argv:
         json.dump(charts, open(sys.argv[sys.argv.index("--json") + 1], "w"), default=float, indent=1)
     if "--pages-json" in sys.argv:
         pages = {}
         for c in charts:
             pages.setdefault(str(c["page"]), []).extend(lines([c]))
-        sys.stdout.write(json.dumps({"pages": pages}))
+        out = {"pages": pages}
+        if images:
+            out["pictures"] = pictures
+        sys.stdout.write(json.dumps(out))
     else:
         print("\n".join(lines(charts)))

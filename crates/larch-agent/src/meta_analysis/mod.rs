@@ -10,6 +10,7 @@
 
 use std::fmt;
 
+pub mod chart_labels;
 pub mod charts;
 pub mod checks;
 pub mod convert;

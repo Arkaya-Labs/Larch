@@ -464,6 +464,7 @@ impl Review {
             // How the papers were read, which the app's defaults set when no environment
             // does: the chart reader (null = no charts), the PDF fixes and the picking rules.
             "charts": crate::meta_analysis::charts::reader(&ctx.data_dir),
+            "chart_labels": crate::meta_analysis::chart_labels::on() && larch.sees_images(),
             "pdf_symbols": crate::folio::symbols::enabled(),
             "pdf_upright": crate::folio::upright::enabled(),
             "pdf_ocr": run::ocr(),
@@ -505,6 +506,20 @@ impl Review {
                 files.len()
             ));
             read.push(Paper::read(&ctx.data_dir, file, i, question, false, stop));
+        }
+        // With `chart_labels::on`, the model names each chart's measured marks from its picture,
+        // also before any reading, so the papers' text is final when their readings start.
+        if crate::meta_analysis::chart_labels::on() {
+            let mut see = crate::meta_analysis::chart_labels::in_process(larch, stop);
+            for paper in read.iter_mut().flatten() {
+                if paper.charts.is_none() || stop.load(Ordering::Relaxed) {
+                    continue;
+                }
+                progress(&format!("Naming the chart bars of {}", paper.doc.name));
+                for note in crate::meta_analysis::chart_labels::label(paper, &mut see, stop) {
+                    progress(&format!("{}: {note}", paper.doc.name));
+                }
+            }
         }
         // A stop while reading leaves papers unread: the run is stopped, not finished.
         let mut stopped = read.len() < files.len();
@@ -1417,6 +1432,7 @@ mod tests {
             tables: vec![],
             question: "yield".into(),
             charts_note: None,
+            charts: None,
             rules: None,
         };
         let failed = |e| run::judged(&paper, false, &[], Some(e));

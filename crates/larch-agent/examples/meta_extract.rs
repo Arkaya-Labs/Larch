@@ -75,6 +75,16 @@
 //! `response_format`, samples as the model card says for thinking (seeded with `--seed`), may
 //! take what the context leaves (at most 16,000 tokens), and is read as the in-process run reads
 //! it. Both arms read the same pages.
+//!
+//! With `LARCH_CHART_LABELS=1` and the chart reader on (`LARCH_CHARTS`), the model names each
+//! chart's measured marks from its picture before the readings (`meta_analysis::chart_labels`):
+//! in process it needs the model's image projector (`--mmproj`); over `--serve` the pictures go
+//! to the server, or to `--vision <url>` (llama-server with `--mmproj`) when given, before any
+//! prompt is written, so `--prompts-only --vision <url>` shows the named lines without a reading.
+//! The named chart lines of each paper are written to `<out>/chart-lines/`. With
+//! `--chart-lines <dir>`, a paper whose file `<dir>/<paper>.txt` is there takes those lines
+//! instead, with no vision turn: the marks can be named on one server (llama-server with the
+//! projector) and the papers read on another (`larch serve`), with one model in memory at a time.
 
 use std::{
     collections::BTreeMap,
@@ -88,6 +98,7 @@ use std::{
 use anyhow::{Context, bail};
 use larch_agent::{
     meta_analysis::{
+        chart_labels,
         effect::{Arms, Effect, log_response_ratio},
         extract::{Problem, Row, printed_value},
         gaps,
@@ -858,7 +869,8 @@ fn main() -> anyhow::Result<()> {
                  [--max-context <tokens>] [--workers <n>] [--gpu] [--thinking <tokens>] \
                  [--set <knob=value>]... [--serve <url>] [--seed <n>] [--tables] \
                  [--prompts-only] [--no-format] [--app-sizing] \
-                 [--pair <audit.jsonl> <audit.jsonl>] [--gaps]";
+                 [--pair <audit.jsonl> <audit.jsonl>] [--gaps] [--mmproj <gguf>] \
+                 [--vision <url>] [--chart-lines <dir>]";
     let manifest = PathBuf::from(args.next().context(usage)?);
     let (mut model, mut out) = (None::<PathBuf>, PathBuf::from("meta-extract-out"));
     let (mut limit, mut skip, mut part) = (usize::MAX, 0, None::<String>);
@@ -867,6 +879,8 @@ fn main() -> anyhow::Result<()> {
     let mut knobs = Vec::new();
     let mut thinking = 0u32;
     let mut serve = None::<String>;
+    let (mut mmproj, mut vision) = (None::<PathBuf>, None::<String>);
+    let mut saved_lines = None::<PathBuf>;
     let mut seed = 1u64;
     let mut tables = false;
     let mut prompts_only = false;
@@ -888,6 +902,9 @@ fn main() -> anyhow::Result<()> {
             "--set" => knobs.push(larch::knob::assignment(&value()?)?),
             "--thinking" => thinking = value()?.parse()?,
             "--serve" => serve = Some(value()?),
+            "--mmproj" => mmproj = Some(value()?.into()),
+            "--vision" => vision = Some(value()?),
+            "--chart-lines" => saved_lines = Some(value()?.into()),
             "--seed" => seed = value()?.parse()?,
             "--tables" => tables = true,
             "--prompts-only" => prompts_only = true,
@@ -971,6 +988,25 @@ fn main() -> anyhow::Result<()> {
         }
     }
     eprintln!("{} papers read", papers.len());
+    if let Some(dir) = &saved_lines {
+        for p in papers.iter_mut().filter(|p| p.charts.is_some()) {
+            let file = dir.join(format!("{}.txt", p.doc.name));
+            if let Ok(saved) = fs::read_to_string(&file) {
+                chart_labels::use_saved(p, &saved)
+                    .map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+                eprintln!("{}: chart lines from {}", p.doc.name, file.display());
+            }
+        }
+    }
+    // A vision server names the chart marks now, so `--prompts-only` shows the named lines too.
+    if let Some(url) = &vision {
+        label_charts(
+            &mut papers,
+            &mut chart_labels::over_server(url),
+            &out,
+            &stop,
+        )?;
+    }
 
     if let Some((a, b)) = &pair {
         let (a, b) = (final_rows(a)?, final_rows(b)?);
@@ -1080,6 +1116,8 @@ fn main() -> anyhow::Result<()> {
                 0 => Sampling::Greedy,
                 _ => Sampling::Thinking(seed),
             };
+            let mut see = chart_labels::over_server(vision.as_deref().unwrap_or(url));
+            label_charts(&mut papers, &mut see, &out, &stop)?;
             for p in &papers {
                 let (x, stats) = match app_sizing {
                     true => {
@@ -1111,8 +1149,11 @@ fn main() -> anyhow::Result<()> {
             let mut opts = larch::LoadOptions::new(model.clone(), device);
             opts.max_context = max_context;
             opts.knob_overrides = knobs;
+            opts.mmproj = mmproj.clone();
             let (larch, context) = larch_agent::load_fitting(opts, larch::Larch::load)?;
             eprintln!("loaded {} ({arch}, context {context})", model.display());
+            let mut see = chart_labels::in_process(&larch, &stop);
+            label_charts(&mut papers, &mut see, &out, &stop)?;
             let workers = Workers {
                 max_workers: workers,
                 prefix_cache: false,
@@ -1514,4 +1555,34 @@ mod tests {
         assert_eq!(words("B cells"), vec!["b", "cell"]);
         assert_eq!(words("grass mass"), vec!["grass", "mass"]);
     }
+}
+
+/// With `chart_labels::on`, names each paper's chart marks with `see` and writes its named chart
+/// lines to `<out>/chart-lines/<paper>.txt`, with the time the paper's labels took.
+fn label_charts(
+    papers: &mut [Paper],
+    see: &mut chart_labels::See,
+    out: &Path,
+    stop: &AtomicBool,
+) -> anyhow::Result<()> {
+    if !chart_labels::on() {
+        return Ok(());
+    }
+    let dir = out.join("chart-lines");
+    fs::create_dir_all(&dir)?;
+    for p in papers.iter_mut().filter(|p| p.charts.is_some()) {
+        let start = Instant::now();
+        let pictures = p.charts.as_ref().map_or(0, |c| c.pictures.len());
+        for note in chart_labels::label(p, see, stop) {
+            eprintln!("{}: {note}", p.doc.name);
+        }
+        let seconds = start.elapsed().as_secs_f64();
+        eprintln!(
+            "{}: named the marks of {pictures} chart pictures in {seconds:.0} s",
+            p.doc.name
+        );
+        let lines = chart_labels::chart_lines(&p.doc.text).join("\n");
+        fs::write(dir.join(format!("{}.txt", p.doc.name)), lines + "\n")?;
+    }
+    Ok(())
 }

@@ -20,7 +20,7 @@ use regex::Regex;
 use serde::Serialize;
 
 use super::{
-    Printed, charts,
+    Printed, chart_labels, charts,
     convert::{sd_from_ci, sd_from_cv},
     effect::{Arms, log_response_ratio},
     extract::{
@@ -439,6 +439,10 @@ pub struct Paper {
     pub tables_note: Option<String>,
     /// Why its charts were not read, when the chart reader is there and failed on it.
     pub charts_note: Option<String>,
+    /// With `chart_labels::on`, what a vision model needs to name its charts' marks: its text
+    /// before the chart lines, the lines and the pictures they were read from. `chart_labels::label`
+    /// rebuilds `doc` from them; else None.
+    pub charts: Option<chart_labels::Charts>,
     /// Its tables for the check of other measures (`measures::other_measures`), as
     /// `gaps::tables_of` reads them, when `measures::on`; else empty.
     pub tables: Vec<PageTable>,
@@ -526,11 +530,24 @@ impl Paper {
         // that fails (a Python without its packages, a picture it cannot open) costs this paper
         // its chart lines, never the paper: the paper reads as with no chart reader.
         let mut charts_note = None;
+        let mut for_labels = None;
         if let Some(script) = charts::reader(data_dir)
             && read.rep == Rep::Pdf
         {
-            match charts::read(&script, file, data_dir, stop) {
-                Ok(found) => read.text = charts::with_charts(&read.text, &found),
+            let images =
+                chart_labels::on().then(|| chart_labels::images_dir(data_dir, &read.sha256));
+            match charts::read(&script, file, data_dir, images.as_deref(), stop) {
+                Ok((lines, pictures)) => {
+                    let text = charts::with_charts(&read.text, &lines);
+                    if images.is_some() && !pictures.is_empty() {
+                        for_labels = Some(chart_labels::Charts {
+                            text: std::mem::take(&mut read.text),
+                            lines,
+                            pictures,
+                        });
+                    }
+                    read.text = text;
+                }
                 Err(e) => charts_note = Some(format!("its charts were not read: {e}")),
             }
         }
@@ -541,6 +558,7 @@ impl Paper {
             cells,
             tables_note: tables_note.or(pages_note).or(scans_note),
             charts_note,
+            charts: for_labels,
             tables: Vec::new(),
             rules: protocol::rules().as_ref().ok().cloned().flatten(),
         };
@@ -2206,6 +2224,7 @@ mod tests {
             cells: vec![],
             tables_note: None,
             charts_note: None,
+            charts: None,
             tables: vec![],
             rules: None,
             question: "Biostimulant vs untreated control: grain yield.".into(),
@@ -3221,6 +3240,7 @@ mod tests {
             cells: vec![],
             tables_note: None,
             charts_note: None,
+            charts: None,
             tables: vec![],
             rules: None,
             question: "Advice vs general advice: saturated fat.".into(),

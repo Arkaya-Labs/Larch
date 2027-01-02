@@ -797,6 +797,7 @@ mod tests {
             cells: Vec::new(),
             tables_note: None,
             charts_note: None,
+            charts: None,
             tables: Vec::new(),
             rules: None,
         }

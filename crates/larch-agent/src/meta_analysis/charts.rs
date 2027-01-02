@@ -87,31 +87,58 @@ fn python(data_dir: &Path) -> PathBuf {
 #[derive(Deserialize)]
 struct Output {
     pages: BTreeMap<String, Vec<String>>,
+    /// With `--images`, the pictures it read charts from.
+    #[serde(default)]
+    pictures: Vec<Picture>,
+}
+
+/// A picture (or a page's drawing) the reader read charts from, as `--images` wrote it, for a
+/// vision model to name its marks (`chart_labels`).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Picture {
+    /// Its page, from 1.
+    pub page: u32,
+    /// Its id in the chart lines: "p3.c0".
+    pub picture: String,
+    /// The picture as printed, a PNG.
+    pub chart: PathBuf,
+    /// The same picture with each measured mark numbered in red, a PNG.
+    pub marked: PathBuf,
+    /// Its figure's caption, when the reader found one.
+    #[serde(default)]
+    pub caption: Option<String>,
+    /// The line id of each red number, from 0: "p3.c0.0.m1".
+    pub marks: Vec<String>,
 }
 
 /// Each page's chart lines, by page from 1.
 pub type ChartLines = BTreeMap<u32, Vec<String>>;
 
 /// The chart lines of `pdf`, read by `script` under the Python for `data_dir`. A page with no
-/// chart the reader could read has no entry.
+/// chart the reader could read has no entry. With `images`, a folder, the reader also writes each
+/// picture it read charts from there, as printed and with its marks numbered, and lists them.
 pub fn read(
     script: &Path,
     pdf: &Path,
     data_dir: &Path,
+    images: Option<&Path>,
     stop: &AtomicBool,
-) -> Result<ChartLines, String> {
+) -> Result<(ChartLines, Vec<Picture>), String> {
     let mut cmd = Command::new(python(data_dir));
     no_window(&mut cmd)
         .arg("-I")
         .arg(script)
         .arg(pdf)
         .arg("--pages-json");
+    if let Some(dir) = images {
+        cmd.arg("--images").arg(dir);
+    }
     let out = output_until(cmd, LIMIT, stop).map_err(|e| format!("the chart reader: {e}"))?;
     parse(&out)
 }
 
-/// The reader's `--pages-json` output as lines by page.
-fn parse(out: &[u8]) -> Result<ChartLines, String> {
+/// The reader's `--pages-json` output as lines by page, and its pictures.
+fn parse(out: &[u8]) -> Result<(ChartLines, Vec<Picture>), String> {
     let read: Output =
         serde_json::from_slice(out).map_err(|e| format!("the chart reader's output: {e}"))?;
     let mut pages = ChartLines::new();
@@ -123,7 +150,7 @@ fn parse(out: &[u8]) -> Result<ChartLines, String> {
             pages.entry(page).or_default().extend(lines);
         }
     }
-    Ok(pages)
+    Ok((pages, read.pictures))
 }
 
 /// `text` (pages split by form feeds) with each page's chart lines before its own text, so a
@@ -139,10 +166,11 @@ pub fn with_charts(text: &str, charts: &ChartLines) -> String {
     pages.join("\u{c}")
 }
 
-/// A chart line as `with_charts` puts it at the head of a page: "[p3.c0.0 chart] ..." or
-/// "[p3.c0.0.m1] ...".
-static CHART_LINE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\[(p\d+\.c\d+\.\d+)(?: chart|\.m\d+)\] ").expect("a valid pattern")
+/// A chart line as `with_charts` puts it at the head of a page: "[p3.c0.0 chart] ...",
+/// "[p3.c0.0.m1] ...", or "[p3.c0.0.v0] ..." for a bar a vision model saw that the reader did not
+/// measure (`chart_labels`).
+pub(super) static CHART_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\[(p\d+\.c\d+\.\d+)(?: chart|\.[mv]\d+)\] ").expect("a valid pattern")
 });
 
 /// `page` without the chart lines `with_charts` put before its text.
@@ -179,9 +207,10 @@ pub fn panels(page: &str) -> Vec<&str> {
         .collect()
 }
 
-/// A chart mark's id as the reader prints it, "[p3.c0.0.m1]": page, picture, panel, mark.
+/// A chart mark's id as the reader prints it, "[p3.c0.0.m1]": page, picture, panel, mark; or
+/// "[p3.c0.0.v0]" for a bar only a vision model saw (`chart_labels`).
 static MARK_ID: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[p(\d+)\.c(\d+)\.(\d+)\.m(\d+)\]").expect("a valid pattern"));
+    LazyLock::new(|| Regex::new(r"\[p(\d+)\.c(\d+)\.(\d+)\.[mv](\d+)\]").expect("a valid pattern"));
 
 /// The soft problems of `row` for values quoted from a chart line of `doc`: each such value was
 /// read from a picture, not printed, so a person should look at the chart. A quote is from a chart
@@ -261,7 +290,8 @@ mod tests {
     #[test]
     fn reads_the_pages_json() {
         let out = br#"{"pages": {"3": ["[p3.c0.0 chart] head", "[p3.c0.0.m0] 2016 | C: 248.3 \u00b1 1.9"], "9": []}}"#;
-        let pages = parse(out).expect("parses");
+        let (pages, pictures) = parse(out).expect("parses");
+        assert!(pictures.is_empty());
         assert_eq!(pages.len(), 1);
         assert_eq!(pages[&3][1], "[p3.c0.0.m0] 2016 | C: 248.3 ± 1.9");
         assert!(parse(br#"{"pages": {"x": ["a"]}}"#).is_err());
