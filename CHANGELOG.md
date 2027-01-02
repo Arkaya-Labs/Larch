@@ -29,8 +29,8 @@ Fixes for 0.1.5, and:
   right now; one that Larch read before does once its file changes.
 - Larch's own PDF table reader reads each table on a page apart from the running text, caption and
   notes around it, so its cells land in their rows and columns. On open-access crop and plant
-  science papers with poppler installed, 25% to 34% of table cells are now in the right row and
-  column, up from 3% to 9%; on a Mac without poppler, 16% to 19%.
+  science papers with poppler installed, 38% to 39% of table cells are now in the right row and
+  column, up from 3% to 9%.
 - PDF tables are read with [Docling](https://github.com/docling-project/docling) when it is
   installed (`scripts/install-table-readers.sh`), and each cell is checked against a second reader,
   the tiny models of Indra OCR. On the same papers, 63% to 76% of table cells are right, and so are
