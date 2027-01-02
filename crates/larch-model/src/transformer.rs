@@ -796,6 +796,15 @@ fn held_at(held: &[(u64, u64, u64)], start: u64, bytes: u64) -> Option<u64> {
     (end.0 + end.1 >= start + bytes).then_some(held[i].2)
 }
 
+/// The copy time from which a step that streams `bytes` is too slow to be worth it: 1.5 GB/s, where
+/// memory gives 8 or more and a file whose pages the OS keeps dropping gave 0.3 on an RX 6700S
+/// beside 16 GB of RAM. The 50 ms keep small models' steps, all overhead, out of it.
+// ponytail: one rate and no way back before the next load; a rate per prompt length, retried when
+// memory frees up, if a machine at the edge of its memory loses prompt speed to this.
+fn slow_copy_ns(bytes: u64) -> u64 {
+    (bytes as f64 / 1.5) as u64 + 50_000_000
+}
+
 /// A slot on its way to the copy thread, to be filled with one expert tensor: from the file map's
 /// bytes `piece`, or from the host experts' weights at `held` where they hold it.
 struct CopyJob {
@@ -804,7 +813,7 @@ struct CopyJob {
     held: Option<u64>,
 }
 
-/// A slot back from the copy thread; `ns` is the copy's wall time when profiling, else 0.
+/// A slot back from the copy thread; `ns` is the copy's wall time.
 struct Copied {
     slot: Buffer,
     ns: u64,
@@ -837,8 +846,12 @@ struct StreamPool {
     queued: usize,
     /// A failed step may have left readers of a slot queued on the compute stream.
     dirty: bool,
-    /// A copy ran out of memory: the steps take the CPU path from then on.
+    /// A copy ran out of memory, or two steps in a row took [`Self::slow_ns`] to copy: the steps
+    /// take the CPU path from then on.
     disabled: bool,
+    /// The copy time at which a step counts as slow ([`slow_copy_ns`]), and whether the last one was.
+    slow_ns: u64,
+    slow: bool,
     /// Tests: after this many `take`s, the next copy fails with this error.
     #[cfg(test)]
     fail: Option<(u32, KError)>,
@@ -869,6 +882,7 @@ impl StreamPool {
         } = plan;
         let (src, held) = src.map_or((None, Vec::new()), |(c, at)| (Some(c), at));
         let slots = idle.len();
+        let slow_ns = slow_copy_ns(layers.iter().flatten().map(|p| p.1).sum());
         let copy = Stream::new(s.device())?;
         let (tx, jobs) = channel::<CopyJob>();
         let (done, rx) = channel();
@@ -876,7 +890,7 @@ impl StreamPool {
             .name("larch-prefill-copy".into())
             .spawn(move || {
                 for j in jobs {
-                    let t = profile.then(Instant::now);
+                    let t = Instant::now();
                     let (file, bytes) = j.piece;
                     // ponytail: a GGUF truncated or rewritten while serving raises SIGBUS here.
                     let copied = match (&src, j.held) {
@@ -887,7 +901,7 @@ impl StreamPool {
                         },
                     }
                     .and_then(|()| copy.sync());
-                    let ns = t.map_or(0, |t| t.elapsed().as_nanos() as u64);
+                    let ns = t.elapsed().as_nanos() as u64;
                     let back = Copied {
                         slot: j.slot,
                         ns,
@@ -908,6 +922,8 @@ impl StreamPool {
             queued: 0,
             dirty: false,
             disabled: false,
+            slow_ns,
+            slow: false,
             #[cfg(test)]
             fail: None,
             steps: 0,
@@ -1015,7 +1031,10 @@ impl StreamPool {
         if tensor + self.slots < self.layers.len() * 3 {
             self.send(tensor + self.slots)?;
         }
-        if self.profile && tensor + 1 == self.layers.len() * 3 {
+        if tensor + 1 < self.layers.len() * 3 {
+            return Ok(());
+        }
+        if self.profile {
             eprintln!(
                 "larch_stream_step,{},{},{},{}",
                 self.rows,
@@ -1024,6 +1043,15 @@ impl StreamPool {
                 self.wait_ns as f64 / 1e6
             );
         }
+        // Two in a row, as a load's first step may find the file not read yet.
+        let slow = self.copy_ns >= self.slow_ns;
+        if slow && self.slow {
+            self.disabled = true;
+            eprintln!(
+                "larch: prompts no longer stream the CPU's experts to the GPU: the last two copies read them from the disk"
+            );
+        }
+        self.slow = slow;
         Ok(())
     }
 }
@@ -7760,6 +7788,17 @@ mod tests {
             check(0, &slot);
             pool.finish(0, slot, Ok(())).unwrap();
             assert_eq!(pool.steps, 4);
+            // Two slow steps in a row turn the pool off; one between fast ones does not.
+            for (slow, off) in [(true, false), (false, false), (true, false), (true, true)] {
+                pool.slow_ns = if slow { 0 } else { u64::MAX };
+                pool.begin(&s, 1).unwrap();
+                for l in 0..layers.len() * 3 {
+                    let slot = pool.take().unwrap().unwrap();
+                    pool.finish(l, slot, Ok(())).unwrap();
+                }
+                assert_eq!(pool.disabled, off, "{slots} slots");
+            }
+            assert!(pool.take().unwrap().is_none());
         }
     }
 
