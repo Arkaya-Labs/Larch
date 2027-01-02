@@ -1,11 +1,8 @@
 //! Conversions of what papers print into the SD a meta-analysis needs. Code does every one of
 //! them, so the model never computes a number: it only copies what is printed and names what it
-//! is (an SE, a CI, an LSD, a CV or quartiles). Each conversion says where its formula comes from.
+//! is (an SE, a CI or a CV). Each conversion says where its formula comes from.
 
-use super::{
-    Invalid,
-    dist::{normal_quantile, t_quantile},
-};
+use super::{Invalid, dist::t_quantile};
 
 fn positive(v: f64, what: &'static str) -> Result<f64, Invalid> {
     if v.is_finite() && v > 0.0 {
@@ -43,22 +40,6 @@ pub fn sd_from_ci(lower: f64, upper: f64, n: f64, level: f64) -> Result<f64, Inv
     Ok(n.sqrt() * (upper - lower) / (2.0 * t))
 }
 
-/// The pooled within-treatment SD (√MSE of the analysis of variance) from Fisher's least
-/// significant difference between two means of `reps` replicates each: LSD = t × √(2 MSE / r),
-/// with t the two-sided quantile at `alpha` (0.05 for an LSD at 5%) on the error degrees of
-/// freedom `df_error` of that analysis, for example (treatments - 1)(blocks - 1) for a randomized
-/// complete block design. Every treatment in the analysis gets this same SD.
-pub fn sd_from_lsd(lsd: f64, reps: f64, df_error: f64, alpha: f64) -> Result<f64, Invalid> {
-    positive(lsd, "the LSD must be positive")?;
-    positive(reps, "the replicates must be positive")?;
-    positive(df_error, "the error degrees of freedom must be positive")?;
-    if !(alpha > 0.0 && alpha < 1.0) {
-        return Err(Invalid::new("alpha must be between 0 and 1"));
-    }
-    let t = t_quantile(1.0 - alpha / 2.0, df_error);
-    Ok(lsd / (t * (2.0 / reps).sqrt()))
-}
-
 /// The SD from a coefficient of variation in percent and its mean: CV / 100 × |mean|.
 pub fn sd_from_cv(cv_percent: f64, mean: f64) -> Result<f64, Invalid> {
     positive(cv_percent, "the CV must be positive")?;
@@ -66,64 +47,6 @@ pub fn sd_from_cv(cv_percent: f64, mean: f64) -> Result<f64, Invalid> {
         return Err(Invalid::new("the mean must be a non-zero number"));
     }
     Ok(cv_percent / 100.0 * mean.abs())
-}
-
-/// A mean and SD estimated from a median and a spread.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Estimated {
-    /// The estimated mean.
-    pub mean: f64,
-    /// The estimated SD.
-    pub sd: f64,
-}
-
-/// The mean and SD from the first quartile, median and third quartile of `n` values: the mean
-/// by Luo et al. (equation 11), the SD by Wan et al. (2014) equation (16), as R's metafor
-/// `conv.fivenum` does by default. Both assume roughly normal data.
-pub fn from_quartiles(q1: f64, median: f64, q3: f64, n: f64) -> Result<Estimated, Invalid> {
-    if !(q1.is_finite()
-        && median.is_finite()
-        && q3.is_finite()
-        && q1 <= median
-        && median <= q3
-        && q1 < q3)
-    {
-        return Err(Invalid::new(
-            "quartiles must be in order: Q1 <= median <= Q3",
-        ));
-    }
-    positive(n, "the size must be positive")?;
-    let mean = (0.7 + 0.39 / n) * (q1 + q3) / 2.0 + (0.3 - 0.39 / n) * median;
-    let eta = 2.0 * normal_quantile((0.75 * n - 0.125) / (n + 0.25));
-    Ok(Estimated {
-        mean,
-        sd: (q3 - q1) / eta,
-    })
-}
-
-/// The mean and SD from the minimum, median and maximum of `n` values: the mean by Luo et al.
-/// (equation 7), the SD by Wan et al. (2014) equation (9), as metafor's `conv.fivenum`
-/// does by default.
-pub fn from_range(min: f64, median: f64, max: f64, n: f64) -> Result<Estimated, Invalid> {
-    if !(min.is_finite()
-        && median.is_finite()
-        && max.is_finite()
-        && min <= median
-        && median <= max
-        && min < max)
-    {
-        return Err(Invalid::new(
-            "the range must be in order: min <= median <= max",
-        ));
-    }
-    positive(n, "the size must be positive")?;
-    let w = 4.0 / (4.0 + n.powf(0.75));
-    let mean = w * (min + max) / 2.0 + (1.0 - w) * median;
-    let xi = 2.0 * normal_quantile((n - 0.375) / (n + 0.25));
-    Ok(Estimated {
-        mean,
-        sd: (max - min) / xi,
-    })
 }
 
 /// One arm of a study that printed its SD: the SD, the mean and the size.
@@ -179,24 +102,6 @@ mod tests {
     }
 
     #[test]
-    fn lsd_round_trips() {
-        // An LSD(0.05) made from a known MSE comes back as √MSE: R 4.6.2, qt(0.975, 12) * sqrt(2 * 0.36 / 4).
-        let lsd = LSD_FROM_MSE;
-        close(sd_from_lsd(lsd, 4.0, 12.0, 0.05).unwrap(), 0.6);
-    }
-
-    // Reference values: metafor 5.0-1, conv.fivenum(..., test = FALSE).
-    #[test]
-    fn medians_match_metafor() {
-        let q = from_quartiles(3.2, 4.0, 5.1, 20.0).unwrap();
-        close(q.mean, Q_MEAN);
-        close(q.sd, Q_SD);
-        let r = from_range(1.5, 4.0, 7.9, 20.0).unwrap();
-        close(r.mean, R_MEAN);
-        close(r.sd, R_SD);
-    }
-
-    #[test]
     fn pooled_cv_matches_metafor_av() {
         let t = [
             Reported {
@@ -239,10 +144,5 @@ mod tests {
     }
 
     const CI_SD: f64 = 0.5656026299678713;
-    const LSD_FROM_MSE: f64 = 0.9243919960763683;
-    const Q_MEAN: f64 = 4.107925;
-    const Q_SD: f64 = 1.5159074137339805;
-    const R_MEAN: f64 = 4.208063716040854;
-    const R_SD: f64 = 1.712840515930508;
     const AV_VI: f64 = 0.007941592258664736;
 }
