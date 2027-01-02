@@ -1378,6 +1378,34 @@ fn rows_alike(a: &Row, b: &Row) -> Option<f64> {
         .then(|| treatment + outcome + alike(&a.control, &b.control) + alike(&place(a), &place(b)))
 }
 
+/// Whether two rows give one comparison's numbers, whatever they call its arms: both give both
+/// arms' means and spreads and they are the same, the counts are the same where both give them,
+/// their outcomes are more than half alike (`alike`), and their years do not name different
+/// numbers (`numbers_differ`). Two readings can name a treatment by its name in one and by the
+/// paper's code for it in the other ("Kelpak" and "T2"), and a list that the token limit cut can
+/// start again from its first row: each is one comparison, and pooled as two it counts twice
+/// (PR 118 review, finding 1). Two comparisons of one paper seldom print the same four means and
+/// spreads.
+pub fn same_values(a: &Row, b: &Row) -> bool {
+    let both = |x: &Option<Cited>, y: &Option<Cited>| {
+        matches!((reading_of(x.as_ref()), reading_of(y.as_ref())),
+            (Some(Ok(u)), Some(Ok(v))) if u == v)
+    };
+    let counts = |x: &Option<Cited>, y: &Option<Cited>| match (x, y) {
+        (Some(_), Some(_)) => both(x, y),
+        _ => true,
+    };
+    let year = |r: &Row| r.year.clone().unwrap_or_default();
+    both(&a.treatment_mean, &b.treatment_mean)
+        && both(&a.control_mean, &b.control_mean)
+        && both(&a.treatment_spread, &b.treatment_spread)
+        && both(&a.control_spread, &b.control_spread)
+        && counts(&a.treatment_n, &b.treatment_n)
+        && counts(&a.control_n, &b.control_n)
+        && alike(&a.outcome, &b.outcome) > 0.5
+        && !numbers_differ(&year(a), &year(b))
+}
+
 /// For each row of `first`, the row of `second` that reads the same comparison, each used once:
 /// pairs go best first by how alike their labels are (`rows_alike`), then by nearness in the
 /// lists. Values play no part, so a value two readings gave differently still pairs its rows.

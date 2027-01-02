@@ -26,7 +26,7 @@ use super::{
     extract::{
         Cited, Measure, Problem, Row, SpreadType, arms, better, check_row, ci_level, cited,
         feedback, flag, interval, label, named, note_after, pair_rows, readings_differ, row_schema,
-        sd_of, two_readers,
+        same_values, sd_of, two_readers,
     },
     gaps::{self, PageTable},
     measures, protocol,
@@ -925,26 +925,51 @@ pub fn from_picture(row: &Row, doc: &Doc) -> Vec<Problem> {
 /// first left empty and the paired second row gives is filled in (`fill_blanks`), still flagged
 /// as the readings differing, so it reaches the person to check rather than staying a blank.
 pub fn two_readings(paper: &Paper, first: &[Row], second: &[Row]) -> (Vec<Row>, Vec<Vec<Problem>>) {
-    let pairs = pair_rows(first, second);
+    let mut pairs = pair_rows(first, second);
+    // A second row whose labels pair with no first row but that gives a first row's numbers
+    // (`same_values`) reads that comparison under another name: it pairs with that row, or when
+    // that row has its pair, it is a repeat and is not added.
+    let mut by_values = vec![false; first.len()];
+    let mut repeats = vec![false; second.len()];
+    for (j, b) in second.iter().enumerate() {
+        if pairs.contains(&Some(j)) {
+            continue;
+        }
+        let same: Vec<usize> = (0..first.len())
+            .filter(|&i| same_values(&first[i], b))
+            .collect();
+        match same.iter().find(|&&i| pairs[i].is_none()) {
+            Some(&i) => {
+                pairs[i] = Some(j);
+                by_values[i] = true;
+            }
+            None => repeats[j] = !same.is_empty(),
+        }
+    }
     let mut rows = first.to_vec();
     for (row, pair) in rows.iter_mut().zip(&pairs) {
         if let Some(j) = pair {
             fill_blanks(row, &second[*j]);
         }
     }
-    let mut problems: Vec<Vec<Problem>> = (rows.iter().zip(first).zip(&pairs))
-        .map(|((row, read), pair)| {
+    let mut problems: Vec<Vec<Problem>> = (rows.iter().zip(first).zip(&pairs).zip(&by_values))
+        .map(|(((row, read), pair), &by_values)| {
             let mut out = checks(paper, row);
             match pair {
                 // Compared with what the first reading gave, so a filled value keeps its flag.
-                Some(j) => out.extend(readings_differ(read, &second[*j])),
+                Some(j) => {
+                    out.extend(readings_differ(read, &second[*j]));
+                    if by_values {
+                        out.extend(names_differ(read, &second[*j]));
+                    }
+                }
                 None => out.push(Problem::OneReading),
             }
             out
         })
         .collect();
     for (j, row) in second.iter().enumerate() {
-        if !pairs.contains(&Some(j)) {
+        if !pairs.contains(&Some(j)) && !repeats[j] {
             let mut out = checks(paper, row);
             out.push(Problem::OneReading);
             rows.push(row.clone());
@@ -952,6 +977,30 @@ pub fn two_readings(paper: &Paper, first: &[Row], second: &[Row]) -> (Vec<Row>, 
         }
     }
     (rows, problems)
+}
+
+/// The arms and outcome that `other`, a second reading paired with `row` by its numbers
+/// (`same_values`), names otherwise, each flagged as the readings differing, so a person sees
+/// that the two readings called one comparison by two names ("Kelpak" and "T2").
+fn names_differ(row: &Row, other: &Row) -> Vec<Problem> {
+    let text = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    [
+        ("treatment", &row.treatment, &other.treatment),
+        ("control", &row.control, &other.control),
+        ("outcome", &row.outcome, &other.outcome),
+    ]
+    .into_iter()
+    .filter(|(_, a, b)| text(a) != text(b))
+    .map(|(field, _, b)| Problem::ReadingsDiffer {
+        field,
+        other: format!("\"{b}\""),
+    })
+    .collect()
 }
 
 /// Fills each value `row` leaves empty that `other`, a second reading of the same comparison,
@@ -1338,34 +1387,51 @@ pub fn rest_prompt(prompt: &str, rows: &[Row], count: &dyn Fn(&str) -> usize) ->
     )
 }
 
+/// Whether `b`, from the rest of a list or a rest reading, repeats `a`, a row the list has: the
+/// same labels and values, or the same numbers under other names (`same_values`). A rest never
+/// sees the list's values, and a model asked for the rest of a cut list can start it again from
+/// its first row (PR 118 review, finding 1), so a repeat is one comparison given twice.
+fn repeats(a: &Row, b: &Row) -> bool {
+    let values = |r: &Row| cited(r).map(|(_, c)| c.map(|c| c.value.clone()));
+    let labels = |r: &Row| {
+        let place = (
+            r.site.clone(),
+            r.year.clone(),
+            r.unit.clone(),
+            r.time_point.clone(),
+        );
+        (
+            r.treatment.clone(),
+            r.control.clone(),
+            r.outcome.clone(),
+            place,
+        )
+    };
+    let exact = labels(a) == labels(b)
+        && (a.measure, a.spread_type) == (b.measure, b.spread_type)
+        && values(a) == values(b);
+    exact || same_values(a, b)
+}
+
+/// `rows`, a list the token limit cut, with `rest`, the rows the turn after it gave, joined on
+/// without the rows that repeat one of the list's (`repeats`).
+fn joined(rows: &mut Vec<Row>, rest: Vec<Row>) {
+    let before = rows.len();
+    for row in rest {
+        if !rows[..before].iter().any(|r| repeats(r, &row)) {
+            rows.push(row);
+        }
+    }
+}
+
 /// `x`, a list the token limit left short, with `rest`, what a rest reading of it gave
 /// (`rest_prompt`), joined on: its rows and their checks, except rows that repeat one of `x`'s
 /// (the same labels and values: the rest reading never saw `x`'s values, so it may give a row
 /// again), and its note, which says whether the list is still short. Whether any row was added.
 pub fn go_on(x: &mut Extracted, rest: Extracted) -> bool {
-    fn same(a: &Row, b: &Row) -> bool {
-        let values = |r: &Row| cited(r).map(|(_, c)| c.map(|c| c.value.clone()));
-        let labels = |r: &Row| {
-            let place = (
-                r.site.clone(),
-                r.year.clone(),
-                r.unit.clone(),
-                r.time_point.clone(),
-            );
-            (
-                r.treatment.clone(),
-                r.control.clone(),
-                r.outcome.clone(),
-                place,
-            )
-        };
-        labels(a) == labels(b)
-            && (a.measure, a.spread_type) == (b.measure, b.spread_type)
-            && values(a) == values(b)
-    }
     let before = x.rows.len();
     for (row, problems) in rest.rows.into_iter().zip(rest.problems) {
-        if !x.rows[..before].iter().any(|r| same(r, &row)) {
+        if !x.rows[..before].iter().any(|r| repeats(r, &row)) {
             x.rows.push(row);
             x.problems.push(problems);
         }
@@ -1628,16 +1694,16 @@ pub fn judged(
             }
             Some(a) => match (rows_of(a), whole_rows(a)) {
                 (Ok(rest), _) => {
-                    rows.extend(rest);
+                    joined(&mut rows, rest);
                     error.map(|e| e.to_string())
                 }
                 (Err(_), Some(rest)) => {
-                    rows.extend(rest);
+                    joined(&mut rows, rest);
                     Some(short_list(&rows, cut_too))
                 }
                 (Err(e), None) => match bare_rows(a) {
                     Some((rest, all)) => {
-                        rows.extend(rest);
+                        joined(&mut rows, rest);
                         match (a.finish, all) {
                             (Finish::Length, _) => Some(short_list(&rows, cut_too)),
                             (_, true) => error.map(|e| e.to_string()),
@@ -2387,11 +2453,17 @@ mod tests {
     #[test]
     fn a_cut_list_is_continued_and_joined() {
         let p = paper();
-        let whole = serde_json::to_string_pretty(&row("5.42")).unwrap();
+        // Rows of one comparison in years from 2019: the list's own, then those after it.
+        let whole_in = |year: usize| {
+            let mut r = row("5.42");
+            r["year"] = json!(year.to_string());
+            serde_json::to_string_pretty(&r).unwrap()
+        };
+        let (whole, next) = (whole_in(2021), whole_in(2022));
         let cut = |rows: usize| {
             let mut text = String::from("Table 2 holds the yields.\n```json\n[\n");
-            for _ in 0..rows {
-                text.push_str(&whole);
+            for k in 0..rows {
+                text.push_str(&whole_in(2019 + k));
                 text.push_str(",\n");
             }
             text.push_str(&whole[..whole.len() / 2]);
@@ -2404,17 +2476,34 @@ mod tests {
         assert!(fb.starts_with("Your list was cut off"), "{fb}");
         assert!(fb.contains("after Row 2 (Kelpak vs Control"), "{fb}");
         assert!(fb.contains("from Row 3 to the last"), "{fb}");
-        let rest = serde_json::to_string(&json!([row("5.42")])).unwrap();
+        let rest = format!("[{whole}]");
         let x = judged(&p, false, &[cut(2), answer(&rest)], None);
         assert_eq!(x.first.as_ref().map(Vec::len), Ok(3));
         assert_eq!(x.rows.len(), 3);
+        // A rest that starts again from the list's first row, even under another name for its
+        // treatment, gives each comparison once (PR 118 review, finding 1: 2 rows became 3).
+        let t2 = whole_in(2019).replace("\"Kelpak\"", "\"T2\"");
+        let again = format!("[{t2}, {}, {whole}]", whole_in(2020));
+        let x = judged(&p, false, &[cut(2), answer(&again)], None);
+        let years: Vec<_> = (x.rows.iter())
+            .map(|r| r.year.as_deref().unwrap())
+            .collect();
+        assert_eq!(years, ["2019", "2020", "2021"]);
+        assert_eq!(x.rows[0].treatment, "Kelpak");
         assert!(x.error.is_none(), "{:?}", x.error);
         assert!(
             x.feedback
                 .is_some_and(|f| f.starts_with("Your list was cut off"))
         );
         // A rest that is cut too keeps its whole rows, and says so.
-        let x = judged(&p, false, &[cut(2), cut(1)], None);
+        let rest_cut = Answer {
+            finish: Finish::Length,
+            ..answer(&format!(
+                "```json\n[\n{whole},\n{}",
+                &next[..next.len() / 2]
+            ))
+        };
+        let x = judged(&p, false, &[cut(2), rest_cut], None);
         assert_eq!(x.rows.len(), 3);
         let e = x.error.expect("a note");
         assert!(e.contains("cut off at the token limit too"), "{e}");
@@ -2435,7 +2524,7 @@ mod tests {
             x.error
         );
         // A rest that goes on with the next object and leaves out the list's `[` is joined too.
-        let bare = format!("```json\n  {whole},\n  {whole}\n]\n```");
+        let bare = format!("```json\n  {whole},\n  {next}\n]\n```");
         let x = judged(&p, false, &[cut(2), answer(&bare)], None);
         assert_eq!(x.rows.len(), 4);
         assert!(x.error.is_none(), "{:?}", x.error);
@@ -2754,6 +2843,39 @@ mod tests {
         // Readings that agree add no flag.
         let (_, problems) = two_readings(&p, std::slice::from_ref(&a), std::slice::from_ref(&a));
         assert_eq!(problems, [checks(&p, &a)]);
+    }
+
+    /// A comparison that the second reading names otherwise ("T2", the paper's code for
+    /// Kelpak) but gives with the same numbers is one row, paired by its numbers, with the other
+    /// name flagged; given twice by the second reading, it is still one row. Pooled as two, it
+    /// counted twice and its SE fell from 0.0811 to 0.0573 (PR 118 review, finding 1).
+    #[test]
+    fn two_readings_pair_one_comparison_named_two_ways_by_its_numbers() {
+        let p = paper();
+        let a: Row = serde_json::from_value(row("5.42")).unwrap();
+        let mut t2 = a.clone();
+        t2.treatment = "T2".into();
+        let (rows, problems) =
+            two_readings(&p, std::slice::from_ref(&a), std::slice::from_ref(&t2));
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(
+            !problems[0].contains(&Problem::OneReading),
+            "{:?}",
+            problems[0]
+        );
+        assert!(problems[0].contains(&Problem::ReadingsDiffer {
+            field: "treatment",
+            other: "\"T2\"".into()
+        }));
+        let (rows, _) = two_readings(&p, std::slice::from_ref(&a), &[a.clone(), t2.clone()]);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        // Another outcome, or the same numbers in another year, is another comparison.
+        let mut straw = t2.clone();
+        straw.outcome = "straw yield".into();
+        let mut later = t2;
+        later.year = Some("2022".into());
+        let (rows, _) = two_readings(&p, std::slice::from_ref(&a), &[straw, later]);
+        assert_eq!(rows.len(), 3, "{rows:?}");
     }
 
     /// A value the first reading left empty and the paired second gives is filled in, flagged
