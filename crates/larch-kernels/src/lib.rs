@@ -619,7 +619,8 @@ impl Buffer {
     }
 
     /// Bytes `range` of a file map as a read-only buffer, without a copy: Metal's zero-copy weights
-    /// (6.4), and on [`CPU_COMPUTE`] a GPU's host experts; CUDA and the CPU reference answer `Unsupported`. `range` is not empty, ends inside the
+    /// (6.4), and on [`CPU_COMPUTE`] a GPU's host experts; CUDA and the CPU reference answer
+    /// `Unsupported`. `range` is not empty, ends inside the
     /// file and starts on a page boundary, so a GGUF wrapped from 0 addresses each tensor by its file
     /// offset. Uploads to the buffer and op outputs on it are `InvalidArg`, and the backend's
     /// `maxBufferLength` is its `Oom`. The device keeps the map until it closes, after every stream
@@ -634,8 +635,9 @@ impl Buffer {
         let mut raw = ptr::null_mut();
         // SAFETY: `range` lies inside the live map, page-aligned; the backend rounds its length up to
         // whole pages, which the map covers (it spans the file rounded up to whole pages). The device
-        // holds the map from here until it closes, and nothing writes the read-only pages: the buffer
-        // is read-only on both sides of the ABI.
+        // holds the map from here until it closes, and nothing writes the read-only pages: both
+        // backends refuse uploads and copies into the buffer, and every op here refuses an output on a
+        // read-only buffer (as Metal does, and the CPU device does not).
         check(unsafe { sys::larch_buffer_wrap_host(dev.raw(), host.cast(), bytes, &mut raw) })?;
         let mut maps = dev.0.maps.lock().unwrap_or_else(PoisonError::into_inner);
         if !maps.iter().any(|x| Arc::ptr_eq(x, m)) {

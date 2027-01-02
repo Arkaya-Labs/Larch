@@ -212,8 +212,11 @@ static larch_status device_open(int32_t ordinal, larch_device** out) {
 #endif
   p.runtime_version = uint32_t(rt);
   p.driver_version = uint32_t(drv);
-  // Graphs: begin/end/launch below. No bf16 op, no async-copy op and discrete memory: those stay clear.
+  // Graphs: begin/end/launch below. No bf16 op, no async-copy op: those stay clear, as does unified memory but on an APU.
   p.flags = LARCH_CAP_GRAPHS;
+#if defined(__HIP_PLATFORM_AMD__)
+  if (cp.integrated) p.flags |= LARCH_CAP_UNIFIED;  // an APU's GPU: its memory is the host's
+#endif
   if (!(*out = new (std::nothrow) device{{vv_cuda_ops()}, id, p})) return vv_fail(LARCH_ERR_OOM, "device_open");
   return LARCH_OK;
 }

@@ -49,14 +49,14 @@ impl Machine {
     /// that shares that memory its part too. `DoesNotFit` where it cannot. The load has no such
     /// check, so this is not one of [`fit_estimate`]'s refusals, which a smaller context may lift.
     pub fn holds(&self, e: &FitEstimate) -> Result<(), LoadError> {
+        // Experts run from the file are its pages, which the system drops and reads again.
+        let held = if e.host_in_file { 0 } else { e.host_bytes };
         let need = match self.props.flags & DeviceProps::CAP_UNIFIED != 0 {
-            true => e.need_bytes.saturating_add(e.host_bytes),
-            false => e.host_bytes,
+            true => e.need_bytes.saturating_add(held),
+            false => held,
         };
         match self.ram {
-            Some(have) if e.host_bytes > 0 && need > have => {
-                Err(LoadError::DoesNotFit { need, have })
-            }
+            Some(have) if held > 0 && need > have => Err(LoadError::DoesNotFit { need, have }),
             _ => Ok(()),
         }
     }
@@ -74,8 +74,13 @@ pub struct FitEstimate {
     pub max_seqs_fit: u32,
     /// Expert layers the CPU runs from host memory.
     pub host_layers: u32,
-    /// The bytes of those layers' experts, which the load copies into host memory.
+    /// The bytes of those layers' experts, which the load copies into host memory, or with
+    /// `host_in_file` leaves in the file.
     pub host_bytes: u64,
+    /// The load runs those experts from the mapped file ([`Transformer::host_experts_in_file`]).
+    // ponytail: false for every split model, whose parts a header does not tell apart: its load copies
+    // experts that lie in two. Tell the parts here when such a model is refused that would run.
+    pub host_in_file: bool,
     /// Expert bytes the load leaves in the file and reads from the SSD as a chat needs them.
     pub ssd_bytes: u64,
     /// The least free GPU memory this load needs: one chat's, with the headroom.
@@ -178,6 +183,7 @@ struct Plan<'a> {
     chunk_set: bool,
     rows: u32,
     graphs: bool,
+    one_file: bool,
     /// The prefill streaming pool a load with host layers asks for.
     pool: u64,
     routers: u64,
@@ -243,6 +249,7 @@ impl<'a> Plan<'a> {
             },
             header,
             before,
+            one_file,
             moe,
             bytes: weights.bytes,
             experts: weights.experts,
@@ -612,6 +619,9 @@ impl<'a> Plan<'a> {
             max_seqs_fit: plan.max_seqs_fit.min(seats),
             host_layers: p.host_layers,
             host_bytes: p.host_bytes,
+            host_in_file: p.host_layers > 0
+                && self.one_file
+                && Transformer::host_experts_in_file(before.backend),
             ssd_bytes: p.ssd_bytes,
             // The fit takes a pool short of a chat's peaks, which `least` counts, where no layer is
             // left to move.
@@ -1220,6 +1230,8 @@ mod tests {
         assert_eq!(holds(Backend::Cuda, 8 * gb, Some(16 * gb)), Ok(()));
         assert!(holds(Backend::Cuda, 8 * gb, Some(8 * gb)).is_err());
         assert_eq!(holds(Backend::Cuda, 8 * gb, None), Ok(()));
+        // An AMD card's host experts stay in the file, whose pages need not fit.
+        assert_eq!(holds(Backend::Hip, 8 * gb, Some(4 * gb)), Ok(()));
     }
 
     /// What another app holds of an Apple GPU leaves the plan that much less.

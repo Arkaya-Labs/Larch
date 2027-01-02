@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define LARCH_ABI_VERSION 17
+#define LARCH_ABI_VERSION 18
 
 typedef enum {
   LARCH_OK = 0,
@@ -221,8 +221,10 @@ const char* larch_last_error(const larch_device*);
 larch_status larch_buffer_alloc(larch_device*, uint64_t bytes, larch_buffer** out);
 /* Metal: zero-copy mmap. CUDA: a range inside page-locked host memory (larch_buffer_alloc_host), which
  * the device's ops read in place over the bus, until larch_buffer_free of the wrap, which must come
- * before that host buffer's; any other memory is UNSUPPORTED there. The CPU device (-2): any host memory,
- * read in place, which must outlive the buffer. Others: UNSUPPORTED */
+ * before that host buffer's; any other memory is UNSUPPORTED there. ABI 18: the CPU device (-2): any
+ * host memory, read in place, which must outlive the buffer. Others: UNSUPPORTED. The memory may be mapped read-only:
+ * larch_upload to a wrap and larch_buffer_copy into one are INVALID_ARG on Metal and the CPU device, and no op's output
+ * may lie in one (Metal refuses it; the CPU device does not check, and the write may end the process). */
 larch_status larch_buffer_wrap_host(larch_device*, void* host, uint64_t bytes, larch_buffer** out);
 /* Host memory at *host, until larch_buffer_free, that the device copies to and from at full speed
  * and asynchronously (page-locked on a GPU, plain memory on a CPU device). Every CPU device's ops take

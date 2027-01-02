@@ -1099,7 +1099,8 @@ fn host_experts_in_file(b: Backend) -> bool {
 
 /// The file that holds every one of `host` (data-section offset, bytes), mapped, and what added to
 /// such an offset, wrapping, gives the byte in it. `None` where a split model keeps them in two
-/// parts, or the file does not map.
+/// parts, the file does not map, or a tensor lies off the 4 bytes the ops' widest element needs (a
+/// `general.alignment` under 4, which a copy undoes).
 fn host_part(f: &gguf::ModelFile, data: u64, host: &[(u64, u64)]) -> Option<(Mmap, u64)> {
     let (file, at) = f.part(data + host.first()?.0)?;
     let shift = at.wrapping_sub(host[0].0);
@@ -1108,6 +1109,7 @@ fn host_part(f: &gguf::ModelFile, data: u64, host: &[(u64, u64)]) -> Option<(Mma
         f.part(data + off).is_some_and(|(p, at)| {
             std::ptr::eq(p, file)
                 && at == off.wrapping_add(shift)
+                && at.is_multiple_of(4)
                 && at.checked_add(bytes).is_some_and(|e| e <= map.bytes())
         })
     };
@@ -1927,6 +1929,12 @@ impl Transformer {
         moe && !c.tie_embeddings && (discrete || (props.backend == Backend::Metal && !planes))
     }
 
+    /// Whether a load on `b` runs its whole host layers' experts from the mapped file, where one
+    /// part of the model holds them all, rather than from a copy in memory.
+    pub fn host_experts_in_file(b: Backend) -> bool {
+        host_experts_in_file(b)
+    }
+
     /// What the streaming pool asks of a load of `g` with host layers ([`Model::stream_pool_want`]):
     /// its slots, each the largest routed expert span ([`expert_span`]: a mixed layer's hot and
     /// cold tensors together), and the copy stream's workspace; 0 without routed experts.
@@ -2445,6 +2453,11 @@ impl Transformer {
                 true => host_part(f.get_ref(), g.data_offset, &host),
                 false => None,
             };
+        if host_map.is_none() && !host.is_empty() && Self::host_experts_in_file(device_backend) {
+            // ponytail: a split model whose host experts lie in two parts copies them all; wrap a
+            // buffer a part when such a file does not fit in memory.
+            eprintln!("larch: the CPU's experts are copied into memory, not run from the file");
+        }
         let place_of = |t: &gguf::TensorInfo| -> Result<u64, LoadError> {
             if let (Some((_, shift)), true) = (&host_map, host_names.contains(&t.name)) {
                 return Ok(t.offset.wrapping_add(*shift));
@@ -7392,6 +7405,29 @@ mod tests {
                 "{path:?}, {layers} host layers"
             );
         }
+        // A data section off 4 bytes, which `general.alignment` 1 allows: copied, and the same bytes.
+        let g = Gguf::parse(&bytes).unwrap();
+        let infos: Vec<_> = (g.tensors.iter())
+            .map(|t| (t.name.clone(), t.dims.clone(), t.ggml_type, t.bytes))
+            .collect();
+        let odd = (1..5).find_map(|n| {
+            let mut kv: Vec<_> = g.kv.clone().into_iter().collect();
+            kv.push(("general.alignment".into(), gguf::Value::U32(1)));
+            kv.push(("general.pad".into(), gguf::Value::Str("x".repeat(n))));
+            let mut b = gguf::header(&kv, &infos);
+            b.extend(&bytes[g.data_offset as usize..]);
+            // The header's own end, before the padding that an alignment of 32 would read.
+            let end = Gguf::parse(&b).unwrap().data_offset as usize;
+            b.truncate(end);
+            b.extend(&bytes[g.data_offset as usize..]);
+            (end % 4 == 1).then_some(b)
+        });
+        let path = dir.join("odd.gguf");
+        std::fs::write(&path, odd.expect("a header of each length")).unwrap();
+        let m = load(&path, 1, true);
+        let held = m.host.as_ref().unwrap().weights.bytes();
+        assert_ne!(held, std::fs::metadata(&path).unwrap().len());
+        assert!(experts(&m, 1) == experts(&load(&whole, 1, false), 1));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
