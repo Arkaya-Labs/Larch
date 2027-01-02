@@ -17,7 +17,7 @@
 
 use std::{
     fs,
-    io::Write as _,
+    io::{Read as _, Write as _},
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool, atomic::Ordering, mpsc},
     time::Instant,
@@ -36,6 +36,7 @@ use crate::{
         run::{self, Extracted, Options, Paper},
     },
     parse::Family,
+    skills::ask_docs,
     tool::{Permission, ToolCtx, ToolError, ToolSpec},
     workers::Workers,
 };
@@ -220,6 +221,17 @@ fn is_paper(path: &Path) -> bool {
         && !name.is_some_and(|n| NOT_PAPERS.contains(&n.as_str()))
 }
 
+/// The papers of `files` a chat may read, by ask_docs' rule (`ask_docs::visible`): not a link
+/// that leads out of the attached folders, or into a hidden folder or the agent's own data.
+fn inside(ctx: &ToolCtx, folder: &Path, files: Vec<PathBuf>) -> Vec<PathBuf> {
+    let (bases, data) = ask_docs::scope(ctx, folder);
+    (files.into_iter())
+        .filter(|f| {
+            ask_docs::visible(ctx, &bases, f, data.as_deref()).is_some_and(|(_, m)| m.is_file())
+        })
+        .collect()
+}
+
 /// The folder a chat's run is kept by, where its rules go: the first folder attached, or with
 /// none, the folder of the first paper attached one by one; `None` with neither.
 pub(crate) fn folder_of(allowed: &[PathBuf]) -> Option<PathBuf> {
@@ -236,14 +248,42 @@ fn singles(allowed: &[PathBuf]) -> Vec<PathBuf> {
     files
 }
 
-/// The audit's lines for `question`, by file name, as an earlier run wrote them. A line that
-/// cannot be read is left out, so its paper is read again.
-fn earlier(audit: &Path, question: &str) -> Vec<Line> {
-    let Ok(text) = fs::read_to_string(audit) else {
-        return Vec::new();
-    };
-    (text.lines())
-        .filter_map(|l| serde_json::from_str::<Line>(l).ok())
+/// What a run says when another run has the same folder and question's audit open.
+const BUSY: &str = "another /meta-analysis run with this question is reading these papers now: \
+                    ask again when it has ended";
+
+/// Opens the audit at `path` to add lines to, locked for this run, so two runs of one folder and
+/// question do not write one file at once, and reads the lines an earlier run wrote for
+/// `question` (`earlier`). A file that does not end in a newline, as when a run stopped in the
+/// middle of a line, gets one first, so the next paper's line is not joined to the torn one. An
+/// error reading it is the run's error, not an empty audit.
+fn open_audit(path: &Path, question: &str) -> Result<(fs::File, Vec<Line>), ToolError> {
+    let io = |e| ToolError::Io(path.display().to_string(), e);
+    // Read through the same handle: on Windows the lock keeps any other handle from reading.
+    let mut audit = (fs::OpenOptions::new().create(true).read(true).append(true))
+        .open(path)
+        .map_err(io)?;
+    match audit.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Err(ToolError::Invalid(BUSY.into())),
+        Err(fs::TryLockError::Error(e)) => return Err(io(e)),
+    }
+    let mut bytes = Vec::new();
+    audit.read_to_end(&mut bytes).map_err(io)?;
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        (audit.write_all(b"\n"))
+            .and_then(|()| audit.sync_data())
+            .map_err(io)?;
+    }
+    Ok((audit, earlier(&bytes, question)))
+}
+
+/// The audit's lines for `question`, by file name, as an earlier run wrote them. Each line is
+/// decoded on its own, so a line torn inside a character such as "±" loses only itself; a line
+/// that cannot be read is left out, so its paper is read again.
+fn earlier(audit: &[u8], question: &str) -> Vec<Line> {
+    (audit.split(|&b| b == b'\n'))
+        .filter_map(|l| serde_json::from_slice::<Line>(l).ok())
         .filter(|l| l.question == question)
         .collect()
 }
@@ -429,7 +469,7 @@ impl Review {
             })
             .map_err(|e| ToolError::Io(runs.display().to_string(), e))?;
         let audit_path = out.join("audit.jsonl");
-        let before = earlier(&audit_path, question);
+        let (mut audit, before) = open_audit(&audit_path, question)?;
         let fp = self.fingerprint(
             (
                 d.model.as_str(),
@@ -440,11 +480,6 @@ impl Review {
             rules,
             &ctx.data_dir,
         );
-        let mut audit = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&audit_path)
-            .map_err(|e| ToolError::Io(audit_path.display().to_string(), e))?;
         let namespace = crate::namespace(&ctx.data_dir);
         let (mut done, mut skipped, mut resumed, mut stopped) = (Vec::new(), Vec::new(), 0, false);
         for (i, file) in files.iter().enumerate() {
@@ -754,6 +789,7 @@ impl crate::tool::Tool for MetaTool {
                 (folder, files)
             }
         };
+        let files = inside(ctx, &folder, files);
         // Hours of reading: idle sleep would pause it until someone woke the Mac (an Air's
         // default sleeps a few minutes after the screen goes dark).
         let _awake = larch_fetch::Awake::new();
@@ -1117,6 +1153,30 @@ mod tests {
         assert_eq!(names, ["trial.pdf"]);
     }
 
+    /// A link in the folder to a paper outside the attached folders is not read, as ask_docs
+    /// reads none (PR 118 review, finding 15); a link to a paper inside them is.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_folder_is_not_a_paper_to_read() {
+        let (dir, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let folder = fs::canonicalize(dir.path()).unwrap();
+        fs::write(folder.join("trial.pdf"), "x").unwrap();
+        fs::write(out.path().join("secret.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(out.path().join("secret.txt"), folder.join("away.txt")).unwrap();
+        std::os::unix::fs::symlink(folder.join("trial.pdf"), folder.join("same.pdf")).unwrap();
+        let ctx = ToolCtx {
+            allowed: vec![folder.clone()],
+            data_dir: folder.join("data"),
+            source: String::new(),
+        };
+        let files = papers_in(&folder).unwrap();
+        assert_eq!(files.len(), 3, "{files:?}");
+        let names: Vec<String> = (inside(&ctx, &folder, files).iter())
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["same.pdf", "trial.pdf"]);
+    }
+
     /// The audit is read back for the same question only, and a line it cannot read is left
     /// out, so its paper is read again.
     #[test]
@@ -1149,7 +1209,7 @@ mod tests {
             format!("{}\n{{broken\n{}\n", line("yield"), line("height")),
         )
         .unwrap();
-        let kept = earlier(&audit, "yield");
+        let kept = open_audit(&audit, "yield").unwrap().1;
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].readings[0].error.as_deref(), Some("no rows"));
         // A kept reading says whether its pages were cut; a line from before that says not.
@@ -1159,7 +1219,60 @@ mod tests {
         }))
         .unwrap();
         assert!(cut.cut);
-        assert!(earlier(&dir.path().join("none.jsonl"), "yield").is_empty());
+        assert!(
+            open_audit(&dir.path().join("none.jsonl"), "yield")
+                .unwrap()
+                .1
+                .is_empty()
+        );
+    }
+
+    /// A run stopped in the middle of an audit line loses only that line (PR 118 review, finding
+    /// 11): torn inside "±", it left the whole file unreadable as text, so every paper was read
+    /// again; torn elsewhere, the next paper's line was joined to it and lost. Two runs of one
+    /// folder and question at once: the second is refused.
+    #[test]
+    fn a_torn_audit_line_loses_only_itself_and_a_second_run_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let line = |paper: &str| Line {
+            question: "yield".into(),
+            paper: paper.into(),
+            sha256: "abc".into(),
+            readings: vec![Reading {
+                rows: Vec::new(),
+                error: Some("5.42 ± 0.31".into()),
+                prompt_tokens: 1,
+                generated_tokens: 2,
+                thinking: 0,
+                cut: false,
+                extracted: None,
+            }],
+            seconds: 3.0,
+            finished: String::new(),
+            extra: None,
+            fingerprint: "fp".into(),
+        };
+        let whole = serde_json::to_string(&line("a.pdf")).unwrap();
+        let torn = serde_json::to_string(&line("b.pdf")).unwrap();
+        let cut = torn.find('±').unwrap() + 1;
+        let mut bytes = format!("{whole}\n").into_bytes();
+        bytes.extend_from_slice(&torn.as_bytes()[..cut]);
+        assert!(std::str::from_utf8(&bytes).is_err());
+        fs::write(&path, &bytes).unwrap();
+        let (mut audit, kept) = open_audit(&path, "yield").unwrap();
+        assert_eq!(
+            kept.iter().map(|l| &l.paper[..]).collect::<Vec<_>>(),
+            ["a.pdf"]
+        );
+        assert!(matches!(open_audit(&path, "yield"), Err(ToolError::Invalid(e)) if e == BUSY));
+        append(&mut audit, &path, &line("c.pdf")).unwrap();
+        drop(audit);
+        let kept = open_audit(&path, "yield").unwrap().1;
+        assert_eq!(
+            kept.iter().map(|l| &l.paper[..]).collect::<Vec<_>>(),
+            ["a.pdf", "c.pdf"]
+        );
     }
 
     /// Installing the chart reader changes the text a run reads, so it changes the fingerprint.

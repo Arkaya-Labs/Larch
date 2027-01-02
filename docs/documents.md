@@ -114,7 +114,8 @@ one. A value that is not on its page or not in its quote goes back to the model 
 failed. Larch reads each paper two times, first with thinking off and then with thinking on, and
 it flags each value where the two readings differ. What still fails is flagged, never changed.
 
-Larch reads the papers in the folder itself. It does not read the files in its subfolders.
+Larch reads the papers in the folder itself. It does not read the files in its subfolders, hidden
+files, or a link that leads out of the folder.
 
 Code pools the rows as follows:
 
