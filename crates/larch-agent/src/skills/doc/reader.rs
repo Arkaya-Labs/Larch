@@ -968,19 +968,28 @@ fn pictures_of(
     out
 }
 
-/// The tables on `pages` of `pdf`, whose bytes hash to `sha256`: Docling's when it is installed
-/// in `data_dir` and reads them, else from their words' places; joined where one runs on to the
-/// next page (`table::join`).
+/// The tables on `pages` of `pdf`, whose bytes hash to `sha256`, pages next to each other:
+/// Docling's when it is installed in `data_dir` and reads them, else from their words' places;
+/// joined where one runs on to the next page (`table::join`).
 fn tables_of(
     pages: &[usize],
     pdf: &Path,
     (sha256, data_dir): (&str, &Path),
     stop: &AtomicBool,
 ) -> String {
-    let Some(program) = docling::program(data_dir) else {
-        return tables_by_words(pages, pdf, stop);
+    let (Some(&first), Some(&last)) = (pages.first(), pages.last()) else {
+        return String::new();
     };
-    let found = match docling::tables(&program, pdf, sha256, data_dir, stop) {
+    let program = match docling::program(data_dir) {
+        Ok(Some(program)) => program,
+        Ok(None) => return tables_by_words(pages, pdf, stop),
+        Err(e) => {
+            let why = format!("{e}, so the tables are read from the places of the words.\n");
+            return why + &tables_by_words(pages, pdf, stop);
+        }
+    };
+    let asked = (sha256, Some((first + 1, last + 1)));
+    let found = match docling::tables(&program, pdf, asked, data_dir, stop) {
         Ok(found) => found,
         Err(e) => {
             let why = format!(
@@ -988,9 +997,6 @@ fn tables_of(
             );
             return why + &tables_by_words(pages, pdf, stop);
         }
-    };
-    let (Some(first), Some(last)) = (pages.first(), pages.last()) else {
-        return String::new();
     };
     let on = match first == last {
         true => format!("page {}", first + 1),
@@ -1005,9 +1011,18 @@ fn tables_of(
     let missed: Vec<usize> = (pages.iter().copied())
         .filter(|p| here.iter().all(|(q, _)| q != p))
         .collect();
+    let mut unread = String::new();
     for &i in &missed {
-        let Ok(words) = table::words(pdf, i, stop) else {
-            continue;
+        let words = match table::words(pdf, i, stop) {
+            Ok(words) => words,
+            Err(e) => {
+                unread += &format!(
+                    "Docling found no table on page {}, and the places of its words could not \
+                     be read ({e}).\n",
+                    i + 1
+                );
+                continue;
+            }
         };
         let named = |t: &table::Table| match t {
             table::Table::Rows(g) => !cells::label(&g.caption).is_empty(),
@@ -1021,17 +1036,18 @@ fn tables_of(
         );
     }
     here.sort_by_key(|(p, _)| *p);
-    let shown: Vec<String> = (table::join(here.into_iter().map(|(_, t)| t).collect()).iter())
+    let shown: Vec<String> = (table::join(here).iter())
         .map(table::Table::markdown)
         .collect();
-    match shown.is_empty() {
-        true => format!("Docling found no table on {on}.\n"),
-        false => format!(
-            "[tables read by Docling on {on}, or from the places of the words on a page where \
-             it found none]\n{}\n",
-            shown.join("\n\n")
-        ),
-    }
+    unread
+        + &match shown.is_empty() {
+            true => format!("Docling found no table on {on}.\n"),
+            false => format!(
+                "[tables read by Docling on {on}, or from the places of the words on a page \
+                 where it found none]\n{}\n",
+                shown.join("\n\n")
+            ),
+        }
 }
 
 /// The tables on `pages` of `pdf`, from their words' places, joined where one runs on to the next
@@ -1041,7 +1057,7 @@ fn tables_by_words(pages: &[usize], pdf: &Path, stop: &AtomicBool) -> String {
     for &i in pages {
         match table::words(pdf, i, stop) {
             Ok(words) if words.is_empty() => {}
-            Ok(words) => found.extend(table::regions(&words).iter().map(|r| table::table(r))),
+            Ok(words) => found.extend(table::regions(&words).iter().map(|r| (i, table::table(r)))),
             Err(e) => return format!("Tables cannot be read: {e}.\n"),
         }
     }
@@ -1608,7 +1624,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let got = tables_of(&[1], &pdf, (&sha, dir.path()), &AtomicBool::new(false));
         assert!(got.contains("| Severe | 1 hour | 8 hours |"), "{got}");
-        let by = match docling::program(dir.path()) {
+        let by = match docling::program(dir.path()).unwrap() {
             // Docling 2.159 reads this plain table as a paragraph, so the places of its words do.
             Some(_) => "[tables read by Docling on page 2, or from the places of the words",
             None => "[tables read from the places of the words on page 2]",

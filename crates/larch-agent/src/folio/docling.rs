@@ -1,8 +1,8 @@
 //! PDF tables read by Docling (MIT, <https://github.com/docling-project/docling>), when it is
 //! installed: its layout model finds each table on a page, its TableFormer model finds the rows
 //! and columns, and the PDF's own text layer fills the cells. On 52 open-access crop papers it put
-//! 64 to 76% of table cells in the right row and column, against 25 to 34% for `table::table`
-//! (28 Dec 2026).
+//! 63 to 76% of table cells in the right row and column (28 Dec 2026), against 38 to 39% for
+//! `table::table` (2 Jan 2027).
 //!
 //! Larch never installs or downloads it: setup (`larch-setup tables get`) or
 //! `scripts/install-table-readers.sh` puts it and its models in `<data dir>/docling/`. It runs offline (`HF_HUB_OFFLINE=1`), so a missing model is an error,
@@ -13,7 +13,11 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::{LazyLock, Mutex, atomic::AtomicBool},
+    sync::{
+        LazyLock, Mutex, MutexGuard, PoisonError, TryLockError,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
     time::Duration,
 };
 
@@ -21,7 +25,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::table::{Cell, Grid};
-use crate::{skills::read_papers::output_until, tool::no_window};
+use crate::{
+    skills::read_papers::{MAX_FILE_BYTES, output_until},
+    tool::no_window,
+};
 
 /// How long Docling may take on one document: a 20-page paper took about 4 minutes on 4 busy
 /// Linux cores and 8 s on an M5.
@@ -35,6 +42,22 @@ const CACHE: u32 = 2;
 
 /// How deep `pages` follows Docling's tree of groups and pictures: a deeper one is broken.
 const MAX_DEPTH: usize = 64;
+
+/// The most pages `parse` takes a document to have: a larger page number is a broken output, and
+/// a page's text is kept for each page up to it.
+const MAX_PAGES: usize = 20_000;
+
+/// Pages `first..=last` of a document, from 1, for Docling to read; `None` reads them all.
+pub type Pages = Option<(usize, usize)>;
+
+/// Each read of a document that failed in this process, by its program, the file's SHA-256 and
+/// its pages, with why: each try can take `LIMIT`, and every question about the file would try
+/// again (as `ocr::read` keeps its failures). A later process tries again.
+type Failed = Mutex<HashMap<(PathBuf, String, Pages), String>>;
+static FAILED: LazyLock<Failed> = LazyLock::new(Mutex::default);
+
+/// Held while a table reader runs: one at a time in a process, as Docling alone can take 3.7 GB.
+static RUNNING: Mutex<()> = Mutex::new(());
 
 /// A table Docling found: its page, from 1, and its rows and columns.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -63,49 +86,108 @@ pub fn mark(page: usize, index: usize) -> String {
     format!("\u{1}table p{page}.t{index}\u{1}")
 }
 
-/// The docling program to run: the one `LARCH_DOCLING` names, else the one setup or
-/// `scripts/install-table-readers.sh` put in `<data_dir>/docling/venv`; none when that is not a
-/// file.
-pub fn program(data_dir: &Path) -> Option<PathBuf> {
-    let path = match env::var_os("LARCH_DOCLING") {
-        Some(p) => PathBuf::from(p),
-        None => {
-            let venv = data_dir.join("docling/venv");
-            match cfg!(windows) {
-                true => venv.join("Scripts/docling.exe"),
-                false => venv.join("bin/docling"),
-            }
-        }
+/// The docling program to run: the one `LARCH_DOCLING` names, else the one setup
+/// or `scripts/install-table-readers.sh` put in `<data_dir>/docling/venv`; none when that is not
+/// installed, and an error when `LARCH_DOCLING` names no file.
+pub fn program(data_dir: &Path) -> Result<Option<PathBuf>, String> {
+    let venv = data_dir.join("docling/venv");
+    let installed = match cfg!(windows) {
+        true => venv.join("Scripts/docling.exe"),
+        false => venv.join("bin/docling"),
     };
-    path.is_file().then_some(path)
+    named("LARCH_DOCLING", env::var_os("LARCH_DOCLING"), installed)
 }
 
-/// The tables Docling finds in `pdf`, whose bytes hash to `sha256`, in reading order (`read`).
+/// `value`, the program the environment variable `var` names, else `installed` when it is a
+/// file: none when neither is set up, and an error when `var` names no file.
+pub(super) fn named(
+    var: &str,
+    value: Option<std::ffi::OsString>,
+    installed: PathBuf,
+) -> Result<Option<PathBuf>, String> {
+    match value.map(PathBuf::from) {
+        Some(p) if p.is_file() => Ok(Some(p)),
+        Some(p) => Err(format!("{var} names {}, which is not a file", p.display())),
+        None => Ok(installed.is_file().then_some(installed)),
+    }
+}
+
+/// The tables Docling finds on `pages` of `pdf`, whose bytes hash to `sha256`, in reading order
+/// (`read`).
 pub fn tables(
     program: &Path,
     pdf: &Path,
-    sha256: &str,
+    (sha256, pages): (&str, Pages),
     data_dir: &Path,
     stop: &AtomicBool,
 ) -> Result<Vec<Found>, String> {
-    read(program, pdf, sha256, data_dir, stop).map(|r| r.tables)
+    read(program, pdf, (sha256, pages), data_dir, stop).map(|r| r.tables)
 }
 
-/// What Docling reads in `pdf`, whose bytes hash to `sha256`: from `<data_dir>/agent/extract/`
-/// when this version of Docling read the file before, else by running `program`, then kept there.
-/// The models come from `<data_dir>/docling/models` when it is there. `stop` ends the run.
+/// What Docling reads on `pages` of `pdf`, whose bytes hash to `sha256`: from
+/// `<data_dir>/agent/extract/` when this version of Docling read the whole file or those pages
+/// before, else by running `program` on those pages, then kept there. A reading of some pages has
+/// the text of those alone. The models come from `<data_dir>/docling/models` when it is there.
+/// `stop` ends the run, and a run on another file waits for it. A read that failed is not tried
+/// again in this process, unless `stop` ended it.
 pub fn read(
     program: &Path,
     pdf: &Path,
-    sha256: &str,
+    (sha256, pages): (&str, Pages),
     data_dir: &Path,
     stop: &AtomicBool,
 ) -> Result<Reading, String> {
     // The hash names the cache file: check it before Docling runs.
     cache_file(data_dir, sha256, "", "")?;
+    once((program, sha256, pages), stop, || {
+        run(program, pdf, (sha256, pages), data_dir, stop)
+    })
+}
+
+/// What `read` gives, unless `program` failed on the file whose bytes hash to `sha256` and on
+/// `pages` before in this process: then that failure. A failure is kept, unless `stop` ended it.
+pub(super) fn once<T>(
+    (program, sha256, pages): (&Path, &str, Pages),
+    stop: &AtomicBool,
+    read: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let failed = || FAILED.lock().unwrap_or_else(PoisonError::into_inner);
+    let key = (program.to_owned(), sha256.to_owned(), pages);
+    if let Some(e) = failed().get(&key) {
+        return Err(e.clone());
+    }
+    read().inspect_err(|e| {
+        if !stop.load(Ordering::Relaxed) {
+            failed().insert(key, e.clone());
+        }
+    })
+}
+
+/// `read` but for its memory of failures.
+fn run(
+    program: &Path,
+    pdf: &Path,
+    (sha256, pages): (&str, Pages),
+    data_dir: &Path,
+    stop: &AtomicBool,
+) -> Result<Reading, String> {
     let version = version(program, stop)?;
-    let (dir, cached) = cache_file(data_dir, sha256, &format!("docling{CACHE}"), &version)?;
-    if let Some(found) = (fs::read(&cached).ok()).and_then(|b| serde_json::from_slice(&b).ok()) {
+    let (dir, whole) = cache_file(data_dir, sha256, &format!("docling{CACHE}"), &version)?;
+    let cached = match pages {
+        None => whole.clone(),
+        Some((first, last)) => whole.with_extension(format!("p{first}-{last}.json")),
+    };
+    let kept = || {
+        [&whole, &cached]
+            .into_iter()
+            .find_map(|f| serde_json::from_slice::<Reading>(&fs::read(f).ok()?).ok())
+    };
+    if let Some(found) = kept() {
+        return Ok(found);
+    }
+    let _running = one_at_a_time(stop)?;
+    // Another question about the file may have read it while this one waited.
+    if let Some(found) = kept() {
         return Ok(found);
     }
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -127,18 +209,44 @@ pub fn read(
         ])
         .args(["--quiet", "--output-file"])
         .arg(out.path());
+    if let Some((first, last)) = pages {
+        cmd.arg("--page-range").arg(format!("{first}-{last}"));
+    }
     let models = data_dir.join("docling/models");
     if models.is_dir() {
         cmd.arg("--artifacts-path").arg(&models);
     }
     cmd.arg(pdf);
     output_until(cmd, LIMIT, stop).map_err(|e| format!("Docling: {e}"))?;
+    let size = fs::metadata(out.path()).map_or(0, |m| m.len());
+    if size > MAX_FILE_BYTES {
+        return Err(format!(
+            "Docling's output is {} MiB, more than the {} MiB read",
+            size >> 20,
+            MAX_FILE_BYTES >> 20
+        ));
+    }
     let doc: Value = (fs::read(out.path()).map_err(|e| e.to_string()))
         .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
         .map_err(|e| format!("Docling's output: {e}"))?;
     let read = parse(&doc)?;
     keep(&cached, &read);
     Ok(read)
+}
+
+/// Waits, until `stop` is set, for no other table reader to run in this process, and holds that
+/// until the guard drops.
+pub(super) fn one_at_a_time(stop: &AtomicBool) -> Result<MutexGuard<'static, ()>, String> {
+    loop {
+        match RUNNING.try_lock() {
+            Ok(held) => return Ok(held),
+            Err(TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
+            Err(TryLockError::WouldBlock) if stop.load(Ordering::Relaxed) => {
+                return Err("it was stopped while another table reader ran".to_owned());
+            }
+            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(50)),
+        }
+    }
 }
 
 /// The folder of the cache of what table readers read in `<data_dir>`, and the file in it for
@@ -265,7 +373,14 @@ fn parse(doc: &Value) -> Result<Reading, String> {
             at(&t["data"], "num_rows").unwrap_or(0),
             at(&t["data"], "num_cols").unwrap_or(0),
         );
-        if rows == 0 || cols == 0 {
+        // A table of no place, or of more than Indra's are taken to have, or on a page past any a
+        // document has, is broken: each place takes memory.
+        if rows == 0
+            || cols == 0
+            || rows.saturating_mul(cols) > super::indra::MAX_PLACES
+            || page == 0
+            || page as usize > MAX_PAGES
+        {
             continue;
         }
         // Each place of the table: the cell over it, and whether the cell starts there.
@@ -343,6 +458,11 @@ fn parse(doc: &Value) -> Result<Reading, String> {
         .filter_map(|(k, _)| k.parse::<usize>().ok())
         .max()
         .unwrap_or(0);
+    if count > MAX_PAGES {
+        return Err(format!(
+            "Docling's output names page {count}, past the {MAX_PAGES} a document is read to"
+        ));
+    }
     let mut pages = vec![String::new(); count];
     let mut seen = HashSet::new();
     for kid in doc["body"]["children"].as_array().into_iter().flatten() {
@@ -558,16 +678,103 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // LARCH_DOCLING set for the whole test run names a program of its own.
         if env::var_os("LARCH_DOCLING").is_none() {
-            assert_eq!(program(dir.path()), None);
+            assert_eq!(program(dir.path()), Ok(None));
         }
+        // A program the variable names that is not there is said, not taken as none installed.
+        let gone = dir.path().join("no-docling");
+        let said = named("LARCH_DOCLING", Some(gone.clone().into()), PathBuf::new());
+        assert_eq!(
+            said,
+            Err(format!(
+                "LARCH_DOCLING names {}, which is not a file",
+                gone.display()
+            ))
+        );
         let stop = AtomicBool::new(false);
         let got = tables(
             Path::new("docling"),
             Path::new("x.pdf"),
-            "../x",
+            ("../x", None),
             dir.path(),
             &stop,
         );
         assert!(got.unwrap_err().starts_with("not a SHA-256"));
+    }
+
+    /// A stand-in for Docling that logs each run's arguments, and fails while a file `fail` is
+    /// beside it.
+    #[cfg(unix)]
+    fn stand_in(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let program = dir.join("docling");
+        let script = r#"#!/bin/sh
+here=$(dirname "$0")
+if [ "$2" = "--version" ]; then echo "Docling version: 9.9"; exit 0; fi
+echo "$*" >> "$here/runs"
+if [ -f "$here/fail" ]; then echo "no models here" >&2; exit 1; fi
+out=""; prev=""
+for a in "$@"; do [ "$prev" = "--output-file" ] && out="$a"; prev="$a"; done
+printf '%s' '{"tables": [], "texts": [], "pages": {"3": {}, "4": {}}, "body": {"children": []}}' > "$out"
+"#;
+        fs::write(&program, script).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    }
+
+    /// One question about a few pages reads those pages alone, once; a failed read is not tried
+    /// again in the process; and a reading of the whole file serves any of its pages (#117
+    /// review).
+    #[cfg(unix)]
+    #[test]
+    fn docling_reads_the_pages_asked_once_and_a_failure_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (program, data) = (stand_in(dir.path()), dir.path().join("data"));
+        let runs = || fs::read_to_string(dir.path().join("runs")).unwrap_or_default();
+        let stop = AtomicBool::new(false);
+        let pdf = dir.path().join("paper.pdf");
+        let (sha, other) = ("ab".repeat(32), "cd".repeat(32));
+        let read = |sha: &str, pages| super::read(&program, &pdf, (sha, pages), &data, &stop);
+        let got = read(&sha, Some((3, 4))).unwrap();
+        assert_eq!(got.pages, ["", "", "", ""]);
+        assert_eq!(runs().lines().count(), 1);
+        assert!(runs().contains("--page-range 3-4"), "{}", runs());
+        let kept = data.join(format!("agent/extract/{sha}.docling2-9.9.p3-4.json"));
+        assert!(kept.is_file());
+        assert_eq!(read(&sha, Some((3, 4))).unwrap(), got);
+        assert_eq!(runs().lines().count(), 1, "read from the cache");
+        // A reading of the whole file serves any pages, with no run.
+        let whole = Reading {
+            tables: Vec::new(),
+            pages: vec!["the whole paper".to_owned(); 9],
+        };
+        keep(
+            &kept.with_file_name(format!("{sha}.docling2-9.9.json")),
+            &whole,
+        );
+        assert_eq!(read(&sha, Some((5, 6))).unwrap(), whole);
+        assert_eq!(runs().lines().count(), 1);
+        // A failure is said again, and Docling is not started again for it.
+        fs::write(dir.path().join("fail"), "").unwrap();
+        let failed = read(&other, None).unwrap_err();
+        assert!(failed.contains("no models here"), "{failed}");
+        assert_eq!(read(&other, None), Err(failed));
+        assert_eq!(runs().lines().count(), 2);
+        assert!(!runs().lines().last().unwrap().contains("--page-range"));
+    }
+
+    /// A Docling document that names a page past any a document has is refused, and a table of
+    /// more places than Indra's limit is left out, rather than taking the memory (#117 review).
+    #[test]
+    fn a_page_or_table_too_large_for_a_document_is_not_read() {
+        let pages = json!({"tables": [], "texts": [], "pages": {"100000000": {}}, "body": {}});
+        assert!(parse(&pages).unwrap_err().contains("names page 100000000"));
+        let huge = json!({
+            "tables": [{
+                "prov": [{"page_no": 1}],
+                "data": {"num_rows": 1usize << 40, "num_cols": 1usize << 40, "table_cells": []},
+            }],
+            "texts": [], "pages": {"1": {}}, "body": {},
+        });
+        assert_eq!(parse(&huge).unwrap().tables, []);
     }
 }

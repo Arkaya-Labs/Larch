@@ -360,6 +360,33 @@ pub fn no_window(command: &mut std::process::Command) -> &mut std::process::Comm
     command
 }
 
+/// Kills the process `pid` and what it started: on Unix its whole process group, which it must
+/// have been started as (`process_group(0)`), with `kill -KILL -- -pgid`, the POSIX form Linux's
+/// procps and macOS's BSD `kill` both take; on Windows its tree, with `taskkill /T`, while it
+/// still runs. A failing status is the normal "nothing left".
+#[cfg(unix)]
+pub(crate) fn kill_tree(pid: u32) {
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pid}")])
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Kills the process `pid` and what it started: on Unix its whole process group, which it must
+/// have been started as (`process_group(0)`), with `kill -KILL -- -pgid`, the POSIX form Linux's
+/// procps and macOS's BSD `kill` both take; on Windows its tree, with `taskkill /T`, while it
+/// still runs. A failing status is the normal "nothing left".
+#[cfg(windows)]
+pub(crate) fn kill_tree(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .creation_flags(0x0800_0000)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 /// The path without the `\\?\` prefix of Windows' canonical paths, which git does not take and
 /// the user does not write. A path that is not Unicode stays as it is: read lossily, it would name
 /// another file.

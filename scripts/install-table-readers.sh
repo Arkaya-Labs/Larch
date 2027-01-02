@@ -1,20 +1,29 @@
 #!/usr/bin/env bash
 # Installs the two PDF table readers Larch uses when they are there, into Larch's data directory:
 # Docling (MIT) in <data dir>/docling, with its layout and table models (about 670 MB), and the
-# tiny models of Indra OCR (Apache 2.0, about 1 MB), the second reader that checks Docling's
-# cells, in <data dir>/indra. Larch runs both offline, so this is the only step that downloads.
+# tiny models of Indra OCR (Apache 2.0, about 1 MB), a second table reader, in <data dir>/indra.
+# Larch runs both offline, so this is the only step that downloads.
 # Usage: scripts/install-table-readers.sh [--data-dir DIR]   (macOS and Linux)
 set -euo pipefail
 fail() { echo "install-table-readers: $1" >&2; exit 1; }
 # The versions Larch's table scores were measured with (28 Dec 2026). Larch's cache of what each
-# read is keyed by its version, so another one reads every PDF again.
+# read is keyed by its version, so another one reads every PDF again. Only these three packages
+# are pinned: what they depend on is whatever version their own ranges allow on the day, with no
+# hashes, so two installs can differ (the release's Mac package pins all of it by hash). On Linux,
+# PyPI's PyTorch brings NVIDIA's CUDA libraries, about 4 GB that Docling does not use on a CPU.
 docling=2.159.2
 indra=1.3.1
 onnxruntime=1.32.0
-# Indra's tiny models, the Apache 2.0 ones: never its default models, whose license forbids use in
-# a product that competes with their maker's.
-indra_models=datalab-to/indra-tiny
-indra_models_tag=v1
+# Each model repository at the commit the scores were measured with, as Docling's own
+# `docling-tools models download layout tableformer` lays them out (it takes "main" and a tag,
+# which can move). Indra's are its tiny models, the Apache 2.0 ones (tag v1): never its default
+# models, whose license forbids use in a product that competes with their maker's.
+docling_models=(
+  docling-project/docling-layout-heron 8f39ad3c0b4c58e9c2d2c84a38465abf757272d8
+  docling-project/docling-layout-heron-onnx 40bde044036bb181c130ddf6c51792187268748f
+  docling-project/docling-models fc0f2d45e2218ea24bce5045f58a389aed16dc23
+)
+indra_models=(datalab-to/indra-tiny 3ad0f39b22b21028792139f257a80986b51ea51b)
 data=
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -60,11 +69,18 @@ venv() {
 }
 # Hugging Face's Xet transfer is refused on some networks; plain HTTPS works everywhere.
 export HF_HUB_DISABLE_XET=1
-venv "$data/docling" "docling==$docling"
-"$data/docling/venv/bin/docling-tools" models download layout tableformer -o "$data/docling/models"
-venv "$data/indra" "indra-ocr==$indra" "onnxruntime==$onnxruntime"
-"$data/indra/venv/bin/python" -I -c 'import sys
+# models PYTHON DIR FLAT REPO REVISION...: each REPO's files at REVISION, in DIR/<owner>--<name>,
+# or in DIR itself when FLAT is 1 (one repository).
+models() {
+  "$1" -I -c 'import sys
 from huggingface_hub import snapshot_download
-snapshot_download(sys.argv[1], revision=sys.argv[2], local_dir=sys.argv[3])' \
-  "$indra_models" "$indra_models_tag" "$data/indra/models"
+folder, flat, pins = sys.argv[1], sys.argv[2] == "1", sys.argv[3:]
+for repo, revision in zip(pins[::2], pins[1::2]):
+    snapshot_download(repo, revision=revision,
+                      local_dir=folder if flat else folder + "/" + repo.replace("/", "--"))' "${@:2}"
+}
+venv "$data/docling" "docling==$docling"
+models "$data/docling/venv/bin/python" "$data/docling/models" 0 "${docling_models[@]}"
+venv "$data/indra" "indra-ocr==$indra" "onnxruntime==$onnxruntime"
+models "$data/indra/venv/bin/python" "$data/indra/models" 1 "${indra_models[@]}"
 echo "Docling $docling and Indra $indra (tiny models) are installed in $data: Larch reads PDF tables with them from now on."
