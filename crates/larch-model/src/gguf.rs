@@ -145,7 +145,9 @@ pub const NVFP4: u32 = 40;
 /// Whether Qwen 4's loader reads tensor `name` in bf16: the indexer projections and head mix, the
 /// n-gram key and value projections (Unsloth's files), and the attention's k and v, alpha and beta,
 /// the n-gram conv and the token embedding (ISTA's). Each is read as f16 (an MTP block's bf16
-/// routers are its drafter's, outside the trunk).
+/// routers are its drafter's, outside the trunk): exact from 2^-14 up, within 3e-8 below it, and a
+/// finite value that rounds past f16's largest (65,504) is refused. The embedding only where the
+/// head has a matrix of its own (`ModelConfig::tie_embeddings` false).
 pub fn loads_bf16(name: &str) -> bool {
     name.contains(".indexer.")
         || name.ends_with(".ple_key.weight")

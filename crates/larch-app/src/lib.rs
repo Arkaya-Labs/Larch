@@ -4359,7 +4359,7 @@ fn runnable(g: &Gguf) -> bool {
 fn trunk(g: &Gguf) -> impl Fn(&TensorInfo) -> bool + use<> {
     let c = ModelConfig::from_gguf(g);
     let n = c.as_ref().map_or(u32::MAX, |c| c.n_layers);
-    let arch = c.ok().map(|c| c.arch);
+    let (arch, tied) = (c.ok()).map_or((None, false), |c| (Some(c.arch), c.tie_embeddings));
     move |t| {
         let widened = t.ggml_type == gguf::BF16
             && match arch {
@@ -4367,7 +4367,9 @@ fn trunk(g: &Gguf) -> impl Fn(&TensorInfo) -> bool + use<> {
                     !matches!(t.name.as_str(), "token_embd.weight" | "output.weight")
                         && !t.name.ends_with("_exps.weight")
                 }
-                Some(larch_model::Arch::Qwen4) => gguf::loads_bf16(&t.name),
+                Some(larch_model::Arch::Qwen4) => {
+                    gguf::loads_bf16(&t.name) && !(tied && t.name == "token_embd.weight")
+                }
                 _ => false,
             };
         !widened
@@ -5739,6 +5741,9 @@ mod tests {
             .find(|t| t.name == "output.weight")
             .unwrap())
         .ggml_type = 30;
+        assert!(!runnable(&g));
+        // A head that reuses the embedding reads it as stored, so the load refuses it.
+        g.tensors.retain(|t| t.name != "output.weight");
         assert!(!runnable(&g));
         let mut g = Gguf::parse(&larch_model::tiny::gguf(larch_model::Arch::Llama, 3)).unwrap();
         (g.tensors

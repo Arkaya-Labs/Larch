@@ -8,6 +8,7 @@
 //! rows already use.
 
 use std::cell::{Cell, RefCell};
+use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -1097,7 +1098,7 @@ fn map_rows_on_upload(b: Backend) -> bool {
 /// The token embedding in host memory, as llama.cpp keeps it beside a GPU's MoE: the table `w`
 /// (`[vocab, d]` as the GGUF stores it) on the CPU device, which gathers a step's rows into `out`
 /// (f32 `[rows, d]`) by `ids` (i32 `[rows]`), staged in `x` for one upload into the scratch x.
-/// A bf16 table ([`bf16_embd`]) always stays in the file map, its rows made f16 on the way.
+/// A bf16 table ([`bf16_embd`]) always stays in the file, its rows made f16 on the way.
 /// `primed`: the rows [`Model::embed_tokens`] put in x for the next pass, which it then keeps.
 // ponytail: an upload on a discrete device copies the table into host memory (218 MB on the hybrid
 // MoE target); a mapped load, or an upload on Metal, gathers each step's rows from the file map
@@ -1107,7 +1108,7 @@ struct HostEmbed {
     w: W,
     /// The whole table, or with `rows` only the step's rows, in row order.
     table: Buffer,
-    /// A table left in the file map ([`MapRows`]).
+    /// A table left in the file ([`MapRows`]).
     rows: Option<MapRows>,
     ids: Buffer,
     out: Buffer,
@@ -1115,13 +1116,12 @@ struct HostEmbed {
     primed: Cell<Option<i64>>,
 }
 
-/// A mapped load's host embedding: the table stays in the file `map` from byte `at`, `row` bytes a
-/// token. Each step copies its ids' rows from the map into the CPU device's `HostEmbed::table` (the
-/// backend's memcpy reads the map, never Rust), then through `bytes` into `table` on the GPU, which
+/// A mapped load's host embedding, or a bf16 one: the table stays in the file `src` from byte `at`,
+/// `row` bytes a token. Each step takes its ids' rows from there ([`RowSource`]), then through `bytes` into `table` on the GPU, which
 /// looks them up there with the ids `iota` (0, 1, ...): a step moves a few KiB of quantized rows,
 /// not its f32 rows, and the GPU embeds as it did from the whole table.
 struct MapRows {
-    map: Mmap,
+    src: RowSource,
     at: u64,
     row: u64,
     /// The file's rows are bf16, `HostEmbed::w` f16.
@@ -1129,6 +1129,23 @@ struct MapRows {
     bytes: RefCell<Vec<u8>>,
     table: Buffer,
     iota: Buffer,
+}
+
+/// Where [`MapRows`] finds its table.
+enum RowSource {
+    /// The map a load on Metal already holds: the rows go through the CPU device's
+    /// `HostEmbed::table` (the backend's memcpy reads the map, never Rust). A file cut short while
+    /// mapped kills the process, as it does for the weights in the same map.
+    Map(Mmap),
+    /// Positional reads, which fail the step on such a file.
+    File(File),
+}
+
+/// bf16 (an f32's top half) as f16 bits, or `None` where a finite value is past f16's range.
+fn bf16_to_f16(b: [u8; 2]) -> Option<u16> {
+    let x = f32::from_le_bytes([0, 0, b[0], b[1]]);
+    let half = f16_bits(x);
+    (half & 0x7fff != 0x7c00 || x.is_infinite()).then_some(half)
 }
 
 /// The float matrices of `g`'s layers a load reads only as f16 side copies, which the weights
@@ -2850,26 +2867,26 @@ impl Transformer {
         // weights): the whole table there would hold memory the plan counts off the device. So does
         // any bf16 table, 1 GB on the 35B, from its own part of a split model.
         let embd_bf16 = embd.is_some() && bf16_embd(&g, &cfg);
-        let rows_map = match embd {
+        let rows_src = match embd {
             Some((off, bytes)) if !file_mapped && embd_bf16 => {
                 let (part, at) = (f.get_ref().part(g.data_offset + off)).ok_or(LoadError::Io)?;
-                let map = Mmap::map(part).map_err(|_| LoadError::Io)?;
-                if map.bytes() < at + bytes {
+                if part.metadata().map_err(|_| LoadError::Io)?.len() < at + bytes {
                     return Err(LoadError::Io);
                 }
-                Some((map, at))
+                let part = part.try_clone().map_err(|_| LoadError::Io)?;
+                Some((RowSource::File(part), at))
             }
             Some((off, _)) if !file_mapped && map_rows_on_upload(device_backend) => {
                 (f.get_ref().file())
                     .and_then(|f| Mmap::map(f).ok())
                     .filter(|m| m.bytes() == len)
-                    .map(|m| (m, g.data_offset + off))
+                    .map(|m| (RowSource::Map(m), g.data_offset + off))
             }
             _ => None,
         };
         // The CPU device of the host experts and of an uploaded host embedding's whole table (a
         // table in the map gathers its rows on its own).
-        let cpu = match host.is_empty() && (embd.is_none() || file_mapped || rows_map.is_some()) {
+        let cpu = match host.is_empty() && (embd.is_none() || file_mapped || rows_src.is_some()) {
             true => None,
             false => {
                 let cpu = Device::open(CPU_COMPUTE).map_err(backend)?;
@@ -2931,9 +2948,9 @@ impl Transformer {
                 })
             }
         };
-        // A table left in the file `map` from its byte `at` ([`MapRows`]): `max_rows` rows on the
+        // A table left in the file `src` from its byte `at` ([`MapRows`]): `max_rows` rows on the
         // CPU device and on the GPU (1.9 MB at the hybrid MoE target's 2,112 rows), not the 218 MB table.
-        let map_rows = |map: Mmap, at: u64| -> Result<HostEmbed, LoadError> {
+        let map_rows = |src: RowSource, at: u64| -> Result<HostEmbed, LoadError> {
             let cpu = Device::open(CPU_COMPUTE).map_err(backend)?;
             let calloc =
                 |bytes: u64| Buffer::alloc(&cpu, bytes.max(1)).map_err(|e| fit_err(&cpu, bytes, e));
@@ -2949,7 +2966,7 @@ impl Transformer {
                 },
                 table: calloc(row * r as u64)?,
                 rows: Some(MapRows {
-                    map,
+                    src,
                     at,
                     row,
                     bf16: embd_bf16,
@@ -2966,7 +2983,7 @@ impl Transformer {
         let (weights, hi) = match mapped {
             Some(b) => {
                 if let (Some(map), Some((off, _))) = (file_map.clone(), embd) {
-                    host_embd = Some(map_rows(map, g.data_offset + off)?);
+                    host_embd = Some(map_rows(RowSource::Map(map), g.data_offset + off)?);
                 }
                 // The host experts in file order, where `place_of` puts them, read through the map.
                 if let (Some(he), Some(map)) = (&he, &file_map) {
@@ -3055,8 +3072,8 @@ impl Transformer {
                     }
                     Ok::<(), LoadError>(())
                 };
-                let he_embd = match (embd, rows_map) {
-                    (Some(_), Some((map, at))) => Some(map_rows(map, at)?),
+                let he_embd = match (embd, rows_src) {
+                    (Some(_), Some((src, at))) => Some(map_rows(src, at)?),
                     (Some((_, bytes)), None) => Some(HostEmbed {
                         s: cstream()?,
                         w: tok_embd,
@@ -3177,11 +3194,10 @@ impl Transformer {
                             .chunks_exact(4)
                             .map(|b| f16_bits(f32::from_le_bytes([b[0], b[1], b[2], b[3]])))
                             .collect(),
-                        // bf16 is an f32's top half.
-                        DType::BF16 => raw
-                            .chunks_exact(2)
-                            .map(|b| f16_bits(f32::from_le_bytes([0, 0, b[0], b[1]])))
-                            .collect(),
+                        DType::BF16 => (raw.chunks_exact(2))
+                            .map(|b| bf16_to_f16([b[0], b[1]]))
+                            .collect::<Option<_>>()
+                            .ok_or(LoadError::BadGguf(code::TENSOR, off))?,
                         _ => raw
                             .chunks_exact(2)
                             .map(|b| u16::from_le_bytes([b[0], b[1]]))
@@ -4710,9 +4726,9 @@ impl Transformer {
     }
 
     /// The host embedding's rows of `ids` (a step's token ids, in row order) into the scratch x,
-    /// gathered on the CPU device and uploaded at once, or for a mapped table ([`MapRows`]) looked
-    /// up on `s`'s GPU from the rows copied there; nothing for a device embedding. An id past the
-    /// table is `InvalidArg` (the CPU device, or the copy from the map, checks it).
+    /// gathered on the CPU device and uploaded at once, or for a table in the file ([`MapRows`])
+    /// looked up on `s`'s GPU from the rows copied there; nothing for a device embedding. An id past
+    /// the table, a row the file no longer holds, or a bf16 value past f16's range is `InvalidArg`.
     fn host_embed(&self, s: &Stream, ids: &[i32]) -> Result<(), KError> {
         let Some(e) = &self.embd else {
             return Ok(());
@@ -4721,22 +4737,29 @@ impl Transformer {
         if n > self.max_rows {
             return Err(KError::InvalidArg);
         }
-        // Each id's row from the map, in row order, then looked up on the GPU as rows 0..n.
+        // Each id's row from the file, in row order, then looked up on the GPU as rows 0..n.
         if let Some(m) = &e.rows {
             let vocab = u64::from(self.cfg.vocab);
-            for (i, &id) in ids.iter().enumerate() {
-                let id = (u64::try_from(id).ok())
-                    .filter(|&id| id < vocab)
-                    .ok_or(KError::InvalidArg)?;
-                let from = m.at + id * m.row;
-                e.s.upload_map(&e.table, i as u64 * m.row, &m.map, from..from + m.row)?;
-            }
+            let ids = (ids.iter())
+                .map(|&id| u64::try_from(id).ok().filter(|&id| id < vocab))
+                .collect::<Option<Vec<_>>>()
+                .ok_or(KError::InvalidArg)?;
             let mut bytes = m.bytes.borrow_mut();
             let bytes = &mut bytes[..(n as u64 * m.row) as usize];
-            e.s.download(&e.table, 0, bytes)?;
+            match &m.src {
+                RowSource::Map(map) => {
+                    for (i, &id) in ids.iter().enumerate() {
+                        let from = m.at + id * m.row;
+                        e.s.upload_map(&e.table, i as u64 * m.row, map, from..from + m.row)?;
+                    }
+                    e.s.download(&e.table, 0, bytes)?;
+                }
+                RowSource::File(file) => gguf::read_rows(file, m.at, m.row, &ids, bytes)
+                    .map_err(|_| KError::InvalidArg)?,
+            }
             if m.bf16 {
                 for b in bytes.chunks_exact_mut(2) {
-                    let half = f16_bits(f32::from_le_bytes([0, 0, b[0], b[1]]));
+                    let half = bf16_to_f16([b[0], b[1]]).ok_or(KError::InvalidArg)?;
                     b.copy_from_slice(&half.to_le_bytes());
                 }
             }
