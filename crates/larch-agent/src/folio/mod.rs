@@ -29,6 +29,7 @@ pub mod held;
 pub mod indra;
 pub mod map;
 pub mod ocr;
+pub mod paddle;
 pub mod source;
 pub mod symbols;
 pub mod table;
