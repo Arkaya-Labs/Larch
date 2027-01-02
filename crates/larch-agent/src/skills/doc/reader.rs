@@ -972,7 +972,7 @@ fn tables_of(pages: &[usize], pdf: &Path, stop: &AtomicBool) -> String {
     for &i in pages {
         match table::words(pdf, i, stop) {
             Ok(words) if words.is_empty() => {}
-            Ok(words) => found.push(table::table(&words)),
+            Ok(words) => found.extend(table::regions(&words).iter().map(|r| (i, table::table(r)))),
             Err(e) => return format!("Tables cannot be read: {e}.\n"),
         }
     }
