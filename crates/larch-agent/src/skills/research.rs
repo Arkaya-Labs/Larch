@@ -480,7 +480,7 @@ const FOLDS: [(&str, char); 19] = [
 
 /// Whether `c` is of a script written without spaces between words: Chinese, Japanese, Korean,
 /// Thai.
-fn spaceless(c: char) -> bool {
+pub(crate) fn spaceless(c: char) -> bool {
     matches!(c, '\u{0e00}'..='\u{0e7f}' | '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{4dbf}'
         | '\u{4e00}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}' | '\u{f900}'..='\u{faff}')
 }
@@ -1820,18 +1820,7 @@ impl Research {
                 // its section writers are later (a user's demo, 16 Nov: 8 readers ran unseen).
                 let found = until(stop, deadline + READ_GRACE, |cut| {
                     docs.extract_until(
-                        larch,
-                        ctx,
-                        pool,
-                        &gathered,
-                        request,
-                        &by,
-                        &today,
-                        log,
-                        stop,
-                        cut,
-                        true,
-                        &[],
+                        larch, ctx, pool, &gathered, request, &by, &today, log, stop, cut,
                     )
                 })?;
                 cut_short.extend((found.unread.iter()).map(|&i| gathered.chunks[i].file.clone()));

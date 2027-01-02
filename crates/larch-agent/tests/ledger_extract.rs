@@ -1055,6 +1055,49 @@ fn a_due_date_is_its_own_bills_and_never_the_day_it_was_issued() {
     assert_eq!(out.entries.len(), 1, "{:?}", out.coverage.dropped);
 }
 
+/// Money that came in or went out has no due date. One the worker gives it all the same, such as
+/// the day it was paid, is left out, and the entry stays.
+#[test]
+fn a_payment_with_a_due_date_no_line_gives_is_kept_without_it() {
+    let advice = "Payment advice TL-10\n\
+                  Invoice date: 31/10/2026\n\
+                  Payment date: 06/11/2026\n\
+                  Amount: 1.250,00 EUR\n";
+    let paid = |kind| {
+        let entry = entry(4, kind, "Payment advice", "1.250,00 EUR", "2026-11-06");
+        let script = Script::new(vec![vec![listing(&[due(entry, "2026-11-06")])]]);
+        extract::entries(&script, &[Document::new(file("advice.txt"), advice)])
+    };
+    for kind in ["income", "charge"] {
+        let out = paid(kind);
+        assert_eq!(dropped(&out.coverage), [], "{kind}");
+        let kept: Vec<_> = (out.entries.iter())
+            .map(|e| (e.amount.minor, e.date, e.due))
+            .collect();
+        assert_eq!(kept, [(125_000, day(2026, 11, 6), None)], "{kind}");
+    }
+    // A bill is nothing without the day it is due.
+    let why = "the due date 2026-11-06 is not on line 4 or on the due line nearest it";
+    assert_eq!(dropped(&paid("billDue").coverage), [(Some(4), why)]);
+}
+
+/// A bill taken for a payment, its due date worked out from "within 14 days", is not money spent.
+#[test]
+fn a_bill_taken_for_a_payment_is_not_counted_as_spent() {
+    let bill = "Brightwave Power\n\
+                Invoice date: November 2, 2026\n\
+                Amount due: $80.00\n\
+                Please pay within 14 days.\n";
+    for kind in ["charge", "subscription"] {
+        let entry = entry(3, kind, "Brightwave Power", "$80.00", "2026-11-02");
+        let script = Script::new(vec![vec![listing(&[due(entry, "2026-11-16")])]]);
+        let out = extract::entries(&script, &[Document::new(file("bill.txt"), bill)]);
+        let why = "the due date 2026-11-16 is not on line 3 or on the due line nearest it";
+        assert_eq!(dropped(&out.coverage), [(Some(3), why)], "{kind}");
+        assert_eq!(out.entries, [], "{kind}");
+    }
+}
+
 #[test]
 fn income_and_a_payee_need_the_words_that_say_so() {
     let text = "Orchardine card statement, November 2026\n\

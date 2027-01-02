@@ -24,6 +24,10 @@ Fixes for 0.1.5, and:
 - Answers from documents and web pages check their quotes, numbers and page numbers before they
   show, and are written once more when a check fails. When that fails too, a line under an answer from
   documents says what Larch could not find in them.
+- A question about documents too long to read whole is answered from the whole pages that match it
+  best, read in one go. Several readers used to pull facts out of short parts first, and often missed
+  an answer that was there. The line under an answer that said two files give different values is gone.
+- Stop ends a turn at once while a linked page still loads. It waited up to 10 seconds for a site that did not answer.
 - It reads Word files (`.docx`), attached or in a folder.
 - Where `pdftotext` is not installed, some PDFs read with spaces inside words and numbers, "1 14%" for "114%". They read
   right now; one that Larch read before does once its file changes.
@@ -34,6 +38,7 @@ Fixes for 0.1.5, and:
 - Asking not to search holds: "you don't have to look it up" no longer searches.
 - The Dashboard reads its sources once more after this update, as its rules for dates, signs and
   currencies changed. Entries stay until they are read again.
+- The Dashboard counts money that came in when its reader gave it a due date that no line shows. It used to leave it out.
 - Edits keep a file's Windows line ends and byte order mark.
 - A file or a first answer of more than about 800 words is written whole. A long file failed with "tool call has a
   malformed tag", and a long answer stopped with "say continue".

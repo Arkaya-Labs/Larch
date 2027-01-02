@@ -3906,46 +3906,16 @@ const CABIN: &str = "# Cabin weekend\n\
 The host says there is Wi-Fi in the cabin; the details are on a card inside.\n\
 The gate code is 4417.\n";
 
-/// A chat whose model calls ask_docs with `question`; the one worker of the one excerpt replies
-/// `facts`, then `rest` is scripted.
-fn ask_cabin(
-    fake: &Fake,
-    agent: &mut Agent,
-    question: &str,
-    facts: &str,
-    rest: &[&str],
-) -> Vec<AgentEvent> {
+/// A chat whose model calls ask_docs with `question`, whose one turn on the note says the first of
+/// `replies`; the rest are scripted after it.
+fn ask_cabin(fake: &Fake, agent: &mut Agent, question: &str, replies: &[&str]) -> Vec<AgentEvent> {
     fs::write(fake.files().join("cabin.md"), CABIN).unwrap();
     fake.say(&call("ask_docs", json!({ "question": question })));
-    fake.say(facts);
-    for reply in rest {
+    for reply in replies {
         fake.say(reply);
     }
     // The desktop app's call: a turn without the facade.
     events(agent.turn(question).unwrap())
-}
-
-/// ask_docs's readers are the turn's helpers, as read_papers's and research's are: the app shows
-/// the board, and a chat's search ran with none on it.
-#[test]
-fn ask_docs_readers_are_the_turns_helpers() {
-    use larch_agent::workers::{Helper, HelperState::Done};
-    let fake = Fake::new(32768);
-    let mut agent = fake.agent();
-    let fact = r#"[{"line": 3, "claim": "the gate code is 4417"}]"#;
-    ask_cabin(
-        &fake,
-        &mut agent,
-        "What is the gate code?",
-        fact,
-        &["4417."],
-    );
-    let want = [Helper {
-        id: 0,
-        task: "Reading cabin.md".into(),
-        state: Done,
-    }];
-    assert_eq!(*agent.helpers().lock().unwrap(), want);
 }
 
 #[test]
@@ -3985,17 +3955,22 @@ fn folder_line(fake: &Fake) -> String {
 fn refuses_word_for_word(question: &str) {
     let fake = Fake::new(32768);
     let mut agent = fake.agent();
-    // The worker finds no fact, so Rust abstains. A model step after the result would say the
-    // reply scripted next; it waits for the next turn instead.
-    let got = ask_cabin(&fake, &mut agent, question, "[]", &["You are welcome."]);
+    // A model step after the result would say the reply scripted next; it waits for the next turn
+    // instead.
     let not_found = larch_agent::skills::ask_docs::NOT_FOUND;
+    let replies = [not_found, "You are welcome."];
+    let got = ask_cabin(&fake, &mut agent, question, &replies);
     let refusal = format!("{not_found}{}", folder_line(&fake));
-    assert_eq!(names(&got), ["call", "result", "text", "done"], "{got:?}");
+    assert_eq!(
+        names(&got),
+        ["call", "progress", "result", "text", "done"],
+        "{got:?}"
+    );
     assert_eq!(text(&got), refusal);
     assert!(matches!(got.last(), Some(AgentEvent::Done(_))), "{got:?}");
     assert_eq!(agent.source(), AnswerSource::Refused);
     assert_eq!(
-        got[1],
+        got[2],
         AgentEvent::ToolResult {
             name: "ask_docs".into(),
             // The folder line is no part of the answer the summary shows.
@@ -4032,33 +4007,33 @@ fn an_ask_docs_refusal_goes_back_to_the_model_which_answers_the_turn() {
     // does not.
     let big = vec![b'a'; larch_agent::skills::ask_docs::MAX_FILE_BYTES as usize + 1];
     fs::write(fake.files().join("big.md"), big).unwrap();
-    // The worker finds no fact, so Rust abstains; the model gets the refusal and a nudge, and
-    // its reply is the answer (a recipe is the model's to give, not the files').
+    // The note does not say; the model gets the refusal and a nudge, and its reply is the answer
+    // (a recipe is the model's to give, not the files').
     let question = "a recipe for chicken stew?";
     let answer = "Not from your files: brown the chicken, then simmer it with stock.";
-    let got = ask_cabin(&fake, &mut agent, question, "[]", &[answer]);
     let refusal = larch_agent::skills::ask_docs::NOT_FOUND;
+    let got = ask_cabin(&fake, &mut agent, question, &[refusal, answer]);
     assert_eq!(
         names(&got),
         [
-            "call", "result", "notice", "notice", "notice", "text", "done"
+            "call", "progress", "result", "notice", "notice", "notice", "text", "done"
         ],
         "{got:?}"
     );
     // The big file is named plainly, then counted.
     assert!(
-        matches!(&got[2], AgentEvent::Notice(n) if n.contains("big.md was over 1 MB")),
+        matches!(&got[3], AgentEvent::Notice(n) if n.contains("big.md was over 1 MB")),
         "{got:?}"
     );
     assert!(
-        matches!(&got[3], AgentEvent::Notice(n) if n.contains("1 file was not read")),
+        matches!(&got[4], AgentEvent::Notice(n) if n.contains("1 file was not read")),
         "{got:?}"
     );
     // On a line of its own, which renders no Markdown: without the underscores (Mac, 14 Dec).
     let folder = folder_line(&fake);
     let folder = folder.trim_start().trim_matches('_');
     assert!(
-        matches!(&got[4], AgentEvent::Notice(n) if n == folder),
+        matches!(&got[5], AgentEvent::Notice(n) if n == folder),
         "{got:?}"
     );
     assert_eq!(text(&got), answer);
@@ -4085,7 +4060,8 @@ fn falls_back_to_the_model(question: &str) {
     let fake = Fake::new(32768);
     let mut agent = fake.agent();
     let answer = "Not from your files: an answer from what I know.";
-    let got = ask_cabin(&fake, &mut agent, question, "[]", &[answer]);
+    let not_found = larch_agent::skills::ask_docs::NOT_FOUND;
+    let got = ask_cabin(&fake, &mut agent, question, &[not_found, answer]);
     assert_eq!(text(&got), answer, "{got:?}");
     assert!(matches!(got.last(), Some(AgentEvent::Done(_))), "{got:?}");
     assert_eq!(agent.source(), AnswerSource::Knowledge);
@@ -4114,10 +4090,10 @@ fn a_follow_up_whose_call_asks_about_the_user_keeps_the_refusal() {
         "ask_docs",
         json!({ "question": "What is my alarm code?" }),
     ));
-    fake.say("[]");
+    let not_found = larch_agent::skills::ask_docs::NOT_FOUND;
+    fake.say(not_found);
     fake.say("You are welcome.");
     let got = events(agent.turn("what about the alarm code?").unwrap());
-    let not_found = larch_agent::skills::ask_docs::NOT_FOUND;
     assert_eq!(
         text(&got),
         format!("{not_found}{}", folder_line(&fake)),
@@ -4132,46 +4108,39 @@ fn a_question_that_names_no_file_goes_back_to_the_model() {
     falls_back_to_the_model("what is the capital of France?");
 }
 
-/// Asks `question` of the cabin's file, whose one worker replies `facts` and whose writer
-/// replies `written`, and checks that the refusal, with `note` under it, ends the turn word for
-/// word: a withheld or partial answer is not the model's to fill in.
-fn refuses_with_a_note(question: &str, facts: &str, written: &[&str], note: &str) {
-    let fake = Fake::new(32768);
-    // The worker's scripted reply may be no list, which the facts grammar would bend.
-    config(&fake, "tool_grammar = false\n");
-    let mut agent = fake.agent();
-    let mut rest = written.to_vec();
-    rest.push("Unsaid.");
-    let got = ask_cabin(&fake, &mut agent, question, facts, &rest);
-    let shown = text(&got);
-    let refusal = larch_agent::skills::ask_docs::NOT_FOUND;
-    assert!(shown.starts_with(refusal), "{got:?}");
-    assert!(shown.contains(note), "{got:?}");
-    assert_eq!(
-        fake.unsaid(),
-        fake.tokenizer.encode("Unsaid.", false).len() + 1
-    );
-}
-
+/// The refusal over an answer withheld ends the turn word for word, its note under it: the model
+/// may not fill it in.
 #[test]
 fn a_withheld_answer_is_not_handed_back_to_the_model() {
-    refuses_with_a_note(
-        "what is the gate code at the Glenmoor cabin?",
-        r#"[{"line": 3, "claim": "the gate code is 4417"}]"#,
-        &["The gate code is 4417 [1]."],
-        larch_agent::skills::ask_docs::WITHHELD,
-    );
-}
-
-#[test]
-fn a_refusal_with_excerpts_that_gave_no_list_is_not_handed_back_to_the_model() {
-    refuses_with_a_note(
-        "what is the gate code at the cabin?",
-        "not a list",
-        // The worker's one retry.
-        &["still not a list"],
-        larch_agent::skills::ask_docs::NO_LIST,
-    );
+    let refusal = larch_agent::skills::ask_docs::NOT_FOUND;
+    let code = "The gate code is 4417 [1].";
+    // The note alone; beside nine that match nothing, so there are no next pages to read; and beside
+    // nine that match less, whose pages are read next and do not answer either.
+    for (others, replies) in [
+        (None, vec![code]),
+        (Some("Nothing to see."), vec![code]),
+        (Some("The gate is green."), vec![code, refusal]),
+    ] {
+        let fake = Fake::new(32768);
+        let mut agent = fake.agent();
+        for n in 0..others.map_or(0, |_| 9) {
+            let text = format!("{}\n", others.unwrap_or_default());
+            fs::write(fake.files().join(format!("{n}.md")), text).unwrap();
+        }
+        let question = "what is the gate code at the Glenmoor cabin?";
+        let got = ask_cabin(
+            &fake,
+            &mut agent,
+            question,
+            &[&replies[..], &["Unsaid."]].concat(),
+        );
+        let shown = text(&got);
+        assert!(shown.starts_with(refusal), "{got:?}");
+        let note = larch_agent::skills::ask_docs::WITHHELD;
+        assert_eq!(shown.matches(note).count(), 1, "{others:?}: {got:?}");
+        let left = fake.unsaid_text();
+        assert!(left.starts_with("Unsaid."), "{others:?}: {left}: {got:?}");
+    }
 }
 
 #[test]
@@ -4183,17 +4152,17 @@ fn a_second_refusal_in_a_turn_ends_it_and_the_step_after_the_first_has_no_skill(
     fs::write(fake.files().join("cabin.md"), CABIN).unwrap();
     // "lodge" names no file, so the refusal goes back to the model.
     let question = "what's the wifi password at the lodge?";
+    let refusal = larch_agent::skills::ask_docs::NOT_FOUND;
     let ask = call("ask_docs", json!({ "question": question }));
     fake.say(&ask);
-    fake.say("[]");
+    fake.say(refusal);
     // The fallback step may not ask again; read_file is still a tool.
     fake.say(&ask);
     fake.say(&call("read_file", json!({ "path": "cabin.md" })));
     fake.say(&ask);
-    fake.say("[]");
+    fake.say(refusal);
     fake.say("Unsaid.");
     let got = events(agent.turn(question).unwrap());
-    let refusal = larch_agent::skills::ask_docs::NOT_FOUND;
     let results: Vec<_> = (got.iter())
         .filter_map(|e| match e {
             AgentEvent::ToolResult { name, .. } => Some(name.as_str()),
@@ -4218,9 +4187,8 @@ fn a_cited_answer_that_opens_with_the_refusal_words_is_still_the_answer() {
     let fake = Fake::new(32768);
     let mut agent = fake.agent();
     let question = "what is the gate code at the cabin?";
-    let facts = r#"[{"line": 3, "claim": "the gate code is 4417"}]"#;
     let written = "The documents do not answer this question. However, the gate code is 4417 [1].";
-    let got = ask_cabin(&fake, &mut agent, question, facts, &[written, "Relayed."]);
+    let got = ask_cabin(&fake, &mut agent, question, &[written, "Relayed."]);
     let answer = "The documents do not answer this question. However, the gate code is 4417 \
                   [cabin.md:3].";
     assert_eq!(
@@ -4239,15 +4207,15 @@ fn ask_docs_shows_its_cited_answer_with_file_and_line() {
     let fake = Fake::new(32768);
     let mut agent = fake.agent();
     let question = "what is the gate code at the cabin?";
-    let facts = r#"[{"line": 3, "claim": "the gate code is 4417"}]"#;
-    let got = ask_cabin(
-        &fake,
-        &mut agent,
-        question,
-        facts,
-        &["The gate code is 4417 [1].", "Relayed."],
+    let replies = ["The gate code is 4417 [1].", "Relayed."];
+    let got = ask_cabin(&fake, &mut agent, question, &replies);
+    assert_eq!(
+        names(&got),
+        ["call", "progress", "result", "text", "done"],
+        "{got:?}"
     );
-    assert_eq!(names(&got), ["call", "result", "text", "done"], "{got:?}");
+    // The files whose pages it reads, until the answer.
+    assert_eq!(got[1], AgentEvent::Progress("Reading cabin.md".into()));
     let answer = format!("The gate code is 4417 [cabin.md:3].{}", folder_line(&fake));
     assert_eq!(text(&got), answer);
     // No model step ran after the result: the next reply is still unsaid.
@@ -4279,53 +4247,6 @@ fn ask_docs_shows_its_cited_answer_with_file_and_line() {
     );
     drop(agent);
     assert_eq!(saved(&fake, &id)[4].content, answer);
-}
-
-/// A writer that thinks to its budget and then says the documents do not answer, with facts that
-/// passed, answers once more with thinking off: its thinking stopped before it weighed the facts
-/// (the Mac's web rows B, E2 and J: 10 to 44 facts, then "not found").
-#[test]
-fn a_writer_cut_at_its_thinking_budget_that_abstains_answers_again_without_thinking() {
-    let fake = Fake::qwen3(32768);
-    // The scripted replies are not the grammar's (`tool_grammar` has its own tests).
-    config(&fake, "tool_grammar = false\n");
-    let qwen3 = AgentOptions {
-        arch: "qwen3".into(),
-        ..fake.opts()
-    };
-    let mut agent = Agent::new(&fake.larch, qwen3).unwrap();
-    fs::write(fake.files().join("cabin.md"), CABIN).unwrap();
-    let question = "what is the gate code at the cabin?";
-    let ask = json!({"name": "ask_docs", "arguments": {"question": question}});
-    let not_found = larch_agent::skills::ask_docs::NOT_FOUND;
-    for abstain in [
-        not_found.to_owned(),
-        format!("{not_found} They list a Wi-Fi card."),
-    ] {
-        fake.say(&format!("<tool_call>{ask}</tool_call>"));
-        fake.say(r#"[{"line": 3, "claim": "the gate code is 4417"}]"#);
-        fake.say_tokens(&think(&fake, 298));
-        fake.say(&abstain);
-        fake.say("The gate code is 4417 [1].");
-        let before = fake.fed_tokens();
-        let got = events(agent.turn(question).unwrap());
-        let answer = format!("The gate code is 4417 [cabin.md:3].{}", folder_line(&fake));
-        assert_eq!(text(&got), answer, "{abstain}");
-        assert_eq!(fake.unsaid(), 0);
-        // The worker's turn and the writer's second one are told not to think.
-        let off = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
-        let fed = fake.fed_from(before);
-        assert_eq!(fed.matches(off).count(), 2, "{fed}");
-        let answers: Vec<_> = (audit(&fake).into_iter().rev())
-            .filter(|e| e["step"] == "answer")
-            .take(2)
-            .collect();
-        assert_eq!(answers[0]["error"], Value::Null);
-        assert_eq!(
-            answers[1]["error"],
-            "thinking cut, then no answer: answered again without thinking"
-        );
-    }
 }
 
 #[test]
@@ -4405,7 +4326,7 @@ fn a_refusal_handed_back_tells_the_model_its_other_calls_did_not_run() {
     let ask = call("ask_docs", json!({ "question": question }));
     let read = call("read_file", json!({ "path": "cabin.md" }));
     fake.say(&format!("<|python_tag|>{ask}; {read}"));
-    fake.say("[]");
+    fake.say(larch_agent::skills::ask_docs::NOT_FOUND);
     fake.say("The files do not say.");
     let before = fake.fed_tokens();
     let got = events(agent.turn(question).unwrap());
@@ -4430,7 +4351,6 @@ fn ask_docs_answer_follows_what_the_model_said_first_and_tells_the_model_the_cal
     let ask = call("ask_docs", json!({ "question": question }));
     let read = call("read_file", json!({ "path": "cabin.md" }));
     fake.say(&format!("Let me look.\n<|python_tag|>{ask}; {read}"));
-    fake.say(r#"[{"line": 3, "claim": "the gate code is 4417"}]"#);
     fake.say("The gate code is 4417 [1].");
     let got = events(agent.turn(question).unwrap());
     let answer = format!("The gate code is 4417 [cabin.md:3].{}", folder_line(&fake));
@@ -4572,41 +4492,43 @@ fn a_confirm_says_the_notices_waiting_since_the_chat_opened() {
 }
 
 #[test]
-fn a_turn_dropped_while_an_ask_docs_worker_runs_cancels_it_and_ends_stopped() {
+fn a_turn_dropped_while_ask_docs_reads_cancels_it_and_ends_stopped() {
     let fake = Fake::new(32768);
     let mut agent = fake.agent();
     let id = agent.chat_id().to_owned();
     fs::write(fake.files().join("cabin.md"), CABIN).unwrap();
     let question = "what is the gate code at the cabin?";
     fake.say(&call("ask_docs", json!({ "question": question })));
-    fake.say(r#"[{"line": 3, "claim": "the gate code is 4417"}]"#);
+    fake.say("The gate code is 4417 [1].");
     let mut turn = agent.turn(question).unwrap();
     assert!(
         matches!(next(&mut turn), Some(AgentEvent::ToolCall { .. })),
         "the call first"
     );
-    // The worker's reply now takes 20 ms a token. While the worker runs, the turn hands out
-    // empty texts: a caller's chance to stop it.
+    // The answer now takes 20 ms a token. While it runs, the turn hands out empty texts: a
+    // caller's chance to stop it.
     fake.pace(Duration::from_millis(20));
     let start = fake.unsaid();
+    let reading = AgentEvent::Progress("Reading cabin.md".into());
+    assert_eq!(next(&mut turn), Some(reading));
     while fake.unsaid() + 2 >= start {
         assert_eq!(turn.next(), Some(AgentEvent::Text(String::new())));
     }
     let running = fake.unsaid();
     drop(turn);
-    // The worker was cancelled within a token or two: no pass takes the rest of its reply.
+    // It was cancelled within a token or two: no pass takes the rest of it.
     let left = fake.unsaid();
     assert!(left > 0 && running - left <= 2, "{left} of {running}");
     fake.pace(Duration::ZERO);
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(fake.unsaid(), left);
-    // The skill's workers step and the call both say so in the audit log.
+    // The skill's answer step and the call both say so in the audit log.
     let log = audit(&fake);
     let cancelled = |e: &&Value| e["error"].as_str().is_some_and(|e| e.contains("cancelled"));
     assert!(
         log.iter()
             .filter(cancelled)
-            .any(|e| e["skill"] == "ask-docs" && e["step"] == "workers"),
+            .any(|e| e["skill"] == "ask-docs" && e["step"] == "answer"),
         "{log:?}"
     );
     assert!(
@@ -4634,10 +4556,8 @@ fn ask_docs_saves_its_answer_only_once_the_turn_hands_it_out() {
     let id = agent.chat_id().to_owned();
     fs::write(fake.files().join("cabin.md"), CABIN).unwrap();
     let question = "what is the gate code at the cabin?";
-    let facts = r#"[{"line": 3, "claim": "the gate code is 4417"}]"#;
     let script = || {
         fake.say(&call("ask_docs", json!({ "question": question })));
-        fake.say(facts);
         fake.say("The gate code is 4417 [1].");
     };
     // Dropped after the result, before the answer: the skill answered, but the user saw no
@@ -4683,22 +4603,17 @@ fn ask_docs_saves_its_answer_only_once_the_turn_hands_it_out() {
 
 #[test]
 fn ask_docs_shows_a_long_answer_whole_with_every_citation() {
-    // 80 citations of a 123-byte file name: past the 8,000 bytes a 2,000-token result cap keeps.
+    // 80 statements that cite a 123-byte file name: past the 8,000 bytes a 2,000-token result cap keeps.
     let fake = Fake::new(32768);
     let mut agent = fake.agent();
     let name = format!("{}.md", "cabin-".repeat(20));
     fs::write(fake.files().join(&name), CABIN).unwrap();
     let question = "what is the gate code at the cabin?";
     fake.say(&call("ask_docs", json!({ "question": question })));
-    fake.say(r#"[{"line": 3, "claim": "the gate code is 4417"}]"#);
-    fake.say(&format!("The gate code is 4417 [{}].", ["1"; 80].join(",")));
+    fake.say(&["4417 [1]."; 80].join(" "));
     let got = events(agent.turn(question).unwrap());
-    let source = format!("{name}:3");
-    let want = format!(
-        "The gate code is 4417 [{}].{}",
-        vec![source; 80].join(", "),
-        folder_line(&fake)
-    );
+    let said = format!("4417 [{name}:3].");
+    let want = format!("{}{}", vec![said; 80].join(" "), folder_line(&fake));
     assert!(want.len() > 8000, "{}", want.len());
     assert_eq!(text(&got), want);
     assert_eq!(agent.history().last().unwrap().content, want);
@@ -5786,10 +5701,13 @@ fn a_folder_attached_mid_chat_is_read_by_the_next_question_about_the_files() {
     fs::write(fake.files().join("cabin.md"), CABIN).unwrap();
     // "My notes" holds the step to a call, under the call grammar's spacing.
     fake.say(&spaced("ask_docs", json!({ "question": question })));
-    fake.say(r#"[{"line": 3, "claim": "the gate code is 4417"}]"#);
     fake.say("The gate code is 4417 [1].");
     let got = events(agent.turn(question).unwrap());
-    assert_eq!(names(&got), ["call", "result", "text", "done"], "{got:?}");
+    assert_eq!(
+        names(&got),
+        ["call", "progress", "result", "text", "done"],
+        "{got:?}"
+    );
     assert_eq!(
         text(&got),
         format!("The gate code is 4417 [cabin.md:3].{}", folder_line(&fake))
@@ -5833,27 +5751,30 @@ fn after_a_read_a_general_question_goes_back_to_the_model_and_one_about_the_file
 {
     let fake = Fake::new(32768);
     let mut agent = fake.agent();
-    let facts = r#"[{"line": 3, "claim": "the gate code is 4417"}]"#;
-    let got = ask_cabin(
-        &fake,
-        &mut agent,
-        "the gate code?",
-        facts,
-        &["It is 4417 [1]."],
+    let replies = ["It is 4417 [1]."];
+    let got = ask_cabin(&fake, &mut agent, "the gate code?", &replies);
+    assert_eq!(
+        names(&got),
+        ["call", "progress", "result", "text", "done"],
+        "{got:?}"
     );
-    assert_eq!(names(&got), ["call", "result", "text", "done"], "{got:?}");
     // A general question on the same folder is still the model's to answer.
     let question = "a recipe for chicken stew?";
-    let got = ask_cabin(&fake, &mut agent, question, "[]", &["Brown the chicken."]);
+    let not_found = larch_agent::skills::ask_docs::NOT_FOUND;
+    let replies = [not_found, "Brown the chicken."];
+    let got = ask_cabin(&fake, &mut agent, question, &replies);
     assert_eq!(text(&got), "Brown the chicken.", "{got:?}");
     // One plainly about the files: the refusal stands and says what to do.
     let question = "what do the attached files say about the boat?";
     fake.say(&spaced("ask_docs", json!({ "question": question })));
-    fake.say("[]");
+    fake.say(not_found);
     fake.say("A model step would say this.");
     let got = events(agent.turn(question).unwrap());
-    assert_eq!(names(&got), ["call", "result", "text", "done"], "{got:?}");
-    let not_found = larch_agent::skills::ask_docs::NOT_FOUND;
+    assert_eq!(
+        names(&got),
+        ["call", "progress", "result", "text", "done"],
+        "{got:?}"
+    );
     assert_eq!(
         text(&got),
         format!(
@@ -7393,18 +7314,24 @@ fn a_retry_fits_after_documents_that_fill_the_context() {
 /// the check did not find.
 #[test]
 fn a_retry_that_cites_nothing_leaves_the_sentence_and_says_what_was_not_found() {
-    let fake = Fake::new(32768);
-    let mut agent = fake.agent();
-    agent.pin_documents(Some(pinned_docs())).unwrap();
-    let wrong = "Rent is $1,500 a month [p. 1].";
-    fake.say(wrong);
-    fake.say("The documents do not show it. Please ask the landlord. They will know.");
-    let got = events(agent.turn("What is the rent?").unwrap());
-    assert_eq!(text(&got), wrong, "{got:?}");
-    let note = "Larch could not find 1,500 on the page the answer cites.";
-    assert!(got.contains(&AgentEvent::Notice(note.into())), "{got:?}");
-    assert_eq!(agent.history()[2].content, wrong);
-    assert_eq!(fake.unsaid(), 0);
+    for gives_up in [
+        "The documents do not show it. Please ask the landlord. They will know.",
+        // It cites a page for what the page does not show.
+        "The documents do not show it [p. 1]. Please ask the landlord. They will know.",
+    ] {
+        let fake = Fake::new(32768);
+        let mut agent = fake.agent();
+        agent.pin_documents(Some(pinned_docs())).unwrap();
+        let wrong = "Rent is $1,500 a month [p. 1].";
+        fake.say(wrong);
+        fake.say(gives_up);
+        let got = events(agent.turn("What is the rent?").unwrap());
+        assert_eq!(text(&got), wrong, "{got:?}");
+        let note = "Larch could not find 1,500 on the page the answer cites.";
+        assert!(got.contains(&AgentEvent::Notice(note.into())), "{got:?}");
+        assert_eq!(agent.history()[2].content, wrong);
+        assert_eq!(fake.unsaid(), 0);
+    }
 }
 
 /// A retry that writes nothing leaves the answer that was written, not an empty reply.
@@ -7644,8 +7571,8 @@ fn a_pinned_chat_drops_its_oldest_exchanges_for_room_and_keeps_the_documents() {
 /// wording.
 const NOT_IN_PARTS: &str = "[agent] ask_docs read only the parts of the documents";
 
-/// The parts of the guide below that share a word with its question: a call of ask_docs reads its
-/// best 7, and when they give no fact, the next 7.
+/// The parts of the guide below that share a word with its question: a call of ask_docs reads the
+/// pages of its best ones, and when they do not say, the next best.
 const RULES: usize = 24;
 
 /// After a refusal from only some parts, the retry may be ask_docs and no other skill: a web
@@ -7666,21 +7593,19 @@ fn after_a_refusal_from_some_parts_only_ask_docs_may_run() {
         .collect();
     fs::write(fake.files().join("guide.md"), guide).unwrap();
     let question = "what is the limit for this year?";
-    // No part read gives a fact, so each call reads the next best parts once more.
+    // The pages read do not say, so each call reads the next best once more.
+    let not_found = larch_agent::skills::ask_docs::NOT_FOUND;
     fake.say(&call("ask_docs", json!({ "question": question })));
-    for _ in 0..14 {
-        fake.say("[]");
-    }
+    fake.say(not_found);
+    fake.say(not_found);
     // A web search is no skill this step may call; ask_docs, with other words, is.
     fake.say(&call("web_answer", json!({ "question": question })));
     fake.say(&call(
         "ask_docs",
         json!({ "question": question, "search": "annual limit" }),
     ));
-    // The retry reads the 10 parts with the question's words the first call left, in two rounds.
-    for _ in 0..RULES - 14 {
-        fake.say("[]");
-    }
+    fake.say(not_found);
+    fake.say(not_found);
     fake.say("The guide's parts read do not say.");
     let got = events(agent.turn(question).unwrap());
     let results: Vec<_> = (got.iter())
@@ -7702,7 +7627,7 @@ fn after_a_refusal_from_some_parts_only_ask_docs_may_run() {
 fn an_ask_docs_refusal_from_some_parts_lets_the_model_ask_again() {
     let fake = Fake::new(32768);
     let mut agent = fake.agent();
-    // More chunks that share the question's words than ask_docs has workers.
+    // More parts that share the question's words than two reads take.
     let guide: String = (1..=RULES)
         .map(|n| {
             format!(
@@ -7714,16 +7639,14 @@ fn an_ask_docs_refusal_from_some_parts_lets_the_model_ask_again() {
     fs::write(fake.files().join("guide.md"), guide).unwrap();
     let question = "what is the limit for this year?";
     let search = json!({ "question": question, "search": "annual limit" });
+    let not_found = larch_agent::skills::ask_docs::NOT_FOUND;
     fake.say(&call("ask_docs", json!({ "question": question })));
-    for _ in 0..14 {
-        fake.say("[]");
-    }
+    fake.say(not_found);
+    fake.say(not_found);
     // Asked again, with other words: skills stay open after this refusal.
     fake.say(&call("ask_docs", search));
-    // The retry reads the 10 parts with the question's words the first call left, in two rounds.
-    for _ in 0..RULES - 14 {
-        fake.say("[]");
-    }
+    fake.say(not_found);
+    fake.say(not_found);
     let help = "The parts of the guide I read do not say. In general, a limit is set each year.";
     fake.say(help);
     let got = events(agent.turn(question).unwrap());
@@ -7739,6 +7662,22 @@ fn an_ask_docs_refusal_from_some_parts_lets_the_model_ask_again() {
         second.contains("\n[agent] ask_docs read other parts"),
         "{second}"
     );
+    // Each read of each call is of parts the ones before had not.
+    let reads: Vec<Vec<u64>> = (audit(&fake).iter())
+        .filter(|e| e["step"] == "pages")
+        .map(|e| {
+            (e["detail"]["chosen"].as_array().unwrap().iter())
+                .map(|c| c["line"].as_u64().unwrap())
+                .collect()
+        })
+        .collect();
+    assert_eq!(reads.len(), 4, "{reads:?}");
+    let mut before = std::collections::BTreeSet::<u64>::new();
+    for read in &reads {
+        assert!(!read.is_empty(), "{reads:?}");
+        assert!(read.iter().all(|l| !before.contains(l)), "{reads:?}");
+        before.extend(read);
+    }
     // The notes show on lines of their own, which render no Markdown.
     let notices: Vec<&str> = (got.iter())
         .filter_map(|e| match e {
@@ -7746,29 +7685,15 @@ fn an_ask_docs_refusal_from_some_parts_lets_the_model_ask_again() {
             _ => None,
         })
         .collect();
-    assert!(
-        notices.contains(&"Read 14 of 48 parts, those that best match the question."),
-        "{notices:?}"
-    );
+    let parts = reads[0].len() + reads[1].len();
+    let note = format!("Read {parts} of 48 parts, those that best match the question.");
+    assert!(notices.contains(&note.as_str()), "{notices:?}");
     assert!(
         notices
             .iter()
             .all(|n| !n.starts_with('_') && !n.ends_with('_')),
         "{notices:?}"
     );
-    // Each round of each call read parts the ones before had not.
-    let chosen: Vec<Vec<u64>> = (audit(&fake).iter())
-        .filter(|e| e["step"] == "rank")
-        .map(|e| {
-            (e["detail"]["chosen"].as_array().unwrap().iter())
-                .map(|c| c["line"].as_u64().unwrap())
-                .collect()
-        })
-        .collect();
-    let sizes: Vec<usize> = chosen.iter().map(Vec::len).collect();
-    assert_eq!(sizes, [7, 7, 7, 3], "{chosen:?}");
-    let lines: std::collections::BTreeSet<u64> = chosen.concat().into_iter().collect();
-    assert_eq!(lines.len(), RULES, "{chosen:?}");
     // The model's own answer, after the second refusal.
     assert_eq!(text(&got), help, "{got:?}");
     assert_eq!(fake.unsaid(), 0);

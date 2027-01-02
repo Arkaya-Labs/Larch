@@ -813,12 +813,11 @@ pub struct Report {
     /// The answers' cap (`--answer-max-tokens`; 0 is none); `None` in a report from before it.
     #[serde(default)]
     pub answer_max_tokens: Option<u32>,
-    /// Chunks each document question gave its workers (`--docs-workers`); `None` without the
-    /// docs section, or in a report from before it.
+    /// Parts whose pages each document question read (`--docs-workers`); `None` without the docs
+    /// section, or in a report from before it.
     #[serde(default)]
     pub docs_workers: Option<usize>,
-    /// Tokens of a chunk's file a docs worker read on each side of it (`--docs-window`); `None`
-    /// without the docs section, or in a report from before it.
+    /// Tokens of a part's file read on each side of it, in a report from before whole pages were.
     #[serde(default)]
     pub docs_window: Option<u32>,
     /// The prompts.
@@ -3146,10 +3145,8 @@ pub struct DocSet {
     pub folder: String,
     /// Its `questions.json`.
     pub questions: Vec<Question>,
-    /// Chunks each question gives its workers (`--docs-workers`).
+    /// Parts whose pages each question reads (`--docs-workers`).
     pub workers: usize,
-    /// Tokens of a chunk's file a worker reads on each side of it (`--docs-window`).
-    pub window: u32,
     /// A throwaway data folder for the runs' audit lines and notes, so the bench adds nothing to
     /// the user's memory.
     data: tempfile::TempDir,
@@ -3164,12 +3161,10 @@ pub fn doc_set(dir: &Path) -> anyhow::Result<DocSet> {
         .context("the docs folder's path is not UTF-8")?
         .to_owned();
     let data = tempfile::tempdir().context("making a data folder for the docs runs")?;
-    let skill = AskDocs::default();
     Ok(DocSet {
         folder,
         questions,
-        workers: skill.docs_workers,
-        window: skill.docs_window,
+        workers: ask_docs::DOCS_WORKERS,
         data,
     })
 }
@@ -3199,8 +3194,8 @@ pub fn run_docs(
         family,
         thinking,
         docs_workers: set.workers,
-        docs_window: set.window,
         facts_grammar: held,
+        ..AskDocs::default()
     };
     let runs: Vec<_> = set
         .questions
@@ -3253,10 +3248,11 @@ fn before(
             followup: None,
         }),
         ask_docs::TOOL => Box::new(ask_docs::DocsTool {
-            engine: Some((larch.clone(), skill, workers)),
+            engine: Some((larch.clone(), skill)),
             stop,
             read: Default::default(),
             docs: Vec::new(),
+            progress: None,
         }),
         name => {
             let found = (builtin.get(name)).filter(|t| t.spec().permission == Permission::Read);

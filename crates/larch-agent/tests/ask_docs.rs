@@ -5,33 +5,27 @@
 mod common;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
 };
 
-use larch::{EngineError, Finish, Larch};
+use larch::{EngineError, Finish};
 use larch_agent::{
     audit::{AuditEvent, EventKind},
     bench::{self, CitedQuote, Docs, Question, docs_metrics},
-    parse::Family,
+    config::Thinking,
     skill::{Skill, SkillError, SkillInput, SkillRun},
     skills::ask_docs::{
-        AnswerRequest, AskDocs, CHUNK_BYTES, Chunk, Cited, DOCS_WORKERS, Excerpt, FIXED, Fact,
-        Facts, FactsError, Gathered, HEADER_BYTES, HEADING_BYTES, MAX_FILE_BYTES, MAX_PDFS,
-        NOT_FOUND, WORKER_SYSTEM, answer_request, cite, conflicts, cover_names, disagreeing,
-        excerpt, facts_grammar, file_words, gather, gather_in, head, missing_names, page_lines,
-        parse_facts, pointers, question_names, rank, rank_pages, with_pages, without_conflict_talk,
+        AskDocs, CHUNK_BYTES, Chunk, Cited, DOCS_WORKERS, Excerpt, FIXED, Fact, Facts, FactsError,
+        Gathered, HEADER_BYTES, HEADING_BYTES, MAX_FILE_BYTES, MAX_PDFS, NOT_FOUND, WORKER_SYSTEM,
+        cite, conflicts, cover_names, excerpt, facts_grammar, file_words, gather, gather_in, head,
+        missing_names, page_lines, parse_facts, pointers, question_names, rank, rank_pages,
+        with_pages,
     },
     tool::{ToolCtx, ToolError},
     workers::Workers,
-};
-use larch_engine::{EngineOptions, start_with};
-use larch_kernels::{CPU, KError, KvPool, Stream, Tensor};
-use larch_model::{
-    ChatTemplate, FakeModel, Model, ModelConfig, StepBatch, Tokenizer,
-    gguf::{Gguf, Value, write},
 };
 use serde_json::json;
 
@@ -425,7 +419,7 @@ fn a_link_into_a_hidden_folder_is_skipped_and_counted() {
 fn files_without_text_say_so() {
     let tmp = tempfile::tempdir().unwrap();
     let folder = folder(tmp.path(), &[("a.md", ""), ("b.txt", " \n\n")]);
-    let run = ask_rent(tmp.path(), &folder);
+    let run = ask_rent(tmp.path(), &folder, &[]);
     let note = "_The 2 files read hold no text._";
     assert_eq!(run.markdown, format!("{NOT_FOUND}\n\n{note}"));
     assert_eq!(run.answer, NOT_FOUND);
@@ -451,7 +445,7 @@ fn a_link_to_nothing_or_a_folder_that_cannot_be_listed_is_skipped_and_counted() 
     let listed = fs::read_dir(&locked).is_ok();
     let g = gather(&ctx(tmp.path(), &folder), folder.to_str().unwrap());
     // The answer names a folder it could not list.
-    let run = (!listed).then(|| ask_rent(tmp.path(), &folder));
+    let run = (!listed).then(|| ask_rent(tmp.path(), &folder, &[NOT_FOUND]));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -603,7 +597,7 @@ fn docs_workers_7_and_14_pick_the_counts() {
     for top in [7, 14] {
         assert_eq!(rank(&g.chunks, q, top).unwrap().len(), top);
     }
-    // In a run, one worker each, the default 7 when config.toml names none.
+    // In a run, the default 7 when config.toml names none.
     let files: Vec<_> = (1..=20)
         .map(|i| {
             (
@@ -617,19 +611,23 @@ fn docs_workers_7_and_14_pick_the_counts() {
         .map(|(f, t)| (f.as_str(), t.as_str()))
         .collect();
     let folder = folder(tmp.path(), &files);
-    // No worker finds a fact, so the next best chunks are read once more: as many again, or the
-    // 6 that are left of the 20.
-    for (workers, want) in [(None, 14), (Some(7), 14), (Some(14), 20)] {
+    // The first do not answer, so the next best are read once more: as many again, or the 6 that are
+    // left of the 20.
+    for (workers, want) in [(None, [7, 7]), (Some(7), [7, 7]), (Some(14), [14, 6])] {
         let skill = AskDocs {
             docs_workers: workers.unwrap_or(AskDocs::default().docs_workers),
             ..AskDocs::default()
         };
-        let run = ask_with(skill, tmp.path(), &folder, "How much is the rent? Nothing.");
-        let turns = run
-            .steps
-            .iter()
-            .filter(|e| e.step.as_deref() == Some("worker"));
-        assert_eq!(turns.count(), want, "{workers:?}");
+        let replies = [NOT_FOUND; 2];
+        let (run, _) = ask_with(
+            skill,
+            tmp.path(),
+            &folder,
+            "How much is the rent?",
+            &replies,
+        );
+        let read: Vec<_> = chosen(&run).iter().map(Vec::len).collect();
+        assert_eq!(read, want, "{workers:?}");
         assert_eq!(run.answer, NOT_FOUND);
     }
 }
@@ -1156,7 +1154,7 @@ fn the_worker_system_prompt_is_under_200_tokens_and_asks_for_lines() {
     // the cabin's) still does not.
     assert!(
         WORKER_SYSTEM.contains("about one of the things the question names")
-            && !WORKER_SYSTEM.contains(SAME_THING),
+            && !WORKER_SYSTEM.contains("exactly what the question names"),
         "{WORKER_SYSTEM}"
     );
     assert!(
@@ -1166,12 +1164,6 @@ fn the_worker_system_prompt_is_under_200_tokens_and_asks_for_lines() {
         "{WORKER_SYSTEM}"
     );
 }
-
-/// The orchestrator's rule, which `scripted` checks: a fact must be about what the question names.
-const SAME_THING: &str = "exactly what the question names";
-/// The orchestrator's line for a question the facts answer in part, which `scripted` checks too.
-const PARTIAL: &str = "If the question asks about two or more things and the facts answer only \
-                       some of them, answer those and say which the documents do not answer.";
 
 #[test]
 fn facts_parse_from_a_list_with_text_around_it() {
@@ -1436,85 +1428,6 @@ fn a_line_that_writes_the_claims_value_another_way_keeps_its_citation() {
     }
 }
 
-/// The answer turn's system prompt before `NOT_FOUND`, byte for byte as the Mac bench measured it
-/// on m2 at 97dc246.
-const ANSWER_SYSTEM_97DC246: &str = "Answer the user's question from the numbered facts below \
-and nothing else. Each fact says the file and section it comes from. Use only facts about exactly \
-what the question names: the same place, person, thing or year. A fact about something similar, \
-such as another home, account or year, does not answer the question. After each fact you use, \
-give its number in brackets, such as [2]. Be brief. If the question asks about two or more things \
-and the facts answer only some of them, answer those and say which the documents do not answer. \
-If they answer no part of it, reply with only this sentence: ";
-
-#[test]
-fn m2s_answer_request_is_97dc246s_and_llama_3_gets_each_line_once_without_claims() {
-    let fact = |claim: &str, quote: &str, file: &str, line| Cited {
-        claim: claim.into(),
-        quote: quote.into(),
-        file: PathBuf::from(file),
-        line,
-    };
-    let rent = fact(
-        "Rent is $1,450 a month",
-        "rent is $1,450 per",
-        "lease.md",
-        8,
-    );
-    let again = fact("the rent", "rent is $1,450 per", "lease.md", 8);
-    let mail = fact(
-        "Rent is now $1,500",
-        "Rent: $1,500 from May.",
-        "mail.txt",
-        2,
-    );
-    let facts = Facts {
-        cited: vec![rent.clone(), again.clone(), mail.clone()],
-        conflicts: vec![(0, 2), (1, 2)],
-        ..Facts::default()
-    };
-    let texts = BTreeMap::from([(PathBuf::from("lease.md"), LEASE.to_string())]);
-    let q = "How much is the rent?";
-    // Every family but Llama 3: the 97dc246 request, every fact with its claim and line.
-    for family in [None, Some(Family::Qwen3), Some(Family::Mistral)] {
-        assert_eq!(
-            answer_request(family, q, &facts, &texts),
-            AnswerRequest {
-                system: format!("{ANSWER_SYSTEM_97DC246}{NOT_FOUND}"),
-                prompt: "Question: How much is the rent?\n\nFacts:\n\
-                         [1] Rent is $1,450 a month (from lease.md > Rent: \"rent is $1,450 per\")\n\
-                         [2] the rent (from lease.md > Rent: \"rent is $1,450 per\")\n\
-                         [3] Rent is now $1,500 (from mail.txt: \"Rent: $1,500 from May.\")\n\
-                         Facts [1] and [3] give different values for the same thing: give both, \
-                         with their numbers.\n\
-                         Facts [2] and [3] give different values for the same thing: give both, \
-                         with their numbers.\n"
-                    .into(),
-                facts: facts.cited.clone(),
-            },
-            "{family:?}"
-        );
-    }
-    // Llama 3: each line once and alone, the pairs on the lines it shows.
-    let llama = answer_request(Some(Family::Llama3), q, &facts, &texts);
-    assert_eq!(
-        llama.prompt,
-        "Question: How much is the rent?\n\nFacts:\n\
-         [1] \"rent is $1,450 per\" (from lease.md > Rent)\n\
-         [2] \"Rent: $1,500 from May.\" (from mail.txt)\n\
-         Facts [1] and [2] give different values for the same thing: give both, with their \
-         numbers.\n"
-    );
-    assert_eq!(llama.facts, [rent, mail]);
-    assert!(llama.system.ends_with(NOT_FOUND), "{}", llama.system);
-    assert!(
-        llama
-            .system
-            .contains("Each fact is a line of the user's documents")
-    );
-    assert!(!llama.system.contains(PARTIAL), "{}", llama.system);
-    assert!(llama.system.contains(SAME_THING), "{}", llama.system);
-}
-
 /// `n` facts, the `i`th from `f{i}.md` line `i`.
 fn facts(n: u32) -> Vec<Cited> {
     (1..=n)
@@ -1658,71 +1571,6 @@ fn a_rent_and_a_premium_or_an_appointment_and_a_meeting_are_no_conflict_but_two_
         "The countertop installation is now scheduled for 3 November 2026",
     );
     assert_eq!(conflicts(&[august, october]), [(0, 1)]);
-}
-
-#[test]
-fn a_sentence_saying_the_facts_disagree_is_dropped() {
-    let q01 = "The monthly rent for the apartment at 42 Alder Street is $1,850 \
-               [lease-alder-street.md:14] and $18.50 [insurance-renters-renewal.txt:21]. The \
-               documents provide conflicting values for the same thing.";
-    assert_eq!(
-        without_conflict_talk(q01, ""),
-        (
-            "The monthly rent for the apartment at 42 Alder Street is $1,850 \
-             [lease-alder-street.md:14] and $18.50 [insurance-renters-renewal.txt:21]."
-                .into(),
-            1
-        )
-    );
-    // A full stop inside a number or a file name ends no sentence.
-    let q18 = "Miso weighs 4.6 kg [vet-records-miso.md:17]. The lease and the vet record \
-               disagree! One cat is allowed [lease-alder-street.md:34].";
-    assert_eq!(
-        without_conflict_talk(q18, ""),
-        (
-            "Miso weighs 4.6 kg [vet-records-miso.md:17]. One cat is allowed \
-             [lease-alder-street.md:34]."
-                .into(),
-            1
-        )
-    );
-    let both = "Miso weighs 4.6 kg [vet-records-miso.md:17]. The values conflict at 4.6 kg \
-                [vet-records-miso.md:17].";
-    assert_eq!(
-        without_conflict_talk(both, ""),
-        ("Miso weighs 4.6 kg [vet-records-miso.md:17].".into(), 1)
-    );
-    assert_eq!(without_conflict_talk(CITED, ""), (CITED.into(), 0));
-}
-
-/// "Conflict" is often the documents' or the question's own word: such a sentence is the answer.
-#[test]
-fn a_sentence_that_uses_the_documents_own_word_for_a_conflict_stays() {
-    let kept = |answer: &str, read: &str| {
-        assert_eq!(without_conflict_talk(answer, read), (answer.into(), 0));
-    };
-    let policy = "You must report any conflict of interest within 30 days [handbook.md:12].";
-    kept(
-        policy,
-        "Question: When do I report it?\n\nFacts:\n[1] Report within 30 days (from handbook.md: \
-         \"Any conflict of interest is reported within 30 days.\")\n",
-    );
-    kept(
-        "Yes. The two leases are inconsistent on the notice [a.md:3] [b.md:4].",
-        "Question: Do the leases contradict each other?\n",
-    );
-    // A cited file's name is no sentence about the facts.
-    kept(
-        "Gifts over $50 are reported [conflict-policy.md:4].",
-        "Question: Which gifts are reported?\n",
-    );
-    assert_eq!(
-        without_conflict_talk(
-            "The rent is $1,850 [a.md:3]. The facts conflict.",
-            "Question: Rent?"
-        ),
-        ("The rent is $1,850 [a.md:3].".into(), 1)
-    );
 }
 
 #[test]
@@ -1924,154 +1772,16 @@ fn every_planted_fact_excerpt_names_what_its_question_names() {
     assert_eq!(missing_names(q16, &files, &held), [""; 0]);
 }
 
-// The scripted model's replies. A worker's first reply is never a list, and its retry is `FACTS`
-// when its prompt asks about the rent, except on the pancake chunk, which never gets a list. A
-// question with "Raise" fails each retry; with "Forget", a retry does not fit the context with its
-// excerpt, and the worker shown only the feedback answers `[]`. With "Nothing", a worker answers
-// `[]` at once; with "Bracket", "[" and then `[]`; with "Which rent", `RENT_HIGH` on an excerpt
-// that names Alder Street and `RENT_LOW` on any other. The orchestrator answers `ANSWER` when its
-// system prompt has the same-thing rule and its prompt holds the fact that passed the line check,
-// numbered, and no fact that failed it, or, told its facts are lines, when its prompt holds the
-// line of that fact (`LINES_LISTED`); else `LEAK`. Asked to answer at length, it goes on past
-// the reply limit. Only a worker with "word word" text, in its excerpt or its question, gets that
-// text whole, one token a byte; every other prompt is a single cue token. The question is in a
-// worker's system prompt, the excerpt in its user message.
-const BAD: &str = "The rent is $1,450.";
-const FACTS: &str =
-    r#"[{"line": 8, "claim": "Rent is $1,450 a month"}, {"line": 99, "claim": "MISSING"}]"#;
-/// Cites the one fact and a seventh that is not there, and says the facts disagree.
-const ANSWER: &str = "The rent is $1,450 a month [1] [7]. The facts conflict.";
-/// `ANSWER` as Rust writes it when it found no conflict: the fact's source for its number, the
-/// unknown number gone, and so is the sentence that says the facts disagree.
+/// The rent as a model answers it from the lease, the first page it is shown, and from a seventh
+/// that is not there.
+const ANSWER: &str = "The rent is $1,450 a month [1] [7].";
+/// `ANSWER` as Rust writes it: the line that says it for its page, and the unknown page gone.
 const CITED: &str = "The rent is $1,450 a month [lease.md:8].";
-/// The notes under `CITED`.
-const DROPPED: &str = "_1 citation named no fact and was dropped._\n\n_1 sentence that said the \
-                       facts disagree was dropped: the facts' values are for different things._";
-const LEAK: &str = "LEAK";
-const RENT_HIGH: &str =
-    r#"[{"line": 1, "claim": "The monthly rent for the flat at Alder Street is $1,850"}]"#;
-const RENT_LOW: &str =
-    r#"[{"line": 1, "claim": "The monthly rent for the flat at Alder Street is $1"}]"#;
-
-/// The orchestrator's line for the rent fact, as `scripted` looks for it.
-const LISTED: &str = r#"[1] Rent is $1,450 a month (from lease.md > Rent: "rent is $1,450 per")"#;
-
-/// The orchestrator's line for the rent fact on Llama 3, as `scripted` looks for it.
-const LINES_LISTED: &str = r#"[1] "rent is $1,450 per" (from lease.md > Rent)"#;
+/// The note under `CITED`.
+const DROPPED: &str = "_1 citation named no page and was dropped._";
 
 /// The rent is on line 8.
 const LEASE: &str = "# Lease\n\nLandlord: A. Park.\n\n# Rent\n\nTenant: Sam Lee. The monthly\nrent is $1,450 per\nmonth, due on the 1st.\n";
-
-/// The fake model with a close second: the token after its pick scores just below it, so a
-/// sampled reply strays from the script and only greedy decoding keeps to it.
-struct CloseSecond(FakeModel);
-
-impl Model for CloseSecond {
-    fn config(&self) -> &ModelConfig {
-        self.0.config()
-    }
-
-    fn forward(
-        &mut self,
-        s: &Stream,
-        b: &StepBatch,
-        kv: &KvPool,
-        logits: &Tensor,
-    ) -> Result<(), KError> {
-        self.0.forward(s, b, kv, logits)?;
-        let mut l = vec![0f32; logits.shape().iter().product::<i64>() as usize];
-        s.download(logits.buffer(), logits.offset(), &mut l)?;
-        // A prefill chunk that ends no prompt has no rows of logits.
-        let vocab = self.0.config().vocab as usize;
-        for row in l.chunks_mut(vocab) {
-            let pick = row.iter().position(|&x| x > 0.0).unwrap_or_default();
-            row[(pick + 1) % vocab] = 99.0;
-        }
-        s.upload(logits.buffer(), logits.offset(), &l)
-    }
-}
-
-/// The fake model with a cue token before each reply: the template picks a cue, and the model,
-/// which continues with the next token (the one after it a close second), gives the reply (one
-/// user-defined token) and then an end of turn.
-fn scripted() -> Larch {
-    let ends = ["<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|im_end|>"];
-    let mut tokens: Vec<_> = (0..256)
-        .map(|b| Value::Str(format!("<0x{b:02X}>")))
-        .collect();
-    let mut types = vec![Value::I32(6); 256];
-    for (i, (reply, end)) in [BAD, FACTS, ANSWER, LEAK].into_iter().zip(ends).enumerate() {
-        tokens.extend([format!("<cue{i}>"), reply.into(), end.into()].map(Value::Str));
-        types.extend([3, 4, 3].map(Value::I32));
-    }
-    // More words than a reply may have, with no end of turn among them.
-    tokens.push(Value::Str("<cue4>".into()));
-    types.push(Value::I32(3));
-    tokens.extend((0..1100).map(|i| Value::Str(format!("w{i} "))));
-    types.extend((0..1100).map(|_| Value::I32(4)));
-    // An answer of spaces only, and an empty list.
-    for (cue, reply, end) in [
-        ("<cue5>", "  ", "<|endoftext|>"),
-        ("<cue6>", "[]", "<|fim_pad|>"),
-        ("<cue7>", "[", "<|repo_name|>"),
-        ("<cue8>", RENT_HIGH, "<|file_sep|>"),
-        ("<cue9>", RENT_LOW, "</s>"),
-    ] {
-        tokens.extend([cue, reply, end].map(|t| Value::Str(t.into())));
-        types.extend([3, 4, 3].map(Value::I32));
-    }
-    let vocab = tokens.len() as u32;
-    let template = format!(
-        "{{%- if messages[0].content.startswith({worker}) -%}}\
-         {{%- if '[agent]' in messages[1].content %}}<cue6>\
-         {{%- elif 'word word' in messages[1].content %}}{{{{ messages[1].content }}}}\
-         {{%- elif 'word word' in messages[0].content %}}{{{{ messages[0].content }}}}\
-         {{%- elif 'Which rent' in messages[0].content %}}\
-         {{% if 'Alder' in messages[1].content %}}<cue8>{{% else %}}<cue9>{{% endif %}}\
-         {{%- elif 'Bracket' in messages[0].content %}}\
-         {{% if messages|length < 4 %}}<cue7>{{% else %}}<cue6>{{% endif %}}\
-         {{%- elif 'Nothing' in messages[0].content %}}<cue6>\
-         {{%- elif 'Pancakes' in messages[1].content or messages|length < 4 %}}<cue0>\
-         {{%- elif 'Raise' in messages[0].content %}}{{{{ raise_exception('the retry fails') }}}}\
-         {{%- elif 'Forget' in messages[0].content %}}{{% for i in range(5000) %}}x{{% endfor %}}\
-         {{%- elif 'Question: How much is the rent?' in messages[0].content %}}<cue1>\
-         {{%- else %}}<cue0>{{% endif -%}}\
-         {{%- elif 'cannot retry' in messages[1].content and messages|length > 2 %}}\
-         {{{{ raise_exception('the retry fails') }}}}\
-         {{%- elif 'at length' in messages[1].content %}}<cue4>\
-         {{%- elif 'Say nothing' in messages[1].content %}}<cue5>\
-         {{%- elif {disagree} in messages[1].content %}}<cue2>\
-         {{%- elif 'Each fact is a line of' in messages[0].content and {lines} in \
-         messages[1].content %}}<cue2>\
-         {{%- elif {same} in messages[0].content and {conflict} in messages[0].content and \
-         {listed} in messages[1].content and not ('MISSING' in messages[1].content) %}}<cue2>\
-         {{%- else %}}<cue3>{{% endif -%}}",
-        worker = serde_json::to_string(WORKER_SYSTEM).unwrap(),
-        same = serde_json::to_string(SAME_THING).unwrap(),
-        conflict = serde_json::to_string(PARTIAL).unwrap(),
-        listed = serde_json::to_string(LISTED).unwrap(),
-        disagree = serde_json::to_string(&disagreeing(1, 2)).unwrap(),
-        lines = serde_json::to_string(LINES_LISTED).unwrap()
-    );
-    let metadata = [
-        ("tokenizer.ggml.model", Value::Str("llama".into())),
-        ("tokenizer.ggml.tokens", Value::Arr(tokens)),
-        ("tokenizer.ggml.token_type", Value::Arr(types)),
-        ("tokenizer.ggml.eos_token_id", Value::U32(258)),
-        ("tokenizer.ggml.add_bos_token", Value::Bool(false)),
-        ("tokenizer.ggml.add_space_prefix", Value::Bool(false)),
-    ];
-    let no_tensors: [(&str, Vec<u64>, u32, Vec<u8>); 0] = [];
-    let g = Gguf::parse(&write(&metadata, &no_tensors)).unwrap();
-    let tokenizer = Tokenizer::from_gguf(&g).unwrap();
-    let template = ChatTemplate::new(&template, &tokenizer).unwrap();
-    let engine = start_with(
-        EngineOptions::new("fake".into(), CPU),
-        Box::new(move |_, _, _| Ok(Box::new(CloseSecond(FakeModel::new(vocab))))),
-    )
-    .unwrap();
-    Larch::from_engine(engine, tokenizer, template)
-}
 
 /// A folder `docs` in `tmp` with `files` in it.
 fn folder(tmp: &Path, files: &[(&str, &str)]) -> PathBuf {
@@ -2083,43 +1793,59 @@ fn folder(tmp: &Path, files: &[(&str, &str)]) -> PathBuf {
     folder
 }
 
-/// Asks the scripted model about the rent in `folder`, three workers at a time.
-fn ask_rent(tmp: &Path, folder: &Path) -> SkillRun {
-    ask(tmp, folder, "How much is the rent?")
+/// Asks about the rent in `folder`, of a model that says `replies`.
+fn ask_rent(tmp: &Path, folder: &Path, replies: &[&str]) -> SkillRun {
+    ask(tmp, folder, "How much is the rent?", replies)
 }
 
-/// Asks the scripted model `question` about `folder`, three workers at a time.
-fn ask(tmp: &Path, folder: &Path, question: &str) -> SkillRun {
-    ask_with(AskDocs::default(), tmp, folder, question)
+/// Asks `question` about `folder`, of a model that says `replies`.
+fn ask(tmp: &Path, folder: &Path, question: &str, replies: &[&str]) -> SkillRun {
+    ask_with(AskDocs::default(), tmp, folder, question, replies).0
 }
 
-/// `skill` on the scripted model, whose replies are whole tokens that the facts grammar would
-/// bend (`the_facts_grammar_allows_only_lists_parse_facts_reads` is its own test).
-fn unheld(skill: AskDocs) -> AskDocs {
-    AskDocs {
-        facts_grammar: false,
-        ..skill
-    }
+/// Asks `question` about `folder` with `skill`, of a model that says `replies`, one a turn and none
+/// left over; and what the model read.
+fn ask_with(
+    skill: AskDocs,
+    tmp: &Path,
+    folder: &Path,
+    question: &str,
+    replies: &[&str],
+) -> (SkillRun, String) {
+    let fake = common::Fake::uncached(32768);
+    replies.iter().for_each(|reply| fake.say(reply));
+    let run = skill
+        .run(
+            &fake.larch,
+            &ctx(tmp, folder),
+            Workers::default(),
+            &input(folder, question),
+        )
+        .unwrap();
+    assert_eq!(fake.unsaid(), 0, "{}", run.markdown);
+    (run, fake.fed())
 }
 
-/// Asks the scripted model `question` about `folder` with `skill`, three workers at a time.
-fn ask_with(skill: AskDocs, tmp: &Path, folder: &Path, question: &str) -> SkillRun {
-    let input = SkillInput {
+/// `question` about `folder`.
+fn input(folder: &Path, question: &str) -> SkillInput {
+    SkillInput {
         folder: folder.to_str().unwrap().into(),
         question: question.into(),
         search: String::new(),
-    };
-    unheld(skill)
-        .run(
-            &scripted(),
-            &ctx(tmp, folder),
-            Workers {
-                max_workers: 3,
-                prefix_cache: false,
-            },
-            &input,
-        )
-        .unwrap()
+    }
+}
+
+/// The files of the parts each read of `run` chose, best first.
+fn chosen(run: &SkillRun) -> Vec<Vec<String>> {
+    (run.steps.iter())
+        .filter(|e| e.step.as_deref() == Some("pages"))
+        .map(|e| {
+            let parts = e.detail.as_ref().unwrap()["chosen"].as_array().unwrap();
+            (parts.iter())
+                .map(|c| c["file"].as_str().unwrap().to_owned())
+                .collect()
+        })
+        .collect()
 }
 
 /// Each audit event of the data folder, in order.
@@ -2159,66 +1885,57 @@ fn an_answer_on_a_chats_documents_that_fails_their_check_is_written_once_more() 
     let paged = format!("{LEASE}\u{c}Page two.\n");
     let folder = folder(tmp.path(), &[("lease.md", &paged)]);
     // The chat's copy of the lease gives another rent, so the answer's $1,450 is on no page.
-    let docs = [source::doc(
-        0,
-        "lease.md",
-        "sha",
-        Rep::Text,
-        paged.replace("1,450", "1,540"),
-    )];
-    let input = SkillInput {
-        folder: folder.to_str().unwrap().into(),
-        question: "How much is the rent?".into(),
-        search: String::new(),
+    let other = paged.replace("1,450", "1,540");
+    let docs = [source::doc(0, "lease.md", "sha", Rep::Text, other)];
+    let input = input(&folder, "How much is the rent?");
+    let ran = |replies: &[&str]| {
+        let _ = fs::remove_dir_all(tmp.path().join("data/agent/log"));
+        let fake = common::Fake::uncached(32768);
+        replies.iter().for_each(|reply| fake.say(reply));
+        let ctx = ctx(tmp.path(), &folder);
+        let run = AskDocs::default().run_on(&fake.larch, &ctx, &input, &docs);
+        assert_eq!(fake.unsaid(), 0);
+        (run.unwrap(), logged(tmp.path()), fake.fed())
     };
-    let workers = Workers {
-        max_workers: 3,
-        prefix_cache: false,
-    };
-    let run = unheld(AskDocs::default())
-        .run_on(
-            &scripted(),
-            &ctx(tmp.path(), &folder),
-            workers,
-            &input,
-            &docs,
-        )
-        .unwrap();
-    let events = logged(tmp.path());
+    let (run, events, fed) = ran(&[ANSWER; 2]);
     let answers: Vec<&AuditEvent> = (events.iter())
         .filter(|e| e.step.as_deref() == Some("answer"))
         .collect();
     assert_eq!(answers.len(), 2, "{events:?}");
     assert_eq!(answers[0].error.as_deref(), Some(FIXED));
     let told = answers[0].detail.as_ref().unwrap()["problems"].to_string();
-    assert!(
-        told.contains("gives 1450, which is in none of the documents"),
-        "{told}"
-    );
-    assert!(
-        run.markdown
-            .starts_with("The rent is $1,450 a month [p. 1]."),
-        "{}",
-        run.markdown
-    );
+    let problem = "gives 1450, which is in none of the documents";
+    assert!(told.contains(problem), "{told}");
+    assert!(fed.contains(problem), "{fed}");
+    let shown = "The rent is $1,450 a month [p. 1].";
+    assert!(run.markdown.starts_with(shown), "{}", run.markdown);
     // What the check still finds on the second try goes to the audit log, not under the answer.
     assert!(!run.markdown.contains("not found"), "{}", run.markdown);
     let checks: Vec<String> = (events.iter())
         .filter(|e| e.step.as_deref() == Some("check"))
         .map(|e| e.detail.as_ref().unwrap()["checks"].to_string())
         .collect();
-    assert_eq!(
-        checks,
-        [r#"["_Number not found anywhere in the text: 1450._"]"#]
-    );
-    // On the files alone, nothing is checked against pages, and the writer answers once.
+    let left = r#"["_Number not found anywhere in the text: 1450._"]"#;
+    assert_eq!(checks, [left]);
+    // A second answer that passes is the one shown.
+    let (run, events, _) = ran(&[ANSWER, "The rent is $1,540 a month [1]."]);
+    let shown = "The rent is $1,540 a month [p. 1].";
+    assert!(run.markdown.starts_with(shown), "{}", run.markdown);
+    assert!(!events.iter().any(|e| e.step.as_deref() == Some("check")));
+    // An empty one leaves the first, and so does one that gives up: it cites nothing, or a page for
+    // what the page does not show, so the check has nothing to find in it.
+    for no_better in [
+        " ",
+        "The documents do not show it.",
+        "The documents do not show it [1].",
+    ] {
+        let (run, ..) = ran(&[ANSWER, no_better]);
+        assert!(run.markdown.contains("$1,450"), "{}", run.markdown);
+    }
+    // On the files alone, nothing is checked against pages, and the model answers once.
     let tmp = tempfile::tempdir().unwrap();
     let files = self::folder(tmp.path(), &[("lease.md", LEASE)]);
-    ask_rent(tmp.path(), &files);
-    let answers = (logged(tmp.path()).iter())
-        .filter(|e| e.step.as_deref() == Some("answer"))
-        .count();
-    assert_eq!(answers, 1);
+    ask_rent(tmp.path(), &files, &[ANSWER]);
 }
 
 /// A retry that fails (its prompt no longer fits, say) leaves the answer that was written, not an
@@ -2231,169 +1948,105 @@ fn an_answer_whose_retry_fails_still_shows() {
     let folder = folder(tmp.path(), &[("lease.md", &paged)]);
     let other = paged.replace("1,450", "1,540");
     let docs = [source::doc(0, "lease.md", "sha", Rep::Text, other)];
-    let input = SkillInput {
-        folder: folder.to_str().unwrap().into(),
-        question: "How much is the rent? cannot retry".into(),
-        search: String::new(),
-    };
-    let workers = Workers {
-        max_workers: 3,
-        prefix_cache: false,
-    };
-    let (larch, ctx) = (scripted(), ctx(tmp.path(), &folder));
-    let run = unheld(AskDocs::default()).run_on(&larch, &ctx, workers, &input, &docs);
+    let template = format!(
+        "{{% if 'whole answer again' in messages[-1].content %}}\
+         {{{{ raise_exception('the retry fails') }}}}{{% endif %}}{}",
+        include_str!("../../larch-model/tests/data/llama31.jinja")
+    );
+    let fake = common::Fake::with_template(32768, &template);
+    fake.say(ANSWER);
+    let ctx = ctx(tmp.path(), &folder);
+    let input = input(&folder, "How much is the rent?");
+    let run = AskDocs::default().run_on(&fake.larch, &ctx, &input, &docs);
     let run = run.expect("the first answer");
     assert!(run.markdown.contains("$1,450"), "{}", run.markdown);
+    let failed = (logged(tmp.path()).into_iter())
+        .filter_map(|e| e.error)
+        .collect::<Vec<_>>();
+    assert!(
+        failed.iter().any(|e| e.starts_with("invalid request")),
+        "{failed:?}"
+    );
 }
 
+/// One turn reads the pages whole, numbered, with the question last, and Rust writes each citation as
+/// the line that says it.
 #[test]
-fn a_llama_3_run_answers_from_the_lines_and_cites_them() {
-    let tmp = tempfile::tempdir().unwrap();
-    let folder = folder(tmp.path(), &[("lease.md", LEASE)]);
-    let skill = AskDocs {
-        family: Some(Family::Llama3),
-        ..AskDocs::default()
-    };
-    let run = ask_with(skill, tmp.path(), &folder, "How much is the rent?");
-    assert_eq!(run.answer, CITED, "{}", run.markdown);
-}
-
-#[test]
-fn a_run_cites_the_verified_fact_and_counts_the_rest() {
+fn a_run_reads_whole_pages_and_cites_the_line_that_says_it() {
     let tmp = tempfile::tempdir().unwrap();
     let folder = folder(
         tmp.path(),
         &[
             ("lease.md", LEASE),
             ("notes.md", "Buy milk.\n"),
-            ("pancakes.md", "Pancakes: flour, eggs, milk.\n"),
             ("trip.txt", "Train at 9:40 from platform 2.\n"),
         ],
     );
-    let run = ask_rent(tmp.path(), &folder);
-    // The orchestrator saw the fact that passed, numbered, and neither fact that failed; Rust
-    // wrote its citation as the fact's source and dropped the one of no fact. Under the answer,
-    // the citation dropped and the excerpt that got no list are counted.
-    let notes: Vec<_> = run.markdown.split("\n\n").collect();
-    assert_eq!(
-        notes[..3].join("\n\n"),
-        format!("{CITED}\n\n{DROPPED}"),
-        "{}",
-        run.markdown
-    );
-    assert!(notes[3].contains("1 of 4 excerpts"), "{}", run.markdown);
+    let rent = "How much is the rent?";
+    let skill = AskDocs::default();
+    let (run, fed) = ask_with(skill, tmp.path(), &folder, rent, &[ANSWER]);
+    assert_eq!(run.markdown, format!("{CITED}\n\n{DROPPED}"));
     assert_eq!(run.answer, CITED);
+    let sources = "[1] lease.md > Lease\n# Lease\nLandlord: A. Park.\n# Rent\n\
+                   Tenant: Sam Lee. The monthly\nrent is $1,450 per\nmonth, due on the 1st.\n\n\
+                   [2] notes.md\nBuy milk.\n\n[3] trip.txt\nTrain at 9:40 from platform 2.\n\n\
+                   Question: How much is the rent?";
+    assert!(fed.contains(sources), "{fed}");
+    assert!(fed.contains(NOT_FOUND), "{fed}");
     let facts: Facts = serde_json::from_value(run.facts.clone()).unwrap();
     let want = Facts {
         // The quote is line 8 as Rust copied it.
         cited: vec![Cited {
-            claim: "Rent is $1,450 a month".into(),
+            claim: "The rent is $1,450 a month".into(),
             quote: "rent is $1,450 per".into(),
             file: "lease.md".into(),
             line: 8,
         }],
-        // Two facts from each of the three chunks that gave a list, less the one that passed:
-        // line 99 is in no excerpt, and the one-line files have no line 8 either.
-        dropped: 5,
-        moved: 0,
-        // The pancake worker gave no list, before the retry or after it.
-        unparsed: 1,
-        conflicts: Vec::new(),
+        // The citation of no page.
+        dropped: 1,
+        ..Facts::default()
     };
     assert_eq!(facts, want);
 
     // A line per step and per model turn, the same in the log as in the run.
     assert_eq!(shape(&logged(tmp.path())), shape(&run.steps));
-    let steps: Vec<_> = run
-        .steps
-        .iter()
+    let steps: Vec<_> = (run.steps.iter())
         .map(|e| (e.kind, e.step.as_deref().unwrap()))
         .collect();
-    let mut order = vec![(EventKind::Step, "gather"), (EventKind::Step, "rank")];
-    for _ in 0..4 {
-        order.extend([(EventKind::Turn, "worker"), (EventKind::Turn, "retry")]);
-    }
-    order.extend([
-        (EventKind::Step, "workers"),
-        (EventKind::Step, "verify"),
+    let order = [
+        (EventKind::Step, "gather"),
+        (EventKind::Step, "pages"),
         (EventKind::Turn, "answer"),
-    ]);
+        (EventKind::Step, "verify"),
+    ];
     assert_eq!(steps, order);
     for e in &run.steps {
         assert_eq!(e.skill.as_deref(), Some("ask-docs"));
-        match e.kind {
-            EventKind::Step => assert!(e.wall_ms.is_some(), "{e:?}"),
-            _ => assert!(
-                e.prompt_tokens > Some(0) && e.generated_tokens > Some(0) && e.ttft_ms.is_some(),
-                "{e:?}"
-            ),
-        }
+        assert!(e.wall_ms.is_some(), "{e:?}");
     }
-    let detail = |step| {
-        let event = run.steps.iter().find(|e| e.step.as_deref() == Some(step));
-        event.unwrap().detail.clone()
-    };
-    assert_eq!(
-        detail("gather"),
-        Some(json!({"files": 4, "chunks": 4, "skipped": 0, "unlisted": 0,
-                    "head": "Read 4 files (0 pdf, 3 md, 1 txt)"}))
+    let answer = &run.steps[2];
+    assert!(
+        answer.prompt_tokens > Some(0) && answer.generated_tokens > Some(0),
+        "{answer:?}"
     );
-    // A folder this small sends every chunk, ranked by nothing: no score.
-    let names = ["lease.md", "notes.md", "pancakes.md", "trip.txt"];
-    let chosen: Vec<_> = names
-        .iter()
-        .map(|f| json!({"file": f, "line": 1, "score": null}))
+    let details: Vec<_> = (run.steps.iter())
+        .map(|e| e.detail.clone().unwrap())
         .collect();
-    // The words it ranked by: the question, and the model's search words when it gave some.
+    // A folder this small has every part read, ranked by nothing: no score.
+    let chosen =
+        ["lease.md", "notes.md", "trip.txt"].map(|f| json!({"file": f, "line": 1, "score": null}));
+    let pages = ["# lease.md > Lease", "# notes.md", "# trip.txt"];
     assert_eq!(
-        detail("rank"),
-        Some(json!({ "chosen": chosen, "ranked_by": "How much is the rent?" }))
+        details,
+        [
+            json!({"files": 3, "chunks": 3, "skipped": 0, "unlisted": 0,
+                   "head": "Read 3 files (0 pdf, 2 md, 1 txt)"}),
+            // The words it ranked by: the question, and the model's search words when it gave some.
+            json!({"chosen": chosen, "pages": pages, "ranked_by": rent}),
+            json!({"unknown_citations": 1, "names_not_cited": []}),
+            run.facts.clone(),
+        ]
     );
-    // Every worker's first reply was refused, so each was retried.
-    assert_eq!(
-        detail("workers"),
-        Some(json!({"workers": 4, "at_once": 2, "retried": 4}))
-    );
-    assert_eq!(detail("verify"), Some(run.facts.clone()));
-    // The answer's citations of no fact are counted in its turn, and its thinking.
-    assert_eq!(
-        detail("answer"),
-        Some(
-            json!({"unknown_citations": 1, "conflict_sentences_dropped": 1,
-                    "names_not_cited": [], "thinking_tokens": 0})
-        )
-    );
-    // Each worker's turns carry its chunk, the lines it read and its reply's length and hash;
-    // the pancake one never gave a list.
-    let replies: Vec<_> = run.steps[2..10].iter().map(|e| e.detail.clone()).collect();
-    let want: Vec<_> = names
-        .iter()
-        .flat_map(|&f| {
-            let retry = if f == "pancakes.md" { BAD } else { FACTS };
-            let last = if f == "lease.md" { 9 } else { 1 };
-            [BAD, retry].map(|reply| {
-                let hash = larch::bench::hex(&larch::bench::sha256(reply.as_bytes()));
-                Some(
-                    json!({"file": f, "line": 1, "lines": [1, last], "reply_bytes": reply.len(),
-                            "reply_sha256": hash}),
-                )
-            })
-        })
-        .collect();
-    assert_eq!(replies, want);
-    // Each worker's two turns share its session, which no other turn has; the error the worker
-    // was sent back is on the turn that caused it.
-    let turns = &run.steps[2..10];
-    for (i, pair) in turns.chunks(2).enumerate() {
-        assert_eq!(pair[0].session, pair[1].session);
-        assert!(pair[0].error.as_deref().unwrap().starts_with("[agent] "));
-        assert_eq!(pair[1].error.is_some(), i == 2, "{pair:?}");
-    }
-    let mut sessions: Vec<_> = turns.iter().step_by(2).map(|e| e.session).collect();
-    sessions.push(run.steps[12].session);
-    sessions.sort_unstable();
-    sessions.dedup();
-    assert_eq!(sessions.len(), 5);
 
     // One line in today's notes says what the skill did.
     let daily = tmp.path().join("data/agent/memory/daily");
@@ -2401,274 +2054,97 @@ fn a_run_cites_the_verified_fact_and_counts_the_rest() {
     assert_eq!(notes.len(), 1);
     let note = fs::read_to_string(notes[0].as_ref().unwrap().path()).unwrap();
     assert_eq!(note.lines().count(), 1, "{note}");
-    assert!(
-        note.contains("ask-docs") && note.contains("How much is the rent?"),
-        "{note}"
-    );
+    assert!(note.contains("ask-docs") && note.contains(rent), "{note}");
 }
 
+/// A paper's own numbered references are not the sources' numbers, which stand alone at the start of
+/// a line.
 #[test]
-fn the_audit_log_holds_the_chosen_chunks_and_each_workers_reply_hash() {
+fn a_documents_own_bracketed_numbers_are_marked() {
     let tmp = tempfile::tempdir().unwrap();
-    // One file more than the workers read, so the rank chooses and scores them.
+    let paper = "Rent is rising [2].\n\n[1] A. Writer. On rent.\n[2] B. Author. On homes.\n";
+    let folder = folder(tmp.path(), &[("a.md", paper), ("zoo.md", "Opens at 9.\n")]);
+    let skill = AskDocs::default();
+    let rent = "Is the rent rising?";
+    let (run, fed) = ask_with(skill, tmp.path(), &folder, rent, &["Yes, rising [1]."]);
+    assert_eq!(run.answer, "Yes, rising [a.md:1].");
+    let sources = "[1] a.md\nRent is rising [2].\n\\[1] A. Writer. On rent.\n\\[2] B. Author. On \
+                   homes.\n\n[2] zoo.md\n";
+    assert!(fed.contains(sources), "{fed}");
+}
+
+/// The parts read are logged best first, with their scores and none of their text.
+#[test]
+fn the_audit_log_holds_the_parts_read_and_none_of_their_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    // One file more than are read at once, so the rank chooses and scores them.
     let mut files = vec![("lease.md".to_string(), LEASE.to_string())];
     files.extend((1..=DOCS_WORKERS).map(|i| {
-        (
-            format!("n{i:02}.md"),
-            format!("Note {i}: the rent was paid.\n"),
-        )
+        let note = format!("Note {i}: the rent was paid.\n");
+        (format!("n{i:02}.md"), note)
     }));
-    let files: Vec<(&str, &str)> = files
-        .iter()
+    let files: Vec<(&str, &str)> = (files.iter())
         .map(|(f, t)| (f.as_str(), t.as_str()))
         .collect();
     let folder = folder(tmp.path(), &files);
-    ask_rent(tmp.path(), &folder);
+    ask_rent(tmp.path(), &folder, &["I can't tell [1]."]);
     let log = logged(tmp.path());
-    // The seven notes rank first and give no fact, so a second round reads the chunk left, the
-    // lease: each round's chunks are logged, best first.
-    let rounds: Vec<_> = (log.iter())
-        .filter(|e| e.step.as_deref() == Some("rank"))
-        .map(|e| e.detail.as_ref().unwrap()["chosen"].as_array().unwrap())
-        .collect();
-    assert_eq!(
-        rounds.iter().map(|r| r.len()).collect::<Vec<_>>(),
-        [DOCS_WORKERS, 1]
-    );
-    // The first round's are scored; the second reads all that is left, which needs no score.
-    let scores: Vec<f64> = (rounds[0].iter())
+    let pages = (log.iter()).find(|e| e.step.as_deref() == Some("pages"));
+    let detail = pages.unwrap().detail.as_ref().unwrap();
+    let scores: Vec<f64> = (detail["chosen"].as_array().unwrap().iter())
         .map(|c| c["score"].as_f64().unwrap())
         .collect();
-    let chosen: Vec<_> = rounds.into_iter().flatten().collect();
+    assert_eq!(scores.len(), DOCS_WORKERS);
     assert!(scores.windows(2).all(|w| w[0] >= w[1]), "{scores:?}");
-    // One event per worker, in the order of the chunks it read, with the reply's length and hash:
-    // its text, which quotes the documents, is logged only when LARCH_AGENT_LOG_REPLIES asks.
-    let workers: Vec<_> = log
-        .iter()
-        .filter(|e| e.step.as_deref() == Some("worker"))
-        .map(|e| e.detail.clone().unwrap())
-        .collect();
-    assert_eq!(workers.len(), DOCS_WORKERS + 1);
-    for (worker, chunk) in workers.iter().zip(chosen) {
-        let hash = larch::bench::hex(&larch::bench::sha256(BAD.as_bytes()));
-        let last = if chunk["file"] == "lease.md" { 9 } else { 1 };
-        assert_eq!(
-            *worker,
-            json!({"file": chunk["file"], "line": chunk["line"], "lines": [1, last],
-                   "reply_bytes": BAD.len(), "reply_sha256": hash})
-        );
-    }
+    let steps = log.iter().filter(|e| e.step.as_deref() != Some("verify"));
+    let text = serde_json::to_string(&steps.collect::<Vec<_>>()).unwrap();
+    assert!(!text.contains("was paid"), "{text}");
 }
 
 #[test]
-fn no_survivors_gives_the_not_in_the_documents_answer() {
+fn a_file_too_big_to_read_is_named_under_not_found() {
     let tmp = tempfile::tempdir().unwrap();
     let big = "x".repeat(1 << 20) + "\n";
-    let folder = folder(
-        tmp.path(),
-        &[
-            ("big.md", &big),
-            ("notes.md", "Buy milk.\n"),
-            ("pancakes.md", "Pancakes: flour, eggs, milk.\n"),
-            ("trip.txt", "Train at 9:40 from platform 2.\n"),
-        ],
-    );
-    let run = ask_rent(tmp.path(), &folder);
-    // No model was asked: Rust says so, that one file was not read, and that one excerpt got no
-    // list of facts, so a failed worker does not pass for a document that says nothing.
+    let folder = folder(tmp.path(), &[("big.md", &big), ("notes.md", "Buy milk.\n")]);
+    let run = ask_rent(tmp.path(), &folder, &[NOT_FOUND]);
     assert!(run.markdown.starts_with(NOT_FOUND), "{}", run.markdown);
     // The big file is named, with why: not left to a count.
-    for note in [
-        "1 file was not read",
-        "1 of 3 excerpts",
-        "big.md was over 1 MB",
-    ] {
+    for note in ["1 file was not read", "big.md was over 1 MB"] {
         assert!(run.markdown.contains(note), "{}", run.markdown);
     }
-    assert!(
-        !run.steps
-            .iter()
-            .any(|e| e.step.as_deref() == Some("answer"))
-    );
     let facts: Facts = serde_json::from_value(run.facts).unwrap();
-    let want = Facts {
-        cited: Vec::new(),
-        dropped: 4,
-        moved: 0,
-        unparsed: 1,
-        conflicts: Vec::new(),
-    };
-    assert_eq!(facts, want);
+    assert_eq!(facts, Facts::default());
 }
 
 #[test]
-fn brackets_alone_are_nothing_found_and_a_lone_bracket_gets_one_retry() {
-    let tmp = tempfile::tempdir().unwrap();
-    let folder = folder(tmp.path(), &[("lease.md", LEASE)]);
-    // "[]" at once: no retry, no fact, and Rust's answer.
-    let run = ask(tmp.path(), &folder, "How much is the rent? Nothing.");
-    assert_eq!(run.markdown, NOT_FOUND);
-    let turns: Vec<_> = (run.steps.iter())
-        .filter(|e| e.kind == EventKind::Turn)
-        .map(|e| (e.step.clone().unwrap(), e.error.is_some()))
-        .collect();
-    assert_eq!(turns, [("worker".to_string(), false)]);
-    // "[" is an error the worker is told of, once; its "[]" then counts.
-    let run = ask(tmp.path(), &folder, "How much is the rent? Bracket.");
-    assert_eq!(run.markdown, NOT_FOUND);
-    let turns: Vec<_> = (run.steps.iter())
-        .filter(|e| e.kind == EventKind::Turn)
-        .map(|e| (e.step.clone().unwrap(), e.error.clone()))
-        .collect();
-    assert_eq!(turns.len(), 2, "{turns:?}");
-    assert_eq!(turns[0].0, "worker");
-    assert!(
-        turns[0].1.as_deref().unwrap().contains("JSON list"),
-        "{turns:?}"
-    );
-    assert_eq!(turns[1], ("retry".to_string(), None));
-    let facts: Facts = serde_json::from_value(run.facts).unwrap();
-    assert_eq!((facts.cited.len(), facts.unparsed), (0, 0));
-}
-
-#[test]
-fn two_rents_from_two_files_are_a_conflict_line_under_the_answer() {
-    let tmp = tempfile::tempdir().unwrap();
-    let folder = folder(
-        tmp.path(),
-        &[
-            ("email.txt", "The landlord wrote that the rent is now $1.\n"),
-            ("lease.md", "Monthly rent at Alder Street: $1,850.\n"),
-        ],
-    );
-    let run = ask(tmp.path(), &folder, "Which rent do I pay?");
-    let facts: Facts = serde_json::from_value(run.facts.clone()).unwrap();
-    assert_eq!(facts.conflicts, [(0, 1)]);
-    // The orchestrator is told the two disagree (the scripted one then answers `ANSWER`), and
-    // the line is under the answer, with both sources.
-    // Rust found the conflict, so the answer keeps its sentence that says so.
-    let answer = "The rent is $1,450 a month [email.txt:1]. The facts conflict.";
-    assert_eq!(
-        run.markdown,
-        format!(
-            "{answer}\n\n_1 citation named no fact and was dropped._\n\n_Conflict: \"The landlord wrote that the rent is now $1.\" \
-             [email.txt:1] against \"Monthly rent at Alder Street: $1,850.\" [lease.md:1]._"
-        )
-    );
-    assert_eq!(run.answer, answer);
-}
-
-#[test]
-fn a_fact_cited_at_the_line_with_its_amount_is_counted_as_moved() {
-    let tmp = tempfile::tempdir().unwrap();
-    // The worker names line 1 for the rent on line 2.
-    let lease = ("lease.md", "Alder Street lease.\nMonthly rent: $1,850.\n");
-    let folder = folder(tmp.path(), &[lease]);
-    let run = ask(tmp.path(), &folder, "Which rent do I pay?");
-    let facts: Facts = serde_json::from_value(run.facts.clone()).unwrap();
-    let cited: Vec<_> = facts.cited.iter().map(|c| (c.line, &c.quote[..])).collect();
-    assert_eq!(cited, [(2, "Monthly rent: $1,850.")]);
-    assert_eq!((facts.moved, facts.dropped), (1, 0));
-}
-
-#[test]
-fn an_answer_citing_no_excerpt_that_names_the_questions_place_is_withheld() {
+fn an_answer_citing_no_page_that_names_the_questions_place_is_withheld() {
     let tmp = tempfile::tempdir().unwrap();
     let folder = folder(tmp.path(), &[("lease.md", LEASE)]);
     // The lease names no Birch Lane: the cited rent is another home's.
-    let run = ask(
-        tmp.path(),
-        &folder,
-        "How much is the rent? It is for Birch Lane.",
-    );
+    let birch = "How much is the rent? It is for Birch Lane.";
+    let run = ask(tmp.path(), &folder, birch, &[ANSWER]);
     assert_eq!(run.answer, NOT_FOUND, "{}", run.markdown);
-    assert!(
-        run.markdown.contains(
-            "_An answer was withheld: no fact it cited names Birch, Lane, which the question \
-             names._"
-        ),
-        "{}",
-        run.markdown
-    );
-    let answer = (run.steps.iter())
-        .find(|e| e.step.as_deref() == Some("answer"))
-        .unwrap();
+    let note = "_An answer was withheld: no page it cited names Birch, Lane, which the question \
+                names._";
+    assert!(run.markdown.contains(note), "{}", run.markdown);
+    let answer = (run.steps.iter()).find(|e| e.step.as_deref() == Some("answer"));
     assert_eq!(
-        answer.detail,
-        Some(
-            json!({"unknown_citations": 1, "conflict_sentences_dropped": 1,
-                    "names_not_cited": ["Birch", "Lane"], "thinking_tokens": 0})
-        )
+        answer.unwrap().detail,
+        Some(json!({"unknown_citations": 1, "names_not_cited": ["Birch", "Lane"]}))
     );
     // A file that names Birch, not Lane: the note sends the person to Birch alone.
     let tmp = tempfile::tempdir().unwrap();
     let trees = ("trees.md", "Birch trees line the street.\n");
     let folder = self::folder(tmp.path(), &[("lease.md", LEASE), trees]);
-    let run = ask(
-        tmp.path(),
-        &folder,
-        "How much is the rent? It is for Birch Lane.",
-    );
-    assert!(
-        run.markdown
-            .contains("The documents do name Birch, in parts the facts did not come from"),
-        "{}",
-        run.markdown
-    );
+    let run = ask(tmp.path(), &folder, birch, &[ANSWER]);
+    let note = "The documents do name Birch, on pages the answer did not come from";
+    assert!(run.markdown.contains(note), "{}", run.markdown);
     // The lease names its tenant, so the same answer stands for Sam Lee.
     let tmp = tempfile::tempdir().unwrap();
     let lease = self::folder(tmp.path(), &[("lease.md", LEASE)]);
-    let run = ask(
-        tmp.path(),
-        &lease,
-        "How much is the rent? It is for Sam Lee.",
-    );
+    let sam = "How much is the rent? It is for Sam Lee.";
+    let run = ask(tmp.path(), &lease, sam, &[ANSWER]);
     assert_eq!(run.answer, CITED, "{}", run.markdown);
-}
-
-#[test]
-fn the_workers_read_the_window_docs_window_names() {
-    let tmp = tempfile::tempdir().unwrap();
-    let paragraphs: Vec<_> = (0..10).map(paragraph).collect();
-    let folder = folder(tmp.path(), &[("log.md", &paragraphs.join("\n"))]);
-    // Four chunks at lines 1, 16, 31 and 46, the file's last line 49.
-    let read = |window| {
-        let skill = AskDocs {
-            docs_window: window,
-            ..AskDocs::default()
-        };
-        let run = ask_with(
-            skill,
-            tmp.path(),
-            &folder,
-            "When was the boiler serviced? Nothing.",
-        );
-        let lines: Vec<_> = (run.steps.iter())
-            .filter(|e| e.step.as_deref() == Some("worker"))
-            .map(|e| e.detail.as_ref().unwrap()["lines"].clone())
-            .collect();
-        lines
-    };
-    assert_eq!(
-        read(0),
-        [
-            json!([1, 14]),
-            json!([16, 29]),
-            json!([31, 44]),
-            json!([46, 49])
-        ]
-    );
-    // 128 tokens are 512 bytes: seven lines of 67 bytes and two blank ones a side, 471 bytes, as
-    // an eighth would not fit; none before the first chunk or after the last.
-    assert_eq!(
-        read(128),
-        [
-            json!([1, 23]),
-            json!([7, 38]),
-            json!([22, 49]),
-            json!([37, 49])
-        ]
-    );
 }
 
 #[test]
@@ -2676,22 +2152,18 @@ fn an_empty_answer_says_so() {
     let tmp = tempfile::tempdir().unwrap();
     let folder = folder(tmp.path(), &[("lease.md", LEASE)]);
     // An answer that cites nothing is not withheld for the names it does not give.
-    let run = ask(
-        tmp.path(),
-        &folder,
-        "How much is the rent? Say nothing of Birch Lane.",
-    );
+    let birch = "How much is the rent on Birch Lane?";
+    let run = ask(tmp.path(), &folder, birch, &[" "]);
     assert_eq!(run.markdown, "_The model gave an empty answer._");
-    let answer = run.steps.last().unwrap();
-    assert_eq!(answer.step.as_deref(), Some("answer"));
-    assert_eq!(answer.error.as_deref(), Some("empty answer"));
+    let answer = (run.steps.iter()).find(|e| e.step.as_deref() == Some("answer"));
+    assert_eq!(answer.unwrap().error.as_deref(), Some("empty answer"));
 }
 
 #[test]
 fn a_folder_without_documents_says_so() {
     let tmp = tempfile::tempdir().unwrap();
     let folder = folder(tmp.path(), &[("scan.pdf", "%PDF-1.4\n")]);
-    let run = ask_rent(tmp.path(), &folder);
+    let run = ask_rent(tmp.path(), &folder, &[]);
     let note = format!(
         "_No .pdf, .docx, .md or .txt file was read from {}._",
         folder.display()
@@ -2709,7 +2181,7 @@ fn the_spec_names_the_skill_as_its_audit_lines_do() {
     assert!(spec.description.contains("file:line"), "{spec:?}");
     let tmp = tempfile::tempdir().unwrap();
     let folder = folder(tmp.path(), &[("scan.pdf", "%PDF-1.4\n")]);
-    for e in ask_rent(tmp.path(), &folder).steps {
+    for e in ask_rent(tmp.path(), &folder, &[]).steps {
         assert_eq!(e.skill.as_ref(), Some(&spec.name));
     }
 }
@@ -2726,116 +2198,147 @@ fn no_excerpt_sharing_a_word_with_the_question_says_so() {
         .map(|(f, t)| (f.as_str(), t.as_str()))
         .collect();
     let folder = folder(tmp.path(), &files);
-    let run = ask(tmp.path(), &folder, "家賃");
+    let run = ask(tmp.path(), &folder, "家賃", &[]);
     let note = "_None of the 17 excerpts shares a word with the question, so none was read._";
     assert_eq!(run.markdown, format!("{NOT_FOUND}\n\n{note}"));
 }
 
+/// A question that leaves no room in the context fails the run, and the log says why.
 #[test]
-fn a_worker_engine_error_fails_the_run_after_the_turns_are_logged() {
+fn an_engine_error_fails_the_run_and_is_logged() {
     let tmp = tempfile::tempdir().unwrap();
-    // A paragraph of 5,000 bytes in five chunks, each with a window of the whole file: a prompt
-    // past the fake engine's 4,096 tokens.
-    let long = "word word\n".repeat(500);
-    let folder = folder(tmp.path(), &[("lease.md", LEASE), ("long.md", &long)]);
-    let input = SkillInput {
-        folder: folder.to_str().unwrap().into(),
-        question: "How much is the rent?".into(),
-        search: String::new(),
-    };
+    let folder = folder(tmp.path(), &[("lease.md", LEASE)]);
+    let fake = common::Fake::uncached(4096);
+    let got = AskDocs::default().run(
+        &fake.larch,
+        &ctx(tmp.path(), &folder),
+        Workers::default(),
+        &input(&folder, &"rent ".repeat(5000)),
+    );
+    let long = matches!(
+        got,
+        Err(SkillError::Engine(EngineError::PromptTooLong { .. }))
+    );
+    assert!(long, "{got:?}");
+    let log = logged(tmp.path());
+    let last = log.last().unwrap();
+    assert_eq!(last.step.as_deref(), Some("answer"), "{log:?}");
+    let error = last.error.as_deref().unwrap_or_default();
+    assert!(error.contains("4096"), "{log:?}");
+}
+
+/// The lines around two parts of one file can overlap: the model reads each once.
+#[test]
+fn lines_around_two_parts_of_a_file_are_read_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log: String = (1..=90)
+        .map(|n| {
+            let said = match n {
+                10 => "The harbor opens at nine.",
+                80 => "The beacon is lit at dusk.",
+                _ => "Nothing was seen from the shore, and nothing was written.",
+            };
+            format!("Entry {n}: {said}\n\n")
+        })
+        .collect();
+    let folder = folder(tmp.path(), &[("log.txt", &log)]);
     let skill = AskDocs {
-        docs_window: 2000,
+        docs_workers: 2,
         ..AskDocs::default()
     };
-    let got = unheld(skill).run(
-        &scripted(),
-        &ctx(tmp.path(), &folder),
-        Workers {
-            max_workers: 3,
-            prefix_cache: false,
-        },
-        &input,
-    );
-    assert!(
-        matches!(
-            got,
-            Err(SkillError::Engine(EngineError::PromptTooLong { .. }))
-        ),
-        "{got:?}"
-    );
-    let log = logged(tmp.path());
-    let workers = log.iter().find(|e| e.step.as_deref() == Some("workers"));
-    let error = workers.and_then(|e| e.error.as_deref()).unwrap_or_default();
-    assert!(error.contains("4096"), "{log:?}");
-    // The lease worker's two turns are in the log; nothing came after the workers step.
-    let turns: Vec<_> = log.iter().filter_map(|e| e.step.as_deref()).collect();
-    assert_eq!(turns, ["gather", "rank", "worker", "retry", "workers"]);
+    let question = "When does the harbor open, and when is the beacon lit?";
+    let (run, fed) = ask_with(skill, tmp.path(), &folder, question, &["At nine [1]."]);
+    assert_eq!(run.answer, "At nine [log.txt:19].");
+    assert!(fed.contains("[2] log.txt"), "{fed}");
+    for n in 1..=90 {
+        let said = format!("Entry {n}: ");
+        assert_eq!(fed.matches(&said).count(), 1, "{said}");
+    }
 }
 
+/// A page that does not fit the room is read around its part, and the question is answered: a page of
+/// figures has a token for each digit. A longer answer's limit (config.toml's `answer_max_tokens`)
+/// takes its room from the pages too.
 #[test]
-fn a_worker_whose_retry_fails_has_its_first_turn_logged() {
+fn a_page_longer_than_the_room_is_read_around_its_part() {
+    let figures = |n: usize| format!("Row {n}: {}\n", "48 15 16 23 42 ".repeat(4));
+    let rows = |r: std::ops::Range<usize>| r.map(figures).collect::<String>();
+    let text = format!(
+        "{}The harbor toll is 27 crowns.\n{}",
+        rows(0..80),
+        rows(80..160)
+    );
+    for (context, answer_max_tokens) in [(4096, 0), (8192, 4096)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = folder(tmp.path(), &[("tolls.md", &text)]);
+        let fake = common::Fake::uncached(context);
+        fake.say("27 crowns [1].");
+        let skill = AskDocs {
+            thinking: Thinking {
+                answer_max_tokens,
+                ..Thinking::default()
+            },
+            ..AskDocs::default()
+        };
+        let run = skill.run(
+            &fake.larch,
+            &ctx(tmp.path(), &folder),
+            Workers::default(),
+            &input(&folder, "What is the harbor toll?"),
+        );
+        let run = run.expect("an answer");
+        assert_eq!(run.answer, "27 crowns [tolls.md:81].");
+        let fed = fake.fed();
+        assert!(fed.contains("Row 79:") && fed.contains("Row 80:"), "{fed}");
+        assert!(!fed.contains("Row 0:"), "{context}: {fed}");
+    }
+}
+
+/// The pages read leave room for the reply in a small context: the best is read, and fewer beside it.
+#[test]
+fn fewer_pages_are_read_in_a_small_context() {
     let tmp = tempfile::tempdir().unwrap();
-    let folder = folder(tmp.path(), &[("lease.md", LEASE)]);
-    let input = SkillInput {
-        folder: folder.to_str().unwrap().into(),
-        question: "How much is the rent? Raise.".into(),
-        search: String::new(),
-    };
-    let got = unheld(AskDocs::default()).run(
-        &scripted(),
-        &ctx(tmp.path(), &folder),
-        Workers {
-            max_workers: 3,
-            prefix_cache: false,
-        },
-        &input,
-    );
-    assert!(
-        matches!(got, Err(SkillError::Engine(EngineError::InvalidRequest(_)))),
-        "{got:?}"
-    );
-    let steps: Vec<_> = logged(tmp.path())
-        .into_iter()
-        .filter_map(|e| e.step)
+    let text = |n: usize| format!("Rent of flat {n}. {}\n", "The rent is due. ".repeat(50));
+    let files: Vec<_> = (1..=7).map(|n| (format!("{n}.md"), text(n))).collect();
+    let files: Vec<_> = (files.iter())
+        .map(|(f, t)| (f.as_str(), t.as_str()))
         .collect();
-    assert_eq!(steps, ["gather", "rank", "worker", "workers"]);
-}
-
-#[test]
-fn a_retry_that_lost_its_excerpt_counts_as_no_list() {
-    // The retry does not fit beside the excerpt and the first reply, so it fails (it would be
-    // about nothing without them): a worker without a list, not one that found nothing.
-    let tmp = tempfile::tempdir().unwrap();
-    let folder = folder(tmp.path(), &[("lease.md", LEASE)]);
-    let run = ask(tmp.path(), &folder, "How much is the rent? Forget.");
-    let note = "_No list of facts came back for 1 of 1 excerpts, so the answer may miss what they \
-                say; the audit log says why._";
-    assert_eq!(run.markdown, format!("{NOT_FOUND}\n\n{note}"));
-    let retry = run
-        .steps
-        .iter()
-        .find(|e| e.step.as_deref() == Some("retry"));
-    let error = retry.and_then(|e| e.error.as_deref()).unwrap_or_default();
-    assert!(error.contains("excerpt"), "{retry:?}");
+    let folder = folder(tmp.path(), &files);
+    let read = |context: u32| {
+        let fake = common::Fake::uncached(context);
+        fake.say("It is due [1].");
+        let run = AskDocs::default().run(
+            &fake.larch,
+            &ctx(tmp.path(), &folder),
+            Workers::default(),
+            &input(&folder, "When is the rent due?"),
+        );
+        chosen(&run.unwrap()).concat().len()
+    };
+    assert_eq!(read(32768), 7);
+    let few = read(4096);
+    assert!((1..7).contains(&few), "{few}");
 }
 
 #[test]
 fn an_answer_cut_at_the_reply_limit_says_so() {
     let tmp = tempfile::tempdir().unwrap();
     let folder = folder(tmp.path(), &[("lease.md", LEASE)]);
-    let run = ask(
-        tmp.path(),
-        &folder,
-        "How much is the rent? Answer at length.",
-    );
-    assert!(
-        run.markdown
-            .ends_with("_The answer stops at the limit of 1024 tokens._"),
-        "{}",
-        run.markdown
-    );
-    let answer = run.steps.last().unwrap();
-    assert_eq!(answer.step.as_deref(), Some("answer"));
+    let fake = common::Fake::uncached(32768);
+    fake.say_tokens(&[fake.token("x"); 1100]);
+    let run = AskDocs::default()
+        .run(
+            &fake.larch,
+            &ctx(tmp.path(), &folder),
+            Workers::default(),
+            &input(&folder, "How much is the rent?"),
+        )
+        .unwrap();
+    let note = "_The answer stops at the limit of 1024 tokens._";
+    assert!(run.markdown.ends_with(note), "{}", run.markdown);
+    let answer = (run.steps.iter())
+        .find(|e| e.step.as_deref() == Some("answer"))
+        .unwrap();
     assert_eq!(answer.generated_tokens, Some(1024));
     let error = answer.error.as_deref().unwrap_or_default();
     assert!(error.contains("1024 tokens"), "{answer:?}");
@@ -3013,10 +2516,10 @@ fn the_validators_score_hand_made_runs_on_the_document_set() {
 fn bench_docs_asks_every_question_of_the_folder_and_scores_the_answers() {
     let tmp = tempfile::tempdir().unwrap();
     let folder = folder(tmp.path(), &[("lease.md", LEASE)]);
-    // The second and fourth questions are too long for the context, so their workers fail; the
-    // others still run.
+    // The second and fourth questions are too long for the context, so they fail; the others still
+    // run.
     let rent = json!([{"file": "lease.md", "quote": "rent is $1,450 per", "line": 8}]);
-    let long = "word ".repeat(1000);
+    let long = "word ".repeat(5000);
     let questions = json!([
         {"id": "q01", "question": "How much is the rent?", "facts": rent},
         {"id": "q02", "question": long, "facts": rent},
@@ -3026,8 +2529,11 @@ fn bench_docs_asks_every_question_of_the_folder_and_scores_the_answers() {
     fs::write(folder.join("questions.json"), questions.to_string()).unwrap();
     let set = bench::doc_set(&folder).unwrap();
     let mut asked = Vec::new();
+    let fake = common::Fake::uncached(4096);
+    fake.say(ANSWER);
+    fake.say(NOT_FOUND);
     let docs = bench::run_docs(
-        &scripted(),
+        &fake.larch,
         None,
         Default::default(),
         false,
@@ -3048,9 +2554,9 @@ fn bench_docs_asks_every_question_of_the_folder_and_scores_the_answers() {
     let train = asked[2].1.as_ref().unwrap();
     assert!(train.starts_with(NOT_FOUND), "{train}");
     assert_eq!(asked[3].1, Err(failed.clone()));
-    // The rent: one fact passed of two, and the planted fact is cited. The long questions failed,
+    // The rent: one citation of two names a page read, and the planted fact is cited. The long questions failed,
     // so the second recalls nothing of its planted fact and the fourth did not abstain, and the
-    // report keeps their errors. The train: no fact, and the answer says so.
+    // report keeps their errors. The train: the answer says that no document does.
     let want = Docs {
         precision: Some(0.5),
         recall: Some(0.5),
@@ -3131,7 +2637,7 @@ fn gather_stops_walking_at_20000_entries_and_the_answer_says_so() {
     fs::write(folder.join("b/lease.md"), "Rent: 1,850 USD a month.\n").unwrap();
     let g = gather(&ctx(tmp.path(), &folder), folder.to_str().unwrap()).unwrap();
     assert_eq!((g.files, g.stopped), (0, true));
-    let run = ask_rent(tmp.path(), &folder);
+    let run = ask_rent(tmp.path(), &folder, &[]);
     assert!(
         run.markdown.ends_with(
             "\n\n_Stopped after 20000 files and folders; name a smaller folder to search the \
@@ -3289,7 +2795,6 @@ fn the_chat_names_the_files_ask_docs_did_not_read() {
     // Beside an answer from the files it did read, too.
     fs::write(fake.files().join("lease.md"), "Rent: $1,850 a month.\n").unwrap();
     fake.say(&ask);
-    fake.say(r#"[{"line": 1, "claim": "the rent is $1,850 a month"}]"#);
     fake.say("The rent is $1,850 [1].");
     let said = common::text(&common::events(
         agent.turn("and now, what is the rent?").unwrap(),
@@ -3301,57 +2806,41 @@ fn the_chat_names_the_files_ask_docs_did_not_read() {
     assert_eq!(said.matches(note).count(), 1, "{said}");
 }
 
-/// How many of a paragraph's 12 parts each ask_docs call of one turn read, and the parts any read:
-/// the paragraph is one line of its file, as a PDF's is. `said` is what the model writes.
-fn parts_read(said: &[&str]) -> (Vec<usize>, Vec<u32>) {
+/// Two parts of one long line, as a PDF's paragraph is, are two parts: once one was read, a second
+/// call in the turn took the others for read, ranked them all again and read the same ones.
+#[test]
+fn a_retry_reads_the_unread_parts_of_a_long_line() {
     let fake = common::Fake::new(32768);
-    // One reader at a time takes a whole scripted reply, which is not the grammar's.
-    let config = "tool_grammar = false\nmax_workers = 1\n";
-    fs::create_dir_all(fake.data().join("agent")).unwrap();
-    fs::write(fake.data().join("agent/config.toml"), config).unwrap();
     let mut agent = fake.agent();
     let part = |n| {
-        format!(
-            "Rule {n} of the guide: a limit applies. {}",
-            "x ".repeat(480)
-        )
+        let rest = "the ".repeat(240);
+        format!("Rule {n} of the guide: a limit applies. {rest}")
     };
-    fs::write(
-        fake.files().join("guide.txt"),
-        (1..=12).map(part).collect::<String>(),
-    )
-    .unwrap();
-    said.iter().for_each(|s| fake.say(s));
+    let text: String = (1..=20).map(part).collect();
+    fs::write(fake.files().join("guide.txt"), text).unwrap();
+    let asked = |search: &str| {
+        let args = json!({"question": "what is the limit?", "search": search});
+        common::call("ask_docs", args)
+    };
+    fake.say(&asked(""));
+    [NOT_FOUND; 2].iter().for_each(|s| fake.say(s));
+    fake.say(&asked("annual limit"));
+    fake.say(NOT_FOUND);
+    fake.say("The parts of the guide I read do not say.");
     let got = common::events(agent.turn("what is the limit?").unwrap());
     assert_eq!(fake.unsaid(), 0, "{got:?}");
     let log = fs::read_dir(fake.data().join("agent/log")).unwrap();
     let log: String = (log.map(|f| fs::read_to_string(f.unwrap().path()).unwrap())).collect();
-    let calls = (log.lines())
+    let reads: Vec<usize> = (log.lines())
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
-        .filter(|e| e["step"] == "rank")
+        .filter(|e| e["step"] == "pages")
         .map(|e| e["detail"]["chosen"].as_array().unwrap().len())
         .collect();
+    // Each part once: two reads of the first call, and the second call's of the parts left.
+    assert_eq!((reads.len(), reads.iter().sum()), (3, 20), "{reads:?}");
     let fed = fake.fed();
     let read = |n: &u32| fed.contains(&format!("Rule {n} of the guide"));
-    (calls, (1..=12).filter(read).collect())
-}
-
-/// Two parts of one long line are two parts: once one was read, the retry took the others for
-/// read, ranked them all again and read the same ones.
-#[test]
-fn a_retry_reads_the_unread_parts_of_a_long_line() {
-    let question = json!({"question": "what is the limit?"});
-    let ask = common::call("ask_docs", question);
-    let again = common::call(
-        "ask_docs",
-        json!({"question": "what is the limit?", "search": "annual limit"}),
-    );
-    let mut said = vec![ask.as_str()];
-    said.extend(["[]"; 7]);
-    said.push(&again);
-    said.extend(["[]"; 5]);
-    said.push("The parts of the guide I read do not say.");
-    assert_eq!(parts_read(&said), (vec![7, 5], (1..=12).collect()));
+    assert!((1..=20).all(|n| read(&n)));
 }
 
 #[test]
@@ -3382,8 +2871,10 @@ fn a_docs_question_runs_its_before_calls_first_and_one_that_fails_ends_it() {
     ]);
     fs::write(folder.join("questions.json"), questions.to_string()).unwrap();
     let set = bench::doc_set(&folder).unwrap();
+    let fake = common::Fake::uncached(32768);
+    fake.say(NOT_FOUND);
     let docs = bench::run_docs(
-        &scripted(),
+        &fake.larch,
         None,
         Default::default(),
         false,
@@ -3514,11 +3005,11 @@ fn a_pdf_citation_names_its_page_not_a_line_of_its_text() {
     assert_eq!((g.page(&file, 1), g.page(&file, 39)), (Some(1), Some(1)));
     assert_eq!((g.page(&file, 40), g.page(&file, 200)), (Some(2), Some(3)));
     let answer = "The limit is $7,000 [guide.pdf:12]. It is phased out [guide.pdf:41, \
-                  guide.pdf:60, notes.md:7]. See [1].";
+                  guide.pdf:60, notes.md:7]. The rest is not [guide.pdf:41] [guide.pdf:60]. See [1].";
     assert_eq!(
         with_pages(answer, &facts, &g),
         "The limit is $7,000 [guide.pdf, p. 1]. It is phased out [guide.pdf, p. 2; notes.md:7]. \
-         See [1]."
+         The rest is not [guide.pdf, p. 2]. See [1]."
     );
     // A citation of a line that is the start of another's is its own.
     let facts = Facts {
@@ -3638,72 +3129,89 @@ fn the_models_search_words_rank_with_the_question() {
     let folder = folder(tmp.path(), &named);
     let chosen = |search: &str| {
         let input = SkillInput {
-            folder: folder.to_str().unwrap().into(),
-            question: "What are the income limits for opening one for someone?".into(),
             search: search.into(),
+            ..input(
+                &folder,
+                "What are the income limits for opening one for someone?",
+            )
         };
-        let run = unheld(AskDocs::default())
+        let fake = common::Fake::uncached(32768);
+        fake.say("It is not clear.");
+        let run = AskDocs::default()
             .run(
-                &scripted(),
+                &fake.larch,
                 &ctx(tmp.path(), &folder),
-                Workers {
-                    max_workers: 3,
-                    prefix_cache: false,
-                },
+                Workers::default(),
                 &input,
             )
             .unwrap();
-        let rank = run.steps.iter().find(|e| e.step.as_deref() == Some("rank"));
-        let detail = rank.and_then(|e| e.detail.clone()).unwrap();
-        (detail["chosen"].as_array().unwrap().iter())
-            .map(|c| c["file"].as_str().unwrap().to_owned())
-            .collect::<Vec<_>>()
+        self::chosen(&run).concat()
     };
     assert!(!chosen("").contains(&"rules.md".to_owned()));
     assert_eq!(chosen("modified AGI phased out")[0], "rules.md");
 }
 
-/// The best parts gave no fact, so the next best are read once before the answer is "not found":
-/// the lease ranks after three notes that say "rent" more often, and two workers read at a time.
-/// Each round is ranked and logged, and a worker of the first that gave no list is still said.
+/// The first pages do not answer, so the next best are read once before the answer is "not found":
+/// the lease ranks after three notes that say "rent" more often, and two parts are read at a time.
 #[test]
-fn the_next_best_parts_are_read_when_the_best_give_no_fact() {
+fn the_next_best_pages_are_read_when_the_first_do_not_answer() {
     let tmp = tempfile::tempdir().unwrap();
-    let note = "Pancakes. Rent rent rent rent rent rent.\n";
+    let note = "Rent rent rent rent rent rent.\n";
     let files = [
         ("a.md", note),
         ("b.md", note),
         ("c.md", note),
         ("lease.md", LEASE),
+        ("zoo.md", "The zoo opens at 9.\n"),
     ];
     let folder = folder(tmp.path(), &files);
     let skill = AskDocs {
         docs_workers: 2,
         ..AskDocs::default()
     };
-    let run = ask_with(skill, tmp.path(), &folder, "How much is the rent?");
-    assert!(run.markdown.starts_with(CITED), "{}", run.markdown);
-    let ranked: Vec<Vec<String>> = (run.steps.iter())
-        .filter(|e| e.step.as_deref() == Some("rank"))
-        .map(|e| {
-            let chosen = e.detail.as_ref().unwrap()["chosen"].as_array().unwrap();
-            (chosen
-                .iter()
-                .map(|c| c["file"].as_str().unwrap().to_owned()))
-            .collect()
-        })
-        .collect();
-    assert_eq!(ranked, [["a.md", "b.md"], ["c.md", "lease.md"]]);
-    // The three notes' workers gave no list, in either round.
-    assert!(
-        run.markdown.contains("for 3 of 4 excerpts"),
-        "{}",
-        run.markdown
+    let rent = "How much is the rent?";
+    let answer = "The rent is $1,450 a month [2].";
+    let (run, fed) = ask_with(skill, tmp.path(), &folder, rent, &[NOT_FOUND, answer]);
+    assert_eq!(run.markdown, CITED);
+    assert_eq!(chosen(&run), [["a.md", "b.md"], ["c.md", "lease.md"]]);
+    // The second turn reads the new pages alone.
+    assert_eq!(fed.matches("[1] a.md").count(), 1, "{fed}");
+    assert_eq!(fed.matches("[1] c.md").count(), 1, "{fed}");
+    // They do not answer either: that is the answer, with how much was read.
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = self::folder(tmp.path(), &files);
+    let (run, _) = ask_with(skill, tmp.path(), &folder, rent, &[NOT_FOUND; 2]);
+    let read = "_Read 4 of 5 parts, those that best match the question._";
+    assert_eq!(run.markdown, format!("{NOT_FOUND}\n\n{read}"));
+    // A refusal in other words, or with a citation, is one too, and the next pages are read.
+    for refusal in [
+        "The sources do not answer this question.",
+        "Unfortunately, the documents do not answer this question. They only say \"rent\".",
+        "**The documents do not answer this question.**",
+        "The sources do not answer this question [1][2].",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = self::folder(tmp.path(), &files);
+        let (run, _) = ask_with(skill, tmp.path(), &folder, rent, &[refusal, answer]);
+        assert_eq!(run.markdown, CITED, "{refusal}");
+    }
+    // The second read fails: the first one's answer stands, and its parts alone count as read.
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = self::folder(tmp.path(), &files);
+    let template = format!(
+        "{{% if '[1] c.md' in messages[-1].content %}}\
+         {{{{ raise_exception('the second read fails') }}}}{{% endif %}}{}",
+        include_str!("../../larch-model/tests/data/llama31.jinja")
     );
+    let fake = common::Fake::with_template(32768, &template);
+    fake.say(NOT_FOUND);
+    let ctx = ctx(tmp.path(), &folder);
+    let run = skill.run(&fake.larch, &ctx, Workers::default(), &input(&folder, rent));
+    let read = "_Read 2 of 5 parts, those that best match the question._";
+    assert_eq!(run.unwrap().markdown, format!("{NOT_FOUND}\n\n{read}"));
     // A folder whose every part was read is not read again.
     let tmp = tempfile::tempdir().unwrap();
     let folder = self::folder(tmp.path(), &files[..2]);
-    let run = ask_with(skill, tmp.path(), &folder, "How much is the rent?");
-    let rounds = (run.steps.iter()).filter(|e| e.step.as_deref() == Some("rank"));
-    assert_eq!(rounds.count(), 1);
+    let (run, _) = ask_with(skill, tmp.path(), &folder, rent, &[NOT_FOUND]);
+    assert_eq!(run.markdown, NOT_FOUND);
 }
