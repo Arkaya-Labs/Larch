@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::oauth::{Auth, Challenge, RefreshError};
-use crate::tool::{Permission, Tool, ToolCtx, ToolError, ToolSpec};
+use crate::tool::{Permission, Tool, ToolCtx, ToolError, ToolSpec, kill_tree};
 
 /// The revision this client asks for; [`VERSIONS`] and [`FIRST`] are the ones it accepts back.
 pub const PROTOCOL: &str = "2025-11-25";
@@ -339,27 +339,6 @@ impl Drop for StdioConn {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-}
-
-/// The server's whole process group, which `shell` started it as. `kill -SIG -- -pgid` is the
-/// POSIX form for a group, which Linux's procps and macOS's BSD `kill` both take.
-#[cfg(unix)]
-fn kill_tree(pid: u32) {
-    let _ = Command::new("kill")
-        .args(["-KILL", "--", &format!("-{pid}")])
-        .stderr(Stdio::null())
-        .status();
-}
-
-#[cfg(windows)]
-fn kill_tree(pid: u32) {
-    use std::os::windows::process::CommandExt;
-    let _ = Command::new("taskkill")
-        .args(["/T", "/F", "/PID", &pid.to_string()])
-        .creation_flags(0x0800_0000)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
 }
 
 /// The text of a `tools/call` result: its text blocks in order; other blocks are named, and a

@@ -149,6 +149,53 @@ pub fn html(page: &str, base: &Url) -> (String, String) {
     (title, out.join("\n\n"))
 }
 
+/// A cell of an HTML table: whether it is a `<th>`, its text on one line, and the rows and
+/// columns it spans, each from 1 to 1,000.
+#[derive(Debug, PartialEq)]
+pub(crate) struct TableCell {
+    pub(crate) head: bool,
+    pub(crate) text: String,
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
+}
+
+/// The rows of cells of each `<table>` in `html`, in the order they open, through `<thead>`,
+/// `<tbody>` and `<tfoot>`. A table inside a cell is one of its own, and its text is the cell's
+/// too.
+pub(crate) fn table_cells(html: &str) -> Vec<Vec<Vec<TableCell>>> {
+    let root = parse(html);
+    let mut found = Vec::new();
+    all(&root, "table", &mut found);
+    let cell = |c: &Elem| {
+        let span = |name| {
+            (c.attr(name).and_then(|n| n.trim().parse::<usize>().ok()))
+                .map_or(1, |n| n.clamp(1, 1000))
+        };
+        let mut t = String::new();
+        text(c, &mut t);
+        TableCell {
+            head: c.name == "th",
+            text: collapse(&t),
+            rows: span("rowspan"),
+            cols: span("colspan"),
+        }
+    };
+    (found.iter())
+        .map(|t| {
+            let mut trs = Vec::new();
+            table_rows(t, &mut trs);
+            (trs.iter())
+                .map(|tr| {
+                    (tr.elems())
+                        .filter(|c| c.name == "td" || c.name == "th")
+                        .map(cell)
+                        .collect()
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// A JSON-LD `Recipe`'s ingredients and steps as Markdown blocks, which lead the text so the head
 /// every reader sees has them: allrecipes and bettycrocker give the list nowhere else (a user's
 /// cookie question, 27 Oct).
@@ -1088,6 +1135,27 @@ fn raw(e: &Elem, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tables_cells_keep_their_kind_spans_and_text_on_one_line() {
+        let html = "<p>x</p><table><thead><tr><th colspan=\"2\">Yield<br>(t/ha)</th></tr></thead>\
+                    <tbody><tr><td rowspan=0>A &amp; B</td><td> 5.4 </td></tr></tbody></table>";
+        let got = table_cells(html);
+        let cell = |head, text: &str, rows, cols| TableCell {
+            head,
+            text: text.to_owned(),
+            rows,
+            cols,
+        };
+        assert_eq!(
+            got,
+            [vec![
+                vec![cell(true, "Yield (t/ha)", 1, 2)],
+                vec![cell(false, "A & B", 1, 1), cell(false, "5.4", 1, 1)],
+            ]]
+        );
+        assert!(table_cells("<p>no table</p>").is_empty());
+    }
 
     fn md(page: &str) -> (String, String) {
         html(page, &Url::parse("https://example.org/a/b.html").unwrap())

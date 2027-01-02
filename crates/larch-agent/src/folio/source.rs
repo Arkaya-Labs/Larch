@@ -465,8 +465,10 @@ pub fn files(data_dir: &Path) -> Vec<PathBuf> {
 
 /// Deletes what the extract cache keeps of the file at `path`: its text and the text OCR read from
 /// its pictures, for each time a chat's source record says it read it, and its text as the file
-/// is now, which ask_docs reads with no record. The records themselves stay, so a document keeps
-/// its letter. Returns the SHA-256 of each snapshot a record names.
+/// is now, which ask_docs reads with no record; and every other reading of those bytes kept there
+/// under their SHA-256 (OCR's pages, Docling's and Indra's tables, a run a crash left). The
+/// records themselves stay, so a document keeps its letter. Returns the SHA-256 of each snapshot a
+/// record names.
 pub fn forget(data_dir: &Path, path: &Path) -> io::Result<Vec<String>> {
     if let Some(stamp) = fs::metadata(path).ok().and_then(|m| Stamp::of(&m)) {
         remove(&cached_at(data_dir, path, stamp))?;
@@ -486,7 +488,7 @@ pub fn forget(data_dir: &Path, path: &Path) -> io::Result<Vec<String>> {
     if let Ok(extracts) = fs::read_dir(data_dir.join("agent/extract")) {
         for f in extracts.flatten() {
             let name = f.file_name().to_string_lossy().into_owned();
-            if shas.iter().any(|h| name.starts_with(&format!("{h}.ocr"))) {
+            if shas.iter().any(|h| name.starts_with(&format!("{h}."))) {
                 remove(&f.path())?;
             }
         }
